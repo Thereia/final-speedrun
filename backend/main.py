@@ -31,7 +31,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(
-    title="Course Learning Agent",
+    title="Final Speedrun",
     description="多路径智能学习系统 - LangGraph + FastAPI + PostgreSQL",
     version="1.0.0",
     lifespan=lifespan,

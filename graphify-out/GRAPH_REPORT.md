@@ -1,4 +1,4 @@
-# Graph Report - course-learning-agent  (2026-11-15)
+# Graph Report - final-speedrun  (2026-11-15)
 
 ## Corpus Check
 - cluster-only mode — file stats not available

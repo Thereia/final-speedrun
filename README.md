@@ -1,4 +1,4 @@
-# Course Learning Agent
+# Final Speedrun
 
 **多路径智能学习系统** - 基于 LangGraph + FastAPI + PostgreSQL 的生产级 Agent 项目
 
@@ -44,7 +44,7 @@
 
 ```bash
 # 克隆仓库
-cd course-learning-agent
+cd final-speedrun
 
 # 配置环境变量
 cp backend/.env.example backend/.env
@@ -168,7 +168,7 @@ PATCH /preferences/{user_id}
 ## 项目结构
 
 ```
-course-learning-agent/
+final-speedrun/
 ├── backend/
 │   ├── main.py                 # FastAPI 应用入口
 │   ├── config.py               # 配置管理
