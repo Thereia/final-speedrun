@@ -1,0 +1,38 @@
+# Web Framework
+fastapi>=0.115.0
+uvicorn[standard]>=0.32.0
+# FastAPI 文件上传（UploadFile/File）必需，缺失时 import main 会抛 RuntimeError
+python-multipart>=0.0.18
+
+# Async Database
+asyncpg>=0.29.0
+sqlalchemy[asyncio]>=2.0.35
+pgvector>=0.3.5
+
+# Redis
+redis[hiredis]>=5.2.0
+
+# LangChain & LangGraph
+langgraph>=0.2.45
+langchain>=0.3.7
+langchain-core>=0.3.15
+langchain-community>=0.3.5
+
+# LLM Providers
+zhipuai>=2.1.5.20250825
+# 直接 import：config.py 为 ZhipuAI 构造 trust_env=False 的 httpx.Client（规避系统代理 InvalidURL）
+# 上限对齐 starlette[full] 的支持范围，避免漂移到未验证版本
+httpx>=0.27.0,<0.29.0
+
+# Document Parsing
+PyMuPDF>=1.24.0
+python-docx>=1.1.0
+
+# Monitoring & Logging
+structlog>=24.4.0
+prometheus-client>=0.21.0
+
+# Utilities
+pydantic>=2.9.0
+pydantic-settings>=2.6.0
+python-dotenv>=1.0.0

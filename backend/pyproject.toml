@@ -1,0 +1,15 @@
+[project]
+name = "backend"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "fastapi>=0.163.0",
+    "pgvector>=0.5.1",
+    "pydantic-settings>=2.16.3",
+    "sqlalchemy>=2.1.8",
+    "structlog>=26.1.0",
+]
+
+[[tool.uv.index]]
+url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+default = true

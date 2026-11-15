@@ -1,0 +1,139 @@
+from langchain_core.tools import tool
+from config import create_zhipu_client
+
+_llm = create_zhipu_client()
+
+
+def _call_llm(prompt: str) -> str:
+    response = _llm.chat.completions.create(
+        model="glm-4-flash",
+        messages=[{"role": "user", "content": prompt}],
+    )
+    return response.choices[0].message.content
+
+
+@tool
+def analogy_generator(concept: str, output_format: str = "一两行背景引入+类比+适用场景") -> str:
+    """为抽象概念生成通俗类比，帮助建立直觉理解。
+
+    Args:
+        concept: 需要类比的概念（如"B+树索引"）
+        output_format: 输出格式模板（从用户偏好传入）
+    """
+    prompt = f"""请为以下概念生成一个通俗易懂的类比，严格按照格式输出。
+
+概念：{concept}
+输出格式：{output_format}
+
+要求：
+- 类比必须来自日常生活，不要用另一个技术概念解释
+- 先一两行点出背景，再给类比，最后说明适用场景
+- 不超过 200 字"""
+    return _call_llm(prompt)
+
+
+@tool
+def comparison_generator(concepts: str, output_format: str = "Markdown 表格") -> str:
+    """对比两个或多个相似概念，生成对比表格。
+
+    Args:
+        concepts: 需要对比的概念列表，用逗号分隔（如"进程,线程,协程"）
+        output_format: 输出格式（默认 Markdown 表格）
+    """
+    prompt = f"""请对以下概念进行对比，输出 Markdown 表格。
+
+概念：{concepts}
+
+表格列：概念 | 核心区别 | 资源占用 | 典型场景 | 记忆口诀
+要求：每行不超过 20 字，简洁直接"""
+    return _call_llm(prompt)
+
+
+@tool
+def knowledge_explainer(concept: str, depth: str = "detailed", output_format: str = "一两行背景引入+公式+适用场景") -> str:
+    """深入讲解一个知识点，包含背景、原理、公式和场景。
+
+    Args:
+        concept: 需要讲解的知识点（如"LRU缓存淘汰算法"）
+        depth: 讲解深度，brief/detailed/deep
+        output_format: 输出格式模板（从用户偏好传入）
+    """
+    depth_instruction = {
+        "brief": "简明扼要，100 字以内，只给核心结论",
+        "detailed": "适中详细，300 字以内，给背景+原理+例子",
+        "deep": "深入全面，500 字以内，给背景+原理+公式推导+边界情况",
+    }.get(depth, "适中详细，300 字以内")
+
+    prompt = f"""请讲解以下知识点，严格按照格式输出。
+
+知识点：{concept}
+输出格式：{output_format}
+深度要求：{depth_instruction}"""
+    return _call_llm(prompt)
+
+
+@tool
+def exam_point_analyzer(content: str) -> str:
+    """分析文本中的高频考点，输出考点清单和重要程度。
+
+    Args:
+        content: 课件或试卷文本内容
+    """
+    prompt = f"""分析以下课程内容，提取高频考点。
+
+内容：
+{content[:2000]}
+
+输出格式（Markdown）：
+## 高频考点
+| 考点 | 重要程度（⭐1-5）| 题型 | 记忆要点 |
+|------|--------------|------|---------|
+（逐行列出，最多 10 条）
+
+## 易混淆点
+（2-3 条最容易搞混的概念对）"""
+    return _call_llm(prompt)
+
+
+@tool
+def quiz_generator(concept: str, difficulty: str = "medium") -> str:
+    """根据知识点生成练习题（路径C：日常学习模式使用）。
+
+    Args:
+        concept: 需要出题的知识点
+        difficulty: 难度 easy/medium/hard
+    """
+    difficulty_map = {
+        "easy": "选择题或填空题，考察基本概念",
+        "medium": "简答题，需要解释原理或给出例子",
+        "hard": "综合分析题，需要对比多个概念或分析边界情况",
+    }
+    prompt = f"""根据以下知识点出一道练习题。
+
+知识点：{concept}
+难度要求：{difficulty_map.get(difficulty, difficulty_map['medium'])}
+
+输出格式：
+**题目：**（题干）
+
+**参考答案：**（详细解析，100-200 字）
+
+**考察点：**（一行指出本题考察什么）"""
+    return _call_llm(prompt)
+
+
+# 工具注册表（Agent 通过此列表选择工具）
+ALL_TOOLS = [
+    analogy_generator,
+    comparison_generator,
+    knowledge_explainer,
+    exam_point_analyzer,
+    quiz_generator,
+]
+
+# 按路径分组（供 Agent 状态机按路径过滤）
+PATH_TOOLS = {
+    "A": [analogy_generator, comparison_generator, knowledge_explainer],  # 理解驱动
+    "B": [exam_point_analyzer, knowledge_explainer],                       # 应试驱动
+    "C": [knowledge_explainer, quiz_generator, analogy_generator],         # 日常学习
+}

@@ -1,0 +1,83 @@
+from langgraph.graph import StateGraph, END
+from langgraph.checkpoint.memory import MemorySaver
+from agent.state import AgentState
+from agent.nodes import (
+    load_user_context,
+    retrieve_documents,
+    extract_knowledge_points,
+    analyze_understanding_gaps,
+    analyze_exam_points,
+    select_tools,
+    execute_tools,
+    compose_response,
+    should_retry,
+)
+from typing import Literal
+
+
+def route_by_path(state: AgentState) -> Literal["path_A", "path_B", "path_C"]:
+    """根据 learning_path 路由到不同分析节点"""
+    path = state.get("learning_path", "C")
+    return f"path_{path}"
+
+
+def build_graph():
+    """构建 LangGraph 状态机"""
+    builder = StateGraph(AgentState)
+
+    # 注册所有节点
+    builder.add_node("load_context", load_user_context)
+    builder.add_node("retrieve", retrieve_documents)
+    builder.add_node("extract_kp", extract_knowledge_points)
+    builder.add_node("analyze_gaps", analyze_understanding_gaps)   # 路径 A
+    builder.add_node("analyze_exam", analyze_exam_points)          # 路径 B
+    builder.add_node("select_tools", select_tools)
+    builder.add_node("execute_tools", execute_tools)
+    builder.add_node("compose", compose_response)
+
+    # 入口
+    builder.set_entry_point("load_context")
+
+    # 固定边：加载偏好 → 检索 → 提取知识点
+    builder.add_edge("load_context", "retrieve")
+    builder.add_edge("retrieve", "extract_kp")
+
+    # 条件边：按路径路由到不同分析节点
+    builder.add_conditional_edges(
+        "extract_kp",
+        route_by_path,
+        {
+            "path_A": "analyze_gaps",
+            "path_B": "analyze_exam",
+            "path_C": "select_tools",   # 路径 C 跳过专项分析，直接选工具
+        },
+    )
+
+    # 路径 A/B 分析完后都进入工具选择
+    builder.add_edge("analyze_gaps", "select_tools")
+    builder.add_edge("analyze_exam", "select_tools")
+
+    # 工具执行
+    builder.add_edge("select_tools", "execute_tools")
+
+    # 条件边：执行后判断是否需要重试
+    builder.add_conditional_edges(
+        "execute_tools",
+        should_retry,
+        {
+            "retry": "select_tools",   # 工具全失败 → 重新选工具
+            "compose": "compose",      # 正常 → 整合回复
+        },
+    )
+
+    # 整合回复后结束
+    builder.add_edge("compose", END)
+
+    # 使用 MemorySaver 作为 Checkpointer（MVP；生产环境替换为 PostgresSaver）
+    checkpointer = MemorySaver()
+
+    return builder.compile(checkpointer=checkpointer)
+
+
+# 全局单例
+graph = build_graph()

@@ -1,0 +1,176 @@
+{
+  "backend/agent/__init__.py": {
+    "mtime": 1794721584.883842,
+    "seen": 1794725083.9592445,
+    "ast_hash": "add9b19201afd07ef2b506b40906d64c",
+    "semantic_hash": "add9b19201afd07ef2b506b40906d64c"
+  },
+  "backend/agent/graph.py": {
+    "mtime": 1794721584.8848422,
+    "seen": 1794725083.9592495,
+    "ast_hash": "e90adc4ab7068efcdb664435d1516181",
+    "semantic_hash": "e90adc4ab7068efcdb664435d1516181"
+  },
+  "backend/agent/nodes.py": {
+    "mtime": 1794724147.6705475,
+    "seen": 1794725083.9592516,
+    "ast_hash": "f43e12ce2383939eeeee95237230d940",
+    "semantic_hash": "f43e12ce2383939eeeee95237230d940"
+  },
+  "backend/agent/state.py": {
+    "mtime": 1794721584.8868456,
+    "seen": 1794725083.959253,
+    "ast_hash": "f1b1bd1753997f239eb01047a45e1244",
+    "semantic_hash": "f1b1bd1753997f239eb01047a45e1244"
+  },
+  "backend/api/__init__.py": {
+    "mtime": 1794721584.911583,
+    "seen": 1794725083.959254,
+    "ast_hash": "b4cc994e487e0f338a0937b6aaf0dbea",
+    "semantic_hash": "b4cc994e487e0f338a0937b6aaf0dbea"
+  },
+  "backend/api/chat.py": {
+    "mtime": 1794721584.9125838,
+    "seen": 1794725083.9592552,
+    "ast_hash": "615df8811cfe60006e77cf332da89495",
+    "semantic_hash": "615df8811cfe60006e77cf332da89495"
+  },
+  "backend/api/documents.py": {
+    "mtime": 1794721584.9135866,
+    "seen": 1794725083.9592562,
+    "ast_hash": "8c902664cebf15eae207c85be3902478",
+    "semantic_hash": "8c902664cebf15eae207c85be3902478"
+  },
+  "backend/api/preferences.py": {
+    "mtime": 1794721584.914589,
+    "seen": 1794725083.9592571,
+    "ast_hash": "3a18215fa8a858eab95d8635f8599cd5",
+    "semantic_hash": "3a18215fa8a858eab95d8635f8599cd5"
+  },
+  "backend/config.py": {
+    "mtime": 1794724136.1724906,
+    "seen": 1794725083.959258,
+    "ast_hash": "8692a04c8161469fee6a5649acc974b6",
+    "semantic_hash": "8692a04c8161469fee6a5649acc974b6"
+  },
+  "backend/main.py": {
+    "mtime": 1794721585.0380864,
+    "seen": 1794725083.9592588,
+    "ast_hash": "e3cb3c0ac3ed00a190a1f8c0f65abf35",
+    "semantic_hash": "e3cb3c0ac3ed00a190a1f8c0f65abf35"
+  },
+  "backend/parsers/__init__.py": {
+    "mtime": 1794721584.9366324,
+    "seen": 1794725083.9592602,
+    "ast_hash": "274232b78f63d80703e5dbde512d7526",
+    "semantic_hash": "274232b78f63d80703e5dbde512d7526"
+  },
+  "backend/parsers/base.py": {
+    "mtime": 1794721584.937634,
+    "seen": 1794725083.9592614,
+    "ast_hash": "d509253fa1ebc63384134eb902f9b050",
+    "semantic_hash": "d509253fa1ebc63384134eb902f9b050"
+  },
+  "backend/parsers/docx_parser.py": {
+    "mtime": 1794721584.9386356,
+    "seen": 1794725083.9592624,
+    "ast_hash": "6e475d126bf20d701bc3e08631302b39",
+    "semantic_hash": "6e475d126bf20d701bc3e08631302b39"
+  },
+  "backend/parsers/embedding.py": {
+    "mtime": 1794724147.5989566,
+    "seen": 1794725083.9592636,
+    "ast_hash": "921fc6d409b34904da7a4dbdc3e30464",
+    "semantic_hash": "921fc6d409b34904da7a4dbdc3e30464"
+  },
+  "backend/parsers/ingestion.py": {
+    "mtime": 1794722635.6737318,
+    "seen": 1794725083.9592645,
+    "ast_hash": "7de094da881420e2be0d86a5977d0df3",
+    "semantic_hash": "7de094da881420e2be0d86a5977d0df3"
+  },
+  "backend/parsers/pdf_parser.py": {
+    "mtime": 1794722497.9342506,
+    "seen": 1794725083.959265,
+    "ast_hash": "6c3aa683a17e549b2cf451978f60502f",
+    "semantic_hash": "6c3aa683a17e549b2cf451978f60502f"
+  },
+  "backend/preferences/__init__.py": {
+    "mtime": 1794721584.9628267,
+    "seen": 1794725083.959266,
+    "ast_hash": "4254beaef9489c9a878c9c480c9c6707",
+    "semantic_hash": "4254beaef9489c9a878c9c480c9c6707"
+  },
+  "backend/preferences/learner.py": {
+    "mtime": 1794724147.6478202,
+    "seen": 1794725083.959267,
+    "ast_hash": "a86071e85fc61ed66832e6fceb911744",
+    "semantic_hash": "a86071e85fc61ed66832e6fceb911744"
+  },
+  "backend/preferences/manager.py": {
+    "mtime": 1794721584.9648356,
+    "seen": 1794725083.9592676,
+    "ast_hash": "e03f3036d0c3295b69f206ed6d16fe72",
+    "semantic_hash": "e03f3036d0c3295b69f206ed6d16fe72"
+  },
+  "backend/preferences/schemas.py": {
+    "mtime": 1794722801.3117712,
+    "seen": 1794725083.9592686,
+    "ast_hash": "ca7ef7edd03d4fede0d6c98c27ca0e06",
+    "semantic_hash": "ca7ef7edd03d4fede0d6c98c27ca0e06"
+  },
+  "backend/pyproject.toml": {
+    "mtime": 1794710907.91742,
+    "seen": 1794725083.9592693,
+    "ast_hash": "30330a832c96ee80f803ccc25a3aba4b",
+    "semantic_hash": "30330a832c96ee80f803ccc25a3aba4b"
+  },
+  "backend/storage/__init__.py": {
+    "mtime": 1794709437.5306082,
+    "seen": 1794725083.9592702,
+    "ast_hash": "ed35baaee0165c186fda3cb7d730e344",
+    "semantic_hash": "ed35baaee0165c186fda3cb7d730e344"
+  },
+  "backend/storage/database.py": {
+    "mtime": 1794709471.4699292,
+    "seen": 1794725083.9592712,
+    "ast_hash": "98cc6a61877bbc896d3631bf5c2fd4b5",
+    "semantic_hash": "98cc6a61877bbc896d3631bf5c2fd4b5"
+  },
+  "backend/storage/models.py": {
+    "mtime": 1794722841.054068,
+    "seen": 1794725083.9592721,
+    "ast_hash": "a511e343fc2b51689a11e49a8c10aa21",
+    "semantic_hash": "a511e343fc2b51689a11e49a8c10aa21"
+  },
+  "backend/storage/redis_client.py": {
+    "mtime": 1794709487.556952,
+    "seen": 1794725083.9592729,
+    "ast_hash": "6c90a03290d389621a240ff022c57043",
+    "semantic_hash": "6c90a03290d389621a240ff022c57043"
+  },
+  "backend/tools/__init__.py": {
+    "mtime": 1794721584.9861755,
+    "seen": 1794725083.9592738,
+    "ast_hash": "a1eae68cb0cfa8496fbd529829763f8d",
+    "semantic_hash": "a1eae68cb0cfa8496fbd529829763f8d"
+  },
+  "backend/tools/learning_tools.py": {
+    "mtime": 1794724140.6634743,
+    "seen": 1794725083.9592745,
+    "ast_hash": "de8127b362315cfb4a3153064f97cc4d",
+    "semantic_hash": "de8127b362315cfb4a3153064f97cc4d"
+  },
+  "demo_yield_await.py": {
+    "mtime": 1794713848.4334629,
+    "seen": 1794725083.9592755,
+    "ast_hash": "655f09aa3e47f8e7325ce67dab34bb56",
+    "semantic_hash": "655f09aa3e47f8e7325ce67dab34bb56"
+  },
+  "docker-compose.yml": {
+    "mtime": 1794709541.332073,
+    "seen": 1794725083.9592762,
+    "ast_hash": "02bd3e1d216737c3730b7dd8728598e4",
+    "semantic_hash": "02bd3e1d216737c3730b7dd8728598e4"
+  }
+}
