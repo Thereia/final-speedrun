@@ -4,11 +4,11 @@ services:
   # PostgreSQL + pgvector
   postgres:
     image: pgvector/pgvector:pg16
-    container_name: course_learning_db
+    container_name: final-speedrun_db
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: password
-      POSTGRES_DB: course_learning
+      POSTGRES_DB: final_speedrun
     ports:
       - "5432:5432"
     volumes:
@@ -22,7 +22,7 @@ services:
   # Redis
   redis:
     image: redis:7-alpine
-    container_name: course_learning_redis
+    container_name: final-speedrun_redis
     ports:
       - "6379:6379"
     volumes:
@@ -39,12 +39,12 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: course_learning_api
+    container_name: final-speedrun_api
     ports:
       - "8000:8000"
     environment:
       # 与上面 postgres 服务的 POSTGRES_USER/PASSWORD/DB 保持一致
-      DATABASE_URL: postgresql+asyncpg://postgres:password@postgres:5432/course_learning
+      DATABASE_URL: postgresql+asyncpg://postgres:password@postgres:5432/final_speedrun
       REDIS_URL: redis://redis:6379/0
       ZHIPU_API_KEY: ${ZHIPU_API_KEY:-}
       APP_ENV: production
@@ -68,7 +68,7 @@ services:
   prometheus:
     profiles: ["monitoring"]
     image: prom/prometheus:latest
-    container_name: course_learning_prometheus
+    container_name: final-speedrun_prometheus
     ports:
       - "9090:9090"
     volumes:
