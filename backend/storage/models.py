@@ -38,7 +38,18 @@ class DocumentChunk(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     
     __table_args__ = (
-        Index('idx_chunks_embedding', 'embedding', postgresql_using='ivfflat'),
+        # 注意：这里刻意不建向量索引。
+        # 1) pgvector 的 ivfflat / hnsw 索引对 vector 类型上限是 2000 维，
+        #    而智谱 embedding-3 是 2048 维，直接建会报
+        #    "column cannot have more than 2000 dimensions for ivfflat index"。
+        # 2) ivfflat 还要求表里先有数据（要先做 k-means 训练），建表时就创建本身也不对。
+        # 当前数据量下走精确检索（seq scan + <=>）完全够用。
+        # 数据量上来后的两条正路：
+        #   a) 半精度索引，存储仍是 float32：
+        #      CREATE INDEX ON document_chunks USING hnsw
+        #        ((embedding::halfvec(2048)) halfvec_cosine_ops);
+        #      （halfvec 上限 4000 维，这是 pgvector 官方推荐的 >2000 维做法）
+        #   b) 降维：embedding-3 支持 output dimensions，截到 1024 维再用普通索引
         Index('idx_chunks_user_doc', 'user_id', 'document_id'),
     )
 

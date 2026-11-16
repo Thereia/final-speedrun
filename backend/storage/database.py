@@ -1,3 +1,4 @@
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from contextlib import asynccontextmanager
 from config import get_settings
@@ -39,12 +40,17 @@ async def get_session():
 
 
 async def init_db():
-    """初始化数据库（创建表 + pgvector 扩展）"""
+    """初始化数据库（创建 pgvector 扩展 + 所有表）
+
+    注意 SQLAlchemy 2.x 的两个约束，写错了只在真正连库时才暴露：
+    1. execute() 不接受裸字符串，必须用 text() 包一层
+    2. metadata.create_all 是同步 API，作用在 AsyncConnection 上必须走 run_sync
+    """
     async with engine.begin() as conn:
         # 创建 pgvector 扩展
-        await conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         # 创建所有表
-        await Base.metadata.create_all(conn)
+        await conn.run_sync(Base.metadata.create_all)
         logger.info("database_initialized")
 
 
