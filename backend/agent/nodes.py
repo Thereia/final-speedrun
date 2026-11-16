@@ -49,6 +49,7 @@ async def retrieve_documents(state: AgentState) -> AgentState:
         query=last_message,
         user_id=state["user_id"],
         limit=5,
+        document_ids=state.get("document_ids"),  # 透传文档过滤条件
     )
     return {**state, "retrieved_context": results}
 

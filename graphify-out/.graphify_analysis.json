@@ -27,59 +27,113 @@
       "backend_parsers_ingestion_documentingestionservice_get_parser",
       "backend_parsers_ingestion_documentingestionservice_ingest",
       "backend_parsers_ingestion_documentingestionservice_init",
-      "backend_parsers_ingestion_rationale_16",
-      "backend_parsers_ingestion_rationale_39",
+      "backend_parsers_ingestion_documentingestionservice_list_documents",
+      "backend_parsers_ingestion_documentingestionservice_search",
+      "backend_parsers_ingestion_rationale_150",
+      "backend_parsers_ingestion_rationale_17",
+      "backend_parsers_ingestion_rationale_40",
+      "backend_parsers_ingestion_rationale_99",
       "backend_parsers_pdf_parser",
       "backend_parsers_pdf_parser_pdfparser",
       "backend_parsers_pdf_parser_pdfparser_parse",
       "backend_parsers_pdf_parser_rationale_10",
+      "backend_storage_models",
+      "backend_storage_models_conversationcheckpoint",
       "backend_storage_models_document",
       "backend_storage_models_documentchunk",
+      "backend_storage_models_rationale_47",
+      "backend_storage_models_userpreference",
       "base",
       "dataclasses",
       "docx",
       "pathlib",
+      "pgvector_sqlalchemy",
       "pymupdf",
+      "sqlalchemy",
+      "sqlalchemy_dialects_postgresql",
+      "sqlalchemy_orm",
       "structlog",
       "typing"
     ],
     "1": [
-      "backend_api_preferences",
-      "backend_api_preferences_get_preference",
-      "backend_api_preferences_preferenceupdate",
-      "backend_api_preferences_py_basemodel",
-      "backend_api_preferences_py_get",
-      "backend_api_preferences_update_preference",
-      "backend_preferences_learner",
-      "backend_preferences_learner_preferencelearner",
-      "backend_preferences_learner_preferencelearner_apply_rules",
-      "backend_preferences_learner_preferencelearner_learn",
-      "backend_preferences_learner_preferencelearner_llm_extract",
-      "backend_preferences_learner_preferencelearner_merge",
-      "backend_preferences_learner_preferencelearner_record_tool_usage",
-      "backend_preferences_learner_rationale_22",
-      "backend_preferences_manager",
-      "backend_preferences_manager_preferencemanager",
-      "backend_preferences_manager_preferencemanager_get",
-      "backend_preferences_manager_preferencemanager_get_effective_config",
-      "backend_preferences_manager_preferencemanager_save",
-      "backend_preferences_manager_rationale_12",
-      "backend_preferences_schemas",
-      "backend_preferences_schemas_py_basemodel",
-      "backend_preferences_schemas_userpreference",
-      "backend_storage_models",
-      "backend_storage_models_conversationcheckpoint",
-      "backend_storage_models_rationale_47",
-      "backend_storage_models_userpreference",
-      "datetime",
-      "patch",
-      "pgvector_sqlalchemy",
-      "pydantic",
-      "sqlalchemy",
-      "sqlalchemy_dialects_postgresql",
-      "sqlalchemy_orm"
+      "backend_agent_graph",
+      "backend_agent_graph_build_graph",
+      "backend_agent_graph_rationale_19",
+      "backend_agent_graph_route_by_path",
+      "backend_agent_nodes",
+      "backend_agent_nodes_analyze_exam_points",
+      "backend_agent_nodes_analyze_understanding_gaps",
+      "backend_agent_nodes_compose_response",
+      "backend_agent_nodes_execute_tools",
+      "backend_agent_nodes_extract_knowledge_points",
+      "backend_agent_nodes_llm_json",
+      "backend_agent_nodes_llm_text",
+      "backend_agent_nodes_load_user_context",
+      "backend_agent_nodes_rationale_46",
+      "backend_agent_nodes_retrieve_documents",
+      "backend_agent_nodes_select_tools",
+      "backend_agent_nodes_should_retry",
+      "backend_agent_state",
+      "backend_agent_state_agentstate",
+      "backend_tools_learning_tools",
+      "backend_tools_learning_tools_analogy_generator",
+      "backend_tools_learning_tools_call_llm",
+      "backend_tools_learning_tools_comparison_generator",
+      "backend_tools_learning_tools_exam_point_analyzer",
+      "backend_tools_learning_tools_knowledge_explainer",
+      "backend_tools_learning_tools_quiz_generator",
+      "backend_tools_learning_tools_rationale_100",
+      "backend_tools_learning_tools_rationale_17",
+      "backend_tools_learning_tools_rationale_37",
+      "backend_tools_learning_tools_rationale_54",
+      "backend_tools_learning_tools_rationale_77",
+      "json",
+      "langchain_core_tools",
+      "langgraph_checkpoint_memory",
+      "langgraph_graph",
+      "langgraph_graph_message",
+      "tool",
+      "typeddict"
     ],
     "2": [
+      "any",
+      "backend_config",
+      "backend_config_create_zhipu_client",
+      "backend_config_get_settings",
+      "backend_config_rationale_40",
+      "backend_config_settings",
+      "backend_main",
+      "backend_main_health",
+      "backend_main_lifespan",
+      "backend_main_py_get",
+      "backend_storage_database",
+      "backend_storage_database_close_db",
+      "backend_storage_database_init_db",
+      "backend_storage_database_rationale_42",
+      "backend_storage_redis_client",
+      "backend_storage_redis_client_close_redis",
+      "backend_storage_redis_client_get_redis",
+      "backend_storage_redis_client_init_redis",
+      "backend_storage_redis_client_rediscache",
+      "backend_storage_redis_client_rediscache_delete",
+      "backend_storage_redis_client_rediscache_exists",
+      "backend_storage_redis_client_rediscache_get",
+      "backend_storage_redis_client_rediscache_init",
+      "backend_storage_redis_client_rediscache_set",
+      "basesettings",
+      "fastapi",
+      "fastapi_middleware_cors",
+      "fastapi_staticfiles",
+      "functools",
+      "httpx",
+      "os",
+      "pydantic_settings",
+      "redis",
+      "redis_asyncio",
+      "sqlalchemy_ext_asyncio",
+      "zhipuai"
+    ],
+    "3": [
       "docker_compose",
       "docker_compose_environment_postgres_db",
       "docker_compose_environment_postgres_password",
@@ -98,6 +152,7 @@
       "docker_compose_prometheus_container_name",
       "docker_compose_prometheus_image",
       "docker_compose_prometheus_ports",
+      "docker_compose_prometheus_profiles",
       "docker_compose_prometheus_volumes",
       "docker_compose_redis_container_name",
       "docker_compose_redis_healthcheck",
@@ -115,65 +170,97 @@
       "docker_compose_volumes_redis_data",
       "docker_compose_volumes_upload_data"
     ],
-    "3": [
-      "backend_config",
-      "backend_config_create_zhipu_client",
-      "backend_config_get_settings",
-      "backend_config_rationale_40",
-      "backend_config_settings",
-      "backend_main",
-      "backend_main_health",
-      "backend_main_lifespan",
-      "backend_main_py_get",
-      "backend_preferences_learner_preferencelearner_init",
-      "backend_storage_database",
-      "backend_storage_database_close_db",
-      "backend_storage_database_init_db",
-      "backend_storage_database_rationale_42",
-      "backend_storage_redis_client",
-      "backend_storage_redis_client_close_redis",
-      "backend_storage_redis_client_init_redis",
-      "basesettings",
-      "contextlib",
-      "fastapi",
-      "functools",
-      "httpx",
-      "pydantic_settings",
-      "redis_asyncio",
-      "sqlalchemy_ext_asyncio",
-      "zhipuai"
-    ],
     "4": [
-      "backend_agent_graph",
-      "backend_agent_graph_build_graph",
-      "backend_agent_graph_rationale_19",
-      "backend_agent_graph_route_by_path",
-      "backend_agent_nodes",
-      "backend_agent_nodes_analyze_exam_points",
-      "backend_agent_nodes_analyze_understanding_gaps",
-      "backend_agent_nodes_compose_response",
-      "backend_agent_nodes_extract_knowledge_points",
-      "backend_agent_nodes_llm_json",
-      "backend_agent_nodes_llm_text",
-      "backend_agent_nodes_load_user_context",
-      "backend_agent_nodes_rationale_46",
-      "backend_agent_nodes_retrieve_documents",
-      "backend_agent_nodes_select_tools",
-      "backend_agent_nodes_should_retry",
-      "backend_agent_state",
-      "backend_agent_state_agentstate",
-      "json",
-      "langgraph_checkpoint_memory",
-      "langgraph_graph",
-      "langgraph_graph_message",
-      "typeddict"
+      "backend_api_preferences",
+      "backend_api_preferences_get_preference",
+      "backend_api_preferences_preferenceupdate",
+      "backend_api_preferences_py_basemodel",
+      "backend_api_preferences_py_get",
+      "backend_api_preferences_update_preference",
+      "backend_preferences_learner",
+      "backend_preferences_learner_preferencelearner",
+      "backend_preferences_learner_preferencelearner_apply_rules",
+      "backend_preferences_learner_preferencelearner_init",
+      "backend_preferences_learner_preferencelearner_learn",
+      "backend_preferences_learner_preferencelearner_llm_extract",
+      "backend_preferences_learner_preferencelearner_merge",
+      "backend_preferences_learner_preferencelearner_record_tool_usage",
+      "backend_preferences_learner_rationale_22",
+      "backend_preferences_manager",
+      "backend_preferences_manager_preferencemanager",
+      "backend_preferences_manager_preferencemanager_get",
+      "backend_preferences_manager_preferencemanager_get_effective_config",
+      "backend_preferences_manager_preferencemanager_save",
+      "backend_preferences_manager_rationale_12",
+      "backend_preferences_schemas",
+      "backend_preferences_schemas_py_basemodel",
+      "backend_preferences_schemas_userpreference",
+      "backend_storage_database_get_session",
+      "datetime",
+      "patch",
+      "pydantic"
     ],
     "5": [
+      "frontend_package",
+      "frontend_package_dependencies",
+      "frontend_package_dependencies_axios",
+      "frontend_package_dependencies_markdown_it",
+      "frontend_package_dependencies_vue",
+      "frontend_package_dependencies_vueuse_core",
+      "frontend_package_devdependencies",
+      "frontend_package_devdependencies_types_markdown_it",
+      "frontend_package_devdependencies_typescript",
+      "frontend_package_devdependencies_vite",
+      "frontend_package_devdependencies_vitejs_plugin_vue",
+      "frontend_package_devdependencies_vue_tsc",
+      "frontend_package_name",
+      "frontend_package_scripts",
+      "frontend_package_scripts_build",
+      "frontend_package_scripts_dev",
+      "frontend_package_scripts_preview",
+      "frontend_package_version",
+      "frontend_vite_config",
+      "ref_axios",
+      "ref_markdown_it",
+      "ref_types_markdown_it",
+      "ref_typescript",
+      "ref_vite",
+      "ref_vitejs_plugin_vue",
+      "ref_vue_tsc",
+      "ref_vueuse_core"
+    ],
+    "6": [
+      "backend_api_chat",
+      "backend_api_chat_chat",
+      "backend_api_chat_chatrequest",
+      "backend_api_chat_chatresponse",
+      "backend_api_chat_py_basemodel",
+      "backend_api_chat_py_post",
+      "backend_api_chat_rationale_34",
+      "backend_api_documents",
+      "backend_api_documents_documentitem",
+      "backend_api_documents_documentlistresponse",
+      "backend_api_documents_list_documents",
+      "backend_api_documents_py_basemodel",
+      "backend_api_documents_py_get",
+      "backend_api_documents_py_post",
+      "backend_api_documents_rationale_117",
+      "backend_api_documents_rationale_43",
+      "backend_api_documents_rationale_93",
+      "backend_api_documents_search_documents",
+      "backend_api_documents_upload_document",
+      "backend_api_documents_uploadresponse",
+      "langchain_core_messages",
+      "uploadfile",
+      "uuid"
+    ],
+    "7": [
       "docker_compose_api_build",
       "docker_compose_api_container_name",
       "docker_compose_api_depends_on",
       "docker_compose_api_environment",
       "docker_compose_api_ports",
+      "docker_compose_api_restart",
       "docker_compose_api_volumes",
       "docker_compose_build_context",
       "docker_compose_build_dockerfile",
@@ -183,59 +270,120 @@
       "docker_compose_environment_database_url",
       "docker_compose_environment_log_level",
       "docker_compose_environment_redis_url",
+      "docker_compose_environment_serve_frontend",
       "docker_compose_environment_zhipu_api_key",
       "docker_compose_postgres_condition",
       "docker_compose_redis_condition",
       "docker_compose_services_api"
     ],
-    "6": [
-      "backend_api_chat",
-      "backend_api_chat_chat",
-      "backend_api_chat_chatrequest",
-      "backend_api_chat_chatresponse",
-      "backend_api_chat_py_basemodel",
-      "backend_api_chat_py_post",
-      "backend_api_chat_rationale_32",
-      "backend_api_documents",
-      "backend_api_documents_py_basemodel",
-      "backend_api_documents_py_post",
-      "backend_api_documents_rationale_29",
-      "backend_api_documents_upload_document",
-      "backend_api_documents_uploadresponse",
-      "langchain_core_messages",
-      "uploadfile",
-      "uuid"
-    ],
-    "7": [
-      "backend_agent_nodes_execute_tools",
-      "backend_tools_learning_tools",
-      "backend_tools_learning_tools_analogy_generator",
-      "backend_tools_learning_tools_call_llm",
-      "backend_tools_learning_tools_comparison_generator",
-      "backend_tools_learning_tools_exam_point_analyzer",
-      "backend_tools_learning_tools_knowledge_explainer",
-      "backend_tools_learning_tools_quiz_generator",
-      "backend_tools_learning_tools_rationale_100",
-      "backend_tools_learning_tools_rationale_17",
-      "backend_tools_learning_tools_rationale_37",
-      "backend_tools_learning_tools_rationale_54",
-      "backend_tools_learning_tools_rationale_77",
-      "langchain_core_tools",
-      "tool"
-    ],
     "8": [
-      "any",
-      "backend_storage_redis_client_get_redis",
-      "backend_storage_redis_client_rediscache",
-      "backend_storage_redis_client_rediscache_delete",
-      "backend_storage_redis_client_rediscache_exists",
-      "backend_storage_redis_client_rediscache_get",
-      "backend_storage_redis_client_rediscache_init",
-      "backend_storage_redis_client_rediscache_set",
-      "redis"
+      "frontend_tsconfig",
+      "frontend_tsconfig_compileroptions",
+      "frontend_tsconfig_compileroptions_esmoduleinterop",
+      "frontend_tsconfig_compileroptions_isolatedmodules",
+      "frontend_tsconfig_compileroptions_jsx",
+      "frontend_tsconfig_compileroptions_lib",
+      "frontend_tsconfig_compileroptions_module",
+      "frontend_tsconfig_compileroptions_moduleresolution",
+      "frontend_tsconfig_compileroptions_noemit",
+      "frontend_tsconfig_compileroptions_nofallthroughcasesinswitch",
+      "frontend_tsconfig_compileroptions_noimplicitany",
+      "frontend_tsconfig_compileroptions_noimplicitreturns",
+      "frontend_tsconfig_compileroptions_nounusedlocals",
+      "frontend_tsconfig_compileroptions_nounusedparameters",
+      "frontend_tsconfig_compileroptions_resolvejsonmodule",
+      "frontend_tsconfig_compileroptions_skiplibcheck",
+      "frontend_tsconfig_compileroptions_strict",
+      "frontend_tsconfig_compileroptions_target",
+      "frontend_tsconfig_compileroptions_usedefineforclassfields",
+      "frontend_tsconfig_include"
     ],
     "9": [
+      "frontend_src_api_chat",
+      "frontend_src_api_chat_sendmessage",
+      "frontend_src_components_learningpathtoggle_index",
+      "frontend_src_components_learningpathtoggle_index_chatstore",
+      "frontend_src_components_learningpathtoggle_index_options",
+      "frontend_src_components_learningpathtoggle_index_pathoption",
+      "frontend_src_components_learningpathtoggle_index_select",
+      "frontend_src_stores_chat",
+      "frontend_src_stores_chat_createmessage",
+      "frontend_src_stores_chat_usechatstore",
+      "frontend_src_types_index",
+      "frontend_src_types_index_chatrequest",
+      "frontend_src_types_index_chatresponse",
+      "frontend_src_types_index_learningpath",
+      "frontend_src_types_index_message",
+      "frontend_src_types_index_messagerole",
+      "frontend_src_types_index_searchresult"
+    ],
+    "10": [
+      "frontend_src_components_documentpanel_uploadzone",
+      "frontend_src_components_documentpanel_uploadzone_accepted_suffixes",
+      "frontend_src_components_documentpanel_uploadzone_category",
+      "frontend_src_components_documentpanel_uploadzone_category_options",
+      "frontend_src_components_documentpanel_uploadzone_documentsstore",
+      "frontend_src_components_documentpanel_uploadzone_feedback",
+      "frontend_src_components_documentpanel_uploadzone_fileinputref",
+      "frontend_src_components_documentpanel_uploadzone_handlefile",
+      "frontend_src_components_documentpanel_uploadzone_infersuffix",
+      "frontend_src_components_documentpanel_uploadzone_isdragging",
+      "frontend_src_components_documentpanel_uploadzone_isuploading",
+      "frontend_src_components_documentpanel_uploadzone_ondragleave",
+      "frontend_src_components_documentpanel_uploadzone_ondragover",
+      "frontend_src_components_documentpanel_uploadzone_ondrop",
+      "frontend_src_components_documentpanel_uploadzone_onfilechange",
+      "frontend_src_components_documentpanel_uploadzone_openfilepicker",
+      "frontend_src_components_documentpanel_uploadzone_progress"
+    ],
+    "11": [
+      "frontend_package_dependencies_pinia",
+      "frontend_src_app",
+      "frontend_src_components_documentpanel_index",
+      "frontend_src_components_documentpanel_index_documentsstore",
+      "frontend_src_components_documentpanel_index_openfilepicker",
+      "frontend_src_components_documentpanel_index_uploadzoneref",
+      "frontend_src_main",
+      "frontend_src_main_app",
+      "frontend_src_styles_base",
+      "frontend_src_views_home",
+      "frontend_src_views_home_closepanel",
+      "frontend_src_views_home_ispanelopen",
+      "frontend_src_views_home_togglepanel",
+      "ref_pinia",
+      "ref_vue"
+    ],
+    "12": [
+      "frontend_src_components_documentpanel_documentlist",
+      "frontend_src_components_documentpanel_documentlist_allselected",
+      "frontend_src_components_documentpanel_documentlist_category_options",
+      "frontend_src_components_documentpanel_documentlist_categorylabel",
+      "frontend_src_components_documentpanel_documentlist_documentsstore",
+      "frontend_src_components_documentpanel_documentlist_emit",
+      "frontend_src_components_documentpanel_documentlist_filtercategory",
+      "frontend_src_components_documentpanel_documentlist_loaderror",
+      "frontend_src_components_documentpanel_documentlist_onfilterchange",
+      "frontend_src_components_documentpanel_documentlist_ontoggleall",
+      "frontend_src_components_documentpanel_documentlist_partiallyselected",
+      "frontend_src_components_documentpanel_emptystate",
+      "frontend_src_components_documentpanel_emptystate_emit"
+    ],
+    "13": [
+      "frontend_src_api_documents",
+      "frontend_src_api_documents_listdocuments",
+      "frontend_src_api_documents_searchdocuments",
+      "frontend_src_api_documents_uploaddocument",
+      "frontend_src_api_index_http",
+      "frontend_src_stores_documents",
+      "frontend_src_stores_documents_usedocumentsstore",
+      "frontend_src_types_index_document",
+      "frontend_src_types_index_listdocumentsresponse",
+      "frontend_src_types_index_searchresponse",
+      "frontend_src_types_index_uploadresponse"
+    ],
+    "14": [
       "asyncio",
+      "contextlib",
       "demo_yield_await",
       "demo_yield_await_get_resource",
       "demo_yield_await_main",
@@ -245,71 +393,105 @@
       "demo_yield_await_rationale_72",
       "demo_yield_await_slow_operation"
     ],
-    "10": [
-      "backend_api_documents_py_get",
-      "backend_api_documents_rationale_80",
-      "backend_api_documents_search_documents",
-      "backend_parsers_ingestion_documentingestionservice_search",
-      "backend_parsers_ingestion_rationale_99",
-      "backend_storage_database_get_session"
-    ],
-    "11": [
-      "backend_agent_init"
-    ],
-    "12": [
-      "backend_api_init"
-    ],
-    "13": [
-      "backend_parsers_init"
-    ],
-    "14": [
-      "backend_preferences_init"
-    ],
     "15": [
-      "backend_storage_init"
+      "frontend_src_api_index",
+      "frontend_src_api_index_api_error_event",
+      "frontend_src_api_index_apierrorbody",
+      "frontend_src_api_index_apirequesterror",
+      "frontend_src_api_index_apirequesterror_constructor",
+      "frontend_src_api_index_normalizeerror",
+      "frontend_src_api_index_notifyerror",
+      "frontend_src_api_index_pickdetailmessage"
     ],
     "16": [
-      "backend_tools_init"
+      "frontend_src_components_chatbox_index",
+      "frontend_src_components_chatbox_index_chatstore",
+      "frontend_src_components_chatbox_messagelist",
+      "frontend_src_components_chatbox_messagelist_chatstore",
+      "frontend_src_components_chatbox_messagelist_listref",
+      "frontend_src_components_chatbox_messagelist_md",
+      "frontend_src_components_chatbox_messagelist_rendermarkdown",
+      "frontend_src_components_chatbox_messagelist_scrolltobottom"
     ],
     "17": [
+      "frontend_src_components_chatbox_inputbar",
+      "frontend_src_components_chatbox_inputbar_cansend",
+      "frontend_src_components_chatbox_inputbar_chatstore",
+      "frontend_src_components_chatbox_inputbar_draft",
+      "frontend_src_components_chatbox_inputbar_onkeydown",
+      "frontend_src_components_chatbox_inputbar_resetconversation",
+      "frontend_src_components_chatbox_inputbar_submit"
+    ],
+    "18": [
+      "frontend_pnpm_workspace",
+      "frontend_pnpm_workspace_allowbuilds",
+      "frontend_pnpm_workspace_allowbuilds_esbuild",
+      "frontend_pnpm_workspace_allowbuilds_vue_demi"
+    ],
+    "19": [
+      "backend_agent_init"
+    ],
+    "20": [
+      "backend_api_init"
+    ],
+    "21": [
+      "backend_parsers_init"
+    ],
+    "22": [
+      "backend_preferences_init"
+    ],
+    "23": [
+      "backend_storage_init"
+    ],
+    "24": [
+      "backend_tools_init"
+    ],
+    "25": [
+      "frontend_src_env_d"
+    ],
+    "26": [
       "pkg_backend"
     ]
   },
   "cohesion": {
-    "0": 0.1048780487804878,
-    "1": 0.11229946524064172,
-    "2": 0.0659536541889483,
-    "3": 0.12923076923076923,
-    "4": 0.233201581027668,
-    "5": 0.1111111111111111,
-    "6": 0.175,
-    "7": 0.2571428571428571,
-    "8": 0.25,
-    "9": 0.3333333333333333,
-    "10": 0.3333333333333333,
-    "11": 1.0,
-    "12": 1.0,
-    "13": 1.0,
-    "14": 1.0,
-    "15": 1.0,
-    "16": 1.0,
-    "17": 1.0
+    "0": 0.07111756168359942,
+    "1": 0.13655761024182078,
+    "2": 0.08412698412698413,
+    "3": 0.06386554621848739,
+    "4": 0.14814814814814814,
+    "5": 0.09971509971509972,
+    "6": 0.13043478260869565,
+    "7": 0.1,
+    "8": 0.1,
+    "9": 0.22058823529411764,
+    "10": 0.13970588235294118,
+    "11": 0.1523809523809524,
+    "12": 0.15384615384615385,
+    "13": 0.2727272727272727,
+    "14": 0.28888888888888886,
+    "15": 0.32142857142857145,
+    "16": 0.25,
+    "17": 0.3333333333333333,
+    "18": 0.5,
+    "19": 1.0,
+    "20": 1.0,
+    "21": 1.0,
+    "22": 1.0,
+    "23": 1.0,
+    "24": 1.0,
+    "25": 1.0,
+    "26": 1.0
   },
   "gods": [
+    {
+      "id": "frontend_tsconfig_compileroptions",
+      "label": "compilerOptions",
+      "degree": 18
+    },
     {
       "id": "backend_agent_state_agentstate",
       "label": "AgentState",
       "degree": 17
-    },
-    {
-      "id": "backend_parsers_ingestion_documentingestionservice",
-      "label": "DocumentIngestionService",
-      "degree": 14
-    },
-    {
-      "id": "backend_parsers_base_parseddocument",
-      "label": "ParsedDocument",
-      "degree": 12
     },
     {
       "id": "backend_preferences_manager_preferencemanager",
@@ -322,6 +504,11 @@
       "degree": 12
     },
     {
+      "id": "backend_parsers_base_parseddocument",
+      "label": "ParsedDocument",
+      "degree": 11
+    },
+    {
       "id": "backend_preferences_learner_preferencelearner",
       "label": "PreferenceLearner",
       "degree": 11
@@ -332,28 +519,28 @@
       "degree": 11
     },
     {
+      "id": "ref_vue",
+      "label": "vue",
+      "degree": 11
+    },
+    {
       "id": "backend_preferences_schemas_userpreference",
       "label": "UserPreference",
       "degree": 10
     },
     {
-      "id": "backend_agent_nodes_execute_tools",
-      "label": "execute_tools()",
+      "id": "backend_parsers_ingestion_documentingestionservice",
+      "label": "DocumentIngestionService",
       "degree": 9
-    },
-    {
-      "id": "backend_parsers_base_baseparser",
-      "label": "BaseParser",
-      "degree": 8
     }
   ],
   "surprises": [
     {
-      "source": "execute_tools()",
-      "target": "AgentState",
+      "source": "PreferenceManager",
+      "target": "UserPreference",
       "source_files": [
-        "backend/agent/nodes.py",
-        "backend/agent/state.py"
+        "backend/preferences/manager.py",
+        "backend/storage/models.py"
       ],
       "confidence": "INFERRED",
       "relation": "uses",
@@ -371,17 +558,6 @@
       "why": "inferred connection - not explicitly stated in source; bridges separate communities"
     },
     {
-      "source": "build_graph()",
-      "target": "execute_tools()",
-      "source_files": [
-        "backend/agent/graph.py",
-        "backend/agent/nodes.py"
-      ],
-      "confidence": "INFERRED",
-      "relation": "indirect_call",
-      "why": "inferred connection - not explicitly stated in source; bridges separate communities"
-    },
-    {
       "source": "DocxParser",
       "target": "ParsedDocument",
       "source_files": [
@@ -393,11 +569,22 @@
       "why": "inferred connection - not explicitly stated in source"
     },
     {
-      "source": "DocumentIngestionService",
+      "source": "PDFParser",
       "target": "ParsedDocument",
       "source_files": [
-        "backend/parsers/ingestion.py",
+        "backend/parsers/pdf_parser.py",
         "backend/parsers/base.py"
+      ],
+      "confidence": "INFERRED",
+      "relation": "uses",
+      "why": "inferred connection - not explicitly stated in source"
+    },
+    {
+      "source": "build_graph()",
+      "target": "AgentState",
+      "source_files": [
+        "backend/agent/graph.py",
+        "backend/agent/state.py"
       ],
       "confidence": "INFERRED",
       "relation": "uses",
@@ -407,8 +594,8 @@
   "questions": [
     {
       "type": "bridge_node",
-      "question": "Why does `DocumentIngestionService` connect `Community 0` to `Community 10`, `Community 4`, `Community 6`?",
-      "why": "High betweenness centrality (0.049) - this node is a cross-community bridge."
+      "question": "Why does `vue` connect `Community 11` to `Community 5`, `Community 9`, `Community 10`, `Community 12`, `Community 13`, `Community 16`, `Community 17`?",
+      "why": "High betweenness centrality (0.035) - this node is a cross-community bridge."
     },
     {
       "type": "verify_inferred",
@@ -423,22 +610,22 @@
     {
       "type": "low_cohesion",
       "question": "Should `Community 0` be split into smaller, more focused modules?",
-      "why": "Cohesion score 0.1048780487804878 - nodes in this community are weakly interconnected."
+      "why": "Cohesion score 0.07111756168359942 - nodes in this community are weakly interconnected."
     },
     {
       "type": "bridge_node",
-      "question": "Why does `RedisCache` connect `Community 8` to `Community 3`?",
-      "why": "High betweenness centrality (0.037) - this node is a cross-community bridge."
+      "question": "Why does `DocumentIngestionService` connect `Community 0` to `Community 1`, `Community 6`?",
+      "why": "High betweenness centrality (0.013) - this node is a cross-community bridge."
     },
     {
       "type": "verify_inferred",
-      "question": "Are the 6 inferred relationships involving `DocumentIngestionService` (e.g. with `ParsedDocument` and `DocxParser`) actually correct?",
-      "why": "`DocumentIngestionService` has 6 INFERRED edges - model-reasoned connections that need verification."
+      "question": "Are the 3 inferred relationships involving `PreferenceManager` (e.g. with `PreferenceLearner` and `UserPreference`) actually correct?",
+      "why": "`PreferenceManager` has 3 INFERRED edges - model-reasoned connections that need verification."
     },
     {
       "type": "low_cohesion",
       "question": "Should `Community 1` be split into smaller, more focused modules?",
-      "why": "Cohesion score 0.11229946524064172 - nodes in this community are weakly interconnected."
+      "why": "Cohesion score 0.13655761024182078 - nodes in this community are weakly interconnected."
     }
   ]
 }

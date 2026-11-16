@@ -1,0 +1,71 @@
+:root {
+  color-scheme: dark;
+
+  --color-bg: #1a1a2e;
+  --color-surface: #16213e;
+  --color-surface-2: #1f2a47;
+  --color-surface-3: #263450;
+  --color-border: #2b3a55;
+  --color-text: #e8eaf0;
+  --color-text-muted: #9aa5b8;
+  --color-accent: #4f9cf9;
+  --color-accent-soft: rgba(79, 156, 249, 0.14);
+  --color-danger: #f87171;
+  --color-success: #4ade80;
+
+  --radius-sm: 6px;
+  --radius-md: 10px;
+
+  font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: #2c3a56;
+  border-radius: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background-color: transparent;
+}

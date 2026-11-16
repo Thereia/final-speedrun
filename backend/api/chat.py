@@ -18,6 +18,8 @@ class ChatRequest(BaseModel):
     session_id: str = ""
     message: str
     learning_path: Literal["A", "B", "C"] = "C"
+    # 限定检索范围的文档 ID，None 表示全量
+    document_ids: list[str] | None = None
 
 
 class ChatResponse(BaseModel):
@@ -50,6 +52,7 @@ async def chat(req: ChatRequest):
             "user_id": req.user_id,
             "session_id": session_id,
             "learning_path": req.learning_path,
+            "document_ids": req.document_ids,
             "messages": [HumanMessage(content=req.message)],
             "retrieved_context": [],
             "knowledge_points": [],

@@ -12,6 +12,9 @@ class AgentState(TypedDict):
     # 学习路径：A 理解驱动 / B 应试驱动 / C 日常学习
     learning_path: Literal["A", "B", "C"]
 
+    # 限定检索的文档 ID，None = 全量检索
+    document_ids: list[str] | None
+
     # 对话消息列表（add_messages 自动合并追加）
     messages: Annotated[list, add_messages]
 

@@ -20,6 +20,20 @@ class UploadResponse(BaseModel):
     chunks: int
 
 
+class DocumentItem(BaseModel):
+    document_id: str
+    title: str
+    category: str | None = None
+    doc_type: str
+    chunk_count: int
+    created_at: str | None = None
+
+
+class DocumentListResponse(BaseModel):
+    documents: list[DocumentItem]
+    total: int
+
+
 @router.post("/upload", response_model=UploadResponse)
 async def upload_document(
     file: UploadFile = File(...),
@@ -69,6 +83,29 @@ async def upload_document(
         if save_path.exists():
             save_path.unlink()
         raise HTTPException(status_code=500, detail=f"上传失败: {str(e)}")
+
+
+@router.get("/list", response_model=DocumentListResponse)
+async def list_documents(
+    user_id: str = "default_user",
+    category: str | None = None,
+):
+    """
+    获取用户的文档列表（含切片数），按上传时间倒序。
+
+    Args:
+        user_id: 用户 ID
+        category: 按类别过滤（课件/试卷/作业），不传则返回全部
+    """
+    try:
+        documents = await ingestion_service.list_documents(user_id=user_id, category=category)
+        return DocumentListResponse(
+            documents=[DocumentItem(**doc) for doc in documents],
+            total=len(documents),
+        )
+    except Exception as e:
+        logger.error("list_documents_failed", error=str(e), user_id=user_id)
+        raise HTTPException(status_code=500, detail=f"获取文档列表失败: {str(e)}")
 
 
 @router.get("/search")

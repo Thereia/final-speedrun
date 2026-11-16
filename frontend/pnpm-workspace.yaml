@@ -1,0 +1,7 @@
+# pnpm 11 的构建脚本白名单（`pnpm approve-builds` 写入的位置）。
+# esbuild 需要执行安装脚本落地平台二进制；vue-demi 需要按 Vue 3 切换构建产物。
+# 不声明的后果：pnpm install 以 ERR_PNPM_IGNORED_BUILDS 结束，
+# 进而导致 `pnpm run build` 的依赖预检直接失败（Docker 构建阶段会踩到）。
+allowBuilds:
+  esbuild: true
+  vue-demi: true

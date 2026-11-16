@@ -1,0 +1,38 @@
+# Python
+backend/.venv/
+backend/__pycache__/
+backend/**/__pycache__/
+backend/**/*.pyc
+backend/**/*.pyo
+backend/.env
+backend/*.egg-info/
+
+# Frontend
+frontend/node_modules/
+frontend/.vite/
+frontend/dist/
+backend/frontend/dist/
+
+# Build artifacts
+*.pyc
+*.pyo
+__pycache__/
+dist/
+build/
+
+# graphify — keep report and graph, skip cache and AST blobs
+graphify-out/cache/
+graphify-out/.graphify_analysis.json
+graphify-out/.graphify_root
+
+# Docker
+.dockerignore
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp

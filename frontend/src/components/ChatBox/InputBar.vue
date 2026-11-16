@@ -1,0 +1,165 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import { useChatStore } from '../../stores/chat'
+
+const chatStore = useChatStore()
+const draft = ref('')
+
+const canSend = computed<boolean>(() => draft.value.trim().length > 0 && !chatStore.isLoading)
+
+async function submit(): Promise<void> {
+  if (!canSend.value) {
+    return
+  }
+  const content = draft.value
+  draft.value = ''
+  await chatStore.send(content)
+
+  // 发送失败且用户还没继续输入时，把草稿还回去，避免内容丢失
+  if (chatStore.errorMessage && draft.value.trim().length === 0) {
+    draft.value = content
+  }
+}
+
+function onKeydown(event: KeyboardEvent): void {
+  // isComposing：中文输入法选词时的 Enter 不应发送
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault()
+    void submit()
+  }
+}
+
+function resetConversation(): void {
+  chatStore.reset()
+  draft.value = ''
+}
+</script>
+
+<template>
+  <div class="input-bar">
+    <div class="input-bar__box">
+      <textarea
+        v-model="draft"
+        class="input-bar__textarea"
+        rows="2"
+        placeholder="输入你的问题…（Enter 发送，Shift+Enter 换行）"
+        aria-label="消息输入框"
+        @keydown="onKeydown"
+      />
+      <button
+        type="button"
+        class="input-bar__send"
+        :disabled="!canSend"
+        @click="submit"
+      >
+        {{ chatStore.isLoading ? '发送中…' : '发送' }}
+      </button>
+    </div>
+
+    <div class="input-bar__footer">
+      <span class="input-bar__hint">Enter 发送 · Shift+Enter 换行</span>
+      <button
+        type="button"
+        class="input-bar__new"
+        :disabled="chatStore.isLoading"
+        @click="resetConversation"
+      >
+        新对话
+      </button>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.input-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 16px 12px;
+  border-top: 1px solid var(--color-border);
+  background-color: var(--color-surface);
+}
+
+.input-bar__box {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.input-bar__textarea {
+  flex: 1;
+  min-height: 46px;
+  max-height: 160px;
+  padding: 9px 12px;
+  resize: vertical;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.input-bar__textarea::placeholder {
+  color: var(--color-text-muted);
+}
+
+.input-bar__textarea:focus {
+  border-color: var(--color-accent);
+  outline: none;
+}
+
+.input-bar__send {
+  flex: none;
+  padding: 9px 16px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background-color: var(--color-accent);
+  color: #0b1220;
+  font-size: 13px;
+  font-weight: 600;
+  transition:
+    background-color 0.15s ease,
+    opacity 0.15s ease;
+}
+
+.input-bar__send:hover:not(:disabled) {
+  background-color: #6fb0ff;
+}
+
+.input-bar__send:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.input-bar__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.input-bar__hint {
+  font-size: 11px;
+  color: var(--color-text-muted);
+}
+
+.input-bar__new {
+  padding: 3px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.input-bar__new:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.input-bar__new:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+</style>
