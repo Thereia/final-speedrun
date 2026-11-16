@@ -12,6 +12,14 @@ _llm = get_chat_client()
 _ingestion = DocumentIngestionService()
 _pref_manager = PreferenceManager()
 
+# LangChain 消息类型 → OpenAI 兼容协议的 role
+_OPENAI_ROLE = {
+    "human": "user",
+    "ai": "assistant",
+    "system": "system",
+    "tool": "tool",
+}
+
 
 def _llm_json(prompt: str, session_id: str | None = None) -> dict:
     """调用 LLM 返回 JSON。
@@ -178,8 +186,11 @@ def compose_response(state: AgentState) -> AgentState:
     tool_outputs = "\n\n".join(
         f"### {r['tool']}\n{r['result']}" for r in state["tool_results"]
     )
+    # LangChain 的 message.type 是 human / ai / system，OpenAI 兼容协议只认
+    # user / assistant / system。直接透传会被拒：
+    #   400 chat message role `human` is not supported by the router
     history = [
-        {"role": m.type, "content": m.content}
+        {"role": _OPENAI_ROLE.get(m.type, "user"), "content": m.content}
         for m in state["messages"][:-1]
     ]
     last_message = state["messages"][-1].content if state["messages"] else ""

@@ -3,6 +3,8 @@
 接缝同样在网络层：把节点内部的 ChatClient 换成真实实例 + MockTransport，
 断言节点执行后 provider 实际收到的头。不 mock 节点逻辑本身。
 """
+import json
+
 import httpx
 
 from agent import nodes as nodes_mod
@@ -107,3 +109,44 @@ def test_tools_inherit_the_session_of_the_running_turn(monkeypatch):
     nodes_mod.execute_tools(state)
 
     assert seen == ["sess-TOOL-1"], f"工具调用未带会话头，实际收到 {seen}"
+
+
+def test_compose_response_uses_openai_message_roles(monkeypatch):
+    """历史消息的 role 必须是 user/assistant。
+
+    LangChain 的 m.type 是 "human"/"ai"，直接透给 OpenAI 兼容端点会被拒：
+    DeepSeek 返回 400 "chat message role `human` is not supported"。
+    """
+    roles: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        roles.append([m["role"] for m in payload["messages"]])
+        return httpx.Response(200, json=_completion("整合后的回答"))
+
+    client = ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+        session_header=HEADER,
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setattr(nodes_mod, "_llm", client)
+
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    state = _state("sess-ROLE")
+    state["messages"] = [
+        HumanMessage(content="第一问"),
+        AIMessage(content="第一答"),
+        HumanMessage(content="第二问"),
+    ]
+    state["tool_results"] = [{"tool": "knowledge_explainer", "result": "讲解内容"}]
+    state["selected_tools"] = ["knowledge_explainer"]
+
+    nodes_mod.compose_response(state)
+
+    assert roles, "没有发出请求"
+    allowed = {"user", "assistant", "system"}
+    illegal = [r for r in roles[0] if r not in allowed]
+    assert not illegal, f"出现了 OpenAI 协议不接受的 role：{illegal}（完整 roles={roles[0]}）"

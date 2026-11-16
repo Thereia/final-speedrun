@@ -4,6 +4,7 @@ from parsers.embedding import EmbeddingService
 from parsers.base import ParsedDocument
 from storage.database import get_session
 from storage.models import Document, DocumentChunk
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 from sqlalchemy import text
@@ -11,6 +12,19 @@ import uuid
 import structlog
 
 logger = structlog.get_logger()
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    """入库结果。
+
+    单独返回切片数与标题，避免调用方为了填一个响应字段再去查一次库，
+    也避免像之前那样把 chunks 硬编码成 0。
+    """
+
+    document_id: str
+    title: str
+    chunk_count: int
 
 
 class DocumentIngestionService:
@@ -36,13 +50,18 @@ class DocumentIngestionService:
         user_id: str,
         category: str = "课件",
         extra_metadata: Optional[dict] = None,
-    ) -> str:
+        title: Optional[str] = None,
+    ) -> IngestResult:
         """
         完整入库流程：
         1. 解析文档
         2. 批量生成 Embedding
         3. 写入 documents + document_chunks 表
-        返回 document_id
+        返回 IngestResult（document_id / 标题 / 实际切片数）
+
+        Args:
+            title: 展示用标题。文件落盘时用的是 UUID 文件名，解析器只能取到
+                UUID 作为标题，所以调用方应显式传入原始文件名。
         """
         # 1. 解析文档
         parser = self._get_parser(file_path)
@@ -56,10 +75,11 @@ class DocumentIngestionService:
         document_id = uuid.uuid4()
         async with get_session() as session:
             # 写文档记录
+            doc_title = title or parsed.title
             doc = Document(
                 id=document_id,
                 user_id=user_id,
-                title=parsed.title,
+                title=doc_title,
                 doc_type=parsed.doc_type,
                 file_path=file_path,
                 category=category,
@@ -89,7 +109,11 @@ class DocumentIngestionService:
             chunks=parsed.total_chunks,
         )
 
-        return str(document_id)
+        return IngestResult(
+            document_id=str(document_id),
+            title=doc_title,
+            chunk_count=parsed.total_chunks,
+        )
 
     async def list_documents(
         self,

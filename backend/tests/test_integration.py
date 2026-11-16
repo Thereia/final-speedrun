@@ -37,6 +37,7 @@ from fastapi.testclient import TestClient
 import api.chat as chat_module
 import api.documents as documents_module
 import api.preferences as preferences_module
+from parsers.ingestion import IngestResult
 from auth.jwt import create_access_token, create_refresh_token
 from cache.keys import (
     BLACKLIST_KEY,
@@ -115,6 +116,8 @@ class _FakeRedis:
 
 
 class _FakeIngestion:
+    chunk_count = 3
+
     def __init__(self) -> None:
         self.list_calls: list[dict] = []
         self.search_calls: list[dict] = []
@@ -147,11 +150,22 @@ class _FakeIngestion:
             }
         ]
 
-    async def ingest(self, file_path, user_id, category="课件", extra_metadata=None):
+    async def ingest(
+        self, file_path, user_id, category="课件", extra_metadata=None, title=None
+    ):
         self.ingest_calls.append(
-            {"file_path": file_path, "user_id": user_id, "category": category}
+            {
+                "file_path": file_path,
+                "user_id": user_id,
+                "category": category,
+                "title": title,
+            }
         )
-        return "doc-uploaded"
+        return IngestResult(
+            document_id="doc-uploaded",
+            title=title or "doc-uploaded",
+            chunk_count=self.chunk_count,
+        )
 
 
 class _FakeLearner:
@@ -490,3 +504,30 @@ def test_update_preferences_rejects_other_user(client, redis, manager):
 
     assert resp.status_code == 403
     assert manager.save_calls == []
+
+
+def test_upload_reports_real_chunk_count(
+    client, redis, ingestion, monkeypatch, tmp_path
+):
+    """上传响应里的切片数必须是真实入库数，不能是硬编码 0。
+
+    这个字段前端拿来展示"已切分为 N 段"，返回 0 会让用户以为解析失败。
+    """
+    monkeypatch.setattr(documents_module, "UPLOAD_DIR", tmp_path)
+    ingestion.chunk_count = 3
+
+    resp = client.post(
+        "/api/documents/upload",
+        params={"category": "课件"},
+        headers=_headers("alice"),
+        files={
+            "file": (
+                "notes.docx",
+                b"fake-bytes",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+        },
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["chunks"] == 3, f"切片数没有如实返回：{resp.json()}"

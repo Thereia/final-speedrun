@@ -90,23 +90,28 @@ async def upload_document(
         save_path.write_bytes(content)
         
         # 解析并入库
-        document_id = await ingestion_service.ingest(
+        result = await ingestion_service.ingest(
             file_path=str(save_path),
             user_id=current_user,
             category=category,
             extra_metadata={"original_filename": file.filename},
+            title=Path(file.filename).stem,
         )
 
         # 新文档入库后列表必变，先失效缓存再返回
         await _invalidate_list_cache(current_user, category)
 
-        # 获取切片数（从日志或重新解析，这里简化）
-        logger.info("document_uploaded", document_id=document_id, filename=file.filename)
+        logger.info(
+            "document_uploaded",
+            document_id=result.document_id,
+            chunks=result.chunk_count,
+            filename=file.filename,
+        )
 
         return UploadResponse(
-            document_id=document_id,
-            title=Path(file.filename).stem,
-            chunks=0,  # 实际应从数据库查询
+            document_id=result.document_id,
+            title=result.title,
+            chunks=result.chunk_count,
         )
         
     except Exception as e:
