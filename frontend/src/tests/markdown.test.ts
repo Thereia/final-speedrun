@@ -1,0 +1,54 @@
+import { describe, expect, it } from 'vitest'
+import { renderMarkdown } from '../lib/markdown'
+
+describe('markdown 渲染', () => {
+  it('行内公式 \\(...\\) 渲染成 KaTeX 节点', () => {
+    const html = renderMarkdown('时间片为 \\(q\\) 时最坏等待')
+    expect(html).toContain('katex')
+    expect(html).not.toContain('\\(q\\)')
+  })
+
+  it('独立公式 \\[...\\] 渲染成块级 KaTeX', () => {
+    const html = renderMarkdown('\\[ R_{worst} \\approx (n-1)\\cdot q \\]')
+    expect(html).toContain('katex-display')
+    expect(html).not.toContain('\\[')
+  })
+
+  it('美元符号写法 $...$ 与 $$...$$ 同样支持', () => {
+    expect(renderMarkdown('已知 $n=5$ 个进程')).toContain('katex')
+    expect(renderMarkdown('$$E = mc^2$$')).toContain('katex-display')
+  })
+
+  it('普通 markdown 仍然工作', () => {
+    const html = renderMarkdown('**加粗** 和 `代码`')
+    expect(html).toContain('<strong>加粗</strong>')
+    expect(html).toContain('<code>代码</code>')
+  })
+
+  it('代码块里的美元符号不被当成公式', () => {
+    const html = renderMarkdown('```\nlet price = $100\n```')
+    expect(html).toContain('<code')
+    expect(html).not.toContain('katex')
+  })
+
+  it('行内代码里的美元符号不被当成公式', () => {
+    const html = renderMarkdown('价格是 `$100` 元')
+    expect(html).toContain('<code>$100</code>')
+    expect(html).not.toContain('katex')
+  })
+
+  it('非法公式不会让整段渲染崩掉', () => {
+    const html = renderMarkdown('坏公式 \\(\\frac{1}{\\) 后面还有文字')
+    expect(html).toContain('后面还有文字')
+  })
+
+  it('原始 HTML 不透传（XSS 防护）', () => {
+    const html = renderMarkdown('<script>alert(1)</script>')
+    expect(html).not.toContain('<script>')
+  })
+
+  it('单个 $ 不会被误判成公式（金额场景）', () => {
+    const html = renderMarkdown('这个班有 5 个学生，花了 $100')
+    expect(html).toContain('$100')
+  })
+})

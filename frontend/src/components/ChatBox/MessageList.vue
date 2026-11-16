@@ -1,17 +1,10 @@
 <script setup lang="ts">
 import { nextTick, onMounted, ref, watch } from 'vue'
-import MarkdownIt from 'markdown-it'
 import { useChatStore } from '../../stores/chat'
+import { renderMarkdown } from '../../lib/markdown'
 
 const chatStore = useChatStore()
 const listRef = ref<HTMLElement | null>(null)
-
-// html: false 关闭原始 HTML 透传，markdown-it 只输出受控标签，避免 XSS
-const md = new MarkdownIt({ html: false, linkify: true, breaks: true })
-
-function renderMarkdown(content: string): string {
-  return md.render(content)
-}
 
 function scrollToBottom(): void {
   void nextTick(() => {

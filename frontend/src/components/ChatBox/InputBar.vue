@@ -47,12 +47,21 @@ function resetConversation(): void {
         @keydown="onKeydown"
       />
       <button
+        v-if="chatStore.isLoading"
+        type="button"
+        class="input-bar__send input-bar__send--cancel"
+        @click="chatStore.cancel()"
+      >
+        取消
+      </button>
+      <button
+        v-else
         type="button"
         class="input-bar__send"
         :disabled="!canSend"
         @click="submit"
       >
-        {{ chatStore.isLoading ? '发送中…' : '发送' }}
+        发送
       </button>
     </div>
 

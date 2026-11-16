@@ -15,6 +15,15 @@ const chatStore = useChatStore()
       </span>
     </header>
 
+    <p v-if="chatStore.isLoading" class="chat-box__waiting" role="status">
+      正在思考…已等待 {{ chatStore.elapsedSeconds }} 秒
+      <span class="chat-box__waiting-hint">（约需 30~60 秒，可取消）</span>
+    </p>
+
+    <p v-if="chatStore.cancelled" class="chat-box__cancelled" role="status">
+      已取消本次提问
+    </p>
+
     <p v-if="chatStore.errorMessage" class="chat-box__error" role="alert">
       {{ chatStore.errorMessage }}
     </p>
@@ -25,6 +34,27 @@ const chatStore = useChatStore()
 </template>
 
 <style scoped>
+.chat-box__waiting {
+  margin: 0;
+  padding: 6px 16px;
+  font-size: 12.5px;
+  color: var(--color-text-muted);
+  background-color: var(--color-surface-2);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.chat-box__waiting-hint {
+  opacity: 0.7;
+}
+
+.chat-box__cancelled {
+  margin: 0;
+  padding: 6px 16px;
+  font-size: 12.5px;
+  color: var(--color-text-muted);
+  border-bottom: 1px solid var(--color-border);
+}
+
 .chat-box {
   display: flex;
   flex: 1;

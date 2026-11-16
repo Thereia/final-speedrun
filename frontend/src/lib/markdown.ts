@@ -1,0 +1,159 @@
+/**
+ * Markdown 渲染器（含 LaTeX 公式）。
+ *
+ * 模型输出的公式用 `\(...\)`（行内）和 `\[...\]`（独立）包裹，也常见 `$...$`
+ * 与 `$$...$$`。这四种都要转成 KaTeX 节点，否则学习助手里的公式全是裸反斜杠。
+ *
+ * 实现为 markdown-it 的行内/块级规则，而不是先做字符串替换：markdown-it 的
+ * 规则链天然会把代码块和行内代码排除在外，替换法做不到这一点。
+ */
+import MarkdownIt from 'markdown-it'
+import katex from 'katex'
+// KaTeX 的字体与排版样式，缺了公式会叠成一团
+import 'katex/dist/katex.min.css'
+import type StateInline from 'markdown-it/lib/rules_inline/state_inline.mjs'
+import type StateBlock from 'markdown-it/lib/rules_block/state_block.mjs'
+
+const KATEX_OPTIONS = {
+  // 公式写错时输出红色错误文本，而不是抛异常把整段渲染搞崩
+  throwOnError: false,
+  strict: false as const,
+  trust: false,
+}
+
+function renderInlineMath(content: string): string {
+  return katex.renderToString(content, { ...KATEX_OPTIONS, displayMode: false })
+}
+
+function renderBlockMath(content: string): string {
+  return katex.renderToString(content, { ...KATEX_OPTIONS, displayMode: true })
+}
+
+/**
+ * 行内公式：$...$ 或 \(...\)
+ *
+ * 不认 `$$`（交给块级规则），也不认落单的 `$`——"花了 $100" 这种金额不该变公式。
+ */
+function mathInline(state: StateInline, silent: boolean): boolean {
+  const src = state.src
+  const pos = state.pos
+
+  let open: string
+  let close: string
+  let contentStart: number
+
+  if (src[pos] === '\\' && src[pos + 1] === '(') {
+    open = '\\('
+    close = '\\)'
+    contentStart = pos + 2
+  } else if (src[pos] === '$' && src[pos + 1] !== '$') {
+    open = '$'
+    close = '$'
+    contentStart = pos + 1
+  } else {
+    return false
+  }
+
+  const end = src.indexOf(close, contentStart)
+  if (end < 0) return false
+
+  const content = src.slice(contentStart, end)
+  // 空公式、跨段落都不算
+  if (!content.trim() || content.includes('\n\n')) return false
+
+  if (!silent) {
+    const token = state.push('math_inline', 'math', 0)
+    token.content = content
+    token.markup = open
+  }
+  state.pos = end + close.length
+  return true
+}
+
+/**
+ * 块级公式：$$...$$ 或 \[...\]
+ *
+ * 允许写成单行 `\[ x \]`，也允许开闭分隔符各占一行、中间跨多行。
+ */
+function mathBlock(
+  state: StateBlock,
+  startLine: number,
+  endLine: number,
+  silent: boolean,
+): boolean {
+  let pos = state.bMarks[startLine] + state.tShift[startLine]
+  let max = state.eMarks[startLine]
+  const first = state.src.slice(pos, max).trim()
+
+  let openDelim: string
+  let closeDelim: string
+  if (first.startsWith('$$')) {
+    openDelim = '$$'
+    closeDelim = '$$'
+  } else if (first.startsWith('\\[')) {
+    openDelim = '\\['
+    closeDelim = '\\]'
+  } else {
+    return false
+  }
+
+  if (silent) return true
+
+  // 单行形式：\[ x \] 或 $$ x $$
+  const afterOpen = first.slice(openDelim.length)
+  if (afterOpen.includes(closeDelim)) {
+    const content = afterOpen.slice(0, afterOpen.indexOf(closeDelim))
+    const token = state.push('math_block', 'math', 0)
+    token.block = true
+    token.content = content
+    token.markup = openDelim
+    token.map = [startLine, startLine + 1]
+    state.line = startLine + 1
+    return true
+  }
+
+  // 多行形式：找到闭合分隔符所在行
+  let contentLines = [afterOpen]
+  let nextLine = startLine + 1
+  let closed = false
+  while (nextLine < endLine) {
+    pos = state.bMarks[nextLine] + state.tShift[nextLine]
+    max = state.eMarks[nextLine]
+    const line = state.src.slice(pos, max)
+    const closeAt = line.indexOf(closeDelim)
+    if (closeAt >= 0) {
+      contentLines.push(line.slice(0, closeAt))
+      closed = true
+      break
+    }
+    contentLines.push(line)
+    nextLine += 1
+  }
+
+  // 没闭合就交回给 markdown 当普通文本处理，别吞掉后面的内容
+  if (!closed) return false
+
+  const token = state.push('math_block', 'math', 0)
+  token.block = true
+  token.content = contentLines.join('\n').trim()
+  token.markup = openDelim
+  token.map = [startLine, nextLine + 1]
+  state.line = nextLine + 1
+  return true
+}
+
+function katexPlugin(md: MarkdownIt): void {
+  md.inline.ruler.before('escape', 'math_inline', mathInline)
+  md.block.ruler.before('fence', 'math_block', mathBlock, {
+    alt: ['paragraph', 'reference', 'blockquote', 'list'],
+  })
+  md.renderer.rules.math_inline = (tokens, idx) => renderInlineMath(tokens[idx].content)
+  md.renderer.rules.math_block = (tokens, idx) => renderBlockMath(tokens[idx].content)
+}
+
+const md = new MarkdownIt({ html: false, linkify: true, breaks: true }).use(katexPlugin)
+
+/** 把 markdown 文本渲染成 HTML（含公式）。 */
+export function renderMarkdown(content: string): string {
+  return md.render(content)
+}

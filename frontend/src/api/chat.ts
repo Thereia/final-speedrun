@@ -1,5 +1,5 @@
 import http from './index'
-import type { ChatRequest, ChatResponse } from '../types'
+import type { ChatOptions, ChatRequest, ChatResponse } from '../types'
 
 /**
  * 发送一条对话消息。
@@ -9,7 +9,10 @@ import type { ChatRequest, ChatResponse } from '../types'
  * - document_ids 有值：Agent 只在选中文档内检索
  * - document_ids 为 undefined：全量检索（与后端 None 语义一致）
  */
-export async function sendMessage(req: ChatRequest): Promise<ChatResponse> {
-  const { data } = await http.post<ChatResponse>('/chat/', req)
+export async function sendMessage(
+  req: ChatRequest & ChatOptions,
+): Promise<ChatResponse> {
+  const { signal, ...body } = req
+  const { data } = await http.post<ChatResponse>('/chat/', body, { signal })
   return data
 }

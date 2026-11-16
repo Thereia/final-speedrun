@@ -80,6 +80,12 @@ export interface ChatRequest {
   document_ids?: string[]
 }
 
+/** 发送对话时可选的控制项（不参与 JSON 序列化） */
+export interface ChatOptions {
+  /** 取消在途请求用的信号，不发给后端 */
+  signal?: AbortSignal
+}
+
 /** POST /api/chat/ 响应 */
 export interface ChatResponse {
   session_id: string
