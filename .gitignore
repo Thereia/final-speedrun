@@ -36,3 +36,9 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Playwright 走查截图与临时脚本产物
+frontend/shots/
+
+# 用户上传的原始文件（运行时数据，不入库）
+backend/uploads/

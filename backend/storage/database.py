@@ -1,3 +1,6 @@
+import asyncio
+import contextlib
+
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from contextlib import asynccontextmanager
@@ -26,17 +29,31 @@ async_session_maker = async_sessionmaker(
 
 @asynccontextmanager
 async def get_session():
-    """异步会话上下文管理器"""
+    """异步会话上下文管理器。
+
+    取消处理很关键：浏览器刷新/关闭会取消在途请求，Starlette 向任务抛
+    asyncio.CancelledError。它继承自 BaseException 而不是 Exception，
+    所以 `except Exception` 接不住——回滚会被跳过，连接可能漏回连接池，
+    表现为「越用越慢，最后所有查库请求挂起」。
+
+    另外在已取消的上下文里再 await 会立刻再抛 CancelledError，
+    因此清理动作统一 suppress，否则 close 也执行不完。
+    """
     async with async_session_maker() as session:
         try:
             yield session
             await session.commit()
+        except asyncio.CancelledError:
+            with contextlib.suppress(BaseException):
+                await session.rollback()
+            raise
         except Exception as e:
             await session.rollback()
             logger.error("database_session_error", error=str(e))
             raise
         finally:
-            await session.close()
+            with contextlib.suppress(BaseException):
+                await session.close()
 
 
 async def init_db():

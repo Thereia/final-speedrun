@@ -78,3 +78,15 @@ if os.getenv("SERVE_FRONTEND", "false").lower() == "true":
     from fastapi.staticfiles import StaticFiles
 
     app.mount("/", StaticFiles(directory="frontend/dist", html=True), name="frontend")
+
+
+def main() -> None:
+    """启动入口，对应 Spring Boot 的 main()：IDE 里右键 main.py 即可运行。"""
+    import uvicorn
+
+    # 传 "main:app" 而不是 app 对象，否则 reload 不生效
+    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+
+
+if __name__ == "__main__":
+    main()
