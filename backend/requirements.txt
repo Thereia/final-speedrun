@@ -12,6 +12,10 @@ pgvector>=0.3.5
 # Redis
 redis[hiredis]>=5.2.0
 
+# Auth（JWT 签发/校验 + bcrypt 密码哈希；不需要 passlib——其 1.7.4 与 bcrypt 5 不兼容）
+python-jose[cryptography]>=3.4.0
+bcrypt>=4.0.0
+
 # LangChain & LangGraph
 langgraph>=0.2.45
 langchain>=0.3.7

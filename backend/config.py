@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     # LLM API Keys
     zhipu_api_key: str
     
+    # Security（生产环境必须用环境变量 SECRET_KEY 覆盖默认值，否则 JWT 可被伪造）
+    secret_key: str = "change-me-in-production"
+
     # Application
     app_env: str = "development"
     log_level: str = "INFO"
