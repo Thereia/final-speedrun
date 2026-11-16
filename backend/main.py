@@ -3,9 +3,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
 from storage.database import init_db, close_db
 from storage.redis_client import init_redis, close_redis
+from api.auth import router as auth_router
 from api.documents import router as documents_router
 from api.chat import router as chat_router
 from api.preferences import router as preferences_router
+from middleware.error_handler import setup_exception_handlers
+from middleware.rate_limit import RateLimitMiddleware
+from middleware.request_id import RequestIDMiddleware
 import os
 import structlog
 
@@ -39,7 +43,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS 必须在挂载路由/静态文件之前注册（开发时前端跑在 Vite 5173 端口）
+# 全局异常统一收敛成 {code, message, trace_id}
+setup_exception_handlers(app)
+
+# 中间件执行顺序：RequestID（最外）→ RateLimit → CORS（最内）。
+# Starlette 的 add_middleware 是后来居上，所以这里按“内层先 add”的相反顺序写：
+# 最后 add 的 RequestIDMiddleware 最先执行，trace_id 才能被限流 429 和全局异常读到。
+# CORS 保持注册在路由/静态文件之前（Starlette 要求中间件在挂载前注册）。
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
@@ -47,8 +57,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(RateLimitMiddleware)
+app.add_middleware(RequestIDMiddleware)
 
 # 挂载路由（统一 /api 前缀，避免生产环境与前端路由冲突）
+app.include_router(auth_router, prefix="/api")
 app.include_router(documents_router, prefix="/api")
 app.include_router(chat_router, prefix="/api")
 app.include_router(preferences_router, prefix="/api")
