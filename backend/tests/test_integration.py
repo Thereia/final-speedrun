@@ -158,8 +158,12 @@ class _FakeLearner:
     def __init__(self) -> None:
         self.calls: list[dict] = []
 
-    async def learn(self, user_id: str, user_message: str) -> None:
-        self.calls.append({"user_id": user_id, "user_message": user_message})
+    async def learn(
+        self, user_id: str, user_message: str, session_id: str | None = None
+    ) -> None:
+        self.calls.append(
+            {"user_id": user_id, "user_message": user_message, "session_id": session_id}
+        )
 
 
 class _FakeGraph:

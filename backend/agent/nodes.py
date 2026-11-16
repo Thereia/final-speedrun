@@ -1,35 +1,30 @@
 from agent.state import AgentState
 from parsers.ingestion import DocumentIngestionService
 from preferences.manager import PreferenceManager
-from tools.learning_tools import PATH_TOOLS, ALL_TOOLS
-from config import create_zhipu_client
+from tools.learning_tools import PATH_TOOLS, ALL_TOOLS, tool_session
+from config import get_chat_client
 import json
 import structlog
 
 logger = structlog.get_logger()
 
-_llm = create_zhipu_client()
+_llm = get_chat_client()
 _ingestion = DocumentIngestionService()
 _pref_manager = PreferenceManager()
 
 
-def _llm_json(prompt: str) -> dict:
-    """调用 LLM 返回 JSON"""
-    response = _llm.chat.completions.create(
-        model="glm-4-flash",
-        messages=[{"role": "user", "content": prompt}],
-        response_format={"type": "json_object"},
-    )
-    return json.loads(response.choices[0].message.content)
+def _llm_json(prompt: str, session_id: str | None = None) -> dict:
+    """调用 LLM 返回 JSON。
+
+    session_id 会作为会话级请求头带到 provider（若该端点需要），
+    同一对话的多次调用必须传同一个值，才能命中同一份 provider 侧缓存。
+    """
+    return _llm.json(prompt, session_id=session_id)
 
 
-def _llm_text(messages: list) -> str:
+def _llm_text(messages: list, session_id: str | None = None) -> str:
     """调用 LLM 返回文本"""
-    response = _llm.chat.completions.create(
-        model="glm-4-flash",
-        messages=messages,
-    )
-    return response.choices[0].message.content
+    return _llm.text(messages, session_id=session_id)
 
 
 # ──────────────────────────────────────────────
@@ -64,7 +59,7 @@ def extract_knowledge_points(state: AgentState) -> AgentState:
 用户问题：{last_message}
 课程内容：{context_text[:2000]}
 
-输出 JSON：{{"knowledge_points": ["知识点1", "知识点2", ...]}}（最多5个）""")
+输出 JSON：{{"knowledge_points": ["知识点1", "知识点2", ...]}}（最多5个）""", session_id=state["session_id"])
 
     return {**state, "knowledge_points": result.get("knowledge_points", [])}
 
@@ -81,7 +76,7 @@ def analyze_understanding_gaps(state: AgentState) -> AgentState:
 
 判断哪些概念：1) 过于抽象缺乏直觉 2) 容易与相似概念混淆 3) 缺少具体例子
 
-输出 JSON：{{"gaps": ["障碍描述1", "障碍描述2", ...]}}""")
+输出 JSON：{{"gaps": ["障碍描述1", "障碍描述2", ...]}}""", session_id=state["session_id"])
 
     return {**state, "understanding_gaps": result.get("gaps", [])}
 
@@ -94,7 +89,7 @@ def analyze_exam_points(state: AgentState) -> AgentState:
 
 内容：{context_text[:2000]}
 
-输出 JSON：{{"exam_points": [{{"point": "考点名", "importance": 1-5, "type": "选择/简答/计算"}}]}}""")
+输出 JSON：{{"exam_points": [{{"point": "考点名", "importance": 1-5, "type": "选择/简答/计算"}}]}}""", session_id=state["session_id"])
 
     return {**state, "exam_points": result.get("exam_points", [])}
 
@@ -123,7 +118,7 @@ def select_tools(state: AgentState) -> AgentState:
 - exam_point_analyzer: 分析考点清单
 - quiz_generator: 生成练习题
 
-输出 JSON：{{"selected_tools": ["工具名1", "工具名2"]}}（选1-3个）""")
+输出 JSON：{{"selected_tools": ["工具名1", "工具名2"]}}（选1-3个）""", session_id=state["session_id"])
 
     return {**state, "selected_tools": result.get("selected_tools", ["knowledge_explainer"])}
 
@@ -151,27 +146,29 @@ def execute_tools(state: AgentState) -> AgentState:
     context_text = "\n".join(r["content"] for r in state.get("retrieved_context", []))
 
     results = []
-    for tool_name in state["selected_tools"]:
-        fn = tool_map.get(tool_name)
-        if fn is None:
-            continue
-        try:
-            if tool_name == "analogy_generator":
-                result = fn.invoke({"concept": main_concept, "output_format": output_format})
-            elif tool_name == "comparison_generator":
-                concepts = "、".join(kps[:3]) if len(kps) > 1 else main_concept
-                result = fn.invoke({"concepts": concepts})
-            elif tool_name == "knowledge_explainer":
-                result = fn.invoke({"concept": main_concept, "depth": depth, "output_format": output_format})
-            elif tool_name == "exam_point_analyzer":
-                result = fn.invoke({"content": context_text})
-            elif tool_name == "quiz_generator":
-                result = fn.invoke({"concept": main_concept})
-            else:
+    # 工具内部的 LLM 调用要带上本轮会话头，语义与节点直连 LLM 时一致
+    with tool_session(state["session_id"]):
+        for tool_name in state["selected_tools"]:
+            fn = tool_map.get(tool_name)
+            if fn is None:
                 continue
-            results.append({"tool": tool_name, "result": result})
-        except Exception as e:
-            logger.error("tool_execution_failed", tool=tool_name, error=str(e))
+            try:
+                if tool_name == "analogy_generator":
+                    result = fn.invoke({"concept": main_concept, "output_format": output_format})
+                elif tool_name == "comparison_generator":
+                    concepts = "、".join(kps[:3]) if len(kps) > 1 else main_concept
+                    result = fn.invoke({"concepts": concepts})
+                elif tool_name == "knowledge_explainer":
+                    result = fn.invoke({"concept": main_concept, "depth": depth, "output_format": output_format})
+                elif tool_name == "exam_point_analyzer":
+                    result = fn.invoke({"content": context_text})
+                elif tool_name == "quiz_generator":
+                    result = fn.invoke({"concept": main_concept})
+                else:
+                    continue
+                results.append({"tool": tool_name, "result": result})
+            except Exception as e:
+                logger.error("tool_execution_failed", tool=tool_name, error=str(e))
 
     return {**state, "tool_results": results}
 
@@ -203,7 +200,7 @@ def compose_response(state: AgentState) -> AgentState:
         }
     ]
 
-    final = _llm_text(messages)
+    final = _llm_text(messages, session_id=state["session_id"])
     return {**state, "final_response": final}
 
 

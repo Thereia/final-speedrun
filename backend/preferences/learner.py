@@ -1,6 +1,6 @@
 from preferences.manager import PreferenceManager
 from preferences.schemas import UserPreference
-from config import create_zhipu_client
+from config import get_chat_client
 import json
 import structlog
 
@@ -26,15 +26,16 @@ class PreferenceLearner:
 
     def __init__(self):
         self.manager = PreferenceManager()
-        self.llm = create_zhipu_client()
+        self.llm = get_chat_client()
 
     async def learn(
         self,
         user_id: str,
         user_message: str,
         recent_history: list[str] | None = None,
+        session_id: str | None = None,
     ) -> None:
-        """统一学习入口：每次用户发消息后调用"""
+        """统一学习入口：每次用户发消息后调用。session_id 用于会话级请求头。"""
         pref = await self.manager.get(user_id)
 
         # 1. 规则匹配（高频场景，零 LLM 消耗）
@@ -44,7 +45,7 @@ class PreferenceLearner:
 
         # 2. LLM 提取（复杂偏好意图，仅在规则未命中时调用）
         if recent_history and len(recent_history) >= 3:
-            extracted = self._llm_extract(recent_history[-5:])
+            extracted = self._llm_extract(recent_history[-5:], session_id=session_id)
             if extracted:
                 pref = self._merge(pref, extracted)
                 await self.manager.save(pref)
@@ -59,7 +60,7 @@ class PreferenceLearner:
                 return True
         return False
 
-    def _llm_extract(self, recent_history: list[str]) -> dict | None:
+    def _llm_extract(self, recent_history: list[str], session_id: str | None = None) -> dict | None:
         """用 LLM 从最近对话中提取偏好变化"""
         prompt = f"""从以下对话片段中提取用户的学习偏好，只在能明确判断时输出，否则输出空 JSON。
 
@@ -70,12 +71,7 @@ class PreferenceLearner:
 {{"output_format": "...", "depth": "brief|detailed|deep"}}"""
 
         try:
-            response = self.llm.chat.completions.create(
-                model="glm-4-flash",
-                messages=[{"role": "user", "content": prompt}],
-                response_format={"type": "json_object"},
-            )
-            return json.loads(response.choices[0].message.content)
+            return self.llm.json(prompt, session_id=session_id)
         except Exception as e:
             logger.warning("llm_extract_failed", error=str(e))
             return None

@@ -1,15 +1,37 @@
-from langchain_core.tools import tool
-from config import create_zhipu_client
+from contextlib import contextmanager
+from contextvars import ContextVar
 
-_llm = create_zhipu_client()
+from langchain_core.tools import tool
+from config import get_chat_client
+
+_llm = get_chat_client()
+
+# 当前轮次所属的会话 id。
+#
+# 为什么用 ContextVar 而不是参数：这些函数是 LangChain @tool，入参 schema 会
+# 暴露给模型，塞一个 session_id 进去等于让模型自由填写，既污染 schema 又不可靠。
+#
+# 为什么这里安全：set 与 get 发生在同一个线程内（execute_tools 是同步节点，
+# 它在自己线程里 set，然后同步调用工具）。跨 async→线程池 的边界才会丢
+# ContextVar，这里没有那个边界。
+_session_id: ContextVar[str | None] = ContextVar("tool_session_id", default=None)
+
+
+@contextmanager
+def tool_session(session_id: str | None):
+    """在一段同步代码内固定当前会话，供其内部所有工具调用共享。"""
+    token = _session_id.set(session_id)
+    try:
+        yield
+    finally:
+        _session_id.reset(token)
 
 
 def _call_llm(prompt: str) -> str:
-    response = _llm.chat.completions.create(
-        model="glm-4-flash",
-        messages=[{"role": "user", "content": prompt}],
+    """工具的 LLM 调用，自动带上当前轮的会话头。"""
+    return _llm.text(
+        [{"role": "user", "content": prompt}], session_id=_session_id.get()
     )
-    return response.choices[0].message.content
 
 
 @tool

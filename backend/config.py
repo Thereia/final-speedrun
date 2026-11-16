@@ -8,6 +8,11 @@ from zhipuai import ZhipuAI
 # 否则自定义 httpx.Client 会退化成 httpx 默认的 5 秒超时
 ZHIPU_TIMEOUT = httpx.Timeout(300.0, connect=8.0)
 
+# 智谱也提供 OpenAI 兼容端点，未配置 CHAT_API_KEY 时回落到这里，
+# 这样"问答客户端"始终只有一条代码路径，不需要在调用处做分支
+ZHIPU_OPENAI_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
+ZHIPU_DEFAULT_CHAT_MODEL = "glm-4-flash"
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
@@ -25,7 +30,17 @@ class Settings(BaseSettings):
     
     # LLM API Keys
     zhipu_api_key: str
-    
+
+    # 问答端点（任何 OpenAI 兼容服务）。留空则回落到智谱 OpenAI 兼容端点
+    chat_base_url: str = ZHIPU_OPENAI_BASE_URL
+    chat_api_key: str = ""
+    chat_model: str = ZHIPU_DEFAULT_CHAT_MODEL
+    # 会话级请求头的头名：某些转发通道（如 opencode zen）要求按对话区分，
+    # 缺失会 400。留空表示该端点不需要此类头。
+    chat_session_header: str = ""
+    # 全局静态请求头，JSON 形式，例如 {"x-some-app": "final-speedrun"}
+    chat_headers: dict[str, str] = {}
+
     # Security（生产环境必须用环境变量 SECRET_KEY 覆盖默认值，否则 JWT 可被伪造）
     secret_key: str = "change-me-in-production"
 
@@ -37,6 +52,39 @@ class Settings(BaseSettings):
 @lru_cache()
 def get_settings() -> Settings:
     return Settings()
+
+
+def create_chat_client() -> "ChatClient":
+    """按配置装配问答客户端。
+
+    配置了 CHAT_API_KEY 就用它指向的端点（DeepSeek / opencode zen / 任意兼容服务），
+    否则回落到智谱的 OpenAI 兼容端点，行为与改造前一致。
+
+    厂商差异（地址、模型名、私有请求头）全部来自配置，此处不含任何厂商分支。
+    """
+    from llm.chat import ChatClient
+
+    s = get_settings()
+    if s.chat_api_key:
+        return ChatClient(
+            base_url=s.chat_base_url,
+            api_key=s.chat_api_key,
+            model=s.chat_model,
+            session_header=s.chat_session_header or None,
+            default_headers=s.chat_headers or None,
+        )
+    return ChatClient(
+        base_url=ZHIPU_OPENAI_BASE_URL,
+        api_key=s.zhipu_api_key,
+        model=ZHIPU_DEFAULT_CHAT_MODEL,
+    )
+
+
+@lru_cache()
+def get_chat_client() -> "ChatClient":
+    """进程级单例：复用底层连接池。"""
+    return create_chat_client()
+
 
 
 def create_zhipu_client() -> ZhipuAI:

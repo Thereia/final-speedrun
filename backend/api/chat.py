@@ -68,10 +68,11 @@ async def chat(req: ChatRequest, current_user: str = Depends(get_current_user)):
         )
 
     try:
-        # 触发偏好学习（异步，不阻塞主流程）
+        # 触发偏好学习（异步，不阻塞主流程）；带上会话 id 让 LLM 请求归入同一会话
         await learner.learn(
             user_id=current_user,
             user_message=req.message,
+            session_id=session_id,
         )
 
         # 构建初始状态

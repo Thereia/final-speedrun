@@ -1,0 +1,98 @@
+"""LLM 问答客户端。
+
+把"厂商差异"收口到一处：base_url / model / 私有请求头全部来自配置，
+业务代码只依赖 ChatClient 的 text() 与 json() 两个方法。
+
+会话级请求头
+------------
+某些转发通道（例如 opencode 的 zen 网关）要求每个请求带上按**对话**区分的
+标识头，缺失会直接 400。头名由配置 session_header 声明，值由调用方传入的
+session_id 决定：
+
+    同一个会话 → 同一个 session_id → 同一个头值 → 同一份 provider 侧缓存
+    不同会话   → 不同 session_id   → 不同头值
+
+session_id 取自 agent 状态里的 state["session_id"]，它同时是 LangGraph 的
+thread_id，本来就代表"一次对话"，不是每次请求的随机数。
+
+这里刻意用**显式传参**而不是 ContextVar：agent 节点多数是同步函数，LangGraph
+把它们丢进线程池执行，而 run_in_executor 不复制 ContextVar（只有
+asyncio.to_thread 会），隐式注头会在同步节点里静默失效。
+"""
+
+import json
+from functools import lru_cache
+from typing import Any
+
+import httpx
+from openai import OpenAI
+
+# 与 zhipuai / openai SDK 默认超时对齐：连接 8s，读写 300s。
+# 不指定的话自定义 httpx.Client 会退化成 httpx 默认的 5 秒，长回答会被掐断。
+CHAT_TIMEOUT = httpx.Timeout(300.0, connect=8.0)
+
+
+def _make_http_client() -> httpx.Client:
+    """建一个不读系统代理的 httpx.Client。
+
+    httpx 默认 trust_env=True，构造时会调用 urllib.request.getproxies() 读系统
+    代理；Windows 的绕过列表含 IPv6 字面量 [::1]，httpx 的 URLPattern 会把它
+    误解析成端口号，直接抛 httpx.InvalidURL: Invalid port ':1]'。
+    """
+    return httpx.Client(trust_env=False, timeout=CHAT_TIMEOUT)
+
+
+class ChatClient:
+    """OpenAI 兼容协议的问答客户端。
+
+    构造参数全部显式传入（而非在内部读全局配置），这样单测可以直接装配，
+    不用 monkeypatch 全局 settings。生产装配见下方的 get_chat_client()。
+    """
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: str,
+        model: str,
+        session_header: str | None = None,
+        default_headers: dict[str, str] | None = None,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self._model = model
+        self._session_header = session_header or None
+        self._client = OpenAI(
+            base_url=base_url,
+            api_key=api_key,
+            default_headers=default_headers or None,
+            http_client=http_client or _make_http_client(),
+        )
+
+    def _session_headers(self, session_id: str | None) -> dict[str, str] | None:
+        """把 session_id 翻成会话级请求头；未配置头名或没传 id 时返回 None。"""
+        if session_id and self._session_header:
+            return {self._session_header: session_id}
+        return None
+
+    def text(self, messages: list, *, session_id: str | None = None) -> str:
+        """调用 LLM 返回纯文本。"""
+        response = self._client.chat.completions.create(
+            model=self._model,
+            messages=messages,
+            extra_headers=self._session_headers(session_id),
+        )
+        return response.choices[0].message.content
+
+    def json(
+        self, messages: list | str, *, session_id: str | None = None
+    ) -> dict[str, Any]:
+        """调用 LLM 并要求返回 JSON 对象，直接解析成 dict。"""
+        if isinstance(messages, str):
+            messages = [{"role": "user", "content": messages}]
+        response = self._client.chat.completions.create(
+            model=self._model,
+            messages=messages,
+            response_format={"type": "json_object"},
+            extra_headers=self._session_headers(session_id),
+        )
+        return json.loads(response.choices[0].message.content)

@@ -24,6 +24,9 @@ langchain-community>=0.3.5
 
 # LLM Providers
 zhipuai>=2.1.5.20250825
+# 问答走任何 OpenAI 兼容端点（DeepSeek / opencode zen / 智谱兼容端点）。
+# 必须 >=2.0：用到 OpenAI(default_headers=...)、create(extra_headers=...) 与 http_client 注入
+openai>=2.0
 # 直接 import：config.py 为 ZhipuAI 构造 trust_env=False 的 httpx.Client（规避系统代理 InvalidURL）
 # 上限对齐 starlette[full] 的支持范围，避免漂移到未验证版本
 httpx>=0.27.0,<0.29.0
