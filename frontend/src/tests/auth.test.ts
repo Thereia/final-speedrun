@@ -1,0 +1,119 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+
+/**
+ * auth store 只依赖 apiClient.post，这里整模块替换掉，
+ * 避免测试真的发请求，也避免 axios 适配器依赖浏览器网络。
+ */
+const postMock = vi.hoisted(() => vi.fn())
+vi.mock('../api/index', () => ({
+  default: { post: postMock },
+}))
+
+import { useAuthStore } from '../stores/auth'
+
+const TOKENS = {
+  access_token: 'access-token-1',
+  refresh_token: 'refresh-token-1',
+  token_type: 'bearer',
+}
+
+describe('auth store', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    postMock.mockReset()
+    setActivePinia(createPinia())
+  })
+
+  it('localStorage 为空时初始状态未登录', () => {
+    const auth = useAuthStore()
+
+    expect(auth.isLoggedIn).toBe(false)
+    expect(auth.accessToken).toBeNull()
+    expect(auth.username).toBeNull()
+  })
+
+  it('login() 成功后 isLoggedIn = true，token 落 localStorage', async () => {
+    postMock.mockResolvedValue({ data: TOKENS })
+    const auth = useAuthStore()
+
+    await auth.login('alice', 'password123')
+
+    expect(postMock).toHaveBeenCalledWith('/auth/login', {
+      username: 'alice',
+      password: 'password123',
+    })
+    expect(auth.isLoggedIn).toBe(true)
+    expect(auth.accessToken).toBe(TOKENS.access_token)
+    expect(auth.username).toBe('alice')
+    expect(localStorage.getItem('access_token')).toBe(TOKENS.access_token)
+    expect(localStorage.getItem('refresh_token')).toBe(TOKENS.refresh_token)
+    expect(localStorage.getItem('username')).toBe('alice')
+  })
+
+  it('register() 行为与 login 一致，直接进入登录态', async () => {
+    postMock.mockResolvedValue({ data: TOKENS })
+    const auth = useAuthStore()
+
+    await auth.register('bob', 'password123')
+
+    expect(postMock).toHaveBeenCalledWith('/auth/register', {
+      username: 'bob',
+      password: 'password123',
+    })
+    expect(auth.isLoggedIn).toBe(true)
+    expect(localStorage.getItem('access_token')).toBe(TOKENS.access_token)
+  })
+
+  it('登录失败时保持未登录且不写 localStorage', async () => {
+    postMock.mockRejectedValue(new Error('用户名或密码错误'))
+    const auth = useAuthStore()
+
+    await expect(auth.login('alice', 'wrong-password')).rejects.toThrow('用户名或密码错误')
+
+    expect(auth.isLoggedIn).toBe(false)
+    expect(localStorage.getItem('access_token')).toBeNull()
+  })
+
+  it('logout() 后 isLoggedIn = false，localStorage 清空', () => {
+    localStorage.setItem('access_token', TOKENS.access_token)
+    localStorage.setItem('refresh_token', TOKENS.refresh_token)
+    localStorage.setItem('username', 'alice')
+    setActivePinia(createPinia())
+    const auth = useAuthStore()
+    expect(auth.isLoggedIn).toBe(true)
+
+    auth.logout()
+
+    expect(auth.isLoggedIn).toBe(false)
+    expect(auth.username).toBeNull()
+    expect(localStorage.getItem('access_token')).toBeNull()
+    expect(localStorage.getItem('refresh_token')).toBeNull()
+    expect(localStorage.getItem('username')).toBeNull()
+  })
+
+  it('收到 axios 拦截器的 auth:logout 事件时自动登出', () => {
+    localStorage.setItem('access_token', TOKENS.access_token)
+    localStorage.setItem('username', 'alice')
+    setActivePinia(createPinia())
+    const auth = useAuthStore()
+    expect(auth.isLoggedIn).toBe(true)
+
+    window.dispatchEvent(new CustomEvent('auth:logout'))
+
+    expect(auth.isLoggedIn).toBe(false)
+    expect(localStorage.getItem('access_token')).toBeNull()
+  })
+
+  it('刷新页面后从 localStorage 恢复登录态', () => {
+    localStorage.setItem('access_token', TOKENS.access_token)
+    localStorage.setItem('username', 'alice')
+    setActivePinia(createPinia())
+
+    const auth = useAuthStore()
+
+    expect(auth.isLoggedIn).toBe(true)
+    expect(auth.username).toBe('alice')
+  })
+})
