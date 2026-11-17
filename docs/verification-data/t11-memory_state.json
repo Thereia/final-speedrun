@@ -1,0 +1,36 @@
+{
+  "username": "vfym163949",
+  "password": "verify-pass-123",
+  "notebook_id": "68aea215-1f8a-423c-b09c-f6ac906ddf92",
+  "conversation_id": "bc3d063f-cbd5-4005-890f-da24d7209828",
+  "q1": {
+    "status": 200,
+    "first_frame_t": 0.009,
+    "first_token_t": 51.649,
+    "total_s": 53.711,
+    "token_count": 60,
+    "answer": "暗号：742916\n\n进程调度的目标是在多道程序环境下合理分配 CPU，使系统效率与用户/进程体验取得平衡；常用评价指标既看资源利用，也看等待、完成和响应体验。  \n公式：评价指标 ≈ {CPU利用率，吞吐量，周转时间，带权周转时间，等待时间，响应时间，公平性，调度开销，截止期满足率/优先级满足度}；其中周转时间=完成时间−到达时间，等待时间=周转时间−运行时间，响应时间=首次响应时间−提交时间，带权周转时间=周转时间/运行时间。  \n适用场景：批处理系统更关注吞吐量、CPU利用率和周转时间；交互式系统更关注响应时间和公平性；实时系统更关注截止期满足率与可预测性。另需说明：所给工具内容主要围绕死锁四条件，与“进程调度评价指标”不直接对应；如需，我可以继续把死锁知识与调度指标做对照整理。",
+    "done": {
+      "type": "done",
+      "conversation_id": "bc3d063f-cbd5-4005-890f-da24d7209828",
+      "knowledge_points": [
+        "死锁的四个必要条件：互斥、占有并等待、非抢占、循环等待",
+        "死锁处理策略：预防",
+        "死锁避免：银行家算法",
+        "死锁检测",
+        "死锁解除"
+      ],
+      "selected_tools": [
+        "knowledge_explainer",
+        "analogy_generator",
+        "quiz_generator"
+      ]
+    },
+    "sources": [
+      "os-ch4-deadlock.pdf"
+    ]
+  },
+  "code": "742916",
+  "code_also_in_user_message": false,
+  "saved_at": "2026-11-17T16:40:45"
+}

@@ -1,0 +1,44 @@
+{
+  "after_upload": {
+    "deduped_second": true,
+    "db_file_path": "uploads\\files\\3fb7bbdc-d3e3-484a-b0a2-ee224d0e15dd.pdf",
+    "resolved_abs_path": "E:\\code\\final-speedrun\\backend\\uploads\\files\\3fb7bbdc-d3e3-484a-b0a2-ee224d0e15dd.pdf",
+    "file_exists_on_disk": true,
+    "size_bytes": 1849,
+    "files_rows": 1,
+    "chunks": 1,
+    "notebook_files": 2
+  },
+  "after_delete_A": {
+    "status": 204,
+    "files_rows": 1,
+    "chunks": 1,
+    "notebook_files": 1,
+    "file_exists_on_disk": true,
+    "nb_b_files": [
+      {
+        "file_id": "3fb7bbdc-d3e3-484a-b0a2-ee224d0e15dd",
+        "title": "os-ch4-deadlock.pdf",
+        "doc_type": "pdf",
+        "chunk_count": 1,
+        "added_at": "2026-11-17T08:37:39.313954"
+      }
+    ]
+  },
+  "after_delete_B": {
+    "status": 204,
+    "files_rows": 0,
+    "chunks": 0,
+    "notebook_files": 0,
+    "file_exists_on_disk": false,
+    "nb_b_files": []
+  },
+  "delete_twice": {
+    "status": 404,
+    "body": "{\"code\":404,\"message\":\"文件不在该笔记本中\",\"trace_id\":\"41675ca0-228b-4055-b07d-6e527ce4166f\"}"
+  },
+  "cleanup": {
+    "notebooks_left": 0,
+    "files_left": 0
+  }
+}

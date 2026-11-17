@@ -17,12 +17,15 @@
 | 限流 / trace_id / 全局异常 envelope | `backend/middleware/` | 35 条测试 |
 | cache-aside（文档列表、偏好、会话归属） | `backend/cache/` + `services/` | 偏好一次对话仅 1 次查库 |
 | SSE 流式对话 + 引用来源 + 工具并发 | `services/chat_service.py`、`agent/events.py` | 首帧 <0.01s；工具并发 1.7~2.6× |
+| 对话消息持久化（去 checkpointer）+ 笔记本内检索 | `services/chat_service.py`、`migrations/002_drop_legacy_tables.py` | 进程重启实测 9/9；`tests/test_chat_history.py` 13 条 |
+| 笔记本数据模型（notebooks / files / chunks / notebook_files / conversations / messages） | `storage/models.py`、`services/` | 真实环境验收：去重 / 引用计数 / 隔离全部通过，见 `docs/verification-notebooks.md` |
+| PDF 解析端到端（上传 → 解析 → embedding → 笔记本内检索 → 引用来源） | `backend/parsers/pdf_parser.py` | `os-ch4-deadlock.pdf` 真实链路，见 `docs/verification-notebooks.md` §5 |
 | 文档级联删除 | `services/document_service.py` | 真实环境 29/29 |
 | 前端：登录、流式渲染、来源展示、登出、删文档 | `frontend/src/` | 61 条测试 |
 | KaTeX 公式渲染 | `frontend/src/lib/markdown.ts` | `rawLatex: 0` |
 | 问答客户端抽象（OpenAI 兼容 + 会话级请求头） | `backend/llm/chat.py` | 真实 socket 证明 |
 
-完整验收记录见 `docs/verification-streaming.md`。
+完整验收记录见 `docs/verification-streaming.md`（流式对话）与 `docs/verification-notebooks.md`（笔记本数据模型 + 消息持久化）。
 
 ---
 
@@ -93,6 +96,16 @@ WHERE dc.file_id IN (SELECT file_id FROM notebook_files WHERE notebook_id = $1)
 **chat 接口变化**：`POST /api/notebooks/{notebook_id}/chat/stream`，请求体不再有 `document_ids`。
 
 **会作废的东西**：前端勾选机制、`category` 概念与相关缓存失效逻辑、`documents` 表。
+
+**进度（2026-11-17）**
+
+- **T1 已完成**：六张新表（notebooks / files / chunks / notebook_files / conversations / messages）已随 `init_db()` 建好且幂等；`migrations/001_notebooks.py` 可重复执行（为有旧文档的用户建「默认笔记本」，chunks 原样复制 embedding，不调 embedding API）；笔记本 CRUD 与文件上传/删除接口上线，上传按 `UNIQUE(user_id, sha256)` 内容寻址去重，删除按 `notebook_files` 引用计数。旧 `documents` 链路未动（双轨期）。
+  验证：`pytest tests/ -q` 174 passed；`tests/smoke_notebooks.py` 在 8600 端口真实 PG+Redis+embedding 下 33/33。
+- **T3 已完成**（2026-11-17）：对话改造。图不再挂 checkpointer（`agent/graph.py` 的 `compile()` 无参），上下文每轮从 `messages` 表重建后整段喂进 `state["messages"]`；`conversations` 首次提问自动建行、标题取首条用户消息前 20 字；一轮写两行 `messages`（assistant 行带 `sources` JSONB）并推进 `last_message_at`；`done` 帧字段 `session_id` → `conversation_id`；检索改为 `chunks JOIN notebook_files WHERE notebook_id = ?`（`FileIngestionService.search`），不再有 `document_ids`；新增 `GET /notebooks/{id}/conversations`、`GET /notebooks/{id}/conversations/{cid}/messages` 两个历史读取接口；删除 `api/documents.py`、`services/document_service.py`、`Document/DocumentChunk/Session/ConversationCheckpoint` 模型与 `documents/document_chunks/sessions/conversation_checkpoints` 四张表（`migrations/002_drop_legacy_tables.py`，幂等；001 在旧表不存在时自动跳过）。
+  验证：`pytest tests/ -q` 174 passed（真实 PG 用例不 skip）；`tests/smoke_chat_restart.py` 在 8700 端口真实 PG+Redis+LLM 下两进程重启 9/9（杀进程后第二轮仍答出第一轮给的 7391）。
+- **T5 已完成**（2026-11-17）：真实 PG + Redis + LLM + Chromium 全链路验收。同一 PDF 上传两个笔记本第二次 `deduped=true`（PG 只有 1 行 `files`、`chunks` 未翻倍，两个笔记本都能检索）；删文件 / 删笔记本两条引用计数路径都是「引用归零才删库与落盘文件」；NB1（仅 docx）提问不命中 NB2（仅 PDF）的文件；**停掉后端重启 + 重新登录后历史会话与消息仍可读**，且重启后的 prompt 里确实带着上一轮 assistant 回答（自编暗号 742916 复述 + LLM 调用日志三段 messages）；回归 172 passed / 前端 105 passed。
+  验证：`docs/verification-notebooks.md`（含 SQL 证据、事件帧、截图 `docs/shots/35~43-t11-*.png`、原始数据 `docs/verification-data/t11-*`）。
+  遗留（不阻塞）：`category` 概念功能层已删净，但 `cache/keys.py` 的 `DOCS_LIST_KEY`、`tests/e2e_full_chain.py`、`agent/events.py:43` 注释仍引用旧概念，待清理。
 
 ---
 
@@ -174,9 +187,7 @@ WHERE dc.file_id IN (SELECT file_id FROM notebook_files WHERE notebook_id = $1)
 |---|---|---|
 | #1 消息时间戳 | `chat.ts` 每轮已生成 `timestamp`，`MessageList.vue` 从未渲染 | 小 |
 | #2 本轮流程展示 | 后端已在 `done` 事件返回 `selected_tools`、流中推送 8 个 `stage` 帧，前端一次没读过 | 小 |
-| 聊天记录持久化 | 现在只持久化 `session_id`，`messages` 不落盘，刷新丢对话。可能被 notebook 模型吸收 | 小 |
 | 真实多 worker 并发验证 | 目前单进程 uvicorn，`get_chat_client()` 是进程内单例 | 小 |
-| PDF 解析端到端验证 | `PDFParser` 从未跑过真实 PDF，只验证过 DOCX | 小 |
 | Docker 构建验证 | 本机无 Docker，Dockerfile 从未真正 build 过 | 中 |
 
 ---
@@ -189,9 +200,9 @@ WHERE dc.file_id IN (SELECT file_id FROM notebook_files WHERE notebook_id = $1)
 
 影响 `git bisect` 与单提交 `git revert`，不影响 HEAD 正确性。已 push，不重写历史。
 
-**2. 会话归属校验在 Redis 挂掉时 fail-open**
+**2. 会话归属校验曾靠 Redis 缓存（已随 T3 消除）**
 
-`api/chat.py` 里 session 归属缓存在 Redis 不可用时记 warning 后放行。缓存层一致 fail-open，但这一处是**安全判断**而非纯性能，理论上可被利用。已知，未改。
+旧实现把 `session:{id}:uid` 存在 Redis，Redis 挂掉时 fail-open 放行——这是安全判断而非纯性能，理论上可被利用。T3 之后会话归属完全由 `conversations → notebooks(user_id)` 的外键链在库里判定，Redis 不再是归属判据，这一条债务随之消失。
 
 **3. `Document.user_id` 是 `String(255)` 用户名，`User.id` 是 UUID**
 
@@ -207,4 +218,7 @@ WHERE dc.file_id IN (SELECT file_id FROM notebook_files WHERE notebook_id = $1)
 | 2026-11-16 | 会话级请求头用显式传参，不用 ContextVar | 9 个节点里 7 个是同步函数，LangGraph 丢进线程池，`run_in_executor` 不复制 ContextVar，隐式注头会静默失效 |
 | 2026-11-16 | 工具内用 ContextVar 传会话 id | set 与 get 都在 `execute_tools` 同一线程内，没有跨线程跳转，安全 |
 | 2026-11-17 | 维度选 1024 + 普通 hnsw 索引（未实施） | 2048 超 pgvector 索引上限 2000；halfvec 绕过会让 `::halfvec` cast 渗进所有检索代码，漏一处就静默退化为顺序扫描 |
+| 2026-11-17 | 图不挂 checkpointer，历史从 `messages` 表重建 | 两存必错：`add_messages` 会把重建的历史当新消息追加（实测 2 条变 6 条）；单一上下文来源也让多轮行为可测 |
+| 2026-11-17 | 历史按 token 预算截断（默认 6000，至少保留最近 4 条） | 首字延迟随 prompt 长度陡增；下限防止单条超长消息把历史切成 0 条 |
+| 2026-11-17 | 会话标题取首条用户消息前 20 字，不调 LLM | 标题只用于列表辨识，多一次 LLM 调用换不来价值 |
 | 2026-11-17 | 不加 `category` 自动分类，直接删掉该概念 | 分类被当成了能力边界：「没有试卷 PDF 就不能帮你备考」是错的，课件里本来就有考点 |
