@@ -31,81 +31,11 @@
 
 ## 二、进行中
 
-### 数据模型改造：文档归属从「用户」改为「笔记本」
+（当前无进行中的工作）
 
-**起因**：以下四个问题在 2026-11-17 被确认为同一病根，分开修会返工。
+上一轮（2026-11-17）完成的数据模型改造已收尾：文档归属从「用户」改为「笔记本」，四个症状（#5 未勾选仍被使用 / #6 新对话文件还在 / #7 无历史会话 / #8 手动分类）一并解决。
 
-| 编号 | 症状 | 现行为 | 根因 |
-|---|---|---|---|
-| #5 | 上传了文件但没勾选，AI 仍据其作答 | 未勾选 = 不传 `document_ids` = 全量检索 | 无勾选即无限制 |
-| #6 | 新开对话，文件列表仍在 | 文档挂 `user_id`，不挂对话 | 文档不随对话隔离 |
-| #7 | 没有历史会话列表 | 会话只是无主题 UUID，无查询接口 | 会话无归属容器 |
-| #8 | 要用户手动选课件/作业/试卷 | 上传时必选 category，且检索按其过滤 | 文档脱离上下文后只能靠标签找回 |
-
-**目标模型**
-
-```
-users
- └── notebooks (id, user_id, title, created_at, updated_at)
-      ├── notebook_files ──> files (user_id, sha256, 原文件, 解析结果)
-      │                        └──< chunks (content, embedding, chunk_index)
-      └── conversations (id, notebook_id, title, created_at, last_message_at)
-               └──< messages (id, conversation_id, role, content, sources JSONB, created_at)
-```
-
-完整 DDL 与 API 契约见 `docs/adr-001-message-persistence.md`。
-
-**消息持久化：自建 `messages` 表，不用 LangGraph checkpointer**（详见 ADR-001）
-
-理由按权重排序：
-
-1. **代码改动量更小**：用 checkpointer 要把 `graph` 从模块级单例改成启动时构建并注入 saver；不用它只是删掉 `MemorySaver`，`graph` 保持单例，只在 `chat_service` 里加一段「从表读历史」
-2. **避开只在特定启动方式下才炸的坑**：`psycopg` 在 Windows 默认事件循环（Proactor）下抛 `InterfaceError`，而 uvicorn 的 `use_subprocess = reload or workers>1`，所以带 `--reload` 正常、不带就崩。这种「有时行有时不行」的问题最容易在演示当天出事
-3. 存储增长方式不同（checkpointer 每轮存完整消息列表，近似平方；自建表单条追加）。**这条是可以缓解的**——LangGraph 有 `durability="exit"` 与 `prune()`，所以它不是「不可用」，只是不该被当成聊天记录存储
-
-**已澄清的误解**：checkpointer 提供的是「图执行过程的可恢复性」（断点续跑、时间旅行、全状态快照），我们需要的只是「对话内容的可查询性」。两者不是同一件事。
-
-**上下文窗口：存全部，喂最近一段**
-
-- 存储：所有消息进表，一条不截断，用户随时可翻
-- 喂模型：按 token 预算取最近约 6000 tokens，且至少保留最近 4 条（2 轮）
-- 为什么不是越多越好：本网关首字延迟随 prompt 长度陡增（实测 12 字 1.6s、760 字 18s、1027 字出现过 54s），上下文大小直接影响用户等待
-- 参数放配置，不做死值
-
-**内容寻址去重**：上传时算 sha256，`UNIQUE(user_id, sha256)` 命中的话不落盘、不解析、不 embedding，只插一条 `notebook_files` 关系。同一份 PDF 在第二个笔记本里上传应当秒开。
-
-**已定决策**
-
-| 决策 | 结论 | 理由 |
-|---|---|---|
-| 消息存储 | 自建 `messages` 表，移除 checkpointer | 见上 |
-| 去重范围 | 按用户（`UNIQUE(user_id, sha256)`） | 全局复用会让 B 检索到 A 的文件路径与内容，属数据泄漏 |
-| 删除语义 | 引用计数：笔记本内删除只删关系；所有笔记本引用归零才真删文件与 chunks | 项目无定时任务基础设施，惰性清理要额外搭 cron |
-| 同名文件 | `notebook_files.display_name` 存各自上传时的名字，空则回落到 `files.original_filename` | 用户看到自己上传时的名字 |
-| 消息分支（parent_id） | **不做** | 展示与追问用顺序列表就够；将来真要，`ALTER TABLE` 一行即可 |
-
-**检索 SQL 变化**
-
-```sql
--- 现在
-WHERE dc.user_id = $2 AND dc.document_id = ANY(CAST($3 AS uuid[]))
--- 之后
-WHERE dc.file_id IN (SELECT file_id FROM notebook_files WHERE notebook_id = $1)
-```
-
-**chat 接口变化**：`POST /api/notebooks/{notebook_id}/chat/stream`，请求体不再有 `document_ids`。
-
-**会作废的东西**：前端勾选机制、`category` 概念与相关缓存失效逻辑、`documents` 表。
-
-**进度（2026-11-17）**
-
-- **T1 已完成**：六张新表（notebooks / files / chunks / notebook_files / conversations / messages）已随 `init_db()` 建好且幂等；`migrations/001_notebooks.py` 可重复执行（为有旧文档的用户建「默认笔记本」，chunks 原样复制 embedding，不调 embedding API）；笔记本 CRUD 与文件上传/删除接口上线，上传按 `UNIQUE(user_id, sha256)` 内容寻址去重，删除按 `notebook_files` 引用计数。旧 `documents` 链路未动（双轨期）。
-  验证：`pytest tests/ -q` 174 passed；`tests/smoke_notebooks.py` 在 8600 端口真实 PG+Redis+embedding 下 33/33。
-- **T3 已完成**（2026-11-17）：对话改造。图不再挂 checkpointer（`agent/graph.py` 的 `compile()` 无参），上下文每轮从 `messages` 表重建后整段喂进 `state["messages"]`；`conversations` 首次提问自动建行、标题取首条用户消息前 20 字；一轮写两行 `messages`（assistant 行带 `sources` JSONB）并推进 `last_message_at`；`done` 帧字段 `session_id` → `conversation_id`；检索改为 `chunks JOIN notebook_files WHERE notebook_id = ?`（`FileIngestionService.search`），不再有 `document_ids`；新增 `GET /notebooks/{id}/conversations`、`GET /notebooks/{id}/conversations/{cid}/messages` 两个历史读取接口；删除 `api/documents.py`、`services/document_service.py`、`Document/DocumentChunk/Session/ConversationCheckpoint` 模型与 `documents/document_chunks/sessions/conversation_checkpoints` 四张表（`migrations/002_drop_legacy_tables.py`，幂等；001 在旧表不存在时自动跳过）。
-  验证：`pytest tests/ -q` 174 passed（真实 PG 用例不 skip）；`tests/smoke_chat_restart.py` 在 8700 端口真实 PG+Redis+LLM 下两进程重启 9/9（杀进程后第二轮仍答出第一轮给的 7391）。
-- **T5 已完成**（2026-11-17）：真实 PG + Redis + LLM + Chromium 全链路验收。同一 PDF 上传两个笔记本第二次 `deduped=true`（PG 只有 1 行 `files`、`chunks` 未翻倍，两个笔记本都能检索）；删文件 / 删笔记本两条引用计数路径都是「引用归零才删库与落盘文件」；NB1（仅 docx）提问不命中 NB2（仅 PDF）的文件；**停掉后端重启 + 重新登录后历史会话与消息仍可读**，且重启后的 prompt 里确实带着上一轮 assistant 回答（自编暗号 742916 复述 + LLM 调用日志三段 messages）；回归 172 passed / 前端 105 passed。
-  验证：`docs/verification-notebooks.md`（含 SQL 证据、事件帧、截图 `docs/shots/35~43-t11-*.png`、原始数据 `docs/verification-data/t11-*`）。
-  遗留（不阻塞）：`category` 概念功能层已删净，但 `cache/keys.py` 的 `DOCS_LIST_KEY`、`tests/e2e_full_chain.py`、`agent/events.py:43` 注释仍引用旧概念，待清理。
+设计与取舍见 `docs/adr-001-message-persistence.md`，验收证据见 `docs/verification-notebooks.md`。
 
 ---
 
@@ -204,9 +134,9 @@ WHERE dc.file_id IN (SELECT file_id FROM notebook_files WHERE notebook_id = $1)
 
 旧实现把 `session:{id}:uid` 存在 Redis，Redis 挂掉时 fail-open 放行——这是安全判断而非纯性能，理论上可被利用。T3 之后会话归属完全由 `conversations → notebooks(user_id)` 的外键链在库里判定，Redis 不再是归属判据，这一条债务随之消失。
 
-**3. `Document.user_id` 是 `String(255)` 用户名，`User.id` 是 UUID**
+**3. `notebooks.user_id` / `files.user_id` 是 `String(255)` 用户名，`users.id` 是 UUID**
 
-两者没有外键关系，靠 username 字符串关联。新模型改造时一并理顺。
+两者仍无外键，靠 username 字符串关联。改造时保留了这一口径（JWT 里就是 username，避免每请求多查一次库），归属安全性由 `notebooks.user_id` 的显式校验保证。若要改成 UUID 外键，需要一次涉及全部查询的迁移。
 
 ---
 
