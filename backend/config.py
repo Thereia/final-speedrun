@@ -24,6 +24,10 @@ class Settings(BaseSettings):
     database_url: str
     database_pool_size: int = 20
     database_max_overflow: int = 10
+    # SQL 日志开关：默认关闭，排查慢 SQL 时再显式打开。
+    # 不能跟着 APP_ENV 走——开发环境会把带 2048 维向量的 SELECT 整条打进日志，
+    # 一条语句几十 KB，淹掉真正有用的业务日志。
+    db_echo: bool = False
     
     # Redis
     redis_url: str

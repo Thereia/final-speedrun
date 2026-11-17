@@ -12,11 +12,13 @@ logger = structlog.get_logger()
 settings = get_settings()
 
 # 异步引擎
+# echo 由 DB_ECHO 单独控制（默认关）：打印出来的 SQL 会带上向量参数，
+# 开发环境按 APP_ENV 自动开 echo 时，一条 SELECT 就能刷掉几十 KB 日志。
 engine = create_async_engine(
     settings.database_url,
     pool_size=settings.database_pool_size,
     max_overflow=settings.database_max_overflow,
-    echo=settings.app_env == "development",
+    echo=settings.db_echo,
 )
 
 # 会话工厂

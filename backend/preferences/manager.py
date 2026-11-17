@@ -1,18 +1,79 @@
-from sqlalchemy import select, update
+from datetime import datetime
+
+import structlog
+
+from cache.keys import PREFS_KEY, PREFS_TTL
+from preferences.schemas import UserPreference
 from storage.database import get_session
 from storage.models import UserPreference as UserPreferenceModel
-from preferences.schemas import UserPreference
-from datetime import datetime
-import structlog
+from storage.redis_client import get_redis
 
 logger = structlog.get_logger()
 
 
+async def _read_cache(user_id: str) -> UserPreference | None:
+    """读偏好缓存。
+
+    Redis 连不上、返回空、内容损坏，一律当未命中返回 None：
+    缓存只该加速读，不该把接口变成 5xx。与限流/会话归属的 fail-open 策略一致。
+    """
+    key = PREFS_KEY.format(user_id=user_id)
+    try:
+        redis = await get_redis()
+        raw = await redis.get(key)
+    except Exception as exc:
+        logger.warning("prefs_cache_read_failed", error=str(exc), user_id=user_id)
+        return None
+
+    if not raw:
+        return None
+    try:
+        return UserPreference.model_validate_json(raw)
+    except ValueError as exc:
+        logger.warning("prefs_cache_corrupted", error=str(exc), user_id=user_id)
+        return None
+
+
+async def _write_cache(pref: UserPreference) -> None:
+    """回填缓存；写失败只记 warning，本次请求照常返回刚读到的数据。"""
+    key = PREFS_KEY.format(user_id=pref.user_id)
+    try:
+        redis = await get_redis()
+        await redis.setex(key, PREFS_TTL, pref.model_dump_json())
+    except Exception as exc:
+        logger.warning("prefs_cache_write_failed", error=str(exc), user_id=pref.user_id)
+
+
+async def _drop_cache(user_id: str) -> None:
+    """失效缓存；同样 fail-open，否则 Redis 抖动会让“保存偏好”整体失败。"""
+    key = PREFS_KEY.format(user_id=user_id)
+    try:
+        redis = await get_redis()
+        await redis.delete(key)
+    except Exception as exc:
+        logger.warning("prefs_cache_invalidate_failed", error=str(exc), user_id=user_id)
+
+
 class PreferenceManager:
-    """用户偏好 CRUD，存储层为 PostgreSQL"""
+    """用户偏好 CRUD，存储层为 PostgreSQL，读路径带 Redis cache-aside。
+
+    读偏好有四个入口：HTTP 接口、Agent 的 load_user_context、learner 的 learn()
+    与 record_tool_usage()。缓存放在这里，四个入口就共用同一份命中逻辑，
+    同一次对话里 learner 读过的偏好在 Agent 节点里不会再查一次库。
+    """
 
     async def get(self, user_id: str) -> UserPreference:
-        """读取偏好，不存在则返回默认值"""
+        """读取偏好：命中缓存直接返回；未命中查库并回填；Redis 故障降级直查库。"""
+        cached = await _read_cache(user_id)
+        if cached is not None:
+            return cached
+
+        pref = await self._load_from_db(user_id)
+        await _write_cache(pref)
+        return pref
+
+    async def _load_from_db(self, user_id: str) -> UserPreference:
+        """真正查 user_preferences 的那一次读，不存在则返回默认值。"""
         async with get_session() as session:
             row = await session.get(UserPreferenceModel, user_id)
 
@@ -29,7 +90,11 @@ class PreferenceManager:
         )
 
     async def save(self, pref: UserPreference) -> None:
-        """保存偏好（upsert）"""
+        """保存偏好（upsert），随后失效缓存：下一次 get 一定读到刚写入的值。
+
+        用失效而不是写回：写回在并发更新时容易把旧值盖回缓存，
+        而删除最坏只是多查一次库。
+        """
         async with get_session() as session:
             row = await session.get(UserPreferenceModel, pref.user_id)
 
@@ -44,6 +109,7 @@ class PreferenceManager:
             row.updated_at = datetime.utcnow()
 
         logger.info("preference_saved", user_id=pref.user_id)
+        await _drop_cache(pref.user_id)
 
     async def get_effective_config(self, user_id: str) -> dict:
         """返回 Agent 直接可用的配置字典"""

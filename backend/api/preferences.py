@@ -3,15 +3,11 @@ import json
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from typing import Literal
-import structlog
 
 from auth.dependencies import get_current_user
-from cache.keys import PREFS_KEY, PREFS_TTL
 from exceptions import PermissionException
 from preferences.manager import PreferenceManager
-from storage.redis_client import get_redis
 
-logger = structlog.get_logger()
 router = APIRouter(prefix="/preferences", tags=["preferences"])
 manager = PreferenceManager()
 
@@ -19,25 +15,6 @@ manager = PreferenceManager()
 class PreferenceUpdate(BaseModel):
     output_format: str | None = None
     depth: Literal["brief", "detailed", "deep"] | None = None
-
-
-async def _read_cached_preference(user_id: str) -> dict | None:
-    """读偏好缓存；缓存不可用/内容损坏一律当未命中，不让 Redis 拖垮接口。"""
-    cache_key = PREFS_KEY.format(user_id=user_id)
-    try:
-        redis = await get_redis()
-        cached = await redis.get(cache_key)
-    except Exception as exc:
-        logger.warning("prefs_cache_read_failed", error=str(exc), user_id=user_id)
-        return None
-
-    if not cached:
-        return None
-    try:
-        return json.loads(cached)
-    except (TypeError, ValueError) as exc:
-        logger.warning("prefs_cache_corrupted", error=str(exc), user_id=user_id)
-        return None
 
 
 def _require_self(user_id: str, current_user: str, action: str) -> None:
@@ -48,28 +25,16 @@ def _require_self(user_id: str, current_user: str, action: str) -> None:
 
 @router.get("/{user_id}")
 async def get_preference(user_id: str, current_user: str = Depends(get_current_user)):
-    """获取用户偏好（cache-aside，TTL 30 分钟）"""
-    _require_self(user_id, current_user, "访问")
+    """获取用户偏好。
 
-    cached = await _read_cached_preference(user_id)
-    if cached is not None:
-        return cached
+    缓存（cache-aside，TTL 30 分钟）在 PreferenceManager.get() 内部，
+    与 Agent 节点、偏好 learner 共用同一份；这里只做鉴权和序列化。
+    """
+    _require_self(user_id, current_user, "访问")
 
     pref = await manager.get(user_id)
     # model_dump_json 会把 updated_at 序列化成 ISO 字符串，正好与缓存格式一致
-    data = json.loads(pref.model_dump_json())
-
-    try:
-        redis = await get_redis()
-        await redis.setex(
-            PREFS_KEY.format(user_id=user_id),
-            PREFS_TTL,
-            pref.model_dump_json(),
-        )
-    except Exception as exc:
-        logger.warning("prefs_cache_write_failed", error=str(exc), user_id=user_id)
-
-    return data
+    return json.loads(pref.model_dump_json())
 
 
 @router.patch("/{user_id}")
@@ -78,7 +43,10 @@ async def update_preference(
     update: PreferenceUpdate,
     current_user: str = Depends(get_current_user),
 ):
-    """手动更新偏好（用户主动设置时调用），成功后失效缓存"""
+    """手动更新偏好（用户主动设置时调用）。
+
+    缓存失效由 PreferenceManager.save() 负责，接口层不再直接碰 Redis。
+    """
     _require_self(user_id, current_user, "更新")
 
     pref = await manager.get(user_id)
@@ -89,11 +57,5 @@ async def update_preference(
         pref.depth = update.depth
 
     await manager.save(pref)
-
-    try:
-        redis = await get_redis()
-        await redis.delete(PREFS_KEY.format(user_id=user_id))
-    except Exception as exc:
-        logger.warning("prefs_cache_invalidate_failed", error=str(exc), user_id=user_id)
 
     return {"status": "ok", "preference": pref.model_dump()}
