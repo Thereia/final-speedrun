@@ -7,6 +7,35 @@ import SourceList from './SourceList.vue'
 const chatStore = useChatStore()
 const listRef = ref<HTMLElement | null>(null)
 
+/** 当天只给时分（14:07），跨天补上日期（11-17 14:07） */
+function formatTime(iso: string): string {
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  const now = new Date()
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate()
+  if (sameDay) return `${hh}:${mm}`
+  const M = String(d.getMonth() + 1).padStart(2, '0')
+  const D = String(d.getDate()).padStart(2, '0')
+  return `${M}-${D} ${hh}:${mm}`
+}
+
+/** 有阶段或工具才值得展开，避免空框 */
+function hasTrace(message: { stages?: string[]; selected_tools?: string[] }): boolean {
+  return Boolean(message.stages?.length || message.selected_tools?.length)
+}
+
+function traceSummary(message: { stages?: string[]; selected_tools?: string[] }): string {
+  const parts: string[] = []
+  if (message.stages?.length) parts.push(`${message.stages.length} 个阶段`)
+  if (message.selected_tools?.length) parts.push(`${message.selected_tools.length} 个工具`)
+  return parts.join(' · ')
+}
+
 function scrollToBottom(): void {
   void nextTick(() => {
     const el = listRef.value
@@ -61,9 +90,31 @@ onMounted(scrollToBottom)
         :sources="message.sources"
       />
 
+      <details
+        v-if="message.role === 'assistant' && hasTrace(message)"
+        class="msg__trace"
+      >
+        <summary class="msg__trace-summary">
+          本轮流程
+          <span class="msg__trace-count">{{ traceSummary(message) }}</span>
+        </summary>
+        <div class="msg__trace-body">
+          <ol v-if="message.stages?.length" class="msg__trace-stages">
+            <li v-for="(stage, i) in message.stages" :key="`${message.id}-s${i}`">{{ stage }}</li>
+          </ol>
+          <p v-if="message.selected_tools?.length" class="msg__trace-tools">
+            用到工具：<code v-for="tool in message.selected_tools" :key="tool">{{ tool }}</code>
+          </p>
+        </div>
+      </details>
+
       <div v-if="message.role === 'assistant' && message.knowledge_points?.length" class="msg__chips">
         <span v-for="point in message.knowledge_points" :key="point" class="chip">{{ point }}</span>
       </div>
+
+      <time v-if="message.timestamp" class="msg__time" :datetime="message.timestamp">
+        {{ formatTime(message.timestamp) }}
+      </time>
     </article>
   </div>
 </template>
@@ -223,6 +274,65 @@ onMounted(scrollToBottom)
   padding: 4px 10px;
   border-left: 3px solid var(--color-accent);
   color: var(--color-text-muted);
+}
+
+.msg__time {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--color-text-muted);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.msg__trace {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
+.msg__trace-summary {
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+.msg__trace-summary::-webkit-details-marker {
+  display: none;
+}
+
+.msg__trace-summary::before {
+  content: '▸ ';
+}
+
+.msg__trace[open] .msg__trace-summary::before {
+  content: '▾ ';
+}
+
+.msg__trace-count {
+  opacity: 0.7;
+}
+
+.msg__trace-body {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-left: 2px solid var(--color-border);
+}
+
+.msg__trace-stages {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.msg__trace-tools {
+  margin: 6px 0 0;
+}
+
+.msg__trace-tools code {
+  margin-right: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background-color: var(--color-surface-2);
 }
 
 .md-body :deep(a) {

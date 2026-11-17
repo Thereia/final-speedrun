@@ -33,6 +33,8 @@ export interface Message {
   sources?: ChatSource[]
   /** 是否为正在接收 token 的流式消息（渲染光标用） */
   streaming?: boolean
+  /** 本轮实际经过的处理阶段（中文文案，按到达顺序），用于展示「本轮流程」 */
+  stages?: string[]
   timestamp: string
 }
 

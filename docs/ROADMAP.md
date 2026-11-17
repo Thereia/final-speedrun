@@ -24,6 +24,7 @@
 | 前端：登录、流式渲染、来源展示、登出、删文档 | `frontend/src/` | 61 条测试 |
 | KaTeX 公式渲染 | `frontend/src/lib/markdown.ts` | `rawLatex: 0` |
 | 问答客户端抽象（OpenAI 兼容 + 会话级请求头） | `backend/llm/chat.py` | 真实 socket 证明 |
+| 消息时间戳与「本轮流程」展示 | `frontend/src/components/ChatBox/MessageList.vue` | 当天只显示时分、跨天带日期；流程框展示实际经过的阶段与工具，默认折叠 |
 
 完整验收记录见 `docs/verification-streaming.md`（流式对话）与 `docs/verification-notebooks.md`（笔记本数据模型 + 消息持久化）。
 
@@ -115,10 +116,9 @@
 
 | 事项 | 说明 | 量级 |
 |---|---|---|
-| #1 消息时间戳 | `chat.ts` 每轮已生成 `timestamp`，`MessageList.vue` 从未渲染 | 小 |
-| #2 本轮流程展示 | 后端已在 `done` 事件返回 `selected_tools`、流中推送 8 个 `stage` 帧，前端一次没读过 | 小 |
 | 真实多 worker 并发验证 | 目前单进程 uvicorn，`get_chat_client()` 是进程内单例 | 小 |
 | Docker 构建验证 | 本机无 Docker，Dockerfile 从未真正 build 过 | 中 |
+| 测试基建收敛 | 测试代码 6116 行已超生产代码 4928 行；`graphify god-nodes` 前 12 名里 8 个是测试辅助函数（`make_db`/`db`/`cleanup_user`/`headers_for`/`FakeRedis`/`make_client`/`unique_user`/`InMemoryChatRepository`），图谱已看不出业务核心。可考虑把重复夹具抽成 conftest/conftest 等价物 | 中 |
 
 ---
 

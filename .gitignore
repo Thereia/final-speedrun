@@ -42,3 +42,6 @@ frontend/shots/
 
 # 用户上传的原始文件（运行时数据，不入库）
 backend/uploads/
+
+# Playwright 走查截图
+frontend/shots/

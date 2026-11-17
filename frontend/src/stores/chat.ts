@@ -343,6 +343,12 @@ export const useChatStore = defineStore('chat', () => {
         onStage: (stage, label) => {
           if (!isCurrent()) return
           currentStage.value = { id: stage, label }
+          // 累积到该条消息，回答结束后仍能看到走过哪些阶段
+          const target = messages.value.find((m) => m.id === assistantId)
+          const done = target?.stages ?? []
+          if (!done.includes(label)) {
+            patchMessage(assistantId, { stages: [...done, label] })
+          }
         },
         onSources: (sources: ChatSource[]) => {
           if (!isCurrent()) return
