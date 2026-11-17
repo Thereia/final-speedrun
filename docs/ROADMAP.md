@@ -46,8 +46,28 @@ users
  └── notebooks (id, user_id, title, created_at, updated_at)
       ├── notebook_files ──> files (user_id, sha256, 原文件, 解析结果)
       │                        └──< chunks (content, embedding, chunk_index)
-      └── conversations (id, notebook_id, created_at, last_message_at)
+      └── conversations (id, notebook_id, title, created_at, last_message_at)
+               └──< messages (id, conversation_id, role, content, sources JSONB, created_at)
 ```
+
+完整 DDL 与 API 契约见 `docs/adr-001-message-persistence.md`。
+
+**消息持久化：自建 `messages` 表，不用 LangGraph checkpointer**（详见 ADR-001）
+
+理由按权重排序：
+
+1. **代码改动量更小**：用 checkpointer 要把 `graph` 从模块级单例改成启动时构建并注入 saver；不用它只是删掉 `MemorySaver`，`graph` 保持单例，只在 `chat_service` 里加一段「从表读历史」
+2. **避开只在特定启动方式下才炸的坑**：`psycopg` 在 Windows 默认事件循环（Proactor）下抛 `InterfaceError`，而 uvicorn 的 `use_subprocess = reload or workers>1`，所以带 `--reload` 正常、不带就崩。这种「有时行有时不行」的问题最容易在演示当天出事
+3. 存储增长方式不同（checkpointer 每轮存完整消息列表，近似平方；自建表单条追加）。**这条是可以缓解的**——LangGraph 有 `durability="exit"` 与 `prune()`，所以它不是「不可用」，只是不该被当成聊天记录存储
+
+**已澄清的误解**：checkpointer 提供的是「图执行过程的可恢复性」（断点续跑、时间旅行、全状态快照），我们需要的只是「对话内容的可查询性」。两者不是同一件事。
+
+**上下文窗口：存全部，喂最近一段**
+
+- 存储：所有消息进表，一条不截断，用户随时可翻
+- 喂模型：按 token 预算取最近约 6000 tokens，且至少保留最近 4 条（2 轮）
+- 为什么不是越多越好：本网关首字延迟随 prompt 长度陡增（实测 12 字 1.6s、760 字 18s、1027 字出现过 54s），上下文大小直接影响用户等待
+- 参数放配置，不做死值
 
 **内容寻址去重**：上传时算 sha256，`UNIQUE(user_id, sha256)` 命中的话不落盘、不解析、不 embedding，只插一条 `notebook_files` 关系。同一份 PDF 在第二个笔记本里上传应当秒开。
 
@@ -55,9 +75,11 @@ users
 
 | 决策 | 结论 | 理由 |
 |---|---|---|
+| 消息存储 | 自建 `messages` 表，移除 checkpointer | 见上 |
 | 去重范围 | 按用户（`UNIQUE(user_id, sha256)`） | 全局复用会让 B 检索到 A 的文件路径与内容，属数据泄漏 |
 | 删除语义 | 引用计数：笔记本内删除只删关系；所有笔记本引用归零才真删文件与 chunks | 项目无定时任务基础设施，惰性清理要额外搭 cron |
 | 同名文件 | `notebook_files.display_name` 存各自上传时的名字，空则回落到 `files.original_filename` | 用户看到自己上传时的名字 |
+| 消息分支（parent_id） | **不做** | 展示与追问用顺序列表就够；将来真要，`ALTER TABLE` 一行即可 |
 
 **检索 SQL 变化**
 
@@ -85,6 +107,30 @@ WHERE dc.file_id IN (SELECT file_id FROM notebook_files WHERE notebook_id = $1)
 **做的时候要动**：`agent/nodes.py` 的 compose prompt + 后端解析校验（防模型瞎编号）+ 前端渲染。
 
 **建议与「工具输出直出」一起做**，两者都改 compose 这一跳。
+
+---
+
+### P1.5 · 断点续跑与时间旅行（引入 LangGraph checkpointer）
+
+**目标**：图执行到中途暂停、等人审批后从暂停处继续（human-in-the-loop），或回放到任意历史状态重跑。
+
+**为什么现在不做**：当前 8 个节点一口气跑完，**没有任何中断点**，所以 checkpointer 的核心能力用不上。为了「万一」提前引入，只会多一个依赖和一个 Windows 事件循环的坑（见 ADR-001）。
+
+**触发条件很明确**：什么时候真需要它，什么时候再引入——
+
+- 加「执行工具前让用户确认」
+- 加「生成到一半让用户改方向」
+- 加「失败自动重试且要从中断点恢复」
+
+**做的时候**：`AsyncPostgresSaver` + `durability="exit"`（把每轮 8 个 checkpoint 降到 1 个）+ 定期 `prune()`。注意 Windows 上要显式设 Selector 事件循环。
+
+---
+
+### P1.6 · 长会话压缩
+
+**目标**：会话超过上下文预算时，把早期消息总结成摘要塞在开头，再接最近几轮，避免「翻不到旧内容」也避免 prompt 过长。
+
+**为什么现在不做**：这是独立功能（要额外 LLM 调用、要处理摘要质量与失效），不该混在数据模型改造里。先用 token 预算截断（存全部、喂最近约 6000 tokens）够用。
 
 ---
 
