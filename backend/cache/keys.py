@@ -13,10 +13,6 @@ DOCS_LIST_TTL = 300
 PREFS_KEY = "prefs:{user_id}"
 PREFS_TTL = 1800
 
-# Session 归属（session_id -> user_id）
-SESSION_UID_KEY = "session:{session_id}:uid"
-SESSION_UID_TTL = 86400
-
 # JWT 黑名单：TTL 由调用方按 token 剩余有效期计算，不设固定值
 BLACKLIST_KEY = "blacklist:{jti}"
 

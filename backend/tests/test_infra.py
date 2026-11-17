@@ -94,10 +94,6 @@ def test_prefs_key():
     assert keys.PREFS_KEY.format(user_id="u1") == "prefs:u1"
 
 
-def test_session_uid_key():
-    assert keys.SESSION_UID_KEY.format(session_id="s1") == "session:s1:uid"
-
-
 def test_blacklist_key():
     assert keys.BLACKLIST_KEY.format(jti="abc") == "blacklist:abc"
 
@@ -115,7 +111,6 @@ def test_rate_key():
     [
         ("DOCS_LIST_TTL", 300),
         ("PREFS_TTL", 1800),
-        ("SESSION_UID_TTL", 86400),
         ("LOGIN_FAIL_TTL", 900),
         ("RATE_TTL", 60),
     ],
