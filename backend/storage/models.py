@@ -1,4 +1,15 @@
-from sqlalchemy import Column, String, Integer, DateTime, Text, Index, Boolean, ForeignKey
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Column,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import declarative_base
 from pgvector.sqlalchemy import Vector
@@ -6,70 +17,6 @@ from datetime import datetime
 import uuid
 
 Base = declarative_base()
-
-
-class Document(Base):
-    """课程文档表"""
-    __tablename__ = "documents"
-    
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id = Column(String(255), nullable=False, index=True)
-    title = Column(String(500), nullable=False)
-    doc_type = Column(String(50), nullable=False)  # pdf, docx
-    file_path = Column(String(1000), nullable=False)
-    category = Column(String(100))  # 课件/试卷/作业
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-    extra = Column(JSONB)  # 课程名、学期等
-
-
-class DocumentChunk(Base):
-    """文档切片表（用于向量检索）"""
-    __tablename__ = "document_chunks"
-    
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    document_id = Column(UUID(as_uuid=True), nullable=False, index=True)
-    user_id = Column(String(255), nullable=False, index=True)
-    content = Column(Text, nullable=False)
-    embedding = Column(Vector(2048))  # 智谱 embedding-3 维度
-    chunk_index = Column(Integer, nullable=False)
-    page_number = Column(Integer)
-    extra = Column(JSONB)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    
-    __table_args__ = (
-        # 注意：这里刻意不建向量索引。
-        # 1) pgvector 的 ivfflat / hnsw 索引对 vector 类型上限是 2000 维，
-        #    而智谱 embedding-3 是 2048 维，直接建会报
-        #    "column cannot have more than 2000 dimensions for ivfflat index"。
-        # 2) ivfflat 还要求表里先有数据（要先做 k-means 训练），建表时就创建本身也不对。
-        # 当前数据量下走精确检索（seq scan + <=>）完全够用。
-        # 数据量上来后的两条正路：
-        #   a) 半精度索引，存储仍是 float32：
-        #      CREATE INDEX ON document_chunks USING hnsw
-        #        ((embedding::halfvec(2048)) halfvec_cosine_ops);
-        #      （halfvec 上限 4000 维，这是 pgvector 官方推荐的 >2000 维做法）
-        #   b) 降维：embedding-3 支持 output dimensions，截到 1024 维再用普通索引
-        Index('idx_chunks_user_doc', 'user_id', 'document_id'),
-    )
-
-
-class ConversationCheckpoint(Base):
-    """LangGraph Checkpointer 持久化表"""
-    __tablename__ = "conversation_checkpoints"
-    
-    thread_id = Column(String(255), primary_key=True)
-    checkpoint_ns = Column(String(255), primary_key=True, default="")
-    checkpoint_id = Column(String(255), primary_key=True)
-    parent_checkpoint_id = Column(String(255))
-    type = Column(String(50))
-    checkpoint = Column(JSONB, nullable=False)
-    extra = Column(JSONB)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    
-    __table_args__ = (
-        Index('idx_checkpoints_thread', 'thread_id', 'checkpoint_ns'),
-    )
 
 
 class UserPreference(Base):
@@ -97,11 +44,150 @@ class User(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
-class Session(Base):
-    """对话会话表（会话归属某个用户）"""
-    __tablename__ = "sessions"
-    
-    session_id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id = Column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    last_message_at = Column(DateTime, default=datetime.utcnow)
+# ==========================================================================
+# 数据模型（ADR-001）：文档归属从「用户」改为「笔记本」，对话消息入库
+#
+# 旧的 documents / document_chunks / sessions / conversation_checkpoints
+# 四张表与对应模型已删除（迁移见 migrations/002_drop_legacy_tables.py）：
+# 对话历史改由 conversations + messages 承载，不再用 LangGraph checkpointer
+# 存图状态——每轮从 messages 表重建上下文，见 services/chat_service.py。
+# ==========================================================================
+
+
+class Notebook(Base):
+    """笔记本：文档、会话的归属容器"""
+    __tablename__ = "notebooks"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(String(255), nullable=False)  # JWT 里的 username
+    title = Column(String(200), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
+    )
+
+    __table_args__ = (Index("ix_notebooks_user", "user_id"),)
+
+
+class DocumentFile(Base):
+    """上传文件（按用户 + sha256 内容寻址去重）。
+
+    表名 files 沿用 ADR-001；类名带 Document 前缀是为了不和 Python 的
+    file 概念、以及 parses 里的 file_path 混淆。
+    """
+    __tablename__ = "files"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(String(255), nullable=False)
+    sha256 = Column(String(64), nullable=False)
+    original_filename = Column(String(500), nullable=False)
+    doc_type = Column(String(20), nullable=False)  # pdf / docx
+    file_path = Column(String(1000), nullable=False)
+    size = Column(BigInteger, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        # 同一用户同一份内容只存一份；第二次上传走 deduped 分支
+        UniqueConstraint("user_id", "sha256", name="uq_files_user_sha"),
+        Index("ix_files_user", "user_id"),
+    )
+
+
+class Chunk(Base):
+    """文件切片（向量检索单位）。file 删除时由外键级联删除。
+
+    注意：这里刻意不建向量索引。
+    1) pgvector 的 ivfflat / hnsw 索引对 vector 类型上限是 2000 维，
+       而智谱 embedding-3 是 2048 维，直接建会报
+       "column cannot have more than 2000 dimensions for ivfflat index"。
+    2) ivfflat 还要求表里先有数据（要先做 k-means 训练），建表时就创建本身也不对。
+    当前数据量下走精确检索（seq scan + <=>）完全够用。
+    数据量上来后的两条正路：
+      a) 半精度索引，存储仍是 float32：
+         CREATE INDEX ON chunks USING hnsw
+           ((embedding::halfvec(2048)) halfvec_cosine_ops);
+         （halfvec 上限 4000 维，这是 pgvector 官方推荐的 >2000 维做法）
+      b) 降维：embedding-3 支持 output dimensions，截到 1024 维再用普通索引
+    """
+    __tablename__ = "chunks"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    file_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("files.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    chunk_index = Column(Integer, nullable=False)
+    content = Column(Text, nullable=False)
+    embedding = Column(Vector(2048))  # 智谱 embedding-3 维度
+    page_number = Column(Integer)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (Index("ix_chunks_file", "file_id"),)
+
+
+class NotebookFile(Base):
+    """笔记本 ↔ 文件 的引用关系。
+
+    引用计数语义：一个 file 可以被多个笔记本引用；关系全部删完后才删
+    files 行与 chunks。display_name 存「本笔记本内上传时的名字」，
+    空则回落到 files.original_filename。
+    """
+    __tablename__ = "notebook_files"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    notebook_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    file_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("files.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    display_name = Column(String(500))
+    added_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("notebook_id", "file_id", name="uq_notebook_file"),
+        Index("ix_nf_file", "file_id"),
+    )
+
+
+class Conversation(Base):
+    """笔记本内的对话（消息持久化的元信息）"""
+    __tablename__ = "conversations"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    notebook_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    title = Column(String(200))
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    last_message_at = Column(DateTime)
+
+    __table_args__ = (
+        # 会话列表按最近消息排序；PG 可反向扫描普通 B-tree，无需显式 DESC
+        Index("ix_conv_notebook", "notebook_id", "last_message_at"),
+    )
+
+
+class Message(Base):
+    """对话消息（role=user/assistant；assistant 行带引用来源）"""
+    __tablename__ = "messages"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    conversation_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    role = Column(String(20), nullable=False)
+    content = Column(Text, nullable=False)
+    sources = Column(JSONB)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (Index("ix_messages_conv", "conversation_id", "created_at"),)

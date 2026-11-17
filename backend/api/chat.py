@@ -1,8 +1,18 @@
-"""对话 HTTP 适配层。
+"""对话 HTTP 适配层（笔记本内对话 + 历史会话）。
+
+路径按 ADR-001 的契约挂在笔记本下：
+
+    POST /api/notebooks/{notebook_id}/chat                       一次性 JSON
+    POST /api/notebooks/{notebook_id}/chat/stream                SSE 逐帧
+    GET  /api/notebooks/{notebook_id}/conversations              历史会话列表
+    GET  /api/notebooks/{notebook_id}/conversations/{id}/messages 某个会话的消息
 
 这里只做三件事：参数校验、身份注入、把服务层的结果编码成 JSON 或 SSE。
-会话归属、偏好学习、跑图都在 services/chat_service.py——两个端点共用同一条
-执行路径，新增端点不会复制业务逻辑。
+归属校验、会话定位、历史加载、消息落库都在 services/chat_service.py——两个对话
+端点共用同一条执行路径，新增端点不会复制业务逻辑。
+
+请求体里没有 document_ids：检索范围就是所在笔记本的全部文件；也没有 user_id：
+身份一律取 JWT；会话标识叫 conversation_id（早期的 session_id 已废弃）。
 """
 
 import json
@@ -17,24 +27,26 @@ from agent import events
 from auth.dependencies import get_current_user
 from services.chat_service import (
     ChatTurn,
-    default_graph as graph,  # 模块级持有，测试可整体替换成假 graph
+    default_graph as graph,  # 模块级持有，测试可整体替换
     default_learner as learner,
+    default_repository as repository,
+    list_conversations,
+    load_conversation_messages,
     prepare,
     run,
     stream_events,
 )
+from services.notebook_service import notebook_service as notebooks
 
 logger = structlog.get_logger()
-router = APIRouter(prefix="/chat", tags=["chat"])
+router = APIRouter(prefix="/notebooks", tags=["chat"])
 
 
 class ChatRequest(BaseModel):
-    # 归属人不再从请求体读取：一律取 JWT 里的 username，避免越权访问他人会话
-    session_id: str = ""
     message: str
     learning_path: Literal["A", "B", "C"] = "C"
-    # 限定检索范围的文档 ID，None 表示全量
-    document_ids: list[str] | None = None
+    # 空/缺省 = 在本笔记本内新开会话；给定则续聊（不属于本笔记本时按 404 处理）
+    conversation_id: str | None = None
 
 
 class ChatSource(BaseModel):
@@ -47,47 +59,80 @@ class ChatSource(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    session_id: str
+    conversation_id: str
     response: str
     knowledge_points: list[str] = []
     selected_tools: list[str] = []
-    # 本轮答案引用的检索来源：未选文档时为全量检索结果，选中文档时只含选中文档
+    # 本轮答案引用的检索片段（只含当前笔记本内命中的 chunk）
     sources: list[ChatSource] = []
 
 
-def _turn(req: ChatRequest, current_user: str) -> ChatTurn:
+class ConversationItem(BaseModel):
+    conversation_id: str
+    title: str | None = None
+    created_at: str | None = None
+    last_message_at: str | None = None
+    message_count: int = 0
+
+
+class ConversationListResponse(BaseModel):
+    conversations: list[ConversationItem]
+
+
+class MessageItem(BaseModel):
+    role: str
+    content: str
+    created_at: str | None = None
+    sources: list[ChatSource] | None = None
+
+
+class MessageListResponse(BaseModel):
+    messages: list[MessageItem]
+
+
+def _turn(notebook_id: str, req: ChatRequest, current_user: str) -> ChatTurn:
     return ChatTurn(
         user_id=current_user,
+        notebook_id=notebook_id,
         message=req.message,
-        session_id=req.session_id,
         learning_path=req.learning_path,
-        document_ids=req.document_ids,
+        conversation_id=req.conversation_id or "",
     )
 
 
-@router.post("/", response_model=ChatResponse)
-async def chat(req: ChatRequest, current_user: str = Depends(get_current_user)):
+@router.post("/{notebook_id}/chat", response_model=ChatResponse)
+async def chat(
+    notebook_id: str,
+    req: ChatRequest,
+    current_user: str = Depends(get_current_user),
+):
     """
-    多路径学习对话接口。
+    多路径学习对话接口（一次性返回）。
 
     - 路径 A：理解驱动（科普补强）
     - 路径 B：应试驱动（考点冲刺）
     - 路径 C：日常学习（讲解+练习）
 
-    会话归属人取自 JWT（current_user）；复用已有 session_id 时先校验归属，
-    防止拿着别人的 session_id 读取其对话上下文。
+    归属人取自 JWT；笔记本不属于当前用户返回 403，不存在返回 404。会话只能在
+    自己的笔记本内续聊，跨笔记本的 conversation_id 一律 404。
     """
     try:
-        result = await run(_turn(req, current_user), graph=graph, learner=learner)
+        result = await run(
+            _turn(notebook_id, req, current_user),
+            graph=graph,
+            learner=learner,
+            repository=repository,
+            notebooks=notebooks,
+        )
     except HTTPException:
-        # 401 / 403 等业务异常自带 status 与 envelope，不能被折叠成 500
+        # 401 / 403 / 404 等业务异常自带 status 与 envelope，不能被折叠成 500
         raise
     except Exception as e:
-        logger.error("chat_failed", error=str(e), session_id=req.session_id)
+        logger.error("chat_failed", error=str(e), notebook_id=notebook_id)
         raise HTTPException(status_code=500, detail=f"对话失败: {str(e)}")
 
     return ChatResponse(
-        session_id=result.session_id,
+        conversation_id=result.conversation_id,
         response=result.response,
         knowledge_points=result.knowledge_points,
         selected_tools=result.selected_tools,
@@ -95,8 +140,12 @@ async def chat(req: ChatRequest, current_user: str = Depends(get_current_user)):
     )
 
 
-@router.post("/stream")
-async def chat_stream(req: ChatRequest, current_user: str = Depends(get_current_user)):
+@router.post("/{notebook_id}/chat/stream")
+async def chat_stream(
+    notebook_id: str,
+    req: ChatRequest,
+    current_user: str = Depends(get_current_user),
+):
     """同一请求体的流式版本：逐帧 `data: <json>` 推送回答过程。
 
     帧契约（每帧必有 type）见 agent/events.py；stage / sources / token / done
@@ -104,16 +153,20 @@ async def chat_stream(req: ChatRequest, current_user: str = Depends(get_current_
     断开连接，而是补一个 error 帧——前端至少能拿到错误文案而不是一个空响应。
     """
     try:
-        turn = await prepare(_turn(req, current_user))
+        prepared = await prepare(
+            _turn(notebook_id, req, current_user),
+            repository=repository,
+            notebooks=notebooks,
+        )
     except HTTPException:
         # 归属校验失败属于请求本身有问题：在流打开前就用标准 envelope 返回
         raise
     except Exception as e:
-        logger.error("chat_stream_failed", error=str(e), session_id=req.session_id)
+        logger.error("chat_stream_failed", error=str(e), notebook_id=notebook_id)
         raise HTTPException(status_code=500, detail=f"对话失败: {str(e)}")
 
     return StreamingResponse(
-        _sse_frames(turn),
+        _sse_frames(prepared),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -122,6 +175,43 @@ async def chat_stream(req: ChatRequest, current_user: str = Depends(get_current_
             "Connection": "keep-alive",
         },
     )
+
+
+@router.get("/{notebook_id}/conversations", response_model=ConversationListResponse)
+async def get_conversations(
+    notebook_id: str,
+    current_user: str = Depends(get_current_user),
+):
+    """笔记本内的历史会话（左侧栏）：按最近消息倒序，含消息条数。"""
+    items = await list_conversations(
+        notebook_id,
+        current_user,
+        repository=repository,
+        notebooks=notebooks,
+    )
+    return ConversationListResponse(
+        conversations=[ConversationItem(**item) for item in items]
+    )
+
+
+@router.get(
+    "/{notebook_id}/conversations/{conversation_id}/messages",
+    response_model=MessageListResponse,
+)
+async def get_conversation_messages(
+    notebook_id: str,
+    conversation_id: str,
+    current_user: str = Depends(get_current_user),
+):
+    """某个历史会话的全部消息（切换会话后回填界面）：assistant 行带 sources。"""
+    items = await load_conversation_messages(
+        notebook_id,
+        conversation_id,
+        current_user,
+        repository=repository,
+        notebooks=notebooks,
+    )
+    return MessageListResponse(messages=[MessageItem(**item) for item in items])
 
 
 def _frame(event: dict) -> str:
@@ -133,10 +223,16 @@ def _frame(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
 
-async def _sse_frames(turn: ChatTurn) -> AsyncIterator[str]:
+async def _sse_frames(prepared) -> AsyncIterator[str]:
     try:
-        async for event in stream_events(turn, graph=graph, learner=learner):
+        async for event in stream_events(
+            prepared, graph=graph, learner=learner, repository=repository
+        ):
             yield _frame(event)
     except Exception as e:
-        logger.error("chat_stream_failed", error=str(e), session_id=turn.session_id)
+        logger.error(
+            "chat_stream_failed",
+            error=str(e),
+            conversation_id=getattr(prepared, "conversation_id", ""),
+        )
         yield _frame(events.error(f"对话失败: {str(e)}"))

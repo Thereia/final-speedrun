@@ -1,4 +1,4 @@
-"""Agent 节点把 state["session_id"] 传到出网请求的会话头。
+"""Agent 节点把 state["conversation_id"] 传到出网请求的会话头。
 
 接缝同样在网络层：把节点内部的 ChatClient 换成真实实例 + MockTransport，
 断言节点执行后 provider 实际收到的头。不 mock 节点逻辑本身。
@@ -95,12 +95,17 @@ class _Msg:
         self.content = content
 
 
-def _state(session_id: str) -> dict:
+def _state(conversation_id: str) -> dict:
+    """节点直调用时的最小状态。
+
+    会话标识在节点里叫 conversation_id（ADR-001：会话有实体了），它同时是
+    provider 侧按对话区分的请求头取值，角色与改造前的 session_id 相同。
+    """
     return {
         "user_id": "alice",
-        "session_id": session_id,
+        "notebook_id": "nb-test",
+        "conversation_id": conversation_id,
         "learning_path": "C",
-        "document_ids": None,
         "messages": [_Msg("进程调度是什么")],
         "retrieved_context": [{"content": "进程调度是操作系统的核心功能。"}],
         "knowledge_points": [],
@@ -114,8 +119,8 @@ def _state(session_id: str) -> dict:
     }
 
 
-def test_extract_knowledge_points_forwards_state_session_id(monkeypatch):
-    """节点拿到的 state['session_id'] 必须真的出现在发给 provider 的头上。"""
+def test_extract_knowledge_points_forwards_conversation_id(monkeypatch):
+    """节点拿到的 state['conversation_id'] 必须真的出现在发给 provider 的头上。"""
     seen = _install_client(monkeypatch)
 
     nodes_mod.extract_knowledge_points(_state("sess-NODE-1"))

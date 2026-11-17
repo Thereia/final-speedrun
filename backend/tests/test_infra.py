@@ -86,10 +86,6 @@ def test_exception_custom_detail_is_kept():
 # --------------------------------------------------------------------------
 
 
-def test_docs_list_key():
-    assert keys.DOCS_LIST_KEY.format(user_id="u1", category="all") == "docs:u1:all"
-
-
 def test_prefs_key():
     assert keys.PREFS_KEY.format(user_id="u1") == "prefs:u1"
 
@@ -109,7 +105,6 @@ def test_rate_key():
 @pytest.mark.parametrize(
     ("ttl_name", "expected"),
     [
-        ("DOCS_LIST_TTL", 300),
         ("PREFS_TTL", 1800),
         ("LOGIN_FAIL_TTL", 900),
         ("RATE_TTL", 60),

@@ -3,7 +3,7 @@ from parsers.docx_parser import DocxParser
 from parsers.embedding import EmbeddingService
 from parsers.base import ParsedDocument
 from storage.database import get_session
-from storage.models import Document, DocumentChunk
+from storage.models import DocumentFile, Chunk
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -15,200 +15,146 @@ logger = structlog.get_logger()
 
 
 @dataclass(frozen=True)
-class IngestResult:
-    """入库结果。
+class FileIngestResult:
+    """入库结果：切片数直接回给调用方，避免为了填一个响应字段再查一次库。"""
 
-    单独返回切片数与标题，避免调用方为了填一个响应字段再去查一次库，
-    也避免像之前那样把 chunks 硬编码成 0。
+    file_id: str
+    chunk_count: int
+    doc_type: str
+
+
+class FileIngestionService:
+    """文件入库与检索：解析 → Embedding → 写 files + chunks；检索按笔记本限定。
+
+    去重判断不在这里做——调用方（services/file_service.py）先按 (user_id, sha256)
+    查过，命中就不会走到 ingest，因此 ingest 永远只在「新文件」路径上被调用一次。
+
+    检索的范围单位是**笔记本**而不是用户：同一份文件可以被多个笔记本引用，
+    每个笔记本都是独立的检索域（ADR-001）。SQL 里 JOIN notebook_files 就同时
+    完成了「归属过滤」与「范围过滤」，不需要再拼 user_id。
     """
 
-    document_id: str
-    title: str
-    chunk_count: int
-
-
-class DocumentIngestionService:
-    """文档入库服务：解析 → Embedding → 写入 PostgreSQL"""
-
-    def __init__(self):
-        self.embedding_service = EmbeddingService()
+    def __init__(
+        self,
+        embedding_service: Optional[EmbeddingService] = None,
+        session_factory=get_session,
+    ):
+        self.embedding_service = embedding_service or EmbeddingService()
+        self._session = session_factory
         self._parsers = {
             "pdf": PDFParser(),
             "docx": DocxParser(),
         }
 
-    def _get_parser(self, file_path: str):
-        suffix = Path(file_path).suffix.lower().lstrip(".")
-        parser = self._parsers.get(suffix)
+    def _get_parser(self, doc_type: str):
+        parser = self._parsers.get(doc_type)
         if not parser:
-            raise ValueError(f"Unsupported file type: {suffix}")
+            raise ValueError(f"Unsupported file type: {doc_type}")
         return parser
 
     async def ingest(
         self,
+        *,
+        file_id: uuid.UUID,
         file_path: str,
         user_id: str,
-        category: str = "课件",
-        extra_metadata: Optional[dict] = None,
-        title: Optional[str] = None,
-    ) -> IngestResult:
-        """
-        完整入库流程：
-        1. 解析文档
-        2. 批量生成 Embedding
-        3. 写入 documents + document_chunks 表
-        返回 IngestResult（document_id / 标题 / 实际切片数）
+        original_filename: str,
+        sha256: str,
+        size: int,
+    ) -> FileIngestResult:
+        """解析文档、生成向量并写入新表。
 
-        Args:
-            title: 展示用标题。文件落盘时用的是 UUID 文件名，解析器只能取到
-                UUID 作为标题，所以调用方应显式传入原始文件名。
+        文件物理落盘由调用方（FileService）负责；这里只负责解析与入库，
+        让「内容寻址去重」可以在落盘/解析之前短路。
         """
-        # 1. 解析文档
-        parser = self._get_parser(file_path)
+        doc_type = Path(file_path).suffix.lower().lstrip(".")
+        parser = self._get_parser(doc_type)
         parsed: ParsedDocument = parser.parse(file_path)
 
-        # 2. 批量生成 Embedding
         texts = [chunk.content for chunk in parsed.chunks]
         embeddings = self.embedding_service.embed_batch(texts)
 
-        # 3. 写入数据库
-        document_id = uuid.uuid4()
-        async with get_session() as session:
-            # 写文档记录
-            doc_title = title or parsed.title
-            doc = Document(
-                id=document_id,
-                user_id=user_id,
-                title=doc_title,
-                doc_type=parsed.doc_type,
-                file_path=file_path,
-                category=category,
-                extra={**(parsed.metadata), **(extra_metadata or {})},
-            )
-            session.add(doc)
-
-            # 批量写切片记录
-            for chunk, embedding in zip(parsed.chunks, embeddings):
-                chunk_record = DocumentChunk(
-                    id=uuid.uuid4(),
-                    document_id=document_id,
+        async with self._session() as session:
+            session.add(
+                DocumentFile(
+                    id=file_id,
                     user_id=user_id,
-                    content=chunk.content,
-                    embedding=embedding,
-                    chunk_index=chunk.chunk_index,
-                    page_number=chunk.page_number,
-                    extra=chunk.metadata,
+                    sha256=sha256,
+                    original_filename=original_filename,
+                    doc_type=parsed.doc_type or doc_type,
+                    file_path=file_path,
+                    size=size,
                 )
-                session.add(chunk_record)
+            )
+            # 必须先 flush 出 files 行：Chunk 有外键指向 files，而两个 ORM 类之间
+            # 没有 relationship，SQLAlchemy 的 flush 顺序按表名排序（chunks 在前），
+            # 直接批量 add 会撞 chunks_file_id_fkey。
+            await session.flush()
+            for chunk, embedding in zip(parsed.chunks, embeddings):
+                session.add(
+                    Chunk(
+                        id=uuid.uuid4(),
+                        file_id=file_id,
+                        chunk_index=chunk.chunk_index,
+                        content=chunk.content,
+                        embedding=embedding,
+                        page_number=chunk.page_number,
+                    )
+                )
 
         logger.info(
-            "document_ingested",
-            document_id=str(document_id),
+            "file_ingested",
+            file_id=str(file_id),
             user_id=user_id,
-            title=parsed.title,
+            original_filename=original_filename,
             chunks=parsed.total_chunks,
+            sha256=sha256[:12],
         )
 
-        return IngestResult(
-            document_id=str(document_id),
-            title=doc_title,
+        return FileIngestResult(
+            file_id=str(file_id),
             chunk_count=parsed.total_chunks,
+            doc_type=parsed.doc_type or doc_type,
         )
-
-    async def list_documents(
-        self,
-        user_id: str,
-        category: Optional[str] = None,
-    ) -> list[dict]:
-        """
-        列出用户的文档（含切片数），按创建时间倒序。
-
-        Args:
-            user_id: 用户 ID
-            category: 文档类别（课件/试卷/作业），不传则返回全部
-        """
-        sql = """
-            SELECT
-                d.id          AS document_id,
-                d.title,
-                d.category,
-                d.doc_type,
-                COUNT(dc.id)  AS chunk_count,
-                d.created_at
-            FROM documents d
-            LEFT JOIN document_chunks dc ON dc.document_id = d.id
-            WHERE d.user_id = :user_id
-        """
-        params: dict = {"user_id": user_id}
-        if category:
-            sql += "AND d.category = :category\n"
-            params["category"] = category
-        sql += """
-            GROUP BY d.id
-            ORDER BY d.created_at DESC
-        """
-
-        async with get_session() as session:
-            result = await session.execute(text(sql), params)
-            rows = result.mappings().all()
-
-        return [
-            {
-                "document_id": str(row["document_id"]),
-                "title": row["title"],
-                "category": row["category"],
-                "doc_type": row["doc_type"],
-                "chunk_count": row["chunk_count"],
-                "created_at": row["created_at"].isoformat() if row["created_at"] else None,
-            }
-            for row in rows
-        ]
 
     async def search(
         self,
+        *,
         query: str,
-        user_id: str,
+        notebook_id: str,
         limit: int = 5,
-        document_ids: Optional[list[str]] = None,
     ) -> list[dict]:
-        """
-        向量语义检索：
-        1. query → Embedding
-        2. pgvector cosine similarity 检索
-        3. document_ids 非空时只在选中文档内检索（空列表等价于全量）
+        """在指定笔记本内做向量检索。
+
+        返回的每一行都带 doc_title（本笔记本内的展示名，没有则回落原始文件名）
+        与 score（余弦相似度，1 - 距离），直接就是 sources 帧需要的形状。
         """
         query_vector = self.embedding_service.embed_text(query)
 
         sql = """
             SELECT
-                dc.content,
-                dc.page_number,
-                dc.chunk_index,
-                d.title   AS doc_title,
-                d.category,
-                1 - (dc.embedding <=> CAST(:query_vec AS vector)) AS score
-            FROM document_chunks dc
-            JOIN documents d ON d.id = dc.document_id
-            WHERE dc.user_id = :user_id
-        """
-        params: dict = {
-            "query_vec": str(query_vector),
-            "user_id": user_id,
-            "limit": limit,
-        }
-        if document_ids:
-            # 注意：text() 里 `:name::type` 不会被识别为绑定参数（`::` 会打断解析），
-            # 因此显式用 CAST()。document_ids 转成 UUID，由 asyncpg 编码为 uuid[] 数组。
-            sql += "AND dc.document_id = ANY(CAST(:doc_ids AS uuid[]))\n"
-            params["doc_ids"] = [uuid.UUID(doc_id) for doc_id in document_ids]
-        sql += """
-            ORDER BY dc.embedding <=> CAST(:query_vec AS vector)
+                c.content,
+                c.page_number,
+                c.chunk_index,
+                COALESCE(nf.display_name, f.original_filename) AS doc_title,
+                1 - (c.embedding <=> CAST(:query_vec AS vector)) AS score
+            FROM chunks c
+            JOIN files f ON f.id = c.file_id
+            JOIN notebook_files nf ON nf.file_id = c.file_id
+            WHERE nf.notebook_id = :notebook_id
+            ORDER BY c.embedding <=> CAST(:query_vec AS vector)
             LIMIT :limit
         """
 
-        async with get_session() as session:
-            # pgvector cosine distance（<=> 操作符，越小越相似）
-            result = await session.execute(text(sql), params)
+        async with self._session() as session:
+            result = await session.execute(
+                text(sql),
+                {
+                    "query_vec": str(query_vector),
+                    "notebook_id": uuid.UUID(str(notebook_id)),
+                    "limit": limit,
+                },
+            )
             rows = result.mappings().all()
 
         return [dict(row) for row in rows]

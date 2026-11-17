@@ -1,0 +1,601 @@
+"""对话上下文与消息持久化（ADR-001 方案 B）。
+
+三组断言，从便宜到贵：
+
+1. **多轮上下文**（内存替身）：第二轮请求里必须能看到上一轮的 user 与 assistant
+   各一条——用假 LLM 断言它实际收到的 messages，而不是断言我们自己拼的列表。
+2. **token 预算**：历史超预算时截断，但至少保留最近 4 条；单条超长也不能被
+   切成 0 条。
+3. **真实 PostgreSQL**：重启（新建图与服务实例、换一个连接池）后历史仍读得出来；
+   检索只命中当前笔记本；`conversation_checkpoints` 不再被写入；迁移 002 幂等。
+
+真实库不可达时第三组自动 skip（同 tests/test_notebooks_api.py 的约定）。
+
+运行：
+    cd backend
+    .venv\\Scripts\\python.exe -m pytest tests/test_chat_history.py -v
+"""
+
+import uuid
+from datetime import datetime
+
+import pytest
+from fastapi.testclient import TestClient
+
+from agent.graph import build_graph, graph as default_graph
+from main import app
+from notebook_test_utils import StubEmbedding, cleanup_user, db_available, make_db, unique_user
+from services import chat_service
+
+from chat_test_utils import (
+    FIXED_ANSWER,
+    FakeIngestion,
+    FakeLearner,
+    FakeLLM,
+    FakeNotebookService,
+    FakeRedis,
+    InMemoryChatRepository,
+    headers_for,
+    install_agent_deps,
+    install_api_deps,
+)
+
+
+# --------------------------------------------------------------------------
+# 公共装配（内存替身）
+# --------------------------------------------------------------------------
+
+
+class Deps:
+    def __init__(self, monkeypatch):
+        self.llm = FakeLLM()
+        self.ingestion = FakeIngestion()
+        self.notebooks = FakeNotebookService()
+        self.repository = InMemoryChatRepository()
+        self.learner = FakeLearner()
+        install_agent_deps(monkeypatch, self.llm, self.ingestion)
+        self.graph = build_graph()
+        install_api_deps(
+            monkeypatch,
+            graph=self.graph,
+            learner=self.learner,
+            repository=self.repository,
+            notebooks=self.notebooks,
+        )
+
+    def notebook(self, user: str = "alice") -> str:
+        return self.notebooks.new(user)
+
+
+@pytest.fixture
+def deps(monkeypatch) -> Deps:
+    return Deps(monkeypatch)
+
+
+@pytest.fixture
+def client() -> TestClient:
+    return TestClient(app)
+
+
+@pytest.fixture
+def redis(monkeypatch) -> FakeRedis:
+    from storage import redis_client as redis_module
+
+    fake = FakeRedis()
+    monkeypatch.setattr(redis_module, "redis_client", fake)
+    return fake
+
+
+class _RecordingGraph:
+    """只记录进入图的 state，不跑节点：用来看"喂给模型的历史是哪几条"。"""
+
+    def __init__(self) -> None:
+        self.states: list[dict] = []
+
+    async def astream(self, state, stream_mode=None):
+        self.states.append(state)
+        yield "values", {"knowledge_points": [], "selected_tools": []}
+
+
+# --------------------------------------------------------------------------
+# 1. 验收 1：第二轮能看到上一轮的 user 与 assistant
+# --------------------------------------------------------------------------
+
+
+def test_second_round_sees_previous_user_and_assistant(client, redis, deps):
+    """同一 conversation_id 追问：给模型的 messages 里要有上一轮两个角色各一条。"""
+    notebook_id = deps.notebook()
+    first_question = "第一问：时间片轮转是什么？"
+    second_question = "第二问：那它和优先级调度怎么选？"
+
+    first = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": first_question},
+        headers=headers_for("alice"),
+    )
+    assert first.status_code == 200, first.text
+    conversation_id = first.json()["conversation_id"]
+
+    second = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": second_question, "conversation_id": conversation_id},
+        headers=headers_for("alice"),
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["conversation_id"] == conversation_id
+
+    # 断言的是假 LLM 在第二轮真的收到了什么
+    compose_request = deps.llm.compose_requests()[-1]
+    messages = compose_request["messages"]
+
+    assert [m["role"] for m in messages] == ["user", "assistant", "user"]
+    assert first_question in messages[0]["content"]
+    assert messages[1]["content"] == FIXED_ANSWER
+    # 本轮问题在最后一条里（compose 把它包进整合提示词，历史消息则原样透传）
+    assert second_question in messages[2]["content"]
+
+
+def test_messages_are_persisted_with_role_and_sources(client, redis, deps):
+    """一轮对话两行 messages；assistant 行带 sources。"""
+    notebook_id = deps.notebook()
+    deps.ingestion.seed(
+        notebook_id,
+        [
+            {
+                "doc_title": "操作系统",
+                "chunk_index": 0,
+                "score": 0.9,
+                "content": "时间片轮转",
+            }
+        ],
+    )
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "时间片"},
+        headers=headers_for("alice"),
+    )
+
+    conversation_id = resp.json()["conversation_id"]
+    rows = deps.repository.messages[conversation_id]
+
+    assert [(row["role"], row["content"]) for row in rows] == [
+        ("user", "时间片"),
+        ("assistant", FIXED_ANSWER),
+    ]
+    assert rows[1]["sources"] == [
+        {"doc_title": "操作系统", "chunk_index": 0, "score": 0.9, "content": "时间片轮转"}
+    ]
+    assert rows[0]["sources"] is None
+    # 会话的最后消息时间跟着推进
+    assert deps.repository.conversations[conversation_id]["last_message_at"] >= rows[1]["created_at"]
+
+
+def test_conversation_title_comes_from_first_question(client, redis, deps):
+    """标题取首条用户消息前 20 字，不额外调 LLM（第二次提问也不改标题）。"""
+    notebook_id = deps.notebook()
+    long_question = "这是一个非常长的问题" + "很长" * 20
+
+    first = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": long_question},
+        headers=headers_for("alice"),
+    )
+    conversation_id = first.json()["conversation_id"]
+
+    assert (
+        deps.repository.conversations[conversation_id]["title"]
+        == long_question[: chat_service.TITLE_MAX_CHARS]
+    )
+
+    client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "换个话题", "conversation_id": conversation_id},
+        headers=headers_for("alice"),
+    )
+
+    assert (
+        deps.repository.conversations[conversation_id]["title"]
+        == long_question[: chat_service.TITLE_MAX_CHARS]
+    )
+
+
+# --------------------------------------------------------------------------
+# 2. 验收 2：token 预算截断，但至少保留最近 4 条
+# --------------------------------------------------------------------------
+
+
+def test_select_recent_keeps_floor_when_budget_is_tight():
+    history = [
+        {"role": "user" if index % 2 == 0 else "assistant", "content": f"第{index}条" * 50}
+        for index in range(10)
+    ]
+
+    selected = chat_service.select_recent(history, max_tokens=10, min_messages=4)
+
+    assert len(selected) == 4
+    assert selected == history[-4:]
+
+
+def test_select_recent_keeps_everything_within_budget():
+    history = [{"role": "user", "content": "短"} for _ in range(6)]
+
+    selected = chat_service.select_recent(history, max_tokens=100_000, min_messages=4)
+
+    assert selected == history
+
+
+def test_single_huge_message_never_truncates_to_zero():
+    """单条就超预算时仍保留最近 4 条：否则模型当场失忆。"""
+    history = [
+        {"role": "user", "content": "长" * 20_000},
+        {"role": "assistant", "content": "也长" * 10_000},
+        {"role": "user", "content": "还是长" * 10_000},
+        {"role": "assistant", "content": "继续长" * 10_000},
+    ]
+
+    selected = chat_service.select_recent(history, max_tokens=100, min_messages=4)
+
+    assert selected == history
+
+
+def test_request_uses_truncated_history(client, redis, deps, monkeypatch):
+    """真打一次请求：漫出预算的历史只把最近 4 条喂进图。"""
+    notebook_id = deps.notebook()
+    recorder = _RecordingGraph()
+    import api.chat as chat_module
+
+    # 先建会话并铺 10 条长历史
+    conversation_id = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "开场"},
+        headers=headers_for("alice"),
+    ).json()["conversation_id"]
+    deps.repository.messages[conversation_id] = []
+    deps.repository.seed_history(
+        conversation_id,
+        [
+            ("user" if index % 2 == 0 else "assistant", f"第{index}条" * 900)
+            for index in range(10)
+        ],
+    )
+
+    monkeypatch.setattr(chat_module, "graph", recorder)
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "最新一问", "conversation_id": conversation_id},
+        headers=headers_for("alice"),
+    )
+
+    assert resp.status_code == 200, resp.text
+    state_messages = recorder.states[0]["messages"]
+    # 4 条历史 + 本轮提问
+    assert len(state_messages) == 5
+    assert state_messages[0].content.startswith("第6条")
+    assert state_messages[-1].content == "最新一问"
+
+
+def test_estimate_tokens_counts_cjk_and_ascii_differently():
+    # 中文按 1 token/字，英文按 4 字符/token，两者都加上固定开销
+    assert chat_service.estimate_tokens("中文五个字") == 5 + chat_service.MESSAGE_TOKEN_OVERHEAD
+    assert chat_service.estimate_tokens("abcdefgh") == 2 + chat_service.MESSAGE_TOKEN_OVERHEAD
+    assert chat_service.estimate_tokens("") == 0
+
+
+# --------------------------------------------------------------------------
+# 历史会话读取（左侧栏 + 切换会话回填）
+# --------------------------------------------------------------------------
+
+
+def test_conversation_list_is_scoped_and_counted(client, redis, deps):
+    notebook_id = deps.notebook()
+    other = deps.notebook()
+    headers = headers_for("alice")
+
+    first = client.post(
+        f"/api/notebooks/{notebook_id}/chat", json={"message": "第一问"}, headers=headers
+    ).json()["conversation_id"]
+    second = client.post(
+        f"/api/notebooks/{notebook_id}/chat", json={"message": "另一问"}, headers=headers
+    ).json()["conversation_id"]
+    # 别的笔记本里的会话不能出现在这个笔记本的列表里
+    client.post(f"/api/notebooks/{other}/chat", json={"message": "别的"}, headers=headers)
+
+    resp = client.get(f"/api/notebooks/{notebook_id}/conversations", headers=headers)
+
+    assert resp.status_code == 200, resp.text
+    conversations = resp.json()["conversations"]
+    assert [row["conversation_id"] for row in conversations] == [second, first]
+    assert all(row["message_count"] == 2 for row in conversations)
+    assert conversations[0]["title"] == "另一问"
+    assert conversations[0]["last_message_at"] >= conversations[0]["created_at"]
+
+
+def test_conversation_messages_include_sources(client, redis, deps):
+    notebook_id = deps.notebook()
+    deps.ingestion.seed(
+        notebook_id,
+        [{"doc_title": "操作系统", "chunk_index": 0, "score": 0.9, "content": "时间片轮转"}],
+    )
+    headers = headers_for("alice")
+
+    conversation_id = client.post(
+        f"/api/notebooks/{notebook_id}/chat", json={"message": "时间片"}, headers=headers
+    ).json()["conversation_id"]
+
+    resp = client.get(
+        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}/messages",
+        headers=headers,
+    )
+
+    assert resp.status_code == 200, resp.text
+    messages = resp.json()["messages"]
+    assert [row["role"] for row in messages] == ["user", "assistant"]
+    assert messages[0]["content"] == "时间片"
+    assert messages[0]["sources"] is None
+    assert messages[1]["content"] == FIXED_ANSWER
+    assert messages[1]["sources"][0]["doc_title"] == "操作系统"
+
+
+def test_messages_of_foreign_conversation_are_404(client, redis, deps):
+    mine = deps.notebook()
+    other = deps.notebook()
+    headers = headers_for("alice")
+    foreign = client.post(
+        f"/api/notebooks/{other}/chat", json={"message": "别人的"}, headers=headers
+    ).json()["conversation_id"]
+
+    resp = client.get(
+        f"/api/notebooks/{mine}/conversations/{foreign}/messages", headers=headers
+    )
+
+    assert resp.status_code == 404
+    assert resp.json()["code"] == 404
+
+
+# --------------------------------------------------------------------------
+# 3. 真实 PostgreSQL：重启后历史仍可读 / 检索按笔记本隔离 / 迁移幂等
+# --------------------------------------------------------------------------
+
+requires_db = pytest.mark.skipif(
+    not db_available(), reason="需要真实 PostgreSQL（连接不可达时跳过）"
+)
+
+
+def test_graph_has_no_checkpointer():
+    """图必须不带 checkpointer：否则表里的历史会被 add_messages 二次追加。"""
+    assert getattr(build_graph(), "checkpointer", None) is None
+    assert getattr(default_graph, "checkpointer", None) is None
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_history_survives_restart_with_new_instances(monkeypatch):
+    """验收 3：重启进程后（新建图 / 仓储 / 笔记本服务、换连接池），历史照样读得出来。
+
+    走真实 HTTP + 真实 PostgreSQL：消息真的落在 messages 表里，第三轮是**新实例**
+    从表里读回前两轮再喂给模型的。
+    """
+    from httpx import ASGITransport, AsyncClient
+
+    from parsers.ingestion import FileIngestionService
+    from services.chat_service import ChatRepository
+    from services.notebook_service import NotebookService
+    from storage import redis_client as redis_module
+
+    user = unique_user("t_chat_restart")
+    llm = FakeLLM()
+    ingestion = FakeIngestion()
+    stub = StubEmbedding()
+    install_agent_deps(monkeypatch, llm, ingestion)
+    monkeypatch.setattr(redis_module, "redis_client", FakeRedis())
+
+    async def chat_round(client, notebook_id, message, conversation_id=None):
+        payload = {"message": message}
+        if conversation_id:
+            payload["conversation_id"] = conversation_id
+        resp = await client.post(
+            f"/api/notebooks/{notebook_id}/chat",
+            json=payload,
+            headers=headers_for(user),
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    async with make_db() as db:
+        notebooks = NotebookService(session_factory=db)
+        notebook = await notebooks.create(user_id=user, title="重启测试")
+        notebook_id = notebook["notebook_id"]
+
+        # 让检索也走真实库（该笔记本没有文件，命中 0 条即可）
+        nodes_ingestion = FileIngestionService(embedding_service=stub, session_factory=db)
+        import agent.nodes as nodes_mod
+
+        monkeypatch.setattr(nodes_mod, "_ingestion", nodes_ingestion)
+        try:
+            transport = ASGITransport(app=app)
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                install_api_deps(
+                    monkeypatch,
+                    graph=build_graph(),
+                    learner=FakeLearner(),
+                    repository=ChatRepository(session_factory=db),
+                    notebooks=notebooks,
+                )
+                first = await chat_round(client, notebook_id, "第一问：时间片")
+                conversation_id = first["conversation_id"]
+                second = await chat_round(
+                    client, notebook_id, "第二问：继续", conversation_id
+                )
+                assert second["conversation_id"] == conversation_id
+
+            # ---- 模拟进程重启：新引擎/连接池、新建图、新建仓储与笔记本服务 ----
+            async with make_db() as fresh_db:
+                install_agent_deps(monkeypatch, llm, ingestion)  # 假 LLM 重新装配
+                import agent.nodes as nodes_mod2
+
+                monkeypatch.setattr(
+                    nodes_mod2,
+                    "_ingestion",
+                    FileIngestionService(embedding_service=stub, session_factory=fresh_db),
+                )
+                fresh_notebooks = NotebookService(session_factory=fresh_db)
+                install_api_deps(
+                    monkeypatch,
+                    graph=build_graph(),
+                    learner=FakeLearner(),
+                    repository=ChatRepository(session_factory=fresh_db),
+                    notebooks=fresh_notebooks,
+                )
+
+                async with AsyncClient(
+                    transport=ASGITransport(app=app), base_url="http://test"
+                ) as client:
+                    third = await chat_round(
+                        client, notebook_id, "第三问：重启后还记得吗", conversation_id
+                    )
+                assert third["conversation_id"] == conversation_id
+
+            # 第三轮的请求里必须带着前两轮的四个消息
+            compose_request = llm.compose_requests()[-1]
+            messages = compose_request["messages"]
+            assert [m["role"] for m in messages] == [
+                "user",
+                "assistant",
+                "user",
+                "assistant",
+                "user",
+            ]
+            assert "第一问" in messages[0]["content"]
+            assert messages[1]["content"] == FIXED_ANSWER
+            assert "第二问" in messages[2]["content"]
+            assert messages[3]["content"] == FIXED_ANSWER
+            assert "第三问" in messages[4]["content"]
+        finally:
+            async with make_db() as cleanup_db:
+                await cleanup_user(cleanup_db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_retrieval_only_hits_current_notebook(monkeypatch):
+    """验收 4：两个笔记本各一个文件，检索互不串。"""
+    from parsers.ingestion import FileIngestionService
+    from services.notebook_service import NotebookService
+    from storage.models import Chunk, DocumentFile, NotebookFile
+
+    user = unique_user("t_chat_scope")
+    async with make_db() as db:
+        notebooks = NotebookService(session_factory=db)
+        notebook_a = await notebooks.create(user_id=user, title="笔记本 A")
+        notebook_b = await notebooks.create(user_id=user, title="笔记本 B")
+
+        file_a, file_b = uuid.uuid4(), uuid.uuid4()
+        async with db() as session:
+            for file_id, notebook_id, title, text in (
+                (file_a, notebook_a["notebook_id"], "A 的讲义", "A 独有的内容：时间片轮转"),
+                (file_b, notebook_b["notebook_id"], "B 的讲义", "B 独有的内容：死锁避免"),
+            ):
+                session.add(
+                    DocumentFile(
+                        id=file_id,
+                        user_id=user,
+                        sha256=(file_id.hex * 2)[:64],
+                        original_filename=f"{title}.pdf",
+                        doc_type="pdf",
+                        file_path=f"/tmp/{file_id}.pdf",
+                        size=1,
+                    )
+                )
+                await session.flush()
+                session.add(
+                    Chunk(
+                        id=uuid.uuid4(),
+                        file_id=file_id,
+                        chunk_index=0,
+                        content=text,
+                        embedding=[0.01] * 2048,
+                        page_number=1,
+                    )
+                )
+                session.add(
+                    NotebookFile(
+                        id=uuid.uuid4(),
+                        notebook_id=uuid.UUID(notebook_id),
+                        file_id=file_id,
+                        display_name=title,
+                        added_at=datetime.utcnow(),
+                    )
+                )
+
+        try:
+            search = FileIngestionService(
+                embedding_service=StubEmbedding(), session_factory=db
+            )
+            rows_a = await search.search(query="时间片", notebook_id=notebook_a["notebook_id"])
+            rows_b = await search.search(query="死锁", notebook_id=notebook_b["notebook_id"])
+
+            assert [row["content"] for row in rows_a] == ["A 独有的内容：时间片轮转"]
+            assert [row["content"] for row in rows_b] == ["B 独有的内容：死锁避免"]
+            assert [row["doc_title"] for row in rows_a] == ["A 的讲义"]
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_conversation_checkpoints_table_is_gone_or_empty():
+    """验收 5：旧 checkpointer 表不再有写入（迁移 002 后应当已经不存在）。"""
+    from sqlalchemy import text
+
+    async with make_db() as db:
+        async with db() as session:
+            exists = (
+                await session.execute(text("SELECT to_regclass('conversation_checkpoints')"))
+            ).scalar()
+            if exists is None:
+                return  # 表已被 002 删掉：最干净的状态
+            count = (
+                await session.execute(text("SELECT COUNT(*) FROM conversation_checkpoints"))
+            ).scalar_one()
+    assert count == 0, "图已不再挂 checkpointer，这张表不该再有写入"
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_migrations_are_rerunnable_after_legacy_tables_are_dropped():
+    """验收 7：旧表删掉之后，migrations/ 整个目录重跑仍幂等（不抛、0 增量）。"""
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    backend_root = Path(__file__).resolve().parents[1]
+
+    def load(name: str, filename: str):
+        if name in sys.modules:
+            return sys.modules[name]
+        spec = importlib.util.spec_from_file_location(
+            name, backend_root / "migrations" / filename
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    migration_001 = load("migration_001", "001_notebooks.py")
+    migration_002 = load("migration_002", "002_drop_legacy_tables.py")
+
+    async with make_db() as db:
+        # 先删（幂等：表可能已经不在了），再跑 001（应当因为旧表不存在而直接跳过）
+        first_drop = await migration_002.drop_legacy_tables(session_factory=db)
+        second_drop = await migration_002.drop_legacy_tables(session_factory=db)
+        report = await migration_001.migrate(session_factory=db)
+
+    assert second_drop.dropped == [], "第二次删表不该再删任何表"
+    assert second_drop.already_absent, "第二次应识别出表已不存在"
+    assert first_drop.dropped or first_drop.already_absent
+    # 旧表没了 → 001 无事可做，各项增量为 0
+    assert report.documents_scanned == 0
+    assert report.notebooks_created == 0
+    assert report.files_created == 0
+    assert report.chunks_copied == 0

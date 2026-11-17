@@ -566,13 +566,15 @@ def test_router_wiring():
     assert logout_route.status_code == 204
 
 
-def test_user_and_session_tables_registered():
-    """User / Session 表进了同一个 Base.metadata，sessions 外键指向 users.id。"""
+def test_user_table_registered_with_unique_username():
+    """users 表进了 Base.metadata，username 唯一。
+
+    旧 sessions 表已随 ADR-001 删除（会话改由 notebooks → conversations 承载），
+    所以这里不再断言它存在。
+    """
     from storage.models import Base
 
     assert "users" in Base.metadata.tables
-    assert "sessions" in Base.metadata.tables
-    foreign_keys = {fk.target_fullname for fk in Base.metadata.tables["sessions"].c.user_id.foreign_keys}
-    assert foreign_keys == {"users.id"}
+    assert "sessions" not in Base.metadata.tables
     assert Base.metadata.tables["users"].c.username.unique is True
 

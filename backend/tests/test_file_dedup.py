@@ -1,0 +1,334 @@
+"""内容寻址去重与引用计数删除的集成测试（真实 PostgreSQL）。
+
+验收对应：
+- 同一 PDF 同一用户二次上传：deduped=true、files 行数不变、不重新 embedding；
+- 删除是引用计数：第一个笔记本删只删关系，最后一个引用删完才删 files 与 chunks；
+- notebook_files.display_name 各自保存上传名，空则回落到 files.original_filename。
+
+数据库不可达时整个模块 skip。
+"""
+
+import uuid
+from pathlib import Path
+
+import pytest
+
+from notebook_test_utils import (
+    cleanup_user,
+    db_available,
+    docx_bytes,
+    execute,
+    fetch_all,
+    fetch_scalar,
+    headers_for,
+    make_db,
+    make_client,
+    unique_user,
+)
+
+pytestmark = pytest.mark.skipif(
+    not db_available(), reason="需要真实 PostgreSQL（本测试验证唯一约束/引用计数 SQL）"
+)
+
+DOCX_MIME = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
+
+
+async def _upload(client, notebook_id, headers, filename="os-ch3.docx"):
+    return await client.post(
+        f"/api/notebooks/{notebook_id}/files",
+        headers=headers,
+        files={"file": (filename, docx_bytes(), DOCX_MIME)},
+    )
+
+
+async def _create_notebook(client, headers, title="测试笔记本") -> str:
+    resp = await client.post("/api/notebooks", json={"title": title}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    return resp.json()["notebook_id"]
+
+
+@pytest.mark.asyncio
+async def test_second_upload_is_deduped_without_embedding(monkeypatch, tmp_path):
+    """验收 3：二次上传 deduped=true，files 行数不变，且没有新增 embedding 调用。"""
+    user = unique_user()
+    store = tmp_path / "store"
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, store) as (
+                client,
+                _nb,
+                _fs,
+                stub,
+            ):
+                headers = headers_for(user)
+                notebook_id = await _create_notebook(client, headers)
+
+                first = await _upload(client, notebook_id, headers)
+                assert first.status_code == 200, first.text
+                first_body = first.json()
+                assert first_body["deduped"] is False
+                assert stub.batch_calls == 1
+
+                chunks_after_first = await fetch_scalar(
+                    db,
+                    "SELECT COUNT(*) FROM chunks WHERE file_id = :fid",
+                    {"fid": uuid.UUID(first_body["file_id"])},
+                )
+                assert chunks_after_first == first_body["chunk_count"]
+
+                second = await _upload(client, notebook_id, headers)
+                assert second.status_code == 200, second.text
+                second_body = second.json()
+                assert second_body["deduped"] is True
+                assert second_body["file_id"] == first_body["file_id"]
+                assert second_body["chunk_count"] == first_body["chunk_count"]
+
+                # 关键断言：没有第二次 embedding、没有第二行 files、切片没变
+                assert stub.batch_calls == 1
+                assert (
+                    await fetch_scalar(
+                        db,
+                        "SELECT COUNT(*) FROM files WHERE user_id = :uid",
+                        {"uid": user},
+                    )
+                    == 1
+                )
+                assert (
+                    await fetch_scalar(
+                        db,
+                        "SELECT COUNT(*) FROM chunks WHERE file_id = :fid",
+                        {"fid": uuid.UUID(first_body["file_id"])},
+                    )
+                    == chunks_after_first
+                )
+                assert len(list(store.iterdir())) == 1
+        finally:
+            await cleanup_user(db, user)
+
+
+@pytest.mark.asyncio
+async def test_same_content_in_two_notebooks_keeps_each_display_name(
+    monkeypatch, tmp_path
+):
+    """一个文件可被多个笔记本引用，各自显示自己上传时的名字。"""
+    user = unique_user()
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, tmp_path / "store") as (
+                client,
+                _nb,
+                _fs,
+                stub,
+            ):
+                headers = headers_for(user)
+                first = await _create_notebook(client, headers, title="笔记本一")
+                second = await _create_notebook(client, headers, title="笔记本二")
+
+                uploaded = (
+                    await _upload(client, first, headers, filename="操作系统讲义.docx")
+                ).json()
+                deduped = (
+                    await _upload(client, second, headers, filename="os-ch3.docx")
+                ).json()
+                assert uploaded["deduped"] is False
+                assert deduped["deduped"] is True
+                assert deduped["file_id"] == uploaded["file_id"]
+                assert stub.batch_calls == 1
+
+                first_detail = await client.get(
+                    f"/api/notebooks/{first}", headers=headers
+                )
+                second_detail = await client.get(
+                    f"/api/notebooks/{second}", headers=headers
+                )
+                assert first_detail.json()["files"][0]["title"] == "操作系统讲义.docx"
+                assert second_detail.json()["files"][0]["title"] == "os-ch3.docx"
+
+                assert (
+                    await fetch_scalar(
+                        db,
+                        "SELECT COUNT(*) FROM files WHERE user_id = :uid",
+                        {"uid": user},
+                    )
+                    == 1
+                )
+                assert (
+                    await fetch_scalar(
+                        db,
+                        "SELECT COUNT(*) FROM notebook_files WHERE notebook_id IN "
+                        "(SELECT id FROM notebooks WHERE user_id = :uid)",
+                        {"uid": user},
+                    )
+                    == 2
+                )
+        finally:
+            await cleanup_user(db, user)
+
+
+@pytest.mark.asyncio
+async def test_display_name_falls_back_to_original_filename(monkeypatch, tmp_path):
+    user = unique_user()
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, tmp_path / "store") as (
+                client,
+                _nb,
+                _fs,
+                _stub,
+            ):
+                headers = headers_for(user)
+                notebook_id = await _create_notebook(client, headers)
+                file_id = (await _upload(client, notebook_id, headers)).json()[
+                    "file_id"
+                ]
+
+                # display_name 为空时回落到 files.original_filename
+                await execute(
+                    db,
+                    "UPDATE notebook_files SET display_name = NULL "
+                    "WHERE file_id = :fid AND notebook_id = :nid",
+                    {"fid": uuid.UUID(file_id), "nid": uuid.UUID(notebook_id)},
+                )
+                await execute(
+                    db,
+                    "UPDATE files SET original_filename = :name WHERE id = :fid",
+                    {"name": "原始文件名.docx", "fid": uuid.UUID(file_id)},
+                )
+
+                detail = await client.get(
+                    f"/api/notebooks/{notebook_id}", headers=headers
+                )
+                assert detail.json()["files"][0]["title"] == "原始文件名.docx"
+        finally:
+            await cleanup_user(db, user)
+
+
+@pytest.mark.asyncio
+async def test_remove_keeps_file_until_last_reference(monkeypatch, tmp_path):
+    """验收 4：第一个笔记本删只删关系；最后一个引用删完才删 files 与 chunks。"""
+    user = unique_user()
+    store = tmp_path / "store"
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, store) as (
+                client,
+                _nb,
+                _fs,
+                _stub,
+            ):
+                headers = headers_for(user)
+                first = await _create_notebook(client, headers, title="笔记本一")
+                second = await _create_notebook(client, headers, title="笔记本二")
+                file_id = (await _upload(client, first, headers)).json()["file_id"]
+                await _upload(client, second, headers)
+
+                stored_path = Path(
+                    (
+                        await fetch_all(
+                            db,
+                            "SELECT file_path FROM files WHERE id = :fid",
+                            {"fid": uuid.UUID(file_id)},
+                        )
+                    )[0]["file_path"]
+                )
+                assert stored_path.is_file()
+
+                first_delete = await client.delete(
+                    f"/api/notebooks/{first}/files/{file_id}", headers=headers
+                )
+                assert first_delete.status_code == 204
+
+                # 只删关系：files / chunks / 落盘文件都还在
+                assert (
+                    await fetch_scalar(
+                        db,
+                        "SELECT COUNT(*) FROM notebook_files WHERE notebook_id = :nid",
+                        {"nid": uuid.UUID(first)},
+                    )
+                    == 0
+                )
+                assert (
+                    await fetch_scalar(
+                        db,
+                        "SELECT COUNT(*) FROM files WHERE id = :fid",
+                        {"fid": uuid.UUID(file_id)},
+                    )
+                    == 1
+                )
+                assert (
+                    await fetch_scalar(
+                        db,
+                        "SELECT COUNT(*) FROM chunks WHERE file_id = :fid",
+                        {"fid": uuid.UUID(file_id)},
+                    )
+                    == 3
+                )
+                assert stored_path.is_file()
+                second_detail = await client.get(
+                    f"/api/notebooks/{second}", headers=headers
+                )
+                assert [f["file_id"] for f in second_detail.json()["files"]] == [
+                    file_id
+                ]
+
+                # 最后一个引用删掉：files / chunks / 文件才消失
+                last_delete = await client.delete(
+                    f"/api/notebooks/{second}/files/{file_id}", headers=headers
+                )
+                assert last_delete.status_code == 204
+                assert (
+                    await fetch_scalar(
+                        db,
+                        "SELECT COUNT(*) FROM files WHERE id = :fid",
+                        {"fid": uuid.UUID(file_id)},
+                    )
+                    == 0
+                )
+                assert (
+                    await fetch_scalar(
+                        db,
+                        "SELECT COUNT(*) FROM chunks WHERE file_id = :fid",
+                        {"fid": uuid.UUID(file_id)},
+                    )
+                    == 0
+                )
+                assert not stored_path.exists()
+        finally:
+            await cleanup_user(db, user)
+
+
+@pytest.mark.asyncio
+async def test_dedup_is_scoped_per_user(monkeypatch, tmp_path):
+    """去重范围按用户：另一个用户上传同样内容必须重新入库。"""
+    alice, bob = unique_user("t_nb_dedup_a"), unique_user("t_nb_dedup_b")
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, tmp_path / "store") as (
+                client,
+                _nb,
+                _fs,
+                stub,
+            ):
+                for user, label in ((alice, "alice"), (bob, "bob")):
+                    headers = headers_for(user)
+                    notebook_id = await _create_notebook(client, headers, title=label)
+                    uploaded = await _upload(client, notebook_id, headers)
+                    assert uploaded.status_code == 200, uploaded.text
+                    # 每个用户第一次上传都是新文件
+                    assert uploaded.json()["deduped"] is False
+
+                assert stub.batch_calls == 2
+                for user in (alice, bob):
+                    assert (
+                        await fetch_scalar(
+                            db,
+                            "SELECT COUNT(*) FROM files WHERE user_id = :uid",
+                            {"uid": user},
+                        )
+                        == 1
+                    )
+        finally:
+            await cleanup_user(db, alice)
+            await cleanup_user(db, bob)

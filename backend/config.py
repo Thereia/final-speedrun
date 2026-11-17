@@ -48,6 +48,15 @@ class Settings(BaseSettings):
     # Security（生产环境必须用环境变量 SECRET_KEY 覆盖默认值，否则 JWT 可被伪造）
     secret_key: str = "change-me-in-production"
 
+    # 对话上下文窗口：存全部消息，喂模型时只取最近一段
+    #
+    # 为什么不是越多越好：本网关首字延迟随 prompt 长度陡增（实测 12 字 1.6s、
+    # 760 字 18s、1027 字出现过 54s），上下文大小直接影响用户等待。
+    chat_history_max_tokens: int = 6000
+    # 至少保留的最近消息条数（2 轮问答）。单条超长消息也不许被截成 0 条，
+    # 否则模型当场失忆。
+    chat_history_min_messages: int = 4
+
     # Application
     app_env: str = "development"
     log_level: str = "INFO"

@@ -22,7 +22,7 @@ from langgraph.types import StreamWriter
 
 from agent import events
 from agent.state import AgentState
-from parsers.ingestion import DocumentIngestionService
+from parsers.ingestion import FileIngestionService
 from preferences.manager import PreferenceManager
 from tools.learning_tools import PATH_TOOLS, ALL_TOOLS, tool_session
 from config import get_chat_client
@@ -32,7 +32,7 @@ import structlog
 logger = structlog.get_logger()
 
 _llm = get_chat_client()
-_ingestion = DocumentIngestionService()
+_ingestion = FileIngestionService()
 _pref_manager = PreferenceManager()
 
 # LangChain 消息类型 → OpenAI 兼容协议的 role
@@ -80,17 +80,21 @@ async def load_user_context(
 async def retrieve_documents(
     state: AgentState, writer: StreamWriter = None
 ) -> AgentState:
-    """节点2：从 PostgreSQL+pgvector 检索相关文档"""
+    """节点2：在**当前笔记本**内做向量检索（chunks JOIN notebook_files）。
+
+    检索范围不再是「本轮勾选了哪几个文档」，而是「这个笔记本里的全部文件」：
+    同一份文件可以被多个笔记本引用，各自是独立检索域，所以这里只按
+    notebook_id 过滤，不拼 user_id。
+    """
     _emit(writer, events.stage("retrieve"))
     last_message = state["messages"][-1].content if state["messages"] else ""
     results = await _ingestion.search(
         query=last_message,
-        user_id=state["user_id"],
+        notebook_id=state["notebook_id"],
         limit=5,
-        document_ids=state.get("document_ids"),  # 透传文档过滤条件
     )
-    # 引用来源就是这一跳的检索结果：选了文档就只在这些文档里检索，没选就是全量，
-    # 前端拿到的 sources 因此天然与"本轮实际检索范围"一致。
+    # 引用来源就是这一跳的检索结果：范围由笔记本决定，前端拿到的 sources
+    # 因此天然与「本轮实际检索范围」一致。
     _emit(writer, events.sources(results))
     return {**state, "retrieved_context": results}
 
@@ -108,7 +112,7 @@ def extract_knowledge_points(
 用户问题：{last_message}
 课程内容：{context_text[:2000]}
 
-输出 JSON：{{"knowledge_points": ["知识点1", "知识点2", ...]}}（最多5个）""", session_id=state["session_id"])
+输出 JSON：{{"knowledge_points": ["知识点1", "知识点2", ...]}}（最多5个）""", session_id=state["conversation_id"])
 
     return {**state, "knowledge_points": result.get("knowledge_points", [])}
 
@@ -128,7 +132,7 @@ def analyze_understanding_gaps(
 
 判断哪些概念：1) 过于抽象缺乏直觉 2) 容易与相似概念混淆 3) 缺少具体例子
 
-输出 JSON：{{"gaps": ["障碍描述1", "障碍描述2", ...]}}""", session_id=state["session_id"])
+输出 JSON：{{"gaps": ["障碍描述1", "障碍描述2", ...]}}""", session_id=state["conversation_id"])
 
     return {**state, "understanding_gaps": result.get("gaps", [])}
 
@@ -144,7 +148,7 @@ def analyze_exam_points(
 
 内容：{context_text[:2000]}
 
-输出 JSON：{{"exam_points": [{{"point": "考点名", "importance": 1-5, "type": "选择/简答/计算"}}]}}""", session_id=state["session_id"])
+输出 JSON：{{"exam_points": [{{"point": "考点名", "importance": 1-5, "type": "选择/简答/计算"}}]}}""", session_id=state["conversation_id"])
 
     return {**state, "exam_points": result.get("exam_points", [])}
 
@@ -174,7 +178,7 @@ def select_tools(state: AgentState, writer: StreamWriter = None) -> AgentState:
 - exam_point_analyzer: 分析考点清单
 - quiz_generator: 生成练习题
 
-输出 JSON：{{"selected_tools": ["工具名1", "工具名2"]}}（选1-3个）""", session_id=state["session_id"])
+输出 JSON：{{"selected_tools": ["工具名1", "工具名2"]}}（选1-3个）""", session_id=state["conversation_id"])
 
     return {**state, "selected_tools": result.get("selected_tools", ["knowledge_explainer"])}
 
@@ -266,7 +270,7 @@ async def execute_tools(
     results: list[dict] = []
     if calls:
         # 工具内部的 LLM 调用要带上本轮会话头，语义与节点直连 LLM 时一致
-        with tool_session(state["session_id"]):
+        with tool_session(state["conversation_id"]):
             outcomes = await asyncio.gather(
                 *(_invoke(fn, args) for _name, fn, args in calls),
                 return_exceptions=True,
@@ -330,7 +334,7 @@ async def compose_response(
 
     # SDK 的流式迭代是阻塞 I/O：每取一块都丢到线程里等，事件循环才不会被一个
     # 正在生成的回答独占（否则 SSE 之外的请求在生成期间全部排队）。
-    stream = _llm.stream(messages, session_id=state["session_id"])
+    stream = _llm.stream(messages, session_id=state["conversation_id"])
     sentinel = object()
     next_piece = functools.partial(next, stream, sentinel)
     pieces: list[str] = []

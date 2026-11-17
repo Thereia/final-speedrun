@@ -16,7 +16,7 @@
     {"type": "stage",   "stage": "retrieve", "label": "检索文档"}
     {"type": "sources", "sources": [{"doc_title", "chunk_index", "score", "content"}]}
     {"type": "token",   "text": "时间片"}
-    {"type": "done",    "session_id": "...", "knowledge_points": [...], "selected_tools": [...]}
+    {"type": "done",    "conversation_id": "...", "knowledge_points": [...], "selected_tools": [...]}
     {"type": "error",   "message": "..."}
 """
 
@@ -40,7 +40,7 @@ STAGE_LABELS: dict[str, str] = {
 # 检索结果 → sources 帧的字段映射。
 #
 # 只挑这四个字段：前端展示"这条回答引用了哪一段"，需要标题、片序号、相似度和
-# 片段正文；page_number / category 之类的元数据留在图状态里，不上线宽。
+# 片段正文；page_number 之类的元数据留在图状态里，不占线宽。
 SOURCE_FIELDS = ("doc_title", "chunk_index", "score", "content")
 
 
@@ -72,14 +72,18 @@ def token(text: str) -> dict[str, Any]:
 
 def done(
     *,
-    session_id: str,
+    conversation_id: str,
     knowledge_points: Iterable[str] = (),
     selected_tools: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """收尾帧：告诉前端这轮用哪个 session 续聊、抽到了哪些知识点、跑了哪些工具。"""
+    """收尾帧：告诉前端这轮用哪个会话续聊、抽到了哪些知识点、跑了哪些工具。
+
+    字段名是 conversation_id（不是早期的 session_id）：会话现在有实体、有主键，
+    前端拿它去拉历史消息。
+    """
     return {
         "type": "done",
-        "session_id": session_id,
+        "conversation_id": conversation_id,
         "knowledge_points": list(knowledge_points),
         "selected_tools": list(selected_tools),
     }

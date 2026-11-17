@@ -1,0 +1,405 @@
+"""对话链路测试的共用夹具（文件名不带 test_，不会被收集）。
+
+对话用例现在的依赖比之前多了一环：会话与消息要落库。为了让"帧契约、多轮上下文、
+token 预算"这些不依赖真实数据库的断言跑得又快又稳，这里提供内存版仓储、内存版
+笔记本归属校验和按请求体分派的假 LLM；真实 PostgreSQL 的验收（重启后历史仍在、
+跨笔记本检索隔离）见 tests/test_chat_history.py 里的 real DB 段。
+
+用法：
+    from chat_test_utils import FakeLLM, InMemoryChatRepository, FakeNotebookService, ...
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import httpx
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+os.chdir(BACKEND_ROOT)
+if str(BACKEND_ROOT) not in sys.path:
+    sys.path.insert(0, str(BACKEND_ROOT))
+
+if not (BACKEND_ROOT / ".env").exists():
+    os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost:5432/test")
+    os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
+    os.environ.setdefault("ZHIPU_API_KEY", "test-key")
+    os.environ.setdefault("SECRET_KEY", "test-secret")
+
+# 假 LLM 的固定答案：JSON 端点与 SSE 端点必须拼出同一句话
+ANSWER_PIECES = ["时间片是", "调度器分给", "进程的 CPU 时间单位。"]
+FIXED_ANSWER = "".join(ANSWER_PIECES)
+TOOL_OUTPUT = "工具输出：时间片轮转讲解"
+
+
+# --------------------------------------------------------------------------
+# 假 LLM
+# --------------------------------------------------------------------------
+
+
+def completion(content: str) -> dict:
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test-model",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+
+
+def sse_body(pieces: list[str]) -> bytes:
+    """拼一段真实的流式响应体，末尾故意带一个 choices 为空的 usage 分片。
+
+    真实端点就会这样收尾，谁没跳过空 choices 就会在这里 IndexError。
+    """
+    frames: list[dict] = [
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+            "choices": [
+                {"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}
+            ],
+        }
+    ]
+    frames += [
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+            "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}],
+        }
+        for piece in pieces
+    ]
+    frames += [
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+            "choices": [],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 4, "total_tokens": 14},
+        },
+        {
+            "id": "c1",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        },
+    ]
+    body = "".join(f"data: {json.dumps(f, ensure_ascii=False)}\n\n" for f in frames)
+    return (body + "data: [DONE]\n\n").encode()
+
+
+class FakeLLM:
+    """按请求体分派假 LLM，并记录每一次出网请求（断言多轮上下文用）。"""
+
+    def __init__(self, answer_pieces: list[str] | None = None) -> None:
+        self.requests: list[dict] = []
+        self.answer_pieces = list(ANSWER_PIECES if answer_pieces is None else answer_pieces)
+
+    # -- 请求分派 --------------------------------------------------------
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        self.requests.append(payload)
+        prompt = payload["messages"][-1]["content"]
+
+        if payload.get("response_format"):
+            if "提取知识点" in prompt:
+                body = {"knowledge_points": ["时间片轮转"]}
+            elif "选择最合适的工具" in prompt:
+                body = {"selected_tools": ["knowledge_explainer", "quiz_generator"]}
+            else:
+                body = {}
+            return httpx.Response(200, json=completion(json.dumps(body, ensure_ascii=False)))
+
+        if payload.get("stream"):
+            return httpx.Response(
+                200,
+                content=sse_body(self.answer_pieces),
+                headers={"content-type": "text/event-stream"},
+            )
+
+        return httpx.Response(200, json=completion(TOOL_OUTPUT))
+
+    def client(self):
+        from llm.chat import ChatClient
+
+        return ChatClient(
+            base_url="https://provider.invalid/v1",
+            api_key="test-key",
+            model="test-model",
+            http_client=httpx.Client(transport=httpx.MockTransport(self.handler)),
+        )
+
+    # -- 断言辅助 --------------------------------------------------------
+    def prompts(self) -> list[str]:
+        """所有请求里最后一条消息的正文（按发出顺序）。"""
+        return [request["messages"][-1]["content"] for request in self.requests]
+
+    def compose_requests(self) -> list[dict]:
+        """只取「整合回答」那次流式请求——它才是最后一跳。"""
+        return [request for request in self.requests if request.get("stream")]
+
+
+# --------------------------------------------------------------------------
+# 假 Redis / 假四个外部依赖
+# --------------------------------------------------------------------------
+
+
+class FakeRedis:
+    """鉴权（黑名单）/ 限流只需要这几个方法，语义对齐 decode_responses=True。"""
+
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+        self.expires: dict[str, int] = {}
+        self.deleted: list[str] = []
+
+    async def get(self, key):
+        return self.values.get(key)
+
+    async def set(self, key, value, ex=None):
+        self.values[key] = value
+        return True
+
+    async def setex(self, key, ttl, value):
+        self.values[key] = value
+        self.expires[key] = ttl
+        return True
+
+    async def delete(self, *keys):
+        for key in keys:
+            self.deleted.append(key)
+            self.values.pop(key, None)
+        return 0
+
+    async def exists(self, key):
+        return 1 if key in self.values else 0
+
+    async def incr(self, key):
+        return 1
+
+    async def expire(self, key, ttl):
+        return True
+
+
+class FakeLearner:
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    async def learn(self, user_id: str, user_message: str, session_id=None) -> None:
+        self.calls.append(
+            {"user_id": user_id, "user_message": user_message, "session_id": session_id}
+        )
+
+
+class FakePreferenceManager:
+    async def get_effective_config(self, user_id: str) -> dict:
+        return {
+            "output_format": "一两行背景引入+公式+适用场景",
+            "depth": "detailed",
+            "example_quality_threshold": 0.6,
+            "preferred_tools": [],
+        }
+
+
+class FakeNotebookService:
+    """内存版笔记本归属校验：行为与 NotebookService.require_notebook 一致。"""
+
+    def __init__(self) -> None:
+        self.owned: dict[str, str] = {}  # notebook_id -> user_id
+        self.calls: list[dict] = []
+
+    def add(self, notebook_id: str, user_id: str) -> str:
+        self.owned[notebook_id] = user_id
+        return notebook_id
+
+    def new(self, user_id: str) -> str:
+        return self.add(str(uuid.uuid4()), user_id)
+
+    async def require_notebook(self, notebook_id: str, user_id: str) -> dict:
+        from exceptions import NotFoundException, PermissionException
+
+        self.calls.append({"notebook_id": notebook_id, "user_id": user_id})
+        if notebook_id not in self.owned:
+            raise NotFoundException("笔记本不存在")
+        if self.owned[notebook_id] != user_id:
+            raise PermissionException("无权访问该笔记本")
+        return {
+            "notebook_id": notebook_id,
+            "user_id": self.owned[notebook_id],
+            "title": "测试笔记本",
+        }
+
+
+class FakeIngestion:
+    """内存版笔记本内检索；rows 按 notebook_id 分开，天然能断言"互不串"。"""
+
+    def __init__(self) -> None:
+        self.rows: dict[str, list[dict]] = {}
+        self.calls: list[dict] = []
+
+    def seed(self, notebook_id: str, rows: list[dict]) -> None:
+        self.rows.setdefault(notebook_id, []).extend(rows)
+
+    async def search(self, *, query: str, notebook_id: str, limit: int = 5) -> list[dict]:
+        self.calls.append({"query": query, "notebook_id": notebook_id, "limit": limit})
+        return list(self.rows.get(notebook_id, []))
+
+
+# --------------------------------------------------------------------------
+# 内存版仓储
+# --------------------------------------------------------------------------
+
+
+class InMemoryChatRepository:
+    """ChatRepository 的内存替身：同一套方法签名，语义按 created_at 升序。
+
+    真实仓储见 services/chat_service.py：这是唯一一处「测试替身换掉真实实现也不
+    改变业务语义」的接缝，所以两条路径都测：内存替身跑契约，真实 PG 跑持久化。
+    """
+
+    def __init__(self) -> None:
+        self.conversations: dict[str, dict] = {}
+        self.messages: dict[str, list[dict]] = {}
+        self.append_calls: list[dict] = []
+        self._clock = datetime(2026, 1, 1, 12, 0, 0)
+
+    def _tick(self) -> datetime:
+        self._clock += timedelta(milliseconds=10)
+        return self._clock
+
+    async def create_conversation(self, notebook_id: str, title: str) -> str:
+        conversation_id = str(uuid.uuid4())
+        now = self._tick()
+        self.conversations[conversation_id] = {
+            "conversation_id": conversation_id,
+            "notebook_id": notebook_id,
+            "title": title,
+            "created_at": now,
+            "last_message_at": now,
+        }
+        self.messages[conversation_id] = []
+        return conversation_id
+
+    async def get_conversation(self, conversation_id: str) -> dict | None:
+        return self.conversations.get(conversation_id)
+
+    async def load_messages(self, conversation_id: str) -> list[dict]:
+        return list(self.messages.get(conversation_id, []))
+
+    async def list_conversations(self, notebook_id: str) -> list[dict]:
+        rows = [
+            meta
+            for meta in self.conversations.values()
+            if meta["notebook_id"] == notebook_id
+        ]
+        rows.sort(
+            key=lambda meta: meta["last_message_at"] or meta["created_at"], reverse=True
+        )
+        return [
+            {
+                "conversation_id": meta["conversation_id"],
+                "title": meta["title"],
+                "created_at": meta["created_at"].isoformat(),
+                "last_message_at": (
+                    meta["last_message_at"].isoformat() if meta["last_message_at"] else None
+                ),
+                "message_count": len(self.messages[meta["conversation_id"]]),
+            }
+            for meta in rows
+        ]
+
+    async def append_message(self, conversation_id, role, content, sources=None) -> None:
+        if conversation_id not in self.messages:
+            raise AssertionError(f"向不存在的会话写消息：{conversation_id}")
+        now = self._tick()
+        self.messages[conversation_id].append(
+            {"role": role, "content": content, "created_at": now, "sources": sources}
+        )
+        self.conversations[conversation_id]["last_message_at"] = now
+        self.append_calls.append(
+            {"conversation_id": conversation_id, "role": role, "content": content}
+        )
+
+    # -- 断言辅助 --------------------------------------------------------
+    def contents(self, conversation_id: str) -> list[tuple[str, str]]:
+        return [
+            (row["role"], row["content"])
+            for row in self.messages.get(conversation_id, [])
+        ]
+
+    def seed_history(self, conversation_id: str, rows: list[tuple[str, str]]) -> None:
+        """直接铺历史（省掉跑图的成本），按传入顺序标时间。"""
+        for role, content in rows:
+            self.messages[conversation_id].append(
+                {"role": role, "content": content, "created_at": self._tick()}
+            )
+
+
+# --------------------------------------------------------------------------
+# 装配辅助
+# --------------------------------------------------------------------------
+
+
+def install_agent_deps(monkeypatch, llm: FakeLLM, ingestion: FakeIngestion):
+    """把节点（agent/nodes.py）与工具（tools/learning_tools.py）的外部依赖换成替身。"""
+    from agent import nodes as nodes_mod
+    from tools import learning_tools
+
+    client = llm.client()
+    monkeypatch.setattr(nodes_mod, "_llm", client)
+    monkeypatch.setattr(learning_tools, "_llm", client)
+    monkeypatch.setattr(nodes_mod, "_ingestion", ingestion)
+    monkeypatch.setattr(nodes_mod, "_pref_manager", FakePreferenceManager())
+    return client
+
+
+def install_api_deps(
+    monkeypatch,
+    *,
+    graph,
+    learner: FakeLearner,
+    repository: InMemoryChatRepository,
+    notebooks: FakeNotebookService,
+):
+    """把 api/chat.py 层持有的四个依赖整体换成替身（它按模块级名字取用）。"""
+    import api.chat as chat_module
+
+    monkeypatch.setattr(chat_module, "graph", graph)
+    monkeypatch.setattr(chat_module, "learner", learner)
+    monkeypatch.setattr(chat_module, "repository", repository)
+    monkeypatch.setattr(chat_module, "notebooks", notebooks)
+
+
+def headers_for(user_id: str = "alice") -> dict[str, str]:
+    from auth.jwt import create_access_token
+
+    token, _jti = create_access_token(user_id)
+    return {"Authorization": f"Bearer {token}"}
+
+
+def parse_sse(body: str) -> list[dict]:
+    """逐行解析 SSE：非空行必须是 `data: ` 开头的合法 JSON。"""
+    parsed: list[dict] = []
+    for line in body.splitlines():
+        if not line.strip():
+            continue
+        assert line.startswith("data: "), f"不是 data: 帧：{line!r}"
+        parsed.append(json.loads(line[len("data: "):]))
+    return parsed

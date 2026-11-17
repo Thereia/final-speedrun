@@ -1,5 +1,4 @@
 from langgraph.graph import StateGraph, END
-from langgraph.checkpoint.memory import MemorySaver
 from agent.state import AgentState
 from agent.nodes import (
     load_user_context,
@@ -73,10 +72,13 @@ def build_graph():
     # 整合回复后结束
     builder.add_edge("compose", END)
 
-    # 使用 MemorySaver 作为 Checkpointer（MVP；生产环境替换为 PostgresSaver）
-    checkpointer = MemorySaver()
-
-    return builder.compile(checkpointer=checkpointer)
+    # 刻意不传 checkpointer（ADR-001）。
+    #
+    # 对话上下文由 services/chat_service.py 每轮从 messages 表重建后整段喂进来。
+    # 如果这里再挂 checkpointer，add_messages 会把「表里读出的旧消息」当成新消息
+    # 追加到 checkpoint 里已有的历史后面——实测 2 条历史会变成 6 条（应为 4 条）。
+    # 两存必错，只能二选一；我们选表。
+    return builder.compile()
 
 
 # 全局单例

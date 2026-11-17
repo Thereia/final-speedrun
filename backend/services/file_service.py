@@ -1,0 +1,298 @@
+"""文件用例编排：内容寻址去重、入库、引用计数删除。
+
+设计要点（ADR-001）：
+- 去重键是 (user_id, sha256)：同一用户重复上传同一份内容时，不落盘、
+  不解析、不 embedding，只补一条 notebook_files 关系，返回 deduped=true。
+- 删除是引用计数：从笔记本删文件只删关系；该 file 在所有笔记本的引用
+  归零时才删 files 行、chunks 与落盘文件。
+- 一个 file 可以被多个笔记本引用，各自在 notebook_files.display_name 里
+  保存「上传时的名字」，因此同一个文件在两个笔记本里可以显示不同标题。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+import structlog
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from exceptions import NotFoundException, ValidationError
+from parsers.ingestion import FileIngestionService
+from services.notebook_service import FILE_STORE_DIR, NotebookService, notebook_service
+from storage.database import get_session
+
+logger = structlog.get_logger()
+
+SUPPORTED_SUFFIXES = {".pdf", ".docx"}
+
+
+class FileService:
+    """笔记本内文件的用例编排。"""
+
+    def __init__(
+        self,
+        notebook_service: NotebookService | None = None,
+        ingestion_service: FileIngestionService | None = None,
+        session_factory=get_session,
+        file_store_dir: Path | str | None = None,
+    ) -> None:
+        self.notebook_service = notebook_service or NotebookService()
+        self.ingestion_service = ingestion_service or FileIngestionService()
+        self._session = session_factory
+        self.file_store_dir = (
+            Path(file_store_dir) if file_store_dir is not None else FILE_STORE_DIR
+        )
+        self.file_store_dir.mkdir(parents=True, exist_ok=True)
+
+    # ------------------------------------------------------------------
+    # 上传
+    # ------------------------------------------------------------------
+
+    async def upload(
+        self,
+        *,
+        notebook_id: str,
+        user_id: str,
+        filename: str,
+        content: bytes,
+    ) -> dict:
+        """上传文件到笔记本；同用户同内容第二次上传走去重分支。
+
+        Returns:
+            {"file_id", "title", "chunk_count", "deduped"}
+        """
+        # 归属先判：删/传别人的笔记本都要 403，不要等到落盘之后
+        await self.notebook_service.require_notebook(notebook_id, user_id)
+
+        safe_name = Path(filename or "").name.strip()
+        suffix = Path(safe_name).suffix.lower()
+        if suffix not in SUPPORTED_SUFFIXES:
+            raise ValidationError("只支持 PDF 和 DOCX 格式")
+        if not content:
+            raise ValidationError("文件内容为空")
+
+        sha256 = hashlib.sha256(content).hexdigest()
+        existing = await self._find_file(user_id, sha256)
+
+        if existing is not None:
+            # 命中内容寻址：不落盘、不解析、不 embedding
+            file_id = existing["file_id"]
+            chunk_count = existing["chunk_count"]
+            deduped = True
+            logger.info(
+                "file_deduped",
+                user_id=user_id,
+                file_id=str(file_id),
+                sha256=sha256[:12],
+                notebook_id=notebook_id,
+            )
+        else:
+            file_id = uuid.uuid4()
+            save_path = self.file_store_dir / f"{file_id}{suffix}"
+            save_path.write_bytes(content)
+            try:
+                result = await self.ingestion_service.ingest(
+                    file_id=file_id,
+                    file_path=str(save_path),
+                    user_id=user_id,
+                    original_filename=safe_name,
+                    sha256=sha256,
+                    size=len(content),
+                )
+            except IntegrityError:
+                # 并发上传同一份内容：另一个请求先写了 files 行（唯一约束挡住）
+                self._remove_stored_file(save_path)
+                existing = await self._find_file(user_id, sha256)
+                if existing is None:
+                    raise
+                file_id = existing["file_id"]
+                chunk_count = existing["chunk_count"]
+                deduped = True
+            except BaseException:
+                # 解析 / embedding / 写库失败，别留孤儿文件
+                self._remove_stored_file(save_path)
+                raise
+            else:
+                chunk_count = result.chunk_count
+                deduped = False
+
+        await self._attach_file(notebook_id, file_id, safe_name)
+        await self._touch_notebook(notebook_id)
+
+        return {
+            "file_id": str(file_id),
+            "title": safe_name,
+            "chunk_count": chunk_count,
+            "deduped": deduped,
+        }
+
+    # ------------------------------------------------------------------
+    # 删除（引用计数）
+    # ------------------------------------------------------------------
+
+    async def remove(self, *, notebook_id: str, user_id: str, file_id: str) -> None:
+        """从笔记本移除文件；该文件在所有笔记本引用归零时才真删。"""
+        await self.notebook_service.require_notebook(notebook_id, user_id)
+
+        nid = _uuid_or_none(notebook_id)
+        if nid is None:
+            raise NotFoundException("笔记本不存在")
+        fid = _uuid_or_none(file_id)
+        if fid is None:
+            raise NotFoundException("文件不在该笔记本中")
+
+        orphan_path: str | None = None
+        relation_deleted = False
+        async with self._session() as session:
+            removed = (
+                await session.execute(
+                    text(
+                        "DELETE FROM notebook_files "
+                        "WHERE notebook_id = :notebook_id AND file_id = :file_id"
+                    ),
+                    {"notebook_id": nid, "file_id": fid},
+                )
+            )
+            relation_deleted = removed.rowcount > 0
+
+            if relation_deleted:
+                remaining = (
+                    await session.execute(
+                        text(
+                            "SELECT COUNT(*) FROM notebook_files WHERE file_id = :file_id"
+                        ),
+                        {"file_id": fid},
+                    )
+                ).scalar_one()
+
+                if remaining == 0:
+                    # 显式删 chunks：不依赖数据库外键是否带 ON DELETE CASCADE
+                    await session.execute(
+                        text("DELETE FROM chunks WHERE file_id = :file_id"),
+                        {"file_id": fid},
+                    )
+                    deleted = (
+                        await session.execute(
+                            text(
+                                "DELETE FROM files "
+                                "WHERE id = :file_id AND user_id = :user_id "
+                                "RETURNING file_path"
+                            ),
+                            {"file_id": fid, "user_id": user_id},
+                        )
+                    ).first()
+                    if deleted is not None:
+                        orphan_path = deleted[0]
+
+                await session.execute(
+                    text(
+                        "UPDATE notebooks SET updated_at = :now "
+                        "WHERE id = :notebook_id"
+                    ),
+                    {"now": datetime.utcnow(), "notebook_id": nid},
+                )
+
+        # 业务异常放在事务结束之后抛：get_session 会把 session 内的任何异常
+        # 记成 database_session_error，404 不该被当成数据库故障刷日志。
+        if not relation_deleted:
+            raise NotFoundException("文件不在该笔记本中")
+
+        if orphan_path is not None:
+            self._remove_stored_file(orphan_path)
+
+        logger.info(
+            "file_removed_from_notebook",
+            notebook_id=str(nid),
+            file_id=str(fid),
+            user_id=user_id,
+            file_deleted=orphan_path is not None,
+        )
+
+    # ------------------------------------------------------------------
+    # 内部
+    # ------------------------------------------------------------------
+
+    async def _find_file(self, user_id: str, sha256: str) -> dict | None:
+        async with self._session() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT f.id, COUNT(c.id) AS chunk_count "
+                        "FROM files f "
+                        "LEFT JOIN chunks c ON c.file_id = f.id "
+                        "WHERE f.user_id = :user_id AND f.sha256 = :sha256 "
+                        "GROUP BY f.id"
+                    ),
+                    {"user_id": user_id, "sha256": sha256},
+                )
+            ).mappings().first()
+
+        if row is None:
+            return None
+        return {"file_id": row["id"], "chunk_count": row["chunk_count"]}
+
+    async def _attach_file(
+        self, notebook_id: str, file_id: uuid.UUID, display_name: str
+    ) -> None:
+        async with self._session() as session:
+            await session.execute(
+                text(
+                    "INSERT INTO notebook_files "
+                    "(id, notebook_id, file_id, display_name, added_at) "
+                    "VALUES (:id, :notebook_id, :file_id, :display_name, :now) "
+                    "ON CONFLICT (notebook_id, file_id) "
+                    "DO UPDATE SET display_name = EXCLUDED.display_name"
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "notebook_id": uuid.UUID(notebook_id),
+                    "file_id": file_id,
+                    "display_name": display_name,
+                    "now": datetime.utcnow(),
+                },
+            )
+
+    async def _touch_notebook(self, notebook_id: str) -> None:
+        async with self._session() as session:
+            await session.execute(
+                text("UPDATE notebooks SET updated_at = :now WHERE id = :notebook_id"),
+                {"now": datetime.utcnow(), "notebook_id": uuid.UUID(notebook_id)},
+            )
+
+    def _remove_stored_file(self, file_path: str | Path | None) -> None:
+        """删除文件存储目录内的物理文件；只删本目录，失败只记日志。"""
+        if not file_path:
+            return
+        target = Path(file_path)
+        try:
+            root = self.file_store_dir.resolve()
+            resolved = target.resolve()
+            if not resolved.is_relative_to(root):
+                logger.warning(
+                    "file_outside_store",
+                    file_path=str(target),
+                    file_store=str(root),
+                )
+                return
+            if resolved.is_file():
+                resolved.unlink()
+                logger.info("file_removed", file_path=str(resolved))
+        except OSError as exc:
+            logger.warning(
+                "file_remove_failed", file_path=str(file_path), error=str(exc)
+            )
+
+
+def _uuid_or_none(value: str) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+# 进程级单例：无状态，HTTP 层直接复用
+file_service = FileService(notebook_service=notebook_service)

@@ -89,9 +89,9 @@ def _install_streaming_llm(monkeypatch, reply: str):
 def _state(messages):
     return {
         "user_id": "alice",
-        "session_id": "sess-mem",
+        "notebook_id": "nb-mem",
+        "conversation_id": "conv-mem",
         "learning_path": "C",
-        "document_ids": None,
         "messages": messages,
         "retrieved_context": [],
         "knowledge_points": ["进程调度"],
