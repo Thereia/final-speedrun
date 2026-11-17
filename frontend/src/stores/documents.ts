@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { listDocuments, uploadDocument } from '../api/documents'
+import { deleteDocument as deleteDocumentApi, listDocuments, uploadDocument } from '../api/documents'
 import type { Document, UploadResponse } from '../types'
 
 /**
@@ -20,6 +20,8 @@ export const useDocumentsStore = defineStore('documents', () => {
   const uploadProgress = ref(0)
   /** 最近一次失败的可读文案（错误提示由全局拦截器弹出，这里供面板内联展示） */
   const errorMessage = ref<string | null>(null)
+  /** 正在删除的文档 ID（删除按钮据此禁用，避免重复提交） */
+  const deletingId = ref<string | null>(null)
 
   /** 选中项数组（Set 不便直接序列化进请求体） */
   const selectedIdList = computed<string[]>(() => [...selectedIds.value])
@@ -33,7 +35,7 @@ export const useDocumentsStore = defineStore('documents', () => {
     isLoading.value = true
     errorMessage.value = null
     try {
-      const response = await listDocuments(undefined, category)
+      const response = await listDocuments(category)
       documents.value = response.documents
 
       // 列表刷新后剔除已不存在的选中项，避免把脏 ID 发给后端
@@ -82,7 +84,7 @@ export const useDocumentsStore = defineStore('documents', () => {
     uploadProgress.value = 0
     errorMessage.value = null
     try {
-      const response = await uploadDocument(file, undefined, category, (percent) => {
+      const response = await uploadDocument(file, category, (percent) => {
         uploadProgress.value = percent
       })
       await fetchDocuments()
@@ -95,12 +97,43 @@ export const useDocumentsStore = defineStore('documents', () => {
     }
   }
 
+  /**
+   * 删除文档（后端级联删除切片与向量）。
+   *
+   * 成功后只从本地列表与选中集合里移除该项，不重新拉列表——
+   * 删除是明确的单项操作，重拉列表会让用户刚删完的列表闪一下。
+   * @returns 是否删除成功；失败时错误已写入 errorMessage
+   */
+  async function deleteDocument(id: string): Promise<boolean> {
+    if (deletingId.value) {
+      return false
+    }
+    deletingId.value = id
+    errorMessage.value = null
+    try {
+      await deleteDocumentApi(id)
+      documents.value = documents.value.filter((doc) => doc.document_id !== id)
+      if (selectedIds.value.has(id)) {
+        const next = new Set(selectedIds.value)
+        next.delete(id)
+        selectedIds.value = next
+      }
+      return true
+    } catch (error) {
+      errorMessage.value = error instanceof Error ? error.message : '文档删除失败'
+      return false
+    } finally {
+      deletingId.value = null
+    }
+  }
+
   return {
     documents,
     selectedIds,
     isLoading,
     uploadProgress,
     errorMessage,
+    deletingId,
     selectedIdList,
     hasSelection,
     fetchDocuments,
@@ -109,5 +142,6 @@ export const useDocumentsStore = defineStore('documents', () => {
     clearSelection,
     isSelected,
     upload,
+    deleteDocument,
   }
 })

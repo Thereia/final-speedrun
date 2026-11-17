@@ -54,6 +54,8 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.removeItem('access_token')
     localStorage.removeItem('refresh_token')
     localStorage.removeItem('username')
+    // 会话 ID 属于上一个登录用户，留到下次登录会让新用户续进别人的会话
+    localStorage.removeItem('chat_session_id')
   }
 
   // 监听 axios 拦截器广播的登录态失效事件（token 过期/被吊销时触发）

@@ -2,6 +2,7 @@
 import { nextTick, onMounted, ref, watch } from 'vue'
 import { useChatStore } from '../../stores/chat'
 import { renderMarkdown } from '../../lib/markdown'
+import SourceList from './SourceList.vue'
 
 const chatStore = useChatStore()
 const listRef = ref<HTMLElement | null>(null)
@@ -15,8 +16,13 @@ function scrollToBottom(): void {
   })
 }
 
+// token 追加时内容长度变化也要跟着滚，否则用户看不到最新一行
 watch(
-  () => [chatStore.messages.length, chatStore.isLoading] as const,
+  () => [
+    chatStore.messages.length,
+    chatStore.isLoading,
+    chatStore.messages[chatStore.messages.length - 1]?.content.length ?? 0,
+  ],
   () => scrollToBottom(),
   { flush: 'post' },
 )
@@ -43,19 +49,22 @@ onMounted(scrollToBottom)
           v-html="renderMarkdown(message.content)"
         />
         <p v-else class="msg__text">{{ message.content }}</p>
+        <span
+          v-if="message.streaming && message.content.length === 0"
+          class="msg__caret"
+          aria-hidden="true"
+        />
       </div>
+
+      <SourceList
+        v-if="message.role === 'assistant' && message.sources?.length"
+        :sources="message.sources"
+      />
 
       <div v-if="message.role === 'assistant' && message.knowledge_points?.length" class="msg__chips">
         <span v-for="point in message.knowledge_points" :key="point" class="chip">{{ point }}</span>
       </div>
     </article>
-
-    <div v-if="chatStore.isLoading" class="msg msg--assistant">
-      <div class="msg__bubble msg__bubble--thinking">
-        <span class="msg__thinking-dot" aria-hidden="true" />
-        思考中...
-      </div>
-    </div>
   </div>
 </template>
 
@@ -116,31 +125,24 @@ onMounted(scrollToBottom)
   white-space: pre-wrap;
 }
 
-.msg__bubble--thinking {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--color-text-muted);
-}
-
-.msg__thinking-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
+/* 首字未到时的等待光标：让空气泡也有「正在写」的信号 */
+.msg__caret {
+  display: inline-block;
+  width: 7px;
+  height: 13px;
+  border-radius: 2px;
   background-color: var(--color-accent);
-  animation: thinking 1s ease-in-out infinite;
+  animation: caret-blink 1s steps(2, start) infinite;
 }
 
-@keyframes thinking {
+@keyframes caret-blink {
   0%,
   100% {
     opacity: 0.25;
-    transform: scale(0.85);
   }
 
   50% {
     opacity: 1;
-    transform: scale(1);
   }
 }
 

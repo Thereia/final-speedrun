@@ -80,6 +80,7 @@ describe('auth store', () => {
     localStorage.setItem('access_token', TOKENS.access_token)
     localStorage.setItem('refresh_token', TOKENS.refresh_token)
     localStorage.setItem('username', 'alice')
+    localStorage.setItem('chat_session_id', 'session-of-alice')
     setActivePinia(createPinia())
     const auth = useAuthStore()
     expect(auth.isLoggedIn).toBe(true)
@@ -91,6 +92,8 @@ describe('auth store', () => {
     expect(localStorage.getItem('access_token')).toBeNull()
     expect(localStorage.getItem('refresh_token')).toBeNull()
     expect(localStorage.getItem('username')).toBeNull()
+    // 上一个用户的会话 ID 也不能留下来
+    expect(localStorage.getItem('chat_session_id')).toBeNull()
   })
 
   it('收到 axios 拦截器的 auth:logout 事件时自动登出', () => {

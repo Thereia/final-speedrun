@@ -7,24 +7,27 @@ const chatStore = useChatStore()
 </script>
 
 <template>
-  <section class="chat-box" aria-label="对话">
+  <section class="chat-box" :data-stage="chatStore.currentStage?.id ?? undefined" aria-label="对话">
     <header class="chat-box__header">
       <h2 class="chat-box__title">对话</h2>
-      <span v-if="chatStore.sessionId" class="chat-box__session">
-        会话 {{ chatStore.sessionId.slice(0, 8) }}
-      </span>
     </header>
 
     <p v-if="chatStore.isLoading" class="chat-box__waiting" role="status">
-      正在思考…已等待 {{ chatStore.elapsedSeconds }} 秒
-      <span class="chat-box__waiting-hint">（约需 30~60 秒，可取消）</span>
+      <span class="chat-box__stage">
+        {{ chatStore.stageLabel ? `正在${chatStore.stageLabel}…` : '正在思考…' }}
+      </span>
+      <span class="chat-box__waiting-hint">已等待 {{ chatStore.elapsedSeconds }} 秒（可取消）</span>
     </p>
 
     <p v-if="chatStore.cancelled" class="chat-box__cancelled" role="status">
       已取消本次提问
     </p>
 
-    <p v-if="chatStore.errorMessage" class="chat-box__error" role="alert">
+    <p v-if="chatStore.interrupted" class="chat-box__interrupted" role="alert">
+      连接中断，已保留已生成的内容，可重新发送重试
+    </p>
+
+    <p v-else-if="chatStore.errorMessage" class="chat-box__error" role="alert">
       {{ chatStore.errorMessage }}
     </p>
 
@@ -35,12 +38,20 @@ const chatStore = useChatStore()
 
 <style scoped>
 .chat-box__waiting {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
   margin: 0;
   padding: 6px 16px;
   font-size: 12.5px;
   color: var(--color-text-muted);
   background-color: var(--color-surface-2);
   border-bottom: 1px solid var(--color-border);
+}
+
+.chat-box__stage {
+  color: var(--color-text);
 }
 
 .chat-box__waiting-hint {
@@ -53,6 +64,15 @@ const chatStore = useChatStore()
   font-size: 12.5px;
   color: var(--color-text-muted);
   border-bottom: 1px solid var(--color-border);
+}
+
+.chat-box__interrupted {
+  margin: 0;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--color-border);
+  background-color: rgba(251, 191, 36, 0.12);
+  color: #fbbf24;
+  font-size: 12px;
 }
 
 .chat-box {
@@ -78,12 +98,6 @@ const chatStore = useChatStore()
   font-size: 13px;
   font-weight: 600;
   letter-spacing: 0.3px;
-}
-
-.chat-box__session {
-  font-size: 11px;
-  color: var(--color-text-muted);
-  font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
 }
 
 .chat-box__error {

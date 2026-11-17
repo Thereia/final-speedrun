@@ -82,12 +82,26 @@ function select(path: LearningPath): void {
 }
 
 @media (max-width: 767px) {
-  .path-toggle__label {
-    display: none;
+  .path-toggle__btn {
+    padding: 6px 8px;
+  }
+}
+
+/* 窄屏也保留文字标签：只留 emoji 用户认不出三条路径的区别，因此只压缩字号与间距 */
+@media (max-width: 640px) {
+  .path-toggle {
+    gap: 2px;
+    padding: 2px;
   }
 
   .path-toggle__btn {
-    padding: 6px 8px;
+    gap: 4px;
+    padding: 5px 6px;
+    font-size: 12px;
+  }
+
+  .path-toggle__icon {
+    display: none;
   }
 }
 </style>

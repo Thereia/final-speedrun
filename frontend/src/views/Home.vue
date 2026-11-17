@@ -3,6 +3,9 @@ import { ref } from 'vue'
 import ChatBox from '../components/ChatBox/index.vue'
 import DocumentPanel from '../components/DocumentPanel/index.vue'
 import LearningPathToggle from '../components/LearningPathToggle/index.vue'
+import { useAuthStore } from '../stores/auth'
+
+const auth = useAuthStore()
 
 /** 移动端（< 768px）文档面板抽屉开关；桌面端该状态不生效 */
 const isPanelOpen = ref(false)
@@ -12,6 +15,12 @@ function togglePanel(): void {
 }
 
 function closePanel(): void {
+  isPanelOpen.value = false
+}
+
+/** 退出登录：清掉本地 token 与会话缓存，App.vue 依据 isLoggedIn 切回登录页 */
+function logout(): void {
+  auth.logout()
   isPanelOpen.value = false
 }
 </script>
@@ -25,6 +34,10 @@ function closePanel(): void {
       </div>
 
       <LearningPathToggle class="home__paths" />
+
+      <button type="button" class="home__logout" title="退出登录" @click="logout">
+        退出
+      </button>
 
       <button
         type="button"
@@ -101,6 +114,24 @@ function closePanel(): void {
 
 .home__paths {
   margin-left: auto;
+}
+
+.home__logout {
+  flex: none;
+  padding: 5px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  transition:
+    color 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.home__logout:hover {
+  border-color: rgba(248, 113, 113, 0.5);
+  color: var(--color-danger);
 }
 
 .home__panel-toggle {

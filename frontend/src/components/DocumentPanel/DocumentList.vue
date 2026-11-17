@@ -9,6 +9,8 @@ const CATEGORY_OPTIONS = ['全部', '课件', '试卷', '作业'] as const
 
 const documentsStore = useDocumentsStore()
 const filterCategory = ref<string>('全部')
+/** 删除失败的可见提示（与列表加载错误分开，避免被 EmptyState 逻辑吞掉） */
+const actionError = ref<string | null>(null)
 
 const allSelected = computed<boolean>(
   () =>
@@ -26,6 +28,7 @@ const loadError = computed<string | null>(() =>
 )
 
 function onFilterChange(): void {
+  actionError.value = null
   const category = filterCategory.value === '全部' ? undefined : filterCategory.value
   void documentsStore.fetchDocuments(category)
 }
@@ -40,6 +43,25 @@ function onToggleAll(): void {
 
 function categoryLabel(category: string | null): string {
   return category ?? '未分类'
+}
+
+/** 删除单篇文档：二次确认后才发请求，失败给出可见提示 */
+async function onDelete(documentId: string, title: string): Promise<void> {
+  if (documentsStore.deletingId) {
+    return
+  }
+  const confirmed = window.confirm(
+    `确定删除「${title}」吗？该文档的切片与向量索引会一并删除，且不可恢复。`,
+  )
+  if (!confirmed) {
+    return
+  }
+
+  actionError.value = null
+  const ok = await documentsStore.deleteDocument(documentId)
+  if (!ok) {
+    actionError.value = documentsStore.errorMessage ?? '删除失败，请稍后重试'
+  }
 }
 </script>
 
@@ -65,6 +87,10 @@ function categoryLabel(category: string | null): string {
       </label>
     </div>
 
+    <p v-if="actionError" class="doc-list__status doc-list__status--error" role="alert">
+      {{ actionError }}
+    </p>
+
     <p v-if="documentsStore.isLoading" class="doc-list__status">加载中...</p>
 
     <div v-else-if="loadError" class="doc-list__status doc-list__status--error" role="alert">
@@ -75,25 +101,39 @@ function categoryLabel(category: string | null): string {
 
     <ul v-else class="doc-list__items">
       <li v-for="doc in documentsStore.documents" :key="doc.document_id" class="doc-list__item">
-        <label class="doc-row">
-          <input
-            type="checkbox"
-            :checked="documentsStore.isSelected(doc.document_id)"
-            @change="documentsStore.toggleSelect(doc.document_id)"
-          />
+        <div class="doc-row">
+          <label class="doc-row__main">
+            <input
+              type="checkbox"
+              :checked="documentsStore.isSelected(doc.document_id)"
+              @change="documentsStore.toggleSelect(doc.document_id)"
+            />
 
-          <span class="doc-row__type" :class="`doc-row__type--${doc.doc_type}`" aria-hidden="true">
-            {{ doc.doc_type.toUpperCase() }}
-          </span>
-
-          <span class="doc-row__body">
-            <span class="doc-row__title" :title="doc.title">{{ doc.title }}</span>
-            <span class="doc-row__meta">
-              <span class="doc-row__category">{{ categoryLabel(doc.category) }}</span>
-              <span class="doc-row__chunks">{{ doc.chunk_count }} 切片</span>
+            <span class="doc-row__type" :class="`doc-row__type--${doc.doc_type}`" aria-hidden="true">
+              {{ doc.doc_type.toUpperCase() }}
             </span>
-          </span>
-        </label>
+
+            <span class="doc-row__body">
+              <span class="doc-row__title" :title="doc.title">{{ doc.title }}</span>
+              <span class="doc-row__meta">
+                <span class="doc-row__category">{{ categoryLabel(doc.category) }}</span>
+                <span class="doc-row__chunks">{{ doc.chunk_count }} 切片</span>
+              </span>
+            </span>
+          </label>
+
+          <button
+            type="button"
+            class="doc-row__delete"
+            :class="{ 'doc-row__delete--busy': documentsStore.deletingId === doc.document_id }"
+            :disabled="documentsStore.deletingId !== null"
+            :aria-label="`删除 ${doc.title}`"
+            :title="`删除 ${doc.title}`"
+            @click="onDelete(doc.document_id, doc.title)"
+          >
+            {{ documentsStore.deletingId === doc.document_id ? '删除中…' : '删除' }}
+          </button>
+        </div>
       </li>
     </ul>
   </div>
@@ -163,9 +203,8 @@ function categoryLabel(category: string | null): string {
 .doc-row {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  padding: 8px 12px;
-  cursor: pointer;
+  gap: 6px;
+  padding: 8px 8px 8px 12px;
   transition: background-color 0.12s ease;
 }
 
@@ -173,10 +212,55 @@ function categoryLabel(category: string | null): string {
   background-color: var(--color-surface-3);
 }
 
-.doc-row input[type='checkbox'] {
+.doc-row__main {
+  display: flex;
+  flex: 1;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.doc-row__main input[type='checkbox'] {
   margin-top: 3px;
   accent-color: var(--color-accent);
   flex: none;
+}
+
+/* 删除按钮常驻但低调：悬停/键盘聚焦时提亮，触屏设备也点得到 */
+.doc-row__delete {
+  flex: none;
+  align-self: center;
+  padding: 3px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  opacity: 0.65;
+  transition:
+    opacity 0.12s ease,
+    color 0.12s ease,
+    border-color 0.12s ease,
+    background-color 0.12s ease;
+}
+
+.doc-row:hover .doc-row__delete,
+.doc-row__delete:focus-visible,
+.doc-row__delete--busy {
+  opacity: 1;
+}
+
+.doc-row__delete:hover:not(:disabled) {
+  color: var(--color-danger);
+  border-color: rgba(248, 113, 113, 0.45);
+  background-color: rgba(248, 113, 113, 0.1);
+}
+
+.doc-row__delete:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 .doc-row__type {

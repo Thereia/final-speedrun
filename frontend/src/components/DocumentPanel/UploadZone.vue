@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onUnmounted, ref } from 'vue'
 import { useDocumentsStore } from '../../stores/documents'
 
 const CATEGORY_OPTIONS = ['课件', '试卷', '作业'] as const
 const ACCEPTED_SUFFIXES = ['.pdf', '.docx']
+/** 上传结果提示的停留时长：够看清，又不至于一直挂在面板上 */
+const FEEDBACK_TTL_MS = 4000
 
 const documentsStore = useDocumentsStore()
 
@@ -12,8 +14,38 @@ const category = ref<string>('课件')
 const isDragging = ref(false)
 const isUploading = ref(false)
 const feedback = ref<{ kind: 'success' | 'error'; text: string } | null>(null)
+/** 自动消失的定时器；新提示会重置它，组件卸载时清掉 */
+let feedbackTimer: ReturnType<typeof setTimeout> | null = null
 
 const progress = computed<number>(() => documentsStore.uploadProgress)
+
+/** 展示一条上传结果提示，并在 4 秒后自动消失 */
+function showFeedback(kind: 'success' | 'error', text: string): void {
+  if (feedbackTimer !== null) {
+    clearTimeout(feedbackTimer)
+  }
+  feedback.value = { kind, text }
+  feedbackTimer = setTimeout(() => {
+    feedback.value = null
+    feedbackTimer = null
+  }, FEEDBACK_TTL_MS)
+}
+
+/** 立即收起旧提示（开始新一轮上传时用），同时取消它的自动消失定时器 */
+function clearFeedback(): void {
+  if (feedbackTimer !== null) {
+    clearTimeout(feedbackTimer)
+    feedbackTimer = null
+  }
+  feedback.value = null
+}
+
+onUnmounted(() => {
+  if (feedbackTimer !== null) {
+    clearTimeout(feedbackTimer)
+    feedbackTimer = null
+  }
+})
 
 /** 打开系统文件选择框（EmptyState 点击时由父组件调用） */
 function openFilePicker(): void {
@@ -31,17 +63,19 @@ async function handleFile(file: File): Promise<void> {
   }
 
   if (!ACCEPTED_SUFFIXES.includes(inferSuffix(file.name))) {
-    feedback.value = { kind: 'error', text: '只支持 PDF 和 DOCX 格式' }
+    showFeedback('error', '只支持 PDF 和 DOCX 格式')
     return
   }
 
   isUploading.value = true
-  feedback.value = null
+  clearFeedback()
   try {
     const result = await documentsStore.upload(file, category.value)
-    feedback.value = result
-      ? { kind: 'success', text: `已上传：${result.title}` }
-      : { kind: 'error', text: documentsStore.errorMessage ?? '上传失败，请重试' }
+    if (result) {
+      showFeedback('success', `已上传：${result.title}`)
+    } else {
+      showFeedback('error', documentsStore.errorMessage ?? '上传失败，请重试')
+    }
   } finally {
     isUploading.value = false
   }
