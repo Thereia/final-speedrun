@@ -45,3 +45,4 @@ backend/uploads/
 
 # Playwright 走查截图
 frontend/shots/
+graphify-out/cache/
