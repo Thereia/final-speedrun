@@ -2,7 +2,11 @@
 
 接缝同样在网络层：把节点内部的 ChatClient 换成真实实例 + MockTransport，
 断言节点执行后 provider 实际收到的头。不 mock 节点逻辑本身。
+
+注：execute_tools / compose_response 现在是异步节点（并发跑工具、逐块出字），
+所以直接调节点时用 asyncio.run 跑它；send 出去的网络请求不变，断言也不变。
 """
+import asyncio
 import json
 
 import httpx
@@ -31,12 +35,47 @@ def _completion(content: str) -> dict:
     }
 
 
+def _sse_body(content: str) -> bytes:
+    """一段流式响应体：一个正文分片 + 一个 choices 为空的 usage 分片。"""
+    frames = [
+        {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+            "choices": [
+                {"index": 0, "delta": {"role": "assistant", "content": content}, "finish_reason": None}
+            ],
+        },
+        {
+            "id": "chatcmpl-test",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+            "choices": [],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        },
+    ]
+    body = "".join(f"data: {json.dumps(f, ensure_ascii=False)}\n\n" for f in frames)
+    return (body + "data: [DONE]\n\n").encode()
+
+
+def _reply(payload: bytes, content: str) -> httpx.Response:
+    """按请求体决定回一次性 JSON 还是流式体——节点现在两种都可能发。"""
+    body = json.loads(payload)
+    if body.get("stream"):
+        return httpx.Response(
+            200, content=_sse_body(content), headers={"content-type": "text/event-stream"}
+        )
+    return httpx.Response(200, json=_completion(content))
+
+
 def _install_client(monkeypatch, reply: str = '{"knowledge_points": ["进程调度"]}'):
     seen: list[str | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request.headers.get(HEADER))
-        return httpx.Response(200, json=_completion(reply))
+        return _reply(request.content, reply)
 
     client = ChatClient(
         base_url="https://provider.invalid/v1",
@@ -106,7 +145,7 @@ def test_tools_inherit_the_session_of_the_running_turn(monkeypatch):
     state["knowledge_points"] = ["进程调度"]
     state["selected_tools"] = ["analogy_generator"]
 
-    nodes_mod.execute_tools(state)
+    asyncio.run(nodes_mod.execute_tools(state))
 
     assert seen == ["sess-TOOL-1"], f"工具调用未带会话头，实际收到 {seen}"
 
@@ -122,7 +161,7 @@ def test_compose_response_uses_openai_message_roles(monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content)
         roles.append([m["role"] for m in payload["messages"]])
-        return httpx.Response(200, json=_completion("整合后的回答"))
+        return _reply(request.content, "整合后的回答")
 
     client = ChatClient(
         base_url="https://provider.invalid/v1",
@@ -144,7 +183,7 @@ def test_compose_response_uses_openai_message_roles(monkeypatch):
     state["tool_results"] = [{"tool": "knowledge_explainer", "result": "讲解内容"}]
     state["selected_tools"] = ["knowledge_explainer"]
 
-    nodes_mod.compose_response(state)
+    asyncio.run(nodes_mod.compose_response(state))
 
     assert roles, "没有发出请求"
     allowed = {"user", "assistant", "system"}

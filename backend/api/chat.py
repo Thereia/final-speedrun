@@ -1,20 +1,31 @@
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
-from typing import Literal
-from agent.graph import graph
-from agent.state import AgentState
-from auth.dependencies import get_current_user
-from cache.keys import SESSION_UID_KEY, SESSION_UID_TTL
-from exceptions import PermissionException
-from preferences.learner import PreferenceLearner
-from langchain_core.messages import HumanMessage
-from storage.redis_client import get_redis
-import uuid
+"""对话 HTTP 适配层。
+
+这里只做三件事：参数校验、身份注入、把服务层的结果编码成 JSON 或 SSE。
+会话归属、偏好学习、跑图都在 services/chat_service.py——两个端点共用同一条
+执行路径，新增端点不会复制业务逻辑。
+"""
+
+import json
+from typing import AsyncIterator, Literal
+
 import structlog
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from agent import events
+from auth.dependencies import get_current_user
+from services.chat_service import (
+    ChatTurn,
+    default_graph as graph,  # 模块级持有，测试可整体替换成假 graph
+    default_learner as learner,
+    prepare,
+    run,
+    stream_events,
+)
 
 logger = structlog.get_logger()
 router = APIRouter(prefix="/chat", tags=["chat"])
-learner = PreferenceLearner()
 
 
 class ChatRequest(BaseModel):
@@ -26,11 +37,32 @@ class ChatRequest(BaseModel):
     document_ids: list[str] | None = None
 
 
+class ChatSource(BaseModel):
+    """回答引用的检索片段（字段映射见 agent/events.py 的 SOURCE_FIELDS）。"""
+
+    doc_title: str
+    chunk_index: int
+    score: float
+    content: str
+
+
 class ChatResponse(BaseModel):
     session_id: str
     response: str
     knowledge_points: list[str] = []
     selected_tools: list[str] = []
+    # 本轮答案引用的检索来源：未选文档时为全量检索结果，选中文档时只含选中文档
+    sources: list[ChatSource] = []
+
+
+def _turn(req: ChatRequest, current_user: str) -> ChatTurn:
+    return ChatTurn(
+        user_id=current_user,
+        message=req.message,
+        session_id=req.session_id,
+        learning_path=req.learning_path,
+        document_ids=req.document_ids,
+    )
 
 
 @router.post("/", response_model=ChatResponse)
@@ -45,65 +77,66 @@ async def chat(req: ChatRequest, current_user: str = Depends(get_current_user)):
     会话归属人取自 JWT（current_user）；复用已有 session_id 时先校验归属，
     防止拿着别人的 session_id 读取其对话上下文。
     """
-    session_id = req.session_id or str(uuid.uuid4())
-
-    owner_key = SESSION_UID_KEY.format(session_id=session_id)
     try:
-        redis = await get_redis()
-        if req.session_id:
-            cached_uid = await redis.get(owner_key)
-            if cached_uid is not None:
-                # Redis 客户端配了 decode_responses=True，正常拿到 str；
-                # 兼容测试/自定义客户端的 bytes 返回值
-                owner = cached_uid.decode() if isinstance(cached_uid, bytes) else str(cached_uid)
-                if owner != current_user:
-                    raise PermissionException("session 不属于当前用户")
-        await redis.setex(owner_key, SESSION_UID_TTL, current_user)
-    except PermissionException:
+        result = await run(_turn(req, current_user), graph=graph, learner=learner)
+    except HTTPException:
+        # 401 / 403 等业务异常自带 status 与 envelope，不能被折叠成 500
         raise
-    except Exception as exc:
-        # 会话归属缓存不可用时放行：与缓存层一致，不因 Redis 抖动让对话整体 5xx
-        logger.warning(
-            "session_owner_cache_unavailable", error=str(exc), session_id=session_id
-        )
-
-    try:
-        # 触发偏好学习（异步，不阻塞主流程）；带上会话 id 让 LLM 请求归入同一会话
-        await learner.learn(
-            user_id=current_user,
-            user_message=req.message,
-            session_id=session_id,
-        )
-
-        # 构建初始状态
-        initial_state: AgentState = {
-            "user_id": current_user,
-            "session_id": session_id,
-            "learning_path": req.learning_path,
-            "document_ids": req.document_ids,
-            "messages": [HumanMessage(content=req.message)],
-            "retrieved_context": [],
-            "knowledge_points": [],
-            "understanding_gaps": [],
-            "exam_points": [],
-            "selected_tools": [],
-            "tool_results": [],
-            "user_preference": {},
-            "final_response": "",
-            "retry_count": 0,
-        }
-
-        # 运行 Agent（thread_id 对应会话，支持跨请求状态恢复）
-        config = {"configurable": {"thread_id": session_id}}
-        result = await graph.ainvoke(initial_state, config=config)
-
-        return ChatResponse(
-            session_id=session_id,
-            response=result.get("final_response", ""),
-            knowledge_points=result.get("knowledge_points", []),
-            selected_tools=result.get("selected_tools", []),
-        )
-
     except Exception as e:
-        logger.error("chat_failed", error=str(e), session_id=session_id)
+        logger.error("chat_failed", error=str(e), session_id=req.session_id)
         raise HTTPException(status_code=500, detail=f"对话失败: {str(e)}")
+
+    return ChatResponse(
+        session_id=result.session_id,
+        response=result.response,
+        knowledge_points=result.knowledge_points,
+        selected_tools=result.selected_tools,
+        sources=result.sources,
+    )
+
+
+@router.post("/stream")
+async def chat_stream(req: ChatRequest, current_user: str = Depends(get_current_user)):
+    """同一请求体的流式版本：逐帧 `data: <json>` 推送回答过程。
+
+    帧契约（每帧必有 type）见 agent/events.py；stage / sources / token / done
+    四种帧覆盖"进度、引用来源、增量正文、收尾信息"。流已经打开之后的异常不会
+    断开连接，而是补一个 error 帧——前端至少能拿到错误文案而不是一个空响应。
+    """
+    try:
+        turn = await prepare(_turn(req, current_user))
+    except HTTPException:
+        # 归属校验失败属于请求本身有问题：在流打开前就用标准 envelope 返回
+        raise
+    except Exception as e:
+        logger.error("chat_stream_failed", error=str(e), session_id=req.session_id)
+        raise HTTPException(status_code=500, detail=f"对话失败: {str(e)}")
+
+    return StreamingResponse(
+        _sse_frames(turn),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            # 关掉 nginx 之类的响应缓冲，否则 token 会被攒到最后一起吐
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+def _frame(event: dict) -> str:
+    """把一帧事件编码成 SSE 的 `data:` 行。
+
+    ensure_ascii=False：中文 label 与正文直接可读，前端 JSON.parse 一样能解析；
+    separators 去掉多余空格，省带宽也更贴近契约里的示例。
+    """
+    return f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
+
+
+async def _sse_frames(turn: ChatTurn) -> AsyncIterator[str]:
+    try:
+        async for event in stream_events(turn, graph=graph, learner=learner):
+            yield _frame(event)
+    except Exception as e:
+        logger.error("chat_stream_failed", error=str(e), session_id=turn.session_id)
+        yield _frame(events.error(f"对话失败: {str(e)}"))

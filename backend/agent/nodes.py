@@ -1,3 +1,26 @@
+"""Agent 图节点。
+
+每个节点除了读写状态，还会通过 LangGraph 注入的 StreamWriter 写"事件"（形状见
+agent/events.py）。一次性 JSON 响应与 SSE 流式响应跑的是这同一批节点，区别只是
+前者不消费这些事件——所以别在节点里判断"是不是流式"。
+
+writer 参数的写法
+-----------------
+LangGraph 只按**注解**决定注入：签名里出现 `writer: StreamWriter`（同名同类型）
+才会拿到真正的写入函数，注解写成 `StreamWriter | None` 就注入不进来。这里给
+`= None` 的默认值，是为了让单测/同步调用方可以只传 state 直接调节点，此时事件
+被丢弃，不影响返回值。
+"""
+
+import asyncio
+import functools
+from typing import Any
+
+from langchain_core.messages import AIMessage
+
+from langgraph.types import StreamWriter
+
+from agent import events
 from agent.state import AgentState
 from parsers.ingestion import DocumentIngestionService
 from preferences.manager import PreferenceManager
@@ -21,6 +44,12 @@ _OPENAI_ROLE = {
 }
 
 
+def _emit(writer: StreamWriter | None, event: dict[str, Any]) -> None:
+    """写一帧事件；没有 writer（直接调节点/一次性 JSON 路径）时丢弃。"""
+    if writer is not None:
+        writer(event)
+
+
 def _llm_json(prompt: str, session_id: str | None = None) -> dict:
     """调用 LLM 返回 JSON。
 
@@ -39,14 +68,20 @@ def _llm_text(messages: list, session_id: str | None = None) -> str:
 # 节点函数
 # ──────────────────────────────────────────────
 
-async def load_user_context(state: AgentState) -> AgentState:
+async def load_user_context(
+    state: AgentState, writer: StreamWriter = None
+) -> AgentState:
     """节点1：加载用户偏好"""
+    _emit(writer, events.stage("load_context"))
     pref = await _pref_manager.get_effective_config(state["user_id"])
     return {**state, "user_preference": pref}
 
 
-async def retrieve_documents(state: AgentState) -> AgentState:
+async def retrieve_documents(
+    state: AgentState, writer: StreamWriter = None
+) -> AgentState:
     """节点2：从 PostgreSQL+pgvector 检索相关文档"""
+    _emit(writer, events.stage("retrieve"))
     last_message = state["messages"][-1].content if state["messages"] else ""
     results = await _ingestion.search(
         query=last_message,
@@ -54,11 +89,17 @@ async def retrieve_documents(state: AgentState) -> AgentState:
         limit=5,
         document_ids=state.get("document_ids"),  # 透传文档过滤条件
     )
+    # 引用来源就是这一跳的检索结果：选了文档就只在这些文档里检索，没选就是全量，
+    # 前端拿到的 sources 因此天然与"本轮实际检索范围"一致。
+    _emit(writer, events.sources(results))
     return {**state, "retrieved_context": results}
 
 
-def extract_knowledge_points(state: AgentState) -> AgentState:
+def extract_knowledge_points(
+    state: AgentState, writer: StreamWriter = None
+) -> AgentState:
     """节点3：从检索内容中提取知识点"""
+    _emit(writer, events.stage("extract_kp"))
     context_text = "\n".join(r["content"] for r in state["retrieved_context"])
     last_message = state["messages"][-1].content if state["messages"] else ""
 
@@ -72,8 +113,11 @@ def extract_knowledge_points(state: AgentState) -> AgentState:
     return {**state, "knowledge_points": result.get("knowledge_points", [])}
 
 
-def analyze_understanding_gaps(state: AgentState) -> AgentState:
+def analyze_understanding_gaps(
+    state: AgentState, writer: StreamWriter = None
+) -> AgentState:
     """节点4A（路径A）：识别理解障碍"""
+    _emit(writer, events.stage("analyze_a"))
     kp_text = "、".join(state["knowledge_points"])
     last_message = state["messages"][-1].content if state["messages"] else ""
 
@@ -89,8 +133,11 @@ def analyze_understanding_gaps(state: AgentState) -> AgentState:
     return {**state, "understanding_gaps": result.get("gaps", [])}
 
 
-def analyze_exam_points(state: AgentState) -> AgentState:
+def analyze_exam_points(
+    state: AgentState, writer: StreamWriter = None
+) -> AgentState:
     """节点4B（路径B）：识别高频考点"""
+    _emit(writer, events.stage("analyze_b"))
     context_text = "\n".join(r["content"] for r in state["retrieved_context"])
 
     result = _llm_json(f"""从以下课程内容中识别高频考点。
@@ -102,8 +149,9 @@ def analyze_exam_points(state: AgentState) -> AgentState:
     return {**state, "exam_points": result.get("exam_points", [])}
 
 
-def select_tools(state: AgentState) -> AgentState:
+def select_tools(state: AgentState, writer: StreamWriter = None) -> AgentState:
     """节点5：根据路径和分析结果选择工具"""
+    _emit(writer, events.stage("select_tools"))
     path = state["learning_path"]
     available_tools = [t.name for t in PATH_TOOLS.get(path, ALL_TOOLS)]
 
@@ -131,8 +179,20 @@ def select_tools(state: AgentState) -> AgentState:
     return {**state, "selected_tools": result.get("selected_tools", ["knowledge_explainer"])}
 
 
-def execute_tools(state: AgentState) -> AgentState:
-    """节点6：执行选中的工具"""
+def _tool_call(
+    tool_name: str,
+    *,
+    main_concept: str,
+    kps: list[str],
+    context_text: str,
+    output_format: str,
+    depth: str,
+) -> tuple[str, Any, dict] | None:
+    """把工具名翻成 (名字, 可调用对象, 入参)。不认识的名字返回 None。
+
+    独立成函数是因为并发执行时每个工具的入参要先一次性算好——否则
+    asyncio.gather 里再分支，异常会落到 gather 外面，一个工具失败就带走整批。
+    """
     from tools.learning_tools import (
         analogy_generator, comparison_generator,
         knowledge_explainer, exam_point_analyzer, quiz_generator
@@ -145,6 +205,37 @@ def execute_tools(state: AgentState) -> AgentState:
         "exam_point_analyzer": exam_point_analyzer,
         "quiz_generator": quiz_generator,
     }
+    fn = tool_map.get(tool_name)
+    if fn is None:
+        return None
+
+    if tool_name == "analogy_generator":
+        args = {"concept": main_concept, "output_format": output_format}
+    elif tool_name == "comparison_generator":
+        concepts = "、".join(kps[:3]) if len(kps) > 1 else main_concept
+        args = {"concepts": concepts}
+    elif tool_name == "knowledge_explainer":
+        args = {"concept": main_concept, "depth": depth, "output_format": output_format}
+    elif tool_name == "exam_point_analyzer":
+        args = {"content": context_text}
+    else:  # quiz_generator
+        args = {"concept": main_concept}
+    return tool_name, fn, args
+
+
+async def execute_tools(
+    state: AgentState, writer: StreamWriter = None
+) -> AgentState:
+    """节点6：并发执行选中的工具。
+
+    工具内部是同步的 LLM 调用（LangChain @tool 的 invoke 会阻塞），所以用
+    asyncio.to_thread 把它们丢到线程池，再 asyncio.gather 一起等——串行跑 3 个
+    工具约 18 秒，并发后约等于最慢的那个。
+
+    ContextVar 能跟过来：asyncio.to_thread 会复制当前上下文，工具里的
+    `_session_id.get()` 照样拿得到本轮会话（见 tools/learning_tools.py）。
+    """
+    _emit(writer, events.stage("execute_tools"))
 
     pref = state.get("user_preference", {})
     output_format = pref.get("output_format", "一两行背景引入+公式+适用场景")
@@ -153,36 +244,62 @@ def execute_tools(state: AgentState) -> AgentState:
     main_concept = kps[0] if kps else "未知知识点"
     context_text = "\n".join(r["content"] for r in state.get("retrieved_context", []))
 
-    results = []
-    # 工具内部的 LLM 调用要带上本轮会话头，语义与节点直连 LLM 时一致
-    with tool_session(state["session_id"]):
-        for tool_name in state["selected_tools"]:
-            fn = tool_map.get(tool_name)
-            if fn is None:
+    calls = [
+        call
+        for call in (
+            _tool_call(
+                tool_name,
+                main_concept=main_concept,
+                kps=kps,
+                context_text=context_text,
+                output_format=output_format,
+                depth=depth,
+            )
+            for tool_name in state["selected_tools"]
+        )
+        if call is not None
+    ]
+
+    async def _invoke(fn: Any, args: dict) -> Any:
+        return await asyncio.to_thread(fn.invoke, args)
+
+    results: list[dict] = []
+    if calls:
+        # 工具内部的 LLM 调用要带上本轮会话头，语义与节点直连 LLM 时一致
+        with tool_session(state["session_id"]):
+            outcomes = await asyncio.gather(
+                *(_invoke(fn, args) for _name, fn, args in calls),
+                return_exceptions=True,
+            )
+        # return_exceptions=True：单个工具失败只丢它自己，不连累其余工具的结果
+        for (tool_name, _fn, _args), outcome in zip(calls, outcomes):
+            if isinstance(outcome, BaseException):
+                logger.error(
+                    "tool_execution_failed", tool=tool_name, error=str(outcome)
+                )
                 continue
-            try:
-                if tool_name == "analogy_generator":
-                    result = fn.invoke({"concept": main_concept, "output_format": output_format})
-                elif tool_name == "comparison_generator":
-                    concepts = "、".join(kps[:3]) if len(kps) > 1 else main_concept
-                    result = fn.invoke({"concepts": concepts})
-                elif tool_name == "knowledge_explainer":
-                    result = fn.invoke({"concept": main_concept, "depth": depth, "output_format": output_format})
-                elif tool_name == "exam_point_analyzer":
-                    result = fn.invoke({"content": context_text})
-                elif tool_name == "quiz_generator":
-                    result = fn.invoke({"concept": main_concept})
-                else:
-                    continue
-                results.append({"tool": tool_name, "result": result})
-            except Exception as e:
-                logger.error("tool_execution_failed", tool=tool_name, error=str(e))
+            results.append({"tool": tool_name, "result": outcome})
 
-    return {**state, "tool_results": results}
+    return {
+        **state,
+        "tool_results": results,
+        # 失败重试的计数器必须在这里推进，否则 should_retry 永远看到 0，
+        # 工具全挂时会一直回到 select_tools 直到撞上递归上限。
+        "retry_count": state.get("retry_count", 0) + 1,
+    }
 
 
-def compose_response(state: AgentState) -> AgentState:
-    """节点7：整合工具结果，生成最终回复"""
+async def compose_response(
+    state: AgentState, writer: StreamWriter = None
+) -> AgentState:
+    """节点7：整合工具结果，流式生成最终回复。
+
+    这是用户等得最久的一跳，所以逐块出字：LLM 每吐一块就写一个 token 事件，
+    同时攒起来作为 final_response。一次性 JSON 路径不消费事件，直接用
+    final_response——两条端点的答案文本因此来自同一份增量序列，不会各写各的。
+    """
+    _emit(writer, events.stage("compose"))
+
     tool_outputs = "\n\n".join(
         f"### {r['tool']}\n{r['result']}" for r in state["tool_results"]
     )
@@ -211,8 +328,32 @@ def compose_response(state: AgentState) -> AgentState:
         }
     ]
 
-    final = _llm_text(messages, session_id=state["session_id"])
-    return {**state, "final_response": final}
+    # SDK 的流式迭代是阻塞 I/O：每取一块都丢到线程里等，事件循环才不会被一个
+    # 正在生成的回答独占（否则 SSE 之外的请求在生成期间全部排队）。
+    stream = _llm.stream(messages, session_id=state["session_id"])
+    sentinel = object()
+    next_piece = functools.partial(next, stream, sentinel)
+    pieces: list[str] = []
+    while True:
+        piece = await asyncio.to_thread(next_piece)
+        if piece is sentinel:
+            break
+        pieces.append(piece)
+        _emit(writer, events.token(piece))
+
+    final = "".join(pieces)
+
+    # 必须把本轮回答回写成 AIMessage。
+    # 只写 final_response 的话，下一轮追问时 state["messages"] 里只有历次
+    # 用户提问、没有任何一条助手回答——模型看不到自己上一轮说过什么，会重复
+    # 或自相矛盾。这个缺陷单轮测试永远发现不了，只在多轮对话里暴露。
+    if not final:
+        return {**state, "final_response": final}
+    return {
+        **state,
+        "final_response": final,
+        "messages": [*state["messages"], AIMessage(content=final)],
+    }
 
 
 def should_retry(state: AgentState) -> str:

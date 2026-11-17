@@ -22,7 +22,7 @@ asyncio.to_thread 会），隐式注头会在同步节点里静默失效。
 
 import json
 from functools import lru_cache
-from typing import Any
+from typing import Any, Iterator
 
 import httpx
 from openai import OpenAI
@@ -82,6 +82,35 @@ class ChatClient:
             extra_headers=self._session_headers(session_id),
         )
         return response.choices[0].message.content
+
+    def stream(
+        self, messages: list, *, session_id: str | None = None
+    ) -> Iterator[str]:
+        """流式调用 LLM，逐块产出**增量文本**。
+
+        只产出真正的内容分片，调用方拿到什么就能直接拼什么：
+        - 真实端点会在末尾补一个 usage 分片，它的 choices 是空数组（不是 None），
+          直接取 choices[0] 会 IndexError，所以先判空再取；
+        - 首尾还有只带 role / finish_reason、content 为 None 的分片，一并跳过。
+
+        返回同步生成器（不是 async）：与 text() / json() 一样，SDK 的底层是阻塞
+        I/O。异步节点用 asyncio.to_thread 取下一个分片，避免把事件循环一起阻塞。
+        """
+        response = self._client.chat.completions.create(
+            model=self._model,
+            messages=messages,
+            stream=True,
+            extra_headers=self._session_headers(session_id),
+        )
+        for chunk in response:
+            if not chunk.choices:
+                # usage-only 分片：没有内容可产出
+                continue
+            choice = chunk.choices[0]
+            delta = getattr(choice, "delta", None)
+            text = getattr(delta, "content", None) if delta is not None else None
+            if text:
+                yield text
 
     def json(
         self, messages: list | str, *, session_id: str | None = None
