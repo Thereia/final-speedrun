@@ -1,11 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { ApiRequestError } from '../api/index'
-import { streamChat } from '../api/chatStream'
+import http, { ApiRequestError } from '../api/index'
+import {
+  listConversations,
+  loadConversationMessages,
+  streamNotebookChat,
+} from '../api/chat'
 
 /**
- * SSE 解析层测试（node 环境）：用假的 fetch 返回 ReadableStream，
- * 验证跨 chunk 边界切帧、CRLF、事件回调与流打开前的错误。
+ * 对话 API 测试（node 环境）：
+ * - SSE 解析用假 fetch 返回 ReadableStream，验证跨 chunk 切帧与事件回调
+ * - 会话/历史消息走 axios 实例，spy http.get 验证路径与解包
  */
 
 function streamOf(chunks: string[]): ReadableStream<Uint8Array> {
@@ -28,27 +33,43 @@ function okResponse(chunks: string[]): Response {
   } as unknown as Response
 }
 
-const REQUEST = { message: '什么是矩阵？', learning_path: 'C' as const }
+const NOTEBOOK_ID = 'nb-1'
+const REQUEST = {
+  message: '什么是矩阵的秩？',
+  learning_path: 'C' as const,
+  conversation_id: 'conv-1',
+}
 
 const fetchMock = vi.fn()
 
 beforeEach(() => {
   fetchMock.mockReset()
   vi.stubGlobal('fetch', fetchMock)
+  vi.restoreAllMocks()
 })
 
 afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('streamChat（fetch + ReadableStream）', () => {
+describe('streamNotebookChat（fetch + ReadableStream）', () => {
+  it('请求打到笔记本内的 chat/stream，且带上 conversation_id', async () => {
+    fetchMock.mockResolvedValue(okResponse([]))
+
+    await streamNotebookChat(NOTEBOOK_ID, REQUEST, {})
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe('/api/notebooks/nb-1/chat/stream')
+    expect(init.method).toBe('POST')
+    expect(JSON.parse(String(init.body))).toEqual(REQUEST)
+  })
+
   it('按空行切帧，token 跨 chunk 也能拼出完整句子', async () => {
-    // 故意在帧中间、JSON 字符串中间、以及 \r\n 处断开
     fetchMock.mockResolvedValue(
       okResponse([
         'data: {"type":"stage","stage":"retrieve","label":"检索文档"}\n\n',
         'data: {"type":"token","text":"矩',
-        '阵"}\n\ndata: {"type":"token","text":"是"}',
+        '阵"}\n\ndata: {"type":"token","text":"的秩"}',
         '\n\n',
       ]),
     )
@@ -56,16 +77,16 @@ describe('streamChat（fetch + ReadableStream）', () => {
     const tokens: string[] = []
     const stages: Array<{ id: string; label: string }> = []
 
-    await streamChat(REQUEST, {
+    await streamNotebookChat(NOTEBOOK_ID, REQUEST, {
       onStage: (stage, label) => stages.push({ id: stage, label }),
       onToken: (text) => tokens.push(text),
     })
 
     expect(stages).toEqual([{ id: 'retrieve', label: '检索文档' }])
-    expect(tokens.join('')).toBe('矩阵是')
+    expect(tokens.join('')).toBe('矩阵的秩')
   })
 
-  it('sources / done / error 帧派发到对应回调', async () => {
+  it('sources / done / error 帧派发到对应回调（done 用 conversation_id）', async () => {
     const sources = [
       { doc_title: '线性代数.pdf', chunk_index: 2, score: 0.8231, content: '矩阵的秩…' },
     ]
@@ -74,7 +95,7 @@ describe('streamChat（fetch + ReadableStream）', () => {
         `data: ${JSON.stringify({ type: 'sources', sources })}\r\n\r\n`,
         `data: ${JSON.stringify({
           type: 'done',
-          session_id: 'sess-1',
+          conversation_id: 'conv-9',
           knowledge_points: ['矩阵的秩'],
           selected_tools: ['web_search'],
         })}\r\n\r\n`,
@@ -84,11 +105,11 @@ describe('streamChat（fetch + ReadableStream）', () => {
     const onSources = vi.fn()
     const onDone = vi.fn()
 
-    await streamChat(REQUEST, { onSources, onDone })
+    await streamNotebookChat(NOTEBOOK_ID, REQUEST, { onSources, onDone })
 
     expect(onSources).toHaveBeenCalledWith(sources)
     expect(onDone).toHaveBeenCalledWith({
-      session_id: 'sess-1',
+      conversation_id: 'conv-9',
       knowledge_points: ['矩阵的秩'],
       selected_tools: ['web_search'],
     })
@@ -100,7 +121,7 @@ describe('streamChat（fetch + ReadableStream）', () => {
     )
 
     const onError = vi.fn()
-    await streamChat(REQUEST, { onError })
+    await streamNotebookChat(NOTEBOOK_ID, REQUEST, { onError })
 
     expect(onError).toHaveBeenCalledWith('对话失败: 模型超时')
   })
@@ -117,23 +138,23 @@ describe('streamChat（fetch + ReadableStream）', () => {
     )
 
     const tokens: string[] = []
-    await streamChat(REQUEST, { onToken: (text) => tokens.push(text) })
+    await streamNotebookChat(NOTEBOOK_ID, REQUEST, { onToken: (text) => tokens.push(text) })
 
     expect(tokens.join('')).toBe('好的')
   })
 
-  it('流打开前的 500 抛出 ApiRequestError，文案取后端 message', async () => {
+  it('流打开前的 404 抛出 ApiRequestError，文案取后端 message', async () => {
     fetchMock.mockResolvedValue({
       ok: false,
-      status: 500,
-      json: async () => ({ code: 500, message: '对话失败: boom', trace_id: 't-1' }),
+      status: 404,
+      json: async () => ({ code: 404, message: '笔记本不存在', trace_id: 't-1' }),
     } as unknown as Response)
 
-    const error = await streamChat(REQUEST, {}).catch((e: unknown) => e)
+    const error = await streamNotebookChat(NOTEBOOK_ID, REQUEST, {}).catch((e: unknown) => e)
 
     expect(error).toBeInstanceOf(ApiRequestError)
-    expect((error as ApiRequestError).status).toBe(500)
-    expect((error as ApiRequestError).message).toBe('对话失败: boom')
+    expect((error as ApiRequestError).status).toBe(404)
+    expect((error as ApiRequestError).message).toBe('笔记本不存在')
   })
 
   it('401 清掉本地登录态（与 axios 拦截器一致）', async () => {
@@ -153,7 +174,9 @@ describe('streamChat（fetch + ReadableStream）', () => {
       json: async () => ({ code: 401, message: 'Token expired' }),
     } as unknown as Response)
 
-    await expect(streamChat(REQUEST, {})).rejects.toMatchObject({ status: 401 })
+    await expect(streamNotebookChat(NOTEBOOK_ID, REQUEST, {})).rejects.toMatchObject({
+      status: 401,
+    })
 
     expect(storage.has('access_token')).toBe(false)
     expect(storage.has('refresh_token')).toBe(false)
@@ -168,14 +191,11 @@ describe('streamChat（fetch + ReadableStream）', () => {
     })
     fetchMock.mockResolvedValue(okResponse([]))
 
-    await streamChat(REQUEST, {})
+    await streamNotebookChat(NOTEBOOK_ID, REQUEST, {})
 
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
-    expect(url).toBe('/api/chat/stream')
-    expect(init.method).toBe('POST')
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
     expect((init.headers as Record<string, string>).Authorization).toBe('Bearer t-1')
     expect((init.headers as Record<string, string>).Accept).toBe('text/event-stream')
-    expect(JSON.parse(String(init.body))).toEqual(REQUEST)
   })
 
   it('用户取消时以 AbortError 拒绝，交给调用方区分「取消」与「失败」', async () => {
@@ -191,9 +211,49 @@ describe('streamChat（fetch + ReadableStream）', () => {
     )
 
     const controller = new AbortController()
-    const pending = streamChat({ ...REQUEST, signal: controller.signal }, {})
+    const pending = streamNotebookChat(
+      NOTEBOOK_ID,
+      { ...REQUEST, signal: controller.signal },
+      {},
+    )
     controller.abort()
 
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+  })
+})
+
+describe('会话与历史消息接口', () => {
+  it('listConversations 走 GET /notebooks/{id}/conversations 并解包', async () => {
+    const conversations = [
+      {
+        conversation_id: 'conv-1',
+        title: '矩阵的秩',
+        created_at: '2026-11-17T08:00:00Z',
+        last_message_at: '2026-11-17T08:05:00Z',
+        message_count: 4,
+      },
+    ]
+    const getSpy = vi.spyOn(http, 'get').mockResolvedValue({ data: { conversations } })
+
+    await expect(listConversations(NOTEBOOK_ID)).resolves.toEqual(conversations)
+    expect(getSpy).toHaveBeenCalledWith('/notebooks/nb-1/conversations')
+  })
+
+  it('loadConversationMessages 走 .../messages 并解包', async () => {
+    const messages = [
+      { role: 'user', content: '问', created_at: '2026-11-17T08:00:00Z', sources: null },
+      {
+        role: 'assistant',
+        content: '答',
+        created_at: '2026-11-17T08:01:00Z',
+        sources: [
+          { doc_title: '线性代数.pdf', chunk_index: 0, score: 0.8, content: '矩阵…' },
+        ],
+      },
+    ]
+    const getSpy = vi.spyOn(http, 'get').mockResolvedValue({ data: { messages } })
+
+    await expect(loadConversationMessages(NOTEBOOK_ID, 'conv-1')).resolves.toEqual(messages)
+    expect(getSpy).toHaveBeenCalledWith('/notebooks/nb-1/conversations/conv-1/messages')
   })
 })

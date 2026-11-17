@@ -4,17 +4,23 @@ import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
 
 /**
- * 子组件全部 stub 掉，只关心顶栏：登出入口、学习路径标签。
+ * 登录后的顶栏：登出入口（清 token 回登录页）、不展示内部 session id。
  * 依赖的 API 模块整体替换，避免真的发请求。
  */
-vi.mock('../api/documents', () => ({
-  listDocuments: vi.fn().mockResolvedValue({ documents: [], total: 0 }),
-  uploadDocument: vi.fn(),
-  deleteDocument: vi.fn(),
-  searchDocuments: vi.fn(),
+vi.mock('../api/notebooks', () => ({
+  listNotebooks: vi.fn().mockResolvedValue([]),
+  createNotebook: vi.fn(),
+  getNotebook: vi.fn(),
+  renameNotebook: vi.fn(),
+  deleteNotebook: vi.fn(),
+}))
+vi.mock('../api/chat', () => ({
+  streamNotebookChat: vi.fn(),
+  listConversations: vi.fn().mockResolvedValue([]),
+  loadConversationMessages: vi.fn().mockResolvedValue([]),
 }))
 vi.mock('../api/index', () => ({
-  default: { get: vi.fn(), post: vi.fn(), delete: vi.fn() },
+  default: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() },
   AUTH_LOGOUT_EVENT: 'auth:logout',
 }))
 
@@ -25,15 +31,10 @@ import { useAuthStore } from '../stores/auth'
 function mountApp() {
   const pinia = createPinia()
   setActivePinia(pinia)
-  return mount(App, {
-    global: {
-      plugins: [pinia],
-      stubs: { ChatBox: true, DocumentPanel: true },
-    },
-  })
+  return mount(App, { global: { plugins: [pinia] } })
 }
 
-describe('顶栏交互', () => {
+describe('登录后的顶栏', () => {
   beforeEach(() => {
     localStorage.clear()
     vi.clearAllMocks()
@@ -46,6 +47,7 @@ describe('顶栏交互', () => {
     localStorage.setItem('chat_session_id', 'stale-session')
 
     const wrapper = mountApp()
+    await flushPromises()
     const auth = useAuthStore()
     expect(auth.isLoggedIn).toBe(true)
     expect(wrapper.find('.login').exists()).toBe(false)
@@ -68,22 +70,12 @@ describe('顶栏交互', () => {
     expect(wrapper.find('.login__form').exists()).toBe(true)
   })
 
-  it('学习路径按钮始终带文字标签（窄屏也不只留 emoji）', () => {
-    localStorage.setItem('access_token', 'token-1')
-
-    const wrapper = mountApp()
-
-    const labels = wrapper.findAll('.path-toggle__label').map((node) => node.text())
-    expect(labels).toEqual(['日常解释', '深度理解', '考试专注'])
-  })
-
-  it('顶栏不再展示原始 session id', () => {
+  it('对话区不展示原始 session id', () => {
     localStorage.setItem('access_token', 'token-1')
     localStorage.setItem('chat_session_id', 'f7cfa05d-1111-2222-3333-444455556666')
 
     const pinia = createPinia()
     setActivePinia(pinia)
-    // ChatBox 不在 App 里 stub，直接挂载以覆盖它自己的 header
     const wrapper = mount(ChatBox, { global: { plugins: [pinia] } })
 
     expect(wrapper.text()).not.toContain('会话')

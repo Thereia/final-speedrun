@@ -1,0 +1,171 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+import { flushPromises, mount } from '@vue/test-utils'
+
+const api = vi.hoisted(() => ({
+  listNotebooks: vi.fn(),
+  createNotebook: vi.fn(),
+  getNotebook: vi.fn(),
+  renameNotebook: vi.fn(),
+  deleteNotebook: vi.fn(),
+}))
+
+vi.mock('../api/notebooks', () => api)
+
+import NotebooksHome from '../views/NotebooksHome.vue'
+import type { NotebookSummary } from '../api/notebooks'
+
+function summary(patch: Partial<NotebookSummary> = {}): NotebookSummary {
+  return {
+    notebook_id: 'nb-1',
+    title: '操作系统复习',
+    created_at: '2026-11-17T08:00:00Z',
+    updated_at: '2026-11-17T09:00:00Z',
+    file_count: 3,
+    ...patch,
+  }
+}
+
+function mountHome() {
+  const pinia = createPinia()
+  setActivePinia(pinia)
+  return mount(NotebooksHome, { global: { plugins: [pinia] } })
+}
+
+describe('笔记本列表页', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    // 先还原 prompt/confirm 之类的 spy，再重置 API 替身（restoreAllMocks 会清掉 vi.fn 的实现）
+    vi.restoreAllMocks()
+    api.listNotebooks.mockReset().mockResolvedValue([])
+    api.createNotebook.mockReset()
+    api.renameNotebook.mockReset()
+    api.deleteNotebook.mockReset()
+  })
+
+  it('没有笔记本时显示空态并引导「新建一个笔记本开始」', async () => {
+    const wrapper = mountHome()
+    await flushPromises()
+
+    const empty = wrapper.get('.notebooks-home__empty')
+    expect(empty.text()).toContain('还没有笔记本')
+    expect(empty.text()).toContain('新建一个笔记本开始')
+    expect(wrapper.findAll('.notebook-card')).toHaveLength(0)
+  })
+
+  it('卡片显示标题、创建时间与来源数', async () => {
+    api.listNotebooks.mockResolvedValue([
+      summary(),
+      summary({ notebook_id: 'nb-2', title: '数据结构', file_count: 0 }),
+    ])
+
+    const wrapper = mountHome()
+    await flushPromises()
+
+    const cards = wrapper.findAll('.notebook-card')
+    expect(cards).toHaveLength(2)
+    expect(cards[0]?.text()).toContain('操作系统复习')
+    expect(cards[0]?.text()).toContain('3 个来源')
+    expect(cards[0]?.get('.notebook-card__date').text()).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+    expect(cards[1]?.text()).toContain('0 个来源')
+  })
+
+  it('点「新建笔记本」输入名称后创建，卡片立刻出现', async () => {
+    api.createNotebook.mockResolvedValue(
+      summary({ notebook_id: 'nb-9', title: '操作系统复习' }),
+    )
+    const wrapper = mountHome()
+    await flushPromises()
+
+    await wrapper.get('.notebooks-home__empty .notebooks-home__primary').trigger('click')
+    await wrapper.get('.notebooks-home__create-input').setValue('操作系统复习')
+    await wrapper.get('.notebooks-home__create').trigger('submit')
+    await flushPromises()
+
+    expect(api.createNotebook).toHaveBeenCalledWith('操作系统复习')
+    expect(wrapper.findAll('.notebook-card')).toHaveLength(1)
+    expect(wrapper.text()).toContain('操作系统复习')
+    expect(wrapper.find('.notebooks-home__empty').exists()).toBe(false)
+  })
+
+  it('点卡片发出 open 事件（由 App 切到工作区）', async () => {
+    api.listNotebooks.mockResolvedValue([summary()])
+    const wrapper = mountHome()
+    await flushPromises()
+
+    await wrapper.get('[aria-label="打开笔记本 操作系统复习"]').trigger('click')
+
+    expect(wrapper.emitted('open')).toEqual([['nb-1']])
+  })
+
+  it('菜单里的重命名走 PATCH 并更新卡片标题', async () => {
+    api.listNotebooks.mockResolvedValue([summary()])
+    api.renameNotebook.mockResolvedValue({
+      notebook_id: 'nb-1',
+      title: '操作系统（新）',
+      updated_at: '2026-11-17T12:00:00Z',
+    })
+    vi.spyOn(window, 'prompt').mockReturnValue('操作系统（新）')
+
+    const wrapper = mountHome()
+    await flushPromises()
+
+    const renameButton = wrapper
+      .findAll('button')
+      .find((button) => button.text() === '重命名')
+    expect(renameButton).toBeTruthy()
+    await renameButton?.trigger('click')
+    await flushPromises()
+
+    expect(api.renameNotebook).toHaveBeenCalledWith('nb-1', '操作系统（新）')
+    expect(wrapper.text()).toContain('操作系统（新）')
+  })
+
+  it('取消重命名时不发请求', async () => {
+    api.listNotebooks.mockResolvedValue([summary()])
+    vi.spyOn(window, 'prompt').mockReturnValue(null)
+
+    const wrapper = mountHome()
+    await flushPromises()
+
+    const renameButton = wrapper.findAll('button').find((button) => button.text() === '重命名')
+    await renameButton?.trigger('click')
+    await flushPromises()
+
+    expect(api.renameNotebook).not.toHaveBeenCalled()
+  })
+
+  it('确认删除后卡片消失', async () => {
+    api.listNotebooks.mockResolvedValue([summary()])
+    api.deleteNotebook.mockResolvedValue(undefined)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    const wrapper = mountHome()
+    await flushPromises()
+
+    const deleteButton = wrapper.findAll('button').find((button) => button.text() === '删除')
+    expect(deleteButton).toBeTruthy()
+    await deleteButton?.trigger('click')
+    await flushPromises()
+
+    expect(api.deleteNotebook).toHaveBeenCalledWith('nb-1')
+    expect(wrapper.findAll('.notebook-card')).toHaveLength(0)
+    expect(wrapper.find('.notebooks-home__empty').exists()).toBe(true)
+  })
+
+  it('取消删除时保留卡片', async () => {
+    api.listNotebooks.mockResolvedValue([summary()])
+    vi.spyOn(window, 'confirm').mockReturnValue(false)
+
+    const wrapper = mountHome()
+    await flushPromises()
+
+    const deleteButton = wrapper.findAll('button').find((button) => button.text() === '删除')
+    await deleteButton?.trigger('click')
+    await flushPromises()
+
+    expect(api.deleteNotebook).not.toHaveBeenCalled()
+    expect(wrapper.findAll('.notebook-card')).toHaveLength(1)
+  })
+})

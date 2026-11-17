@@ -30,7 +30,7 @@ function onKeydown(event: KeyboardEvent): void {
 }
 
 function resetConversation(): void {
-  chatStore.reset()
+  chatStore.startNewConversation()
   draft.value = ''
 }
 </script>

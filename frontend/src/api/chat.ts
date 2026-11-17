@@ -1,18 +1,245 @@
-import http from './index'
-import type { ChatOptions, ChatRequest, ChatResponse } from '../types'
+import http, { ApiRequestError, AUTH_LOGOUT_EVENT } from './index'
+import type {
+  ChatHistoryMessage,
+  ChatOptions,
+  ChatRequest,
+  ChatSource,
+  ChatStreamEvent,
+  ConversationSummary,
+} from '../types'
 
 /**
- * 发送一条对话消息。
+ * 对话 API：笔记本内的流式问答 + 历史会话读取。
  *
- * POST /api/chat/（保留尾斜杠，避免 FastAPI 307 重定向后 POST 请求体丢失）
+ * 契约来源：docs/adr-001-message-persistence.md 第六节。
  *
- * - document_ids 有值：Agent 只在选中文档内检索
- * - document_ids 为 undefined：全量检索（与后端 None 语义一致）
+ * 流式部分不用 axios：axios 要等响应结束才交出 body，拿不到「边收边渲染」；
+ * 这里用 fetch 的 ReadableStream 自己按空行切帧（帧契约见 backend/agent/events.py）。
  */
-export async function sendMessage(
+
+/** 流式对话的回调集合；调用方（chat store）只关心事件，不关心字节流 */
+export interface ChatStreamHandlers {
+  /** stage 是稳定 id（retrieve/...），label 是中文文案 */
+  onStage?: (stage: string, label: string) => void
+  onSources?: (sources: ChatSource[]) => void
+  onToken?: (text: string) => void
+  onDone?: (payload: {
+    conversation_id: string
+    knowledge_points: string[]
+    selected_tools: string[]
+  }) => void
+  onError?: (message: string) => void
+}
+
+function streamUrl(notebookId: string): string {
+  return `/api/notebooks/${encodeURIComponent(notebookId)}/chat/stream`
+}
+
+/** fetch 不经过 axios 拦截器，鉴权头要自己补 */
+function authHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  }
+  if (typeof localStorage === 'undefined') {
+    return headers
+  }
+  const token = localStorage.getItem('access_token')
+  if (token) {
+    headers.Authorization = `Bearer ${token}`
+  }
+  return headers
+}
+
+interface ErrorBody {
+  detail?: string | Array<{ msg?: string }>
+  code?: number
+  message?: string
+}
+
+/** 解析流打开前的错误响应（与 axios 拦截器同样的两种 envelope） */
+async function readErrorResponse(response: Response): Promise<ApiRequestError> {
+  let body: ErrorBody | null = null
+  try {
+    body = (await response.json()) as ErrorBody
+  } catch {
+    body = null
+  }
+
+  const detail = body?.detail
+  const detailMessage =
+    typeof detail === 'string'
+      ? detail
+      : Array.isArray(detail) && typeof detail[0]?.msg === 'string'
+        ? detail[0].msg
+        : undefined
+  const message =
+    detailMessage ??
+    (typeof body?.message === 'string' && body.message.trim().length > 0
+      ? body.message
+      : undefined) ??
+    `请求失败（HTTP ${response.status}）`
+
+  return new ApiRequestError(message, response.status, body)
+}
+
+/** 401 与 axios 拦截器保持一致：清本地登录态并广播，App.vue 切回登录页 */
+function handleUnauthorized(): void {
+  if (typeof localStorage !== 'undefined') {
+    localStorage.removeItem('access_token')
+    localStorage.removeItem('refresh_token')
+    localStorage.removeItem('username')
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(AUTH_LOGOUT_EVENT))
+  }
+}
+
+/** 一帧原文 → 事件对象；空帧与损坏帧返回 null（不让一帧坏数据打断整条流） */
+export function parseSseFrame(rawFrame: string): ChatStreamEvent | null {
+  const dataLines: string[] = []
+  for (const line of rawFrame.split('\n')) {
+    // 忽略 SSE 注释（以冒号开头）和其他字段（event:/id:/retry:），只认 data:
+    if (line.startsWith('data:')) {
+      dataLines.push(line.slice('data:'.length).replace(/^ /, ''))
+    }
+  }
+  if (dataLines.length === 0) {
+    return null
+  }
+
+  const payload = dataLines.join('\n').trim()
+  if (payload.length === 0) {
+    return null
+  }
+
+  try {
+    const parsed = JSON.parse(payload) as { type?: unknown }
+    if (typeof parsed.type !== 'string') {
+      return null
+    }
+    return parsed as ChatStreamEvent
+  } catch {
+    return null
+  }
+}
+
+/** 把一帧事件派发给对应回调；未知类型忽略（后端加帧时旧前端不会崩） */
+function dispatch(event: ChatStreamEvent, handlers: ChatStreamHandlers): void {
+  switch (event.type) {
+    case 'stage':
+      handlers.onStage?.(event.stage, event.label)
+      break
+    case 'sources':
+      handlers.onSources?.(event.sources ?? [])
+      break
+    case 'token':
+      handlers.onToken?.(event.text ?? '')
+      break
+    case 'done':
+      handlers.onDone?.({
+        conversation_id: event.conversation_id,
+        knowledge_points: event.knowledge_points ?? [],
+        selected_tools: event.selected_tools ?? [],
+      })
+      break
+    case 'error':
+      handlers.onError?.(event.message ?? '对话失败')
+      break
+    default:
+      break
+  }
+}
+
+/**
+ * 发起笔记本内的流式对话并逐帧回调，直到流结束。
+ *
+ * 抛出：
+ * - 流打开前的 HTTP 错误 → ApiRequestError（401/403/404 的文案可直接展示）
+ * - 用户取消 → DOMException，name 为 'AbortError'
+ * - 网络中断 → TypeError 等原始异常
+ */
+export async function streamNotebookChat(
+  notebookId: string,
   req: ChatRequest & ChatOptions,
-): Promise<ChatResponse> {
+  handlers: ChatStreamHandlers = {},
+): Promise<void> {
   const { signal, ...body } = req
-  const { data } = await http.post<ChatResponse>('/chat/', body, { signal })
-  return data
+
+  const response = await fetch(streamUrl(notebookId), {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(body),
+    signal,
+  })
+
+  if (!response.ok) {
+    if (response.status === 401) {
+      handleUnauthorized()
+    }
+    throw await readErrorResponse(response)
+  }
+  if (!response.body) {
+    throw new ApiRequestError('流式响应缺少响应体，请稍后重试')
+  }
+
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  /** 从缓冲里切出所有完整帧（空行分隔，兼容 \r\n） */
+  const flushFrames = (): void => {
+    for (;;) {
+      const match = /\r?\n\r?\n/.exec(buffer)
+      if (!match) {
+        return
+      }
+      const rawFrame = buffer.slice(0, match.index)
+      buffer = buffer.slice(match.index + match[0].length)
+      const event = parseSseFrame(rawFrame)
+      if (event) {
+        dispatch(event, handlers)
+      }
+    }
+  }
+
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) {
+      break
+    }
+    buffer += decoder.decode(value, { stream: true })
+    flushFrames()
+  }
+
+  // 收尾：冲掉解码器与缓冲里最后一帧（正常后端每帧都以空行结尾）
+  buffer += decoder.decode()
+  flushFrames()
+  if (buffer.trim().length > 0) {
+    const event = parseSseFrame(buffer)
+    if (event) {
+      dispatch(event, handlers)
+    }
+  }
+}
+
+/** GET /notebooks/{id}/conversations —— 笔记本内的历史会话 */
+export async function listConversations(notebookId: string): Promise<ConversationSummary[]> {
+  const { data } = await http.get<{ conversations: ConversationSummary[] }>(
+    `/notebooks/${encodeURIComponent(notebookId)}/conversations`,
+  )
+  return data.conversations ?? []
+}
+
+/** GET /notebooks/{id}/conversations/{cid}/messages —— 某会话的全部消息 */
+export async function loadConversationMessages(
+  notebookId: string,
+  conversationId: string,
+): Promise<ChatHistoryMessage[]> {
+  const { data } = await http.get<{ messages: ChatHistoryMessage[] }>(
+    `/notebooks/${encodeURIComponent(notebookId)}/conversations/${encodeURIComponent(
+      conversationId,
+    )}/messages`,
+  )
+  return data.messages ?? []
 }

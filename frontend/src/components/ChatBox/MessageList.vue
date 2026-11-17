@@ -33,7 +33,7 @@ onMounted(scrollToBottom)
 <template>
   <div ref="listRef" class="message-list" role="log" aria-live="polite" aria-label="对话消息">
     <p v-if="chatStore.messages.length === 0 && !chatStore.isLoading" class="message-list__empty">
-      选中文档后提问，或直接开始对话。
+      直接提问即可：回答会基于本笔记本内的全部文件。
     </p>
 
     <article

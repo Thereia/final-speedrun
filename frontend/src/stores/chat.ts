@@ -1,11 +1,16 @@
 import { computed, onScopeDispose, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { streamChat } from '../api/chatStream'
-import { useDocumentsStore } from './documents'
+import {
+  listConversations,
+  loadConversationMessages,
+  streamNotebookChat,
+} from '../api/chat'
 import type {
+  ChatHistoryMessage,
   ChatOptions,
   ChatRequest,
   ChatSource,
+  ConversationSummary,
   LearningPath,
   Message,
   MessageRole,
@@ -14,8 +19,12 @@ import type {
 /** 前端消息自增序号：与时间戳组合成稳定且唯一的列表 key */
 let messageSeq = 0
 
-/** session_id 的本地存储键：刷新页面后要能续上同一会话 */
-const SESSION_KEY = 'chat_session_id'
+/** 每个笔记本单独记「上次打开的会话」，刷新后能回到同一会话 */
+const CONVERSATION_KEY_PREFIX = 'chat_conversation_id:'
+
+function conversationStorageKey(notebookId: string): string {
+  return `${CONVERSATION_KEY_PREFIX}${notebookId}`
+}
 
 function createMessage(
   role: MessageRole,
@@ -38,24 +47,35 @@ function isCancelled(error: unknown): boolean {
   return error.name === 'CanceledError' || error.name === 'AbortError'
 }
 
+function messageOf(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback
+}
+
 /**
- * 聊天 Store：消息历史 + 流式状态 + 会话 ID + 学习路径。
+ * 聊天 Store：笔记本内的消息历史 + 会话列表 + 流式状态。
  *
- * 发送走 POST /api/chat/stream（SSE，见 api/chatStream.ts）：
- * - 一发出就插入一条空的 assistant 消息，token 帧到达即追加，用户看见逐字生成
+ * 一轮问答走 POST /notebooks/{id}/chat/stream：
+ * - 一发出就插入一条空的 assistant 消息，token 帧到达即追加
  * - stage 帧驱动等待区显示「正在检索文档」这类阶段文案
- * - sources 帧挂到这条 assistant 消息上，渲染成可折叠的「参考来源」
- * - done 帧写入 session_id（持久化）与 knowledge_points
+ * - sources 帧挂到 assistant 消息上，渲染成可折叠的「参考来源」
+ * - done 帧写入 conversation_id（按笔记本持久化）与 knowledge_points
  *
- * 仍然保留：elapsedSeconds（等待时长）、cancel()（随时放弃）、session_id 持久化。
- * 流式中断时已渲染内容不清空，只标记 interrupted 并提示可重试。
+ * 刷新恢复：App 记住当前笔记本，本 store 记住每个笔记本上次的会话，
+ * 进入工作区时拉会话列表 + 该会话的历史消息。
  */
 export const useChatStore = defineStore('chat', () => {
+  /** 当前笔记本；null = 还没进入工作区 */
+  const notebookId = ref<string | null>(null)
   const messages = ref<Message[]>([])
-  /** null = 新会话；首次发送后由后端返回并固化为后续请求的 session_id */
-  const sessionId = ref<string | null>(localStorage.getItem(SESSION_KEY))
+  /** 当前笔记本的历史会话列表 */
+  const conversations = ref<ConversationSummary[]>([])
+  /** 当前会话；null = 新会话（尚未产生 conversation_id） */
+  const activeConversationId = ref<string | null>(null)
   const learningPath = ref<LearningPath>('C')
+
   const isLoading = ref(false)
+  const isLoadingConversations = ref(false)
+  const isLoadingHistory = ref(false)
   const errorMessage = ref<string | null>(null)
   /** 本次请求是否被用户主动取消（区别于失败） */
   const cancelled = ref(false)
@@ -67,9 +87,21 @@ export const useChatStore = defineStore('chat', () => {
   const elapsedSeconds = ref(0)
 
   const stageLabel = computed<string | null>(() => currentStage.value?.label ?? null)
+  const hasMessages = computed<boolean>(() => messages.value.length > 0)
+  const currentConversation = computed<ConversationSummary | null>(
+    () =>
+      conversations.value.find(
+        (conversation) => conversation.conversation_id === activeConversationId.value,
+      ) ?? null,
+  )
 
   let controller: AbortController | null = null
   let timer: ReturnType<typeof setInterval> | null = null
+  /**
+   * 会话代次：新建会话 / 切换会话 / 切换笔记本都会 +1。
+   * 在途请求的回调发现代次变了就丢弃，避免把上一会话的 token 写进新会话。
+   */
+  let generation = 0
 
   function stopTimer(): void {
     if (timer !== null) {
@@ -78,12 +110,24 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  function persistSession(id: string | null): void {
-    if (id) {
-      localStorage.setItem(SESSION_KEY, id)
-    } else {
-      localStorage.removeItem(SESSION_KEY)
+  function persistConversation(id: string | null): void {
+    const notebook = notebookId.value
+    if (!notebook || typeof localStorage === 'undefined') {
+      return
     }
+    const key = conversationStorageKey(notebook)
+    if (id) {
+      localStorage.setItem(key, id)
+    } else {
+      localStorage.removeItem(key)
+    }
+  }
+
+  function storedConversation(notebook: string): string | null {
+    if (typeof localStorage === 'undefined') {
+      return null
+    }
+    return localStorage.getItem(conversationStorageKey(notebook))
   }
 
   function setLearningPath(path: LearningPath): void {
@@ -110,12 +154,131 @@ export const useChatStore = defineStore('chat', () => {
     controller.abort()
   }
 
-  /** 开启新会话：清空消息与 session_id */
-  function reset(): void {
+  /** 后端历史消息 → 前端消息列表 */
+  function toMessages(history: ChatHistoryMessage[]): Message[] {
+    return history.map((item, index) => ({
+      id: `history-${index}-${item.created_at}`,
+      role: item.role,
+      content: item.content,
+      sources: item.sources ?? undefined,
+      timestamp: item.created_at,
+    }))
+  }
+
+  /** 拉取当前笔记本的会话列表；拉取失败返回 false（调用方不要据此清本地指针） */
+  async function loadConversations(): Promise<boolean> {
+    const notebook = notebookId.value
+    if (!notebook) {
+      return false
+    }
+    isLoadingConversations.value = true
+    try {
+      const list = await listConversations(notebook)
+      if (notebookId.value === notebook) {
+        conversations.value = list
+      }
+      return true
+    } catch (error) {
+      if (notebookId.value === notebook) {
+        errorMessage.value = messageOf(error, '会话列表加载失败')
+      }
+      return false
+    } finally {
+      if (notebookId.value === notebook) {
+        isLoadingConversations.value = false
+      }
+    }
+  }
+
+  /** 点历史会话：加载该会话的全部消息，之后可继续追问 */
+  async function selectConversation(conversationId: string): Promise<void> {
+    const notebook = notebookId.value
+    if (!notebook) {
+      return
+    }
+    cancel()
+    generation += 1
+    isLoadingHistory.value = true
+    errorMessage.value = null
+    cancelled.value = false
+    interrupted.value = false
+    try {
+      const history = await loadConversationMessages(notebook, conversationId)
+      if (notebookId.value !== notebook) {
+        return
+      }
+      messages.value = toMessages(history)
+      activeConversationId.value = conversationId
+      persistConversation(conversationId)
+    } catch (error) {
+      if (notebookId.value === notebook) {
+        errorMessage.value = messageOf(error, '历史消息加载失败')
+      }
+    } finally {
+      if (notebookId.value === notebook) {
+        isLoadingHistory.value = false
+      }
+    }
+  }
+
+  /**
+   * 进入工作区时调用：切到该笔记本并恢复上次的会话与消息。
+   *
+   * 同一个笔记本内重复调用（例如从列表返回）不会清空已有消息。
+   */
+  async function loadForNotebook(nextNotebookId: string): Promise<void> {
+    if (notebookId.value !== nextNotebookId) {
+      generation += 1
+      stopTimer()
+      controller?.abort()
+      controller = null
+      notebookId.value = nextNotebookId
+      messages.value = []
+      conversations.value = []
+      activeConversationId.value = null
+      errorMessage.value = null
+      cancelled.value = false
+      interrupted.value = false
+      currentStage.value = null
+      elapsedSeconds.value = 0
+      isLoading.value = false
+    }
+
+    const loaded = await loadConversations()
+    if (!loaded || notebookId.value !== nextNotebookId) {
+      return
+    }
+
+    const stored = storedConversation(nextNotebookId)
+    if (!stored) {
+      return
+    }
+    const exists = conversations.value.some(
+      (conversation) => conversation.conversation_id === stored,
+    )
+    if (!exists) {
+      // 会话已被删（或列表还没回来）：清掉本地指针，避免反复请求 404
+      if (notebookId.value === nextNotebookId) {
+        persistConversation(null)
+        if (activeConversationId.value === stored) {
+          activeConversationId.value = null
+          messages.value = []
+        }
+      }
+      return
+    }
+    if (activeConversationId.value !== stored) {
+      await selectConversation(stored)
+    }
+  }
+
+  /** 开启新会话：清空消息与当前会话，但保留会话列表 */
+  function startNewConversation(): void {
+    generation += 1
     cancel()
     messages.value = []
-    sessionId.value = null
-    persistSession(null)
+    activeConversationId.value = null
+    persistConversation(null)
     errorMessage.value = null
     cancelled.value = false
     interrupted.value = false
@@ -123,23 +286,32 @@ export const useChatStore = defineStore('chat', () => {
     elapsedSeconds.value = 0
   }
 
+  /** 兼容旧调用名：等价于开启新会话 */
+  function reset(): void {
+    startNewConversation()
+  }
+
   /**
    * 发送一条消息并以流式方式接收回答。
    *
-   * document_ids 组装规则：
-   * - 有勾选 → 传选中 ID 数组（Agent 只在选中文档内检索）
-   * - 无勾选 → undefined，JSON 序列化时不出现该字段，等价于后端 None（全量检索）
+   * 当前会话有 conversation_id 就带上去（后端校验归属并续上上下文），
+   * 没有就由后端新建会话，done 帧返回新的 conversation_id。
    */
   async function send(content: string): Promise<void> {
     const text = content.trim()
+    const notebook = notebookId.value
+    if (notebook === null) {
+      errorMessage.value = '请先打开一个笔记本'
+      return
+    }
     if (text.length === 0 || isLoading.value) {
       return
     }
 
-    const documentsStore = useDocumentsStore()
     const assistantMessage = createMessage('assistant', '', { streaming: true })
-
     messages.value = [...messages.value, createMessage('user', text), assistantMessage]
+
+    const attempt = generation
     isLoading.value = true
     errorMessage.value = null
     cancelled.value = false
@@ -157,98 +329,115 @@ export const useChatStore = defineStore('chat', () => {
 
     /** done 或 error 帧到达即视为按契约收尾（用于识别静默断流） */
     let sawTerminalFrame = false
-
-    const applySources = (sources: ChatSource[]): void => {
-      patchMessage(assistantId, { sources })
-    }
+    const isCurrent = (): boolean => generation === attempt
 
     try {
       const request: ChatRequest & ChatOptions = {
-        session_id: sessionId.value ?? undefined,
         message: text,
         learning_path: learningPath.value,
-        document_ids: documentsStore.hasSelection ? documentsStore.selectedIdList : undefined,
+        conversation_id: activeConversationId.value ?? undefined,
         signal: controller.signal,
       }
 
-      await streamChat(request, {
+      await streamNotebookChat(notebook, request, {
         onStage: (stage, label) => {
+          if (!isCurrent()) return
           currentStage.value = { id: stage, label }
         },
-        onSources: (sources) => {
-          applySources(sources)
+        onSources: (sources: ChatSource[]) => {
+          if (!isCurrent()) return
+          patchMessage(assistantId, { sources })
         },
         onToken: (chunk) => {
+          if (!isCurrent()) return
           appendToken(assistantId, chunk)
         },
         onDone: (payload) => {
+          if (!isCurrent()) return
           sawTerminalFrame = true
-          sessionId.value = payload.session_id
-          persistSession(payload.session_id)
+          activeConversationId.value = payload.conversation_id
+          persistConversation(payload.conversation_id)
           patchMessage(assistantId, {
             knowledge_points: payload.knowledge_points,
             selected_tools: payload.selected_tools,
           })
+          // 新会话第一次 done 后刷新列表，标题/条数才能出现
+          void loadConversations()
         },
         onError: (message) => {
+          if (!isCurrent()) return
           sawTerminalFrame = true
           errorMessage.value = message
         },
       })
 
       // 流正常关闭但没收到 done：多半是连接被中途掐断
-      if (!sawTerminalFrame) {
+      if (isCurrent() && !sawTerminalFrame) {
         interrupted.value = true
         errorMessage.value = '连接中断，回答可能不完整，可重试'
       }
     } catch (error) {
-      if (isCancelled(error) || cancelled.value) {
-        // 用户主动取消：明确告知，而不是伪装成失败
-        cancelled.value = true
-        errorMessage.value = null
-      } else {
-        // 网络/解析异常：已收到的 token 留在消息里，不清空
-        interrupted.value = true
-        errorMessage.value =
-          error instanceof Error ? error.message : '回答生成中断，已保留已生成内容，请重试'
+      if (isCurrent()) {
+        if (isCancelled(error) || cancelled.value) {
+          // 用户主动取消：明确告知，而不是伪装成失败
+          cancelled.value = true
+          errorMessage.value = null
+        } else {
+          // 网络/解析异常：已收到的 token 留在消息里，不清空
+          interrupted.value = true
+          errorMessage.value =
+            error instanceof Error ? error.message : '回答生成中断，已保留已生成内容，请重试'
+        }
       }
     } finally {
       stopTimer()
       controller = null
-      isLoading.value = false
-      currentStage.value = null
-      patchMessage(assistantId, { streaming: false })
+      if (isCurrent()) {
+        isLoading.value = false
+        currentStage.value = null
+        patchMessage(assistantId, { streaming: false })
 
-      // 一个字都没收到的占位气泡没有信息量，去掉；有内容或来源则保留
-      messages.value = messages.value.filter(
-        (message) =>
-          message.id !== assistantId ||
-          message.content.length > 0 ||
-          (message.sources?.length ?? 0) > 0,
-      )
+        // 一个字都没收到的占位气泡没有信息量，去掉；有内容或来源则保留
+        messages.value = messages.value.filter(
+          (message) =>
+            message.id !== assistantId ||
+            message.content.length > 0 ||
+            (message.sources?.length ?? 0) > 0,
+        )
+      }
     }
   }
 
-  // 组件卸载时别留下定时器和在途请求
+  // 组件卸载时别留下定时器和在途请求（页面刷新时浏览器会自行中断）
   onScopeDispose(() => {
     stopTimer()
     controller?.abort()
   })
 
   return {
+    notebookId,
     messages,
-    sessionId,
+    conversations,
+    activeConversationId,
+    currentConversation,
     learningPath,
     isLoading,
+    isLoadingConversations,
+    isLoadingHistory,
     errorMessage,
     cancelled,
     interrupted,
     currentStage,
     stageLabel,
     elapsedSeconds,
+    hasMessages,
     send,
     cancel,
     setLearningPath,
+    startNewConversation,
     reset,
+    loadForNotebook,
+    loadConversations,
+    selectConversation,
   }
 })

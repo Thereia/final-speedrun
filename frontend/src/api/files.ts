@@ -1,0 +1,56 @@
+import http from './index'
+
+/**
+ * 笔记本文件 API。
+ *
+ * 契约来源：docs/adr-001-message-persistence.md 第六节 + 后端 T1 实现：
+ * - POST /notebooks/{id}/files（multipart，字段名 file，没有 category）
+ * - DELETE /notebooks/{id}/files/{file_id} → 204（引用归零才真删文件与切片）
+ */
+
+/** 上传响应：deduped=true 表示同一内容此前已入库，只补了笔记本关系 */
+export interface NotebookUploadResponse {
+  file_id: string
+  title: string
+  chunk_count: number
+  deduped: boolean
+}
+
+/**
+ * 上传文件到笔记本。
+ *
+ * @param onProgress 0-100 上传进度（Store 用来画进度条）
+ */
+export async function uploadNotebookFile(
+  notebookId: string,
+  file: File,
+  onProgress?: (percent: number) => void,
+): Promise<NotebookUploadResponse> {
+  const form = new FormData()
+  form.append('file', file, file.name)
+
+  const { data } = await http.post<NotebookUploadResponse>(
+    `/notebooks/${encodeURIComponent(notebookId)}/files`,
+    form,
+    {
+      timeout: 300_000, // 解析 + embedding 入库比普通请求慢
+      onUploadProgress: (event) => {
+        if (!onProgress || typeof event.total !== 'number' || event.total <= 0) {
+          return
+        }
+        onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)))
+      },
+    },
+  )
+  return data
+}
+
+/** 从笔记本移除文件（只删关系；所有笔记本都不再引用时才删文件本体） */
+export async function deleteNotebookFile(
+  notebookId: string,
+  fileId: string,
+): Promise<void> {
+  await http.delete(
+    `/notebooks/${encodeURIComponent(notebookId)}/files/${encodeURIComponent(fileId)}`,
+  )
+}
