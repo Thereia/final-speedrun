@@ -109,7 +109,7 @@ function formatCreatedAt(iso: string): string {
   padding-right: 28px;
   overflow: hidden;
   color: var(--color-text);
-  font-size: 14px;
+  font-size: var(--font-size-title);
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -122,7 +122,7 @@ function formatCreatedAt(iso: string): string {
   gap: 10px;
   margin: 0;
   color: var(--color-text-muted);
-  font-size: 12px;
+  font-size: var(--font-size-aux);
 }
 
 .notebook-card__sources {
@@ -130,7 +130,7 @@ function formatCreatedAt(iso: string): string {
   border-radius: 999px;
   background-color: var(--color-surface-3);
   color: var(--color-text-muted);
-  font-size: 11px;
+  font-size: var(--font-size-aux);
 }
 
 .notebook-card__menu {
@@ -183,7 +183,7 @@ function formatCreatedAt(iso: string): string {
   border-radius: 4px;
   background: transparent;
   color: var(--color-text);
-  font-size: 12px;
+  font-size: var(--font-size-ui);
   text-align: left;
 }
 

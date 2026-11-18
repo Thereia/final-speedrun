@@ -273,14 +273,14 @@ async function onDelete(file: NotebookFile): Promise<void> {
 
 .file-panel__title {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--font-size-title);
   font-weight: 600;
   letter-spacing: 0.3px;
 }
 
 .file-panel__count {
   color: var(--color-text-muted);
-  font-size: 11px;
+  font-size: var(--font-size-aux);
 }
 
 .file-panel__upload {
@@ -318,11 +318,11 @@ async function onDelete(file: NotebookFile): Promise<void> {
 
 .file-panel__upload-text {
   color: var(--color-text);
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
 }
 
 .file-panel__upload-hint {
-  font-size: 11px;
+  font-size: var(--font-size-aux);
 }
 
 .file-panel__progress {
@@ -340,7 +340,7 @@ async function onDelete(file: NotebookFile): Promise<void> {
 
 .file-panel__feedback {
   margin: 0;
-  font-size: 12px;
+  font-size: var(--font-size-aux);
 }
 
 .file-panel__feedback--success {
@@ -355,7 +355,7 @@ async function onDelete(file: NotebookFile): Promise<void> {
   margin: 0;
   padding: 10px 12px 14px;
   color: var(--color-text-muted);
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
   line-height: 1.6;
 }
 
@@ -413,14 +413,14 @@ async function onDelete(file: NotebookFile): Promise<void> {
 .file-panel__name {
   overflow: hidden;
   color: var(--color-text);
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .file-panel__meta {
   color: var(--color-text-muted);
-  font-size: 11px;
+  font-size: var(--font-size-aux);
 }
 
 .file-panel__delete {
@@ -431,7 +431,7 @@ async function onDelete(file: NotebookFile): Promise<void> {
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-muted);
-  font-size: 11px;
+  font-size: var(--font-size-aux);
   opacity: 0.6;
   transition:
     opacity 0.12s ease,

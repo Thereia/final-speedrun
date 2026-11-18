@@ -47,7 +47,7 @@ describe('检索到的相关片段渲染', () => {
     localStorage.clear()
   })
 
-  it('默认折叠，标题带条数，每项显示标题 / 切片序号 / 相似度', () => {
+  it('默认折叠，标题带条数；每项只有「序号 + 文件名 + 相似度」一行摘要', () => {
     const wrapper = mount(SourceList, { props: { sources: SOURCES } })
 
     const container = wrapper.get('.sources')
@@ -58,25 +58,28 @@ describe('检索到的相关片段渲染', () => {
     const items = wrapper.findAll('.source')
     expect(items).toHaveLength(2)
     expect(items[0]?.get('.source__title').text()).toBe('线性代数.pdf')
-    // chunk_index 是 0 起的内部序号，展示时 +1；相似度转百分比
-    expect(items[0]?.get('.source__meta').text()).toBe('第 3 片 · 相似度 82.3%')
-    expect(items[1]?.get('.source__meta').text()).toContain('第 1 片')
+    // 序号就是第几片；「第 N 片」这种逐项重复的标签不再出现
+    expect(items[0]?.get('.source__index').text()).toBe('1')
+    expect(items[1]?.get('.source__index').text()).toBe('2')
+    // 相似度只留数字，含义放 title / aria-label
+    expect(items[0]?.get('.source__score').text()).toBe('82.3%')
+    expect(items[0]?.get('.source__score').attributes('aria-label')).toContain('相似度')
   })
 
-  it('摘要截断到 80 字左右，长内容提供「展开原文」看全文', () => {
+  it('摘要截断到 80 字左右，长内容点整行展开原文', () => {
     const wrapper = mount(SourceList, { props: { sources: SOURCES } })
 
     const excerpt = wrapper.findAll('.source__excerpt')[0]?.text() ?? ''
     expect(excerpt.endsWith('…')).toBe(true)
     expect(excerpt.length).toBeLessThanOrEqual(81)
 
-    const full = wrapper.findAll('.source__full')
-    expect(full).toHaveLength(1)
-    expect(full[0]?.get('summary').text()).toBe('展开原文')
-    expect(full[0]?.get('.source__content').text()).toBe(LONG_CONTENT)
-
-    // 短内容不截断，也不出现「展开原文」
+    // 只有被截断的那项才可展开，且展开入口就是这一行本身
+    const rows = wrapper.findAll('.source__details')
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.get('.source__content').text()).toBe(LONG_CONTENT)
+    // 短内容不截断，也不出现可展开的行
     expect(wrapper.findAll('.source__excerpt')[1]?.text()).toBe('秩的几何意义')
+    expect(wrapper.text()).not.toContain('展开原文')
   })
 
   it('没有来源时不渲染空区域', () => {

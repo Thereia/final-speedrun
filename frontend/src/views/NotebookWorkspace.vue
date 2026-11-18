@@ -89,7 +89,7 @@ function newConversation(): void {
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-muted);
-  font-size: 12px;
+  font-size: var(--font-size-ui);
 }
 
 .workspace__back:hover {
@@ -111,7 +111,7 @@ function newConversation(): void {
   flex: none;
   margin-left: auto;
   color: var(--color-text-muted);
-  font-size: 12px;
+  font-size: var(--font-size-aux);
 }
 
 .workspace__body {

@@ -58,7 +58,7 @@ function select(path: LearningPath): void {
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-muted);
-  font-size: 13px;
+  font-size: var(--font-size-ui);
   transition:
     background-color 0.15s ease,
     color 0.15s ease,
@@ -97,7 +97,7 @@ function select(path: LearningPath): void {
   .path-toggle__btn {
     gap: 4px;
     padding: 5px 6px;
-    font-size: 12px;
+    font-size: var(--font-size-aux);
   }
 
   .path-toggle__icon {

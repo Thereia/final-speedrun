@@ -197,7 +197,7 @@ function logout(): void {
   margin: 0;
   overflow: hidden;
   color: var(--color-text-muted);
-  font-size: 12px;
+  font-size: var(--font-size-aux);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -216,7 +216,7 @@ function logout(): void {
   border-radius: var(--radius-sm);
   background-color: var(--color-accent);
   color: #0b1220;
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
   font-weight: 600;
 }
 
@@ -230,7 +230,7 @@ function logout(): void {
   border-radius: var(--radius-sm);
   background-color: transparent;
   color: var(--color-text-muted);
-  font-size: 12px;
+  font-size: var(--font-size-ui);
 }
 
 .notebooks-home__logout:hover {
@@ -259,7 +259,7 @@ function logout(): void {
 
 .notebooks-home__create-label {
   color: var(--color-text-muted);
-  font-size: 12px;
+  font-size: var(--font-size-aux);
 }
 
 .notebooks-home__create-input {
@@ -270,7 +270,7 @@ function logout(): void {
   border-radius: var(--radius-sm);
   background-color: var(--color-bg);
   color: var(--color-text);
-  font-size: 13px;
+  font-size: var(--font-size-ui);
 }
 
 .notebooks-home__create-input:focus {
@@ -284,7 +284,7 @@ function logout(): void {
   border-radius: var(--radius-sm);
   background-color: var(--color-accent);
   color: #0b1220;
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
   font-weight: 600;
 }
 
@@ -299,7 +299,7 @@ function logout(): void {
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-muted);
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
 }
 
 .notebooks-home__error {
@@ -309,13 +309,13 @@ function logout(): void {
   border-radius: var(--radius-sm);
   background-color: rgba(248, 113, 113, 0.1);
   color: var(--color-danger);
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
 }
 
 .notebooks-home__status {
   margin: 24px 0;
   color: var(--color-text-muted);
-  font-size: 13px;
+  font-size: var(--font-size-ui);
 }
 
 .notebooks-home__empty {
@@ -334,14 +334,14 @@ function logout(): void {
 .notebooks-home__empty-title {
   margin: 0;
   color: var(--color-text);
-  font-size: 14px;
+  font-size: var(--font-size-title);
   font-weight: 600;
 }
 
 .notebooks-home__empty-hint {
   margin: 0 0 6px;
   color: var(--color-text-muted);
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
   line-height: 1.6;
 }
 
@@ -394,7 +394,7 @@ function logout(): void {
 }
 
 .notebooks-home__placeholder-label {
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
 }
 
 @media (max-width: 640px) {

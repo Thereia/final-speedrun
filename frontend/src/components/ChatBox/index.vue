@@ -48,7 +48,7 @@ const chatStore = useChatStore()
   gap: 8px;
   margin: 0;
   padding: 6px 16px;
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
   color: var(--color-text-muted);
   background-color: var(--color-surface-2);
   border-bottom: 1px solid var(--color-border);
@@ -65,7 +65,7 @@ const chatStore = useChatStore()
 .chat-box__cancelled {
   margin: 0;
   padding: 6px 16px;
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
   color: var(--color-text-muted);
   border-bottom: 1px solid var(--color-border);
 }
@@ -76,7 +76,7 @@ const chatStore = useChatStore()
   border-bottom: 1px solid var(--color-border);
   background-color: rgba(251, 191, 36, 0.12);
   color: #fbbf24;
-  font-size: 12px;
+  font-size: var(--font-size-aux);
 }
 
 .chat-box {
@@ -104,7 +104,7 @@ const chatStore = useChatStore()
 
 .chat-box__title {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--font-size-title);
   font-weight: 600;
   letter-spacing: 0.3px;
 }
@@ -115,6 +115,6 @@ const chatStore = useChatStore()
   border-bottom: 1px solid var(--color-border);
   background-color: rgba(248, 113, 113, 0.12);
   color: var(--color-danger);
-  font-size: 12px;
+  font-size: var(--font-size-aux);
 }
 </style>

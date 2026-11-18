@@ -98,7 +98,7 @@ function formatTime(iso: string | null): string {
 
 .conversation-list__title {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--font-size-title);
   font-weight: 600;
   letter-spacing: 0.3px;
 }
@@ -109,7 +109,7 @@ function formatTime(iso: string | null): string {
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-muted);
-  font-size: 11.5px;
+  font-size: var(--font-size-ui);
 }
 
 .conversation-list__create:hover {
@@ -121,7 +121,7 @@ function formatTime(iso: string | null): string {
   margin: 0;
   padding: 12px;
   color: var(--color-text-muted);
-  font-size: 12px;
+  font-size: var(--font-size-ui);
   line-height: 1.6;
 }
 
@@ -156,7 +156,7 @@ function formatTime(iso: string | null): string {
 .conversation-list__item-title {
   overflow: hidden;
   color: var(--color-text);
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -167,7 +167,7 @@ function formatTime(iso: string | null): string {
 
 .conversation-list__item-meta {
   color: var(--color-text-muted);
-  font-size: 11px;
+  font-size: var(--font-size-aux);
 }
 
 /* 触屏才放大：桌面保持紧凑 */

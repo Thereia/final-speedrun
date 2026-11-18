@@ -16,6 +16,19 @@
   --radius-sm: 6px;
   --radius-md: 10px;
 
+  /*
+   * 字号统一成四档，组件里只引用变量，不要再各自硬编码同一个数字：
+   * - body  长文正文（回答、输入框）：学习产品要长时间读，15px + 1.7 行高
+   * - ui    界面文字（按钮、列表项、状态行）：13px
+   * - title 区块标题（对话 / 文件 / 会话）：14px
+   * - aux   辅助信息（时间、条数、标签、来源摘要）：12px
+   */
+  --font-size-body: 15px;
+  --font-size-ui: 13px;
+  --font-size-title: 14px;
+  --font-size-aux: 12px;
+  --line-height-body: 1.7;
+
   font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
 }
 

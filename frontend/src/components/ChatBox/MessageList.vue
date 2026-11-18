@@ -142,7 +142,8 @@ onMounted(scrollToBottom)
 
 .message-list__empty {
   margin: auto;
-  font-size: 13px;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
   color: var(--color-text-muted);
 }
 
@@ -167,8 +168,8 @@ onMounted(scrollToBottom)
   padding: 10px 12px;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
-  font-size: 13.5px;
-  line-height: 1.65;
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
   overflow-wrap: anywhere;
 }
 
@@ -208,34 +209,58 @@ onMounted(scrollToBottom)
 }
 
 .msg__chips-label {
-  margin-right: 6px;
-  font-size: 12px;
+  flex: none;
+  margin-right: 2px;
+  font-size: var(--font-size-aux);
   color: var(--color-text-muted);
 }
 
+/* 知识点一多就换行：不允许把一条长知识点撑出气泡外 */
 .msg__chips {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px;
+  align-items: center;
+  gap: 6px 8px;
+  max-width: 100%;
+  margin-top: 2px;
 }
 
 .chip {
-  padding: 1px 8px;
+  max-width: 100%;
+  padding: 2px 10px;
   border: 1px solid var(--color-border);
   border-radius: 999px;
   background-color: var(--color-surface-2);
   color: var(--color-text-muted);
-  font-size: 11px;
+  font-size: var(--font-size-aux);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 /* AI 回复的 Markdown 样式（v-html 内容需要 :deep 穿透 scoped） */
+/* 标题用 em 跟随正文，正文调字号时不用再逐个改标题 */
 .md-body :deep(h1),
 .md-body :deep(h2),
 .md-body :deep(h3),
 .md-body :deep(h4) {
   margin: 14px 0 8px;
-  font-size: 15px;
   line-height: 1.4;
+}
+
+.md-body :deep(h1) {
+  font-size: 1.3em;
+}
+
+.md-body :deep(h2) {
+  font-size: 1.18em;
+}
+
+.md-body :deep(h3) {
+  font-size: 1.08em;
+}
+
+.md-body :deep(h4) {
+  font-size: 1em;
 }
 
 .md-body :deep(h1:first-child),
@@ -268,7 +293,7 @@ onMounted(scrollToBottom)
   border-radius: 4px;
   background-color: rgba(255, 255, 255, 0.08);
   font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
 }
 
 .md-body :deep(pre) {
@@ -294,7 +319,7 @@ onMounted(scrollToBottom)
 
 .msg__no-source {
   margin: 8px 0 0;
-  font-size: 12px;
+  font-size: var(--font-size-aux);
   color: var(--color-text-muted);
   font-style: italic;
 }
@@ -302,7 +327,7 @@ onMounted(scrollToBottom)
 .msg__time {
   display: block;
   margin-top: 4px;
-  font-size: 11px;
+  font-size: var(--font-size-aux);
   color: var(--color-text-muted);
   text-align: right;
   font-variant-numeric: tabular-nums;
@@ -310,7 +335,7 @@ onMounted(scrollToBottom)
 
 .msg__trace {
   margin-top: 8px;
-  font-size: 12px;
+  font-size: var(--font-size-aux);
   color: var(--color-text-muted);
 }
 
@@ -366,7 +391,7 @@ onMounted(scrollToBottom)
   width: 100%;
   margin: 8px 0;
   border-collapse: collapse;
-  font-size: 12.5px;
+  font-size: var(--font-size-ui);
 }
 
 .md-body :deep(th),

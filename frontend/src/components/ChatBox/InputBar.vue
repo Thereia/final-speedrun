@@ -138,7 +138,7 @@ function resetConversation(): void {
   border-radius: var(--radius-md);
   background-color: var(--color-bg);
   color: var(--color-text);
-  font-size: 13.5px;
+  font-size: var(--font-size-body);
   line-height: 1.5;
 }
 
@@ -158,7 +158,7 @@ function resetConversation(): void {
   border-radius: var(--radius-md);
   background-color: var(--color-accent);
   color: #0b1220;
-  font-size: 13px;
+  font-size: var(--font-size-ui);
   font-weight: 600;
   transition:
     background-color 0.15s ease,
@@ -184,7 +184,7 @@ function resetConversation(): void {
 /* 触屏上不渲染键盘提示，靠 margin-right: auto 让「新对话」仍然靠右 */
 .input-bar__hint {
   margin-right: auto;
-  font-size: 11px;
+  font-size: var(--font-size-aux);
   color: var(--color-text-muted);
 }
 
@@ -194,7 +194,7 @@ function resetConversation(): void {
   border-radius: var(--radius-sm);
   background-color: transparent;
   color: var(--color-text-muted);
-  font-size: 12px;
+  font-size: var(--font-size-ui);
 }
 
 .input-bar__new:hover:not(:disabled) {
