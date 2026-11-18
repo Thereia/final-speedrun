@@ -22,6 +22,7 @@ vi.mock('../api/chat', () => ({
 vi.mock('../api/index', () => ({
   default: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() },
   AUTH_LOGOUT_EVENT: 'auth:logout',
+  AUTH_TOKEN_REFRESHED_EVENT: 'auth:tokens-refreshed',
 }))
 
 import App from '../App.vue'

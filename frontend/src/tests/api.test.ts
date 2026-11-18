@@ -27,6 +27,9 @@ function unauthorizedAdapter(config: InternalAxiosRequestConfig): Promise<AxiosR
 describe('api client 拦截器', () => {
   beforeEach(() => {
     localStorage.clear()
+    // 401 现在会先尝试续期：把实例默认 adapter 也设成 401，
+    // 让续期请求立刻失败（等价于 refresh_token 已过期），避免测试真的联网
+    http.defaults.adapter = unauthorizedAdapter
   })
 
   it('请求自动携带 Authorization: Bearer <access_token>', async () => {

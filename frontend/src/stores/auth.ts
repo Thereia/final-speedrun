@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import apiClient from '../api/index'
+import apiClient, { AUTH_LOGOUT_EVENT, AUTH_TOKEN_REFRESHED_EVENT } from '../api/index'
 
 interface TokenResponse {
   access_token: string
@@ -15,8 +15,10 @@ interface TokenResponse {
  * - 读：用 Pinia 里的 ref 驱动界面
  * - 写：登录/注册/登出时两边一起更新
  *
- * axios 响应拦截器遇到 401 会广播 `auth:logout`，本 store 监听后清理本地 token，
- * App.vue 随之切回登录页。
+ * axios 响应拦截器遇到 401 会先尝试用 refresh_token 续期，续期失败才广播 `auth:logout`；
+ * 本 store 监听后清理本地 token，App.vue 随之切回登录页。
+ * 续期成功时拦截器广播 `auth:tokens-refreshed`，这里把 Pinia 里的 ref 同步成新 token，
+ * 否则内存里一直挂着过期的那一个。
  */
 export const useAuthStore = defineStore('auth', () => {
   const accessToken = ref<string | null>(localStorage.getItem('access_token'))
@@ -59,7 +61,17 @@ export const useAuthStore = defineStore('auth', () => {
   }
 
   // 监听 axios 拦截器广播的登录态失效事件（token 过期/被吊销时触发）
-  window.addEventListener('auth:logout', logout)
+  window.addEventListener(AUTH_LOGOUT_EVENT, logout)
+
+  // 拦截器自动续期成功后只写了 localStorage，这里把响应式状态跟上，
+  // 免得界面上还挂着旧 token（刷新页面时会再从 localStorage 恢复一次）
+  window.addEventListener(AUTH_TOKEN_REFRESHED_EVENT, (event) => {
+    const tokens = (event as CustomEvent<Partial<TokenResponse>>).detail
+    if (!tokens?.access_token) {
+      return
+    }
+    accessToken.value = tokens.access_token
+  })
 
   return { accessToken, username, isLoggedIn, login, register, logout }
 })

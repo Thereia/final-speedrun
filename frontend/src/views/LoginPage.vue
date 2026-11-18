@@ -75,6 +75,18 @@ const password = ref('')
 const error = ref('')
 const loading = ref(false)
 
+/**
+ * 后端校验器（Pydantic）抛 ValueError / AssertionError 时，422 detail 里的 msg
+ * 会被框架加上 `Value error, ` / `Assertion failed, ` 前缀。这是实现细节，
+ * 不该出现在界面上，否则用户看到「Value error, password 至少 8 位」只会困惑。
+ * 文案本身仍以后端为准，这里只剥前缀，不重写内容。
+ */
+const FRAMEWORK_ERROR_PREFIX = /^(?:Value error|Assertion failed),\s*/i
+
+function stripFrameworkPrefix(message: string): string {
+  return message.trim().replace(FRAMEWORK_ERROR_PREFIX, '')
+}
+
 async function handleSubmit(): Promise<void> {
   if (loading.value) {
     return
@@ -89,8 +101,10 @@ async function handleSubmit(): Promise<void> {
     }
     // 成功后 App.vue 依据 isLoggedIn 自动切到 Home，无需手动跳转
   } catch (e) {
-    // axios 拦截器已把后端 {code,message,trace_id} 收敛成 ApiRequestError
-    error.value = e instanceof Error ? e.message : '操作失败，请重试'
+    // axios 拦截器已把后端 {code,message,trace_id} 收敛成 ApiRequestError；
+    // 这里再剥掉框架前缀，用户只看到校验器自己的那句话
+    const raw = e instanceof Error ? e.message : '操作失败，请重试'
+    error.value = stripFrameworkPrefix(raw) || '操作失败，请重试'
   } finally {
     loading.value = false
   }

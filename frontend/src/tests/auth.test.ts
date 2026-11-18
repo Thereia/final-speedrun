@@ -9,6 +9,9 @@ import { createPinia, setActivePinia } from 'pinia'
 const postMock = vi.hoisted(() => vi.fn())
 vi.mock('../api/index', () => ({
   default: { post: postMock },
+  // store 监听的两个事件名来自 api 模块，mock 里要一并给出
+  AUTH_LOGOUT_EVENT: 'auth:logout',
+  AUTH_TOKEN_REFRESHED_EVENT: 'auth:tokens-refreshed',
 }))
 
 import { useAuthStore } from '../stores/auth'
@@ -107,6 +110,24 @@ describe('auth store', () => {
 
     expect(auth.isLoggedIn).toBe(false)
     expect(localStorage.getItem('access_token')).toBeNull()
+  })
+
+  it('收到拦截器续期成功的事件时把 accessToken 同步成新 token', () => {
+    localStorage.setItem('access_token', 'old-token')
+    localStorage.setItem('username', 'alice')
+    setActivePinia(createPinia())
+    const auth = useAuthStore()
+    expect(auth.accessToken).toBe('old-token')
+
+    window.dispatchEvent(
+      new CustomEvent('auth:tokens-refreshed', {
+        detail: { access_token: 'new-token', refresh_token: 'new-refresh' },
+      }),
+    )
+
+    // 续期只换 token 不换人：登录态保持，token 换成新的
+    expect(auth.accessToken).toBe('new-token')
+    expect(auth.isLoggedIn).toBe(true)
   })
 
   it('刷新页面后从 localStorage 恢复登录态', () => {

@@ -37,6 +37,14 @@ describe('markdown 渲染', () => {
     expect(html).not.toContain('katex')
   })
 
+  it('公式只输出一份文本，复制时不会被重复副本污染', () => {
+    const html = renderMarkdown('公式 \\(q\\)')
+    // 剥掉标签模拟「选中复制」拿到的文本。KaTeX 默认还会输出 MathML 和
+    // <annotation> 里的 TeX 源码，同一个 q 会在复制结果里出现三遍。
+    const copied = html.replace(/<[^>]+>/g, '').replace(/\s/g, '')
+    expect(copied).toBe('公式q')
+  })
+
   it('非法公式不会让整段渲染崩掉', () => {
     const html = renderMarkdown('坏公式 \\(\\frac{1}{\\) 后面还有文字')
     expect(html).toContain('后面还有文字')

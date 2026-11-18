@@ -42,7 +42,7 @@ function mountWithStore(
   return { wrapper: mount(component, { global: { plugins: [pinia] } }), store }
 }
 
-describe('参考来源渲染', () => {
+describe('检索到的相关片段渲染', () => {
   beforeEach(() => {
     localStorage.clear()
   })
@@ -53,7 +53,7 @@ describe('参考来源渲染', () => {
     const container = wrapper.get('.sources')
     expect(container.element.tagName).toBe('DETAILS')
     expect(container.attributes('open')).toBeUndefined()
-    expect(wrapper.get('.sources__summary').text()).toBe('参考来源（2）')
+    expect(wrapper.get('.sources__summary').text()).toBe('检索到的相关片段（2）')
 
     const items = wrapper.findAll('.source')
     expect(items).toHaveLength(2)
@@ -84,7 +84,16 @@ describe('参考来源渲染', () => {
     expect(wrapper.find('.sources').exists()).toBe(false)
   })
 
-  it('assistant 消息带 sources 时，消息列表里出现「参考来源」', () => {
+  it('标题诚实说明这只是检索命中的片段，不暗示回答引用过', () => {
+    const wrapper = mount(SourceList, { props: { sources: SOURCES } })
+
+    const summary = wrapper.get('.sources__summary').text()
+    expect(summary).toBe('检索到的相关片段（2）')
+    // 「参考来源」会让人以为答案引用了这些内容，而答案其实由模型基于工具输出生成
+    expect(summary).not.toContain('参考来源')
+  })
+
+  it('assistant 消息带 sources 时，消息列表里出现「检索到的相关片段」', () => {
     const { wrapper } = mountWithStore(MessageList, (store) => {
       store.messages = [
         makeMessage({ role: 'user', content: '矩阵的秩怎么求？' }),
@@ -92,7 +101,7 @@ describe('参考来源渲染', () => {
       ]
     })
 
-    expect(wrapper.get('.sources__summary').text()).toBe('参考来源（2）')
+    expect(wrapper.get('.sources__summary').text()).toBe('检索到的相关片段（2）')
     expect(wrapper.text()).toContain('线性代数.pdf')
   })
 })

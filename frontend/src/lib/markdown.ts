@@ -19,6 +19,16 @@ const KATEX_OPTIONS = {
   throwOnError: false,
   strict: false as const,
   trust: false,
+  /**
+   * 只输出 HTML 版公式，不输出 MathML 副本。
+   *
+   * KaTeX 默认同时渲染两份：MathML 给屏幕阅读器，HTML 给人看。复制时两边的文本
+   * 连同 <annotation> 里的 TeX 源码会一起被选中，同一个公式在粘贴结果里出现三遍。
+   * 实测（KaTeX 0.19.1）output: 'html' 后复制只剩一份正常文本。
+   * 代价是失去 MathML 的读屏支持；本次以复制正确为先，可访问性若要补需要额外的
+   * 复制事件处理，不属于最小改动。
+   */
+  output: 'html' as const,
 }
 
 function renderInlineMath(content: string): string {

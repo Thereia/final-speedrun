@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 
 import http, { ApiRequestError } from '../api/index'
 import {
@@ -12,6 +13,19 @@ import {
  * - SSE 解析用假 fetch 返回 ReadableStream，验证跨 chunk 切帧与事件回调
  * - 会话/历史消息走 axios 实例，spy http.get 验证路径与解包
  */
+
+// 流式接口打开前 401 会触发续期（走 axios）。默认让续期请求也立刻 401，
+// 等价于 refresh_token 已过期，避免这些用例真的发网络请求
+http.defaults.adapter = async (config: InternalAxiosRequestConfig) => {
+  const response: AxiosResponse = {
+    data: { code: 401, message: 'Invalid refresh token' },
+    status: 401,
+    statusText: 'Unauthorized',
+    headers: {},
+    config,
+  }
+  throw new AxiosError('Request failed with status code 401', 'ERR_BAD_REQUEST', config, null, response)
+}
 
 function streamOf(chunks: string[]): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder()

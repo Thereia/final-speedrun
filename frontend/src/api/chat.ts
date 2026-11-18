@@ -1,4 +1,4 @@
-import http, { ApiRequestError, AUTH_LOGOUT_EVENT } from './index'
+import http, { ApiRequestError, handleAuthFailure, refreshAccessToken } from './index'
 import type {
   ChatHistoryMessage,
   ChatOptions,
@@ -83,16 +83,18 @@ async function readErrorResponse(response: Response): Promise<ApiRequestError> {
   return new ApiRequestError(message, response.status, body)
 }
 
-/** 401 与 axios 拦截器保持一致：清本地登录态并广播，App.vue 切回登录页 */
-function handleUnauthorized(): void {
-  if (typeof localStorage !== 'undefined') {
-    localStorage.removeItem('access_token')
-    localStorage.removeItem('refresh_token')
-    localStorage.removeItem('username')
-  }
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent(AUTH_LOGOUT_EVENT))
-  }
+/** 发起一次流式请求；鉴权头每次现取，续期后的新 token 才能带上 */
+function openStream(
+  notebookId: string,
+  body: unknown,
+  signal?: AbortSignal,
+): Promise<Response> {
+  return fetch(streamUrl(notebookId), {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify(body),
+    signal,
+  })
 }
 
 /** 一帧原文 → 事件对象；空帧与损坏帧返回 null（不让一帧坏数据打断整条流） */
@@ -154,6 +156,9 @@ function dispatch(event: ChatStreamEvent, handlers: ChatStreamHandlers): void {
 /**
  * 发起笔记本内的流式对话并逐帧回调，直到流结束。
  *
+ * 流打开前的 401 会先续期再重放一次：这时后端还没开始生成，重放不会重复计费。
+ * 流一旦打开，后面任何失败都直接抛给调用方、不再重试（重发会让用户被扣两次费）。
+ *
  * 抛出：
  * - 流打开前的 HTTP 错误 → ApiRequestError（401/403/404 的文案可直接展示）
  * - 用户取消 → DOMException，name 为 'AbortError'
@@ -166,16 +171,19 @@ export async function streamNotebookChat(
 ): Promise<void> {
   const { signal, ...body } = req
 
-  const response = await fetch(streamUrl(notebookId), {
-    method: 'POST',
-    headers: authHeaders(),
-    body: JSON.stringify(body),
-    signal,
-  })
+  let response = await openStream(notebookId, body, signal)
+
+  if (response.status === 401) {
+    const accessToken = await refreshAccessToken()
+    if (accessToken) {
+      response = await openStream(notebookId, body, signal)
+    }
+  }
 
   if (!response.ok) {
+    // 换不到票，或者换票后仍然 401：登录态确实失效了，与 axios 拦截器同一套收尾
     if (response.status === 401) {
-      handleUnauthorized()
+      handleAuthFailure()
     }
     throw await readErrorResponse(response)
   }
@@ -183,6 +191,8 @@ export async function streamNotebookChat(
     throw new ApiRequestError('流式响应缺少响应体，请稍后重试')
   }
 
+  // 从这里起流已经打开：后续读取失败只向调用方抛出，绝不重放
+  // （后端已开始生成，重放等于让用户为同一段回答付两次钱）
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''

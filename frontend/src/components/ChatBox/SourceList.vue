@@ -4,6 +4,11 @@ import type { ChatSource } from '../../types'
 /** 摘要截断长度：够看出这段讲什么，又不至于把整段切片塞进对话流 */
 const EXCERPT_LENGTH = 80
 
+/**
+ * 文案只说「检索到的相关片段」，不说「参考来源」：
+ * sources 只是检索命中的候选片段，最终回答由模型基于工具输出生成，未必真的读了它们。
+ * 叫「参考来源」会让人以为答案引用了这些内容，与事实不符。
+ */
 const props = defineProps<{ sources: ChatSource[] }>()
 
 /** 相似度转百分比；后端异常值兜底成占位符而不是 NaN% */
@@ -23,7 +28,7 @@ function isTruncated(text: string): boolean {
 
 <template>
   <details v-if="props.sources.length > 0" class="sources">
-    <summary class="sources__summary">参考来源（{{ props.sources.length }}）</summary>
+    <summary class="sources__summary">检索到的相关片段（{{ props.sources.length }}）</summary>
 
     <ul class="sources__list">
       <li
