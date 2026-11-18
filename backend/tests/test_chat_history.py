@@ -695,6 +695,243 @@ def test_delete_conversation_removes_it_and_second_delete_is_404(client, redis, 
 
 
 # --------------------------------------------------------------------------
+# 重新生成上一条回答
+# --------------------------------------------------------------------------
+
+
+def test_regenerate_replaces_last_answer_without_duplicating_question(client, redis, deps):
+    """单轮会话重新生成：user 行还是 1 条，assistant 还是 1 条，内容换新。"""
+    notebook_id = deps.notebook()
+    headers = headers_for("alice")
+    conversation_id = _new_conversation(client, notebook_id, "第一问")
+
+    deps.llm.answer_pieces = ["重新生成的回答。"]
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={
+            "message": "请求体里的这句必须被忽略",
+            "conversation_id": conversation_id,
+            "regenerate": True,
+        },
+        headers=headers,
+    )
+
+    assert resp.status_code == 200, resp.text
+    frames = parse_sse(resp.text)
+    done = [frame for frame in frames if frame["type"] == "done"]
+    assert len(done) == 1
+    assert done[0]["conversation_id"] == conversation_id
+
+    rows = deps.repository.messages[conversation_id]
+    # 提问没有重复、回答被原地替换（不是又追加一条）
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert [row["content"] for row in rows] == ["第一问", "重新生成的回答。"]
+    assert deps.repository.write_calls[-1]["replace_last_assistant"] is True
+    assert deps.repository.write_calls[-1]["user_message"] is None
+    # 列表里仍然只有这一个会话，标题也没被重新生成改掉
+    assert list(deps.repository.conversations) == [conversation_id]
+    assert deps.repository.conversations[conversation_id]["title"] == "第一问"
+
+
+def test_regenerate_prompt_excludes_previous_answer(client, redis, deps):
+    """两轮会话重新生成：prompt 里不能出现上一版回答，提问只能出现一次。"""
+    notebook_id = deps.notebook()
+    headers = headers_for("alice")
+    conversation_id = _new_conversation(client, notebook_id, "第一问")
+
+    deps.llm.answer_pieces = ["第二轮的旧回答。"]
+    client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "第二问", "conversation_id": conversation_id},
+        headers=headers,
+    )
+
+    deps.llm.answer_pieces = ["第二问的新回答。"]
+    client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={
+            "message": "忽略我",
+            "conversation_id": conversation_id,
+            "regenerate": True,
+        },
+        headers=headers,
+    )
+
+    # 图实际收到的消息：第一轮的一问一答 + 第二轮提问（末尾旧回答不进 prompt）
+    request = deps.llm.compose_requests()[-1]
+    messages = request["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant", "user"]
+    joined = " ".join(message["content"] for message in messages)
+    assert "第二轮的旧回答。" not in joined
+    assert "忽略我" not in joined
+    # 提问只出现一次：历史里没有、只有末尾这次
+    assert sum("第二问" in message["content"] for message in messages) == 1
+
+    # 库里：上一轮回答保留，末尾旧回答被换成新的
+    rows = deps.repository.messages[conversation_id]
+    assert [row["role"] for row in rows] == ["user", "assistant", "user", "assistant"]
+    assert [row["content"] for row in rows] == [
+        "第一问",
+        FIXED_ANSWER,
+        "第二问",
+        "第二问的新回答。",
+    ]
+
+
+def test_regenerate_requires_conversation_id(client, redis, deps):
+    """缺 conversation_id 在开流前就 422，不是一个 error 帧。"""
+    notebook_id = deps.notebook()
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "重跑", "regenerate": True},
+        headers=headers_for("alice"),
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == 422
+    # 没开流，也没建任何会话
+    assert deps.repository.conversations == {}
+
+
+def test_regenerate_without_question_is_422(client, redis, deps):
+    """会话里一条 user 消息都没有：没有可重新生成的提问。"""
+    notebook_id = deps.notebook()
+    conversation_id = str(uuid.uuid4())
+    deps.repository.conversations[conversation_id] = {
+        "conversation_id": conversation_id,
+        "notebook_id": notebook_id,
+        "title": "空会话",
+        "is_pinned": False,
+        "created_at": datetime.utcnow(),
+        "last_message_at": None,
+    }
+    deps.repository.messages[conversation_id] = []
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "随便", "conversation_id": conversation_id, "regenerate": True},
+        headers=headers_for("alice"),
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == 422
+
+
+def test_regenerate_requires_ownership(client, redis, deps):
+    """跨账号 403；跨笔记本的会话 id 404（与普通对话同一套口径）。"""
+    alice = headers_for("alice")
+
+    bob_notebook = deps.notebook("bob")
+    bob_conversation = _new_conversation(client, bob_notebook, "bob 的提问", user="bob")
+    cross_account = client.post(
+        f"/api/notebooks/{bob_notebook}/chat/stream",
+        json={
+            "message": "重跑",
+            "conversation_id": bob_conversation,
+            "regenerate": True,
+        },
+        headers=alice,
+    )
+    assert cross_account.status_code == 403
+    assert cross_account.json()["code"] == 403
+
+    mine = deps.notebook()
+    other = deps.notebook()
+    conversation_id = _new_conversation(client, mine, "我的提问")
+    cross_notebook = client.post(
+        f"/api/notebooks/{other}/chat/stream",
+        json={
+            "message": "重跑",
+            "conversation_id": conversation_id,
+            "regenerate": True,
+        },
+        headers=alice,
+    )
+    assert cross_notebook.status_code == 404
+    assert cross_notebook.json()["code"] == 404
+
+
+def test_regenerate_without_trailing_answer_appends_one(client, redis, deps):
+    """历史遗留「有提问没回答」：只补写回答，绝不能删上一轮的回答。"""
+    notebook_id = deps.notebook()
+    headers = headers_for("alice")
+    conversation_id = _new_conversation(client, notebook_id, "第一问")
+
+    # 造一条没有回答的提问（正常链路不会出现；取消语义是不留痕，这里模拟旧数据）
+    deps.repository.messages[conversation_id].append(
+        {
+            "role": "user",
+            "content": "第二问",
+            "created_at": datetime.utcnow(),
+            "sources": None,
+            "stages": None,
+            "selected_tools": None,
+        }
+    )
+
+    deps.llm.answer_pieces = ["补写的回答。"]
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "重跑", "conversation_id": conversation_id, "regenerate": True},
+        headers=headers,
+    )
+
+    assert resp.status_code == 200, resp.text
+    rows = deps.repository.messages[conversation_id]
+    assert [row["role"] for row in rows] == ["user", "assistant", "user", "assistant"]
+    assert rows[1]["content"] == FIXED_ANSWER  # 上一轮回答没被误删
+    assert rows[-1]["content"] == "补写的回答。"
+    assert deps.repository.write_calls[-1]["replace_last_assistant"] is False
+
+
+@pytest.mark.asyncio
+async def test_cancelled_regenerate_keeps_old_answer(deps):
+    """重新生成跑到一半断开：库里的旧回答原样保留，也不多写新回答。"""
+    notebook_id = deps.notebook()
+    conversation_id = await deps.repository.create_conversation(notebook_id, "会话")
+    await deps.repository.write_turn(
+        conversation_id=conversation_id,
+        notebook_id=notebook_id,
+        is_new=False,
+        title="会话",
+        user_message="第一问",
+        answer="旧回答",
+        sources=[],
+        stages=[],
+        selected_tools=[],
+    )
+    calls_before = list(deps.repository.write_calls)
+
+    prepared = await chat_service.prepare(
+        chat_service.ChatTurn(
+            user_id="alice",
+            notebook_id=notebook_id,
+            message="请求体里的这句必须被忽略",
+            conversation_id=conversation_id,
+            regenerate=True,
+        ),
+        repository=deps.repository,
+        notebooks=deps.notebooks,
+    )
+    # 提问取的是库里的那一句，末尾回答会被替换
+    assert prepared.turn.message == "第一问"
+    assert prepared.replace_last_assistant is True
+    assert prepared.history == []
+
+    agen = chat_service.stream_events(
+        prepared, graph=deps.graph, learner=deps.learner, repository=deps.repository
+    )
+    first = await agen.__anext__()
+    assert first["type"] == "stage"
+    await agen.aclose()
+
+    rows = deps.repository.messages[conversation_id]
+    assert [row["content"] for row in rows] == ["第一问", "旧回答"]
+    assert deps.repository.write_calls == calls_before
+
+
+# --------------------------------------------------------------------------
 # 3. 真实 PostgreSQL：重启后历史仍可读 / 检索按笔记本隔离 / 迁移幂等
 # --------------------------------------------------------------------------
 
@@ -1013,6 +1250,50 @@ async def test_migration_006_conversation_pin_is_idempotent(monkeypatch):
     assert row["data_type"] == "boolean"
     assert row["is_nullable"] == "NO"
     assert "false" in (row["column_default"] or "")
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_write_turn_replaces_trailing_assistant_in_real_db():
+    """真实 PG 上验证重新生成那一段 DELETE 子查询：只换末尾回答，提问不动。"""
+    from services.chat_service import ChatRepository
+    from services.notebook_service import NotebookService
+
+    user = unique_user("t_chat_regen")
+    async with make_db() as db:
+        notebooks = NotebookService(session_factory=db)
+        notebook = await notebooks.create(user_id=user, title="重新生成")
+        repo = ChatRepository(session_factory=db)
+        conversation_id = str(uuid.uuid4())
+        try:
+            await repo.write_turn(
+                conversation_id=conversation_id,
+                notebook_id=notebook["notebook_id"],
+                is_new=True,
+                title="标题",
+                user_message="第一问",
+                answer="旧回答",
+            )
+            await repo.write_turn(
+                conversation_id=conversation_id,
+                notebook_id=notebook["notebook_id"],
+                is_new=False,
+                title="标题",
+                user_message=None,
+                answer="新回答",
+                replace_last_assistant=True,
+            )
+
+            rows = await repo.load_messages(conversation_id)
+            assert [row["role"] for row in rows] == ["user", "assistant"]
+            assert [row["content"] for row in rows] == ["第一问", "新回答"]
+            assert rows[0]["created_at"] < rows[1]["created_at"]
+            # 会话没被新建，标题也没动
+            meta = await repo.get_conversation(conversation_id)
+            assert meta["title"] == "标题"
+            assert len(await repo.list_conversations(notebook["notebook_id"])) == 1
+        finally:
+            await cleanup_user(db, user)
 
 
 @requires_db

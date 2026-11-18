@@ -53,6 +53,9 @@ class ChatRequest(BaseModel):
     learning_path: Literal["A", "B", "C"] = "C"
     # 空/缺省 = 在本笔记本内新开会话；给定则续聊（不属于本笔记本时按 404 处理）
     conversation_id: str | None = None
+    # 重新生成上一条回答：必须带 conversation_id（缺失在开流前 422），message 被
+    # 忽略——本轮提问取库里最后一条 user 消息，旧回答被新回答原地替换。
+    regenerate: bool = False
 
 
 class ChatSource(BaseModel):
@@ -122,6 +125,7 @@ def _turn(notebook_id: str, req: ChatRequest, current_user: str) -> ChatTurn:
         message=req.message,
         learning_path=req.learning_path,
         conversation_id=req.conversation_id or "",
+        regenerate=req.regenerate,
     )
 
 

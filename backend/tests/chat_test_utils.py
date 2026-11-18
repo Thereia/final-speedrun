@@ -371,13 +371,18 @@ class InMemoryChatRepository:
         notebook_id,
         is_new,
         title,
-        user_message,
         answer,
+        user_message=None,
         sources=None,
         stages=None,
         selected_tools=None,
+        replace_last_assistant=False,
     ) -> None:
-        """与真实仓储同语义：整轮一次写；is_new 时连 conversations 行也一起建。"""
+        """与真实仓储同语义：整轮一次写；is_new 时连 conversations 行也一起建。
+
+        user_message=None = 本轮不新增提问；replace_last_assistant=True = 先删掉
+        末尾那条 assistant 再写新的（重新生成）。
+        """
         now = self._tick()
         if is_new:
             self.conversations[conversation_id] = {
@@ -394,16 +399,23 @@ class InMemoryChatRepository:
 
         # 助手消息比提问晚 1 微秒，顺序才不会因为时间戳相同而随机（同真实仓储）
         assistant_at = now + timedelta(microseconds=1)
-        self.messages[conversation_id].append(
-            {
-                "role": "user",
-                "content": user_message,
-                "created_at": now,
-                "sources": None,
-                "stages": None,
-                "selected_tools": None,
-            }
-        )
+        if replace_last_assistant:
+            rows = self.messages[conversation_id]
+            for index in range(len(rows) - 1, -1, -1):
+                if rows[index]["role"] == "assistant":
+                    del rows[index]
+                    break
+        if user_message is not None:
+            self.messages[conversation_id].append(
+                {
+                    "role": "user",
+                    "content": user_message,
+                    "created_at": now,
+                    "sources": None,
+                    "stages": None,
+                    "selected_tools": None,
+                }
+            )
         self.messages[conversation_id].append(
             {
                 "role": "assistant",
@@ -421,6 +433,7 @@ class InMemoryChatRepository:
                 "is_new": is_new,
                 "user_message": user_message,
                 "answer": answer,
+                "replace_last_assistant": replace_last_assistant,
             }
         )
 

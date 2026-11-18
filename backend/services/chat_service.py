@@ -88,6 +88,8 @@ class ChatTurn:
     message: str
     learning_path: str = "C"
     conversation_id: str = ""  # 空 = 在本笔记本内新开会话
+    # True = 重新生成上一条回答：message 被忽略，提问从库里取，末尾的 assistant 被替换
+    regenerate: bool = False
 
 
 @dataclass(frozen=True)
@@ -99,6 +101,9 @@ class PreparedTurn:
 
     is_new=True 表示 conversation_id 是本次刚生成的、库里还没有这个会话——
     prepare 只生成 id 不落库，真正的 INSERT 在整轮成功后的 write_turn 里。
+
+    replace_last_assistant=True 表示本轮要替换库里末尾那条 assistant 消息
+    （重新生成）；为 False 时 write_turn 只追加，不删任何行。
     """
 
     turn: ChatTurn
@@ -106,6 +111,7 @@ class PreparedTurn:
     conversation_id: str
     history: list[dict]
     is_new: bool
+    replace_last_assistant: bool = False
 
 
 @dataclass(frozen=True)
@@ -312,17 +318,23 @@ class ChatRepository:
         notebook_id: str,
         is_new: bool,
         title: str,
-        user_message: str,
         answer: str,
+        user_message: str | None = None,
         sources: list[dict] | None = None,
         stages: list[str] | None = None,
         selected_tools: list[str] | None = None,
+        replace_last_assistant: bool = False,
     ) -> None:
         """把整轮问答一次写进库（新会话时连同 conversations 行）。
 
         唯一的写消息路径。一个 session 就是一个事务（get_session 退出时 commit）：
         会话、提问、回答要么全在，要么全不在。调用方只在图正常跑完之后调用，所以
         「取消 / 抛异常 = 一条都不写」是调用时机保证的，不是靠这里判断。
+
+        两个模式参数：
+        - user_message=None：本轮不新增提问（重新生成时提问已经在库里，不能再写一条）
+        - replace_last_assistant=True：先删掉库里末尾那条 assistant，再写新的。
+          删除与写入在同一个事务里，取消时整段都不执行，旧回答原样保留。
         """
         cid = uuid.UUID(str(conversation_id))
         now = datetime.utcnow()
@@ -349,15 +361,31 @@ class ChatRepository:
                 )
 
             # 用户消息：sources / stages / selected_tools 对本行无意义，明确写 NULL
-            await session.execute(
-                text(
-                    "INSERT INTO messages "
-                    "(id, conversation_id, role, content, sources, stages, "
-                    "selected_tools, created_at) "
-                    "VALUES (:id, :cid, 'user', :content, NULL, NULL, NULL, :now)"
-                ),
-                {"id": uuid.uuid4(), "cid": cid, "content": user_message, "now": now},
-            )
+            if user_message is not None:
+                await session.execute(
+                    text(
+                        "INSERT INTO messages "
+                        "(id, conversation_id, role, content, sources, stages, "
+                        "selected_tools, created_at) "
+                        "VALUES (:id, :cid, 'user', :content, NULL, NULL, NULL, :now)"
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "cid": cid,
+                        "content": user_message,
+                        "now": now,
+                    },
+                )
+            if replace_last_assistant:
+                await session.execute(
+                    text(
+                        "DELETE FROM messages WHERE id = ("
+                        "SELECT id FROM messages WHERE conversation_id = :cid "
+                        "AND role = 'assistant' "
+                        "ORDER BY created_at DESC, id DESC LIMIT 1)"
+                    ),
+                    {"cid": cid},
+                )
             await session.execute(
                 text(
                     "INSERT INTO messages "
@@ -625,6 +653,11 @@ async def prepare(
     repo = repository or default_repository
     notebooks = notebooks or notebook_service
 
+    # 重新生成必须指定会话：没有会话就不知道该重跑哪一问。这是请求参数错误，
+    # 在开流之前就该 422，不能拖到流里补一个 error 帧。
+    if turn.regenerate and not turn.conversation_id:
+        raise ValidationError("重新生成需要指定 conversation_id")
+
     notebook = await notebooks.require_notebook(turn.notebook_id, turn.user_id)
     notebook_id = notebook["notebook_id"]
 
@@ -635,12 +668,22 @@ async def prepare(
             raise NotFoundException("会话不存在")
         conversation_id = conversation["conversation_id"]
         is_new = False
-        history = await repo.load_messages(conversation_id)
+        if turn.regenerate:
+            history, replace_last_assistant, question = await _regenerate_context(
+                repo, conversation_id
+            )
+            # 本轮提问改为库里的那一句：请求体里的 message 被忽略，历史里才不会
+            # 多出一条重复提问
+            turn = replace(turn, message=question)
+        else:
+            history = await repo.load_messages(conversation_id)
+            replace_last_assistant = False
     else:
         # 只生成 id，**不落库**：整轮正常结束后 write_turn 才 INSERT conversations。
         # 取消 / 异常时库里连会话都不会有，不会留下空会话或半轮问答。
         conversation_id = str(uuid.uuid4())
         is_new = True
+        replace_last_assistant = False
         # 新 id 库里必然没有消息，不去查（查了也是一次空扫）
         history = []
 
@@ -656,6 +699,7 @@ async def prepare(
         conversation_id=conversation_id,
         notebook_id=notebook_id,
         is_new=is_new,
+        regenerate=turn.regenerate,
         history_total=len(history),
         history_used=len(selected),
     )
@@ -665,6 +709,37 @@ async def prepare(
         conversation_id=conversation_id,
         history=selected,
         is_new=is_new,
+        replace_last_assistant=replace_last_assistant,
+    )
+
+
+async def _regenerate_context(
+    repo: ChatRepository, conversation_id: str
+) -> tuple[list[dict], bool, str]:
+    """重新生成要用的三样东西：历史、是否替换末尾回答、本轮提问。
+
+    提问取**库里最后一条 user 消息**（请求体里的 message 被忽略），历史取它之前的
+    部分，两个「不能」都在这儿保证：
+
+    - 这条提问不能再进 history：state 会把它当本轮提问再追加一次，否则 prompt 里
+      会出现两条一模一样的提问；
+    - 末尾那条 assistant 不能进 history：模型会看着自己上一版回答再写一遍。
+
+    返回的 bool 表示末尾是否真的有一条 assistant 要替换。历史遗留的「有提问没回答」
+    会话里它是 False —— 这时只补写一条回答，绝不能去删上一轮的回答。
+    """
+    rows = await repo.load_messages(conversation_id)
+    last_user = next(
+        (index for index in range(len(rows) - 1, -1, -1) if rows[index]["role"] == "user"),
+        None,
+    )
+    if last_user is None:
+        raise ValidationError("这个会话还没有可重新生成的提问")
+    trailing = rows[last_user + 1 :]
+    return (
+        rows[:last_user],
+        bool(trailing) and trailing[-1]["role"] == "assistant",
+        rows[last_user]["content"],
     )
 
 
@@ -723,12 +798,15 @@ async def stream_events(
     turn = prepared.turn
     conversation_id = prepared.conversation_id
 
-    # 触发偏好学习（异步，不阻塞主流程）；带上会话 id 让 LLM 请求归入同一会话
-    await learner.learn(
-        user_id=turn.user_id,
-        user_message=turn.message,
-        session_id=conversation_id,
-    )
+    # 触发偏好学习（异步，不阻塞主流程）；带上会话 id 让 LLM 请求归入同一会话。
+    # 重新生成不学：同一句提问已经学过一遍，再跑一次会把「换个例子」这类规则
+    # 又计数一遍，用户没表达任何新偏好却改了偏好。
+    if not turn.regenerate:
+        await learner.learn(
+            user_id=turn.user_id,
+            user_message=turn.message,
+            session_id=conversation_id,
+        )
 
     final_state: dict = {}
     answer_parts: list[str] = []
@@ -762,7 +840,8 @@ async def stream_events(
     # 作答正文以"用户实际看到的 token 序列"为准；两者本应一致，取不到时回落到状态
     answer = "".join(answer_parts) or final_state.get("final_response", "")
 
-    # 整轮成功才落库：会话 + 提问 + 回答在一个事务里一次写完。
+    # 整轮成功才落库：会话 + 提问 + 回答在一个事务里一次写完（重新生成时是
+    # 「删末尾旧回答 + 写新回答」，不新增提问、不动会话标题）。
     # 这一行必须在 async for 之后——客户端断开时异步生成器被 close，这里的代码
     # 根本不会执行，取消因此等于「本轮不留痕」。挪进 finally 就会写一半，别动。
     await repo.write_turn(
@@ -770,11 +849,13 @@ async def stream_events(
         notebook_id=prepared.notebook_id,
         is_new=prepared.is_new,
         title=_title_from(turn.message),
-        user_message=turn.message,
+        # 重新生成不新增提问：提问已经在库里，再写一条历史就重复了
+        user_message=None if turn.regenerate else turn.message,
         answer=answer,
         sources=sources,
         stages=stage_labels,
         selected_tools=final_state.get("selected_tools", []),
+        replace_last_assistant=prepared.replace_last_assistant,
     )
 
     yield events.done(
