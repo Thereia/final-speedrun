@@ -3,7 +3,7 @@
 一次对话要做哪几步，全部写在这里：
 
     笔记本归属校验 → 找/建会话 → 读历史（按 token 预算截断）→ 偏好学习
-    → 跑 Agent 图 → 写回消息 → 组装结果
+    → 跑 Agent 图 → 整轮一次入库 → 组装结果
 
 api/chat.py 只剩 HTTP 适配（参数校验、身份注入、把结果编码成 JSON / SSE），
 两个端点共用本模块，所以流式不是"第二份对话逻辑"——它只是同一个用例的另一种
@@ -18,6 +18,17 @@ api/chat.py 只剩 HTTP 适配（参数校验、身份注入、把结果编码�
 图里不再有 MemorySaver（见 agent/graph.py）：上下文每轮从 messages 表重建后整段
 喂进 `state["messages"]`。两边同时存会让 add_messages 把重建的历史当成新消息追加
 （实测 2 条变 6 条）。所以「哪条历史进得了 prompt」只有这里一处决定。
+
+落库时机：整轮结束一次写入，**取消 = 本轮不留痕**
+------------------------------------------------
+会话 id 在 prepare 阶段就生成，但**不写库**（库里还查不到它）；conversations +
+用户消息 + 助手消息由 write_turn 在 `async for` 之后、于同一个事务里一次写完。
+客户端断开时异步生成器被 close，`async for` 之后的代码根本不会执行——所以取消
+（以及图抛异常）时这个会话与这一轮问答一条记录都不留。
+
+旧实现是「用户消息开流前先落库、助手消息流结束后再写」，取消后会剩一条没人回答
+的提问，用户刷新看到的就是「我生成的内容丢了」。因此**不要**把 write_turn 挪进
+finally：那会让取消重新变成「写一半」。
 
 上下文窗口：存全部，喂最近一段
 ------------------------------
@@ -34,7 +45,7 @@ graph / learner / repository / notebook_service 都由调用方传入（默认�
 import json
 import uuid
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import AsyncIterator, Iterable
 
 import structlog
@@ -85,12 +96,16 @@ class PreparedTurn:
 
     turn 里的 notebook_id / conversation_id 已规范化（都是标准 UUID 字符串），
     history 是已经按 token 预算截断、可以直接喂给图的那一段。
+
+    is_new=True 表示 conversation_id 是本次刚生成的、库里还没有这个会话——
+    prepare 只生成 id 不落库，真正的 INSERT 在整轮成功后的 write_turn 里。
     """
 
     turn: ChatTurn
     notebook_id: str
     conversation_id: str
     history: list[dict]
+    is_new: bool
 
 
 @dataclass(frozen=True)
@@ -227,39 +242,83 @@ class ChatRepository:
             for row in rows
         ]
 
-    async def append_message(
+    async def write_turn(
         self,
+        *,
         conversation_id: str,
-        role: str,
-        content: str,
+        notebook_id: str,
+        is_new: bool,
+        title: str,
+        user_message: str,
+        answer: str,
         sources: list[dict] | None = None,
         stages: list[str] | None = None,
     ) -> None:
-        """写一条消息，并把会话的 last_message_at 推到这条消息的时间。"""
+        """把整轮问答一次写进库（新会话时连同 conversations 行）。
+
+        唯一的写消息路径。一个 session 就是一个事务（get_session 退出时 commit）：
+        会话、提问、回答要么全在，要么全不在。调用方只在图正常跑完之后调用，所以
+        「取消 / 抛异常 = 一条都不写」是调用时机保证的，不是靠这里判断。
+        """
         cid = uuid.UUID(str(conversation_id))
         now = datetime.utcnow()
+        # 提问与回答必须能排出先后。created_at 的精度只到微秒，同一事务里连续两次
+        # utcnow() 极易拿到同一个值；而 load_messages 按 (created_at, id) 排序，
+        # id 又是随机 UUID —— 时间戳相同时顺序就是随机的，历史里会出现「回答排在
+        # 提问前面」。把助手消息显式设为晚 1 微秒，顺序才钉死。
+        assistant_at = now + timedelta(microseconds=1)
+
         async with self._session() as session:
+            if is_new:
+                await session.execute(
+                    text(
+                        "INSERT INTO conversations "
+                        "(id, notebook_id, title, created_at, last_message_at) "
+                        "VALUES (:id, :notebook_id, :title, :now, :now)"
+                    ),
+                    {
+                        "id": cid,
+                        "notebook_id": uuid.UUID(str(notebook_id)),
+                        "title": title,
+                        "now": now,
+                    },
+                )
+
+            # 用户消息：sources / stages 对本行无意义，明确写 NULL
             await session.execute(
                 text(
                     "INSERT INTO messages "
                     "(id, conversation_id, role, content, sources, stages, created_at) "
-                    "VALUES (:id, :cid, :role, :content, CAST(:sources AS jsonb), "
-                    "CAST(:stages AS jsonb), :now)"
+                    "VALUES (:id, :cid, 'user', :content, NULL, NULL, :now)"
+                ),
+                {"id": uuid.uuid4(), "cid": cid, "content": user_message, "now": now},
+            )
+            await session.execute(
+                text(
+                    "INSERT INTO messages "
+                    "(id, conversation_id, role, content, sources, stages, created_at) "
+                    "VALUES (:id, :cid, 'assistant', :content, "
+                    "CAST(:sources AS jsonb), CAST(:stages AS jsonb), :now)"
                 ),
                 {
                     "id": uuid.uuid4(),
                     "cid": cid,
-                    "role": role,
-                    "content": content,
+                    "content": answer,
                     "sources": _json(sources) if sources is not None else None,
                     "stages": _json(stages) if stages is not None else None,
-                    "now": now,
+                    "now": assistant_at,
                 },
             )
             await session.execute(
                 text("UPDATE conversations SET last_message_at = :now WHERE id = :cid"),
-                {"now": now, "cid": cid},
+                {"now": assistant_at, "cid": cid},
             )
+
+        logger.info(
+            "chat_turn_written",
+            conversation_id=str(conversation_id),
+            is_new=is_new,
+        )
 
 
 def _json(value) -> str:
@@ -421,12 +480,16 @@ async def prepare(
         if conversation is None or conversation["notebook_id"] != notebook_id:
             raise NotFoundException("会话不存在")
         conversation_id = conversation["conversation_id"]
+        is_new = False
+        history = await repo.load_messages(conversation_id)
     else:
-        conversation_id = await repo.create_conversation(
-            notebook_id, _title_from(turn.message)
-        )
+        # 只生成 id，**不落库**：整轮正常结束后 write_turn 才 INSERT conversations。
+        # 取消 / 异常时库里连会话都不会有，不会留下空会话或半轮问答。
+        conversation_id = str(uuid.uuid4())
+        is_new = True
+        # 新 id 库里必然没有消息，不去查（查了也是一次空扫）
+        history = []
 
-    history = await repo.load_messages(conversation_id)
     selected = select_recent(history)
 
     prepared_turn = replace(
@@ -438,6 +501,7 @@ async def prepare(
         "chat_turn_prepared",
         conversation_id=conversation_id,
         notebook_id=notebook_id,
+        is_new=is_new,
         history_total=len(history),
         history_used=len(selected),
     )
@@ -446,6 +510,7 @@ async def prepare(
         notebook_id=notebook_id,
         conversation_id=conversation_id,
         history=selected,
+        is_new=is_new,
     )
 
 
@@ -489,10 +554,13 @@ async def stream_events(
     learner=None,
     repository: ChatRepository | None = None,
 ) -> AsyncIterator[dict]:
-    """跑一轮对话，逐帧产出事件（stage / sources / token / done），并把消息落库。
+    """跑一轮对话，逐帧产出事件（stage / sources / token / done），并在收尾时入库。
 
     调用前必须先 await prepare(turn)：本函数假定 notebook_id / conversation_id
     已校验，历史已加载。
+
+    落库发生在 `async for` **之后**：客户端断开时这个异步生成器被 close，循环
+    之后的代码不会执行，于是取消 = 本轮不留痕。不要把它挪进 finally。
     """
     graph = default_graph if graph is None else graph
     learner = default_learner if learner is None else learner
@@ -507,9 +575,6 @@ async def stream_events(
         user_message=turn.message,
         session_id=conversation_id,
     )
-
-    # 用户消息先落库：模型挂了也要留下"用户问过什么"，否则这轮提问直接蒸发
-    await repo.append_message(conversation_id, "user", turn.message)
 
     final_state: dict = {}
     answer_parts: list[str] = []
@@ -542,8 +607,19 @@ async def stream_events(
 
     # 作答正文以"用户实际看到的 token 序列"为准；两者本应一致，取不到时回落到状态
     answer = "".join(answer_parts) or final_state.get("final_response", "")
-    await repo.append_message(
-        conversation_id, "assistant", answer, sources, stage_labels
+
+    # 整轮成功才落库：会话 + 提问 + 回答在一个事务里一次写完。
+    # 这一行必须在 async for 之后——客户端断开时异步生成器被 close，这里的代码
+    # 根本不会执行，取消因此等于「本轮不留痕」。挪进 finally 就会写一半，别动。
+    await repo.write_turn(
+        conversation_id=conversation_id,
+        notebook_id=prepared.notebook_id,
+        is_new=prepared.is_new,
+        title=_title_from(turn.message),
+        user_message=turn.message,
+        answer=answer,
+        sources=sources,
+        stages=stage_labels,
     )
 
     yield events.done(

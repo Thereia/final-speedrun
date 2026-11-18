@@ -38,6 +38,7 @@ from chat_test_utils import (
     headers_for,
     install_agent_deps,
     install_api_deps,
+    parse_sse,
 )
 
 
@@ -354,6 +355,180 @@ def test_messages_of_foreign_conversation_are_404(client, redis, deps):
 
 
 # --------------------------------------------------------------------------
+# 整轮一次入库：会话与两条消息只在流正常结束后写（A1）
+# --------------------------------------------------------------------------
+
+
+class _ExplodingGraph:
+    """图一开始就炸：这一轮不该留下任何会话或消息。"""
+
+    async def astream(self, *args, **kwargs):
+        raise RuntimeError("图挂了")
+        yield  # pragma: no cover - 让它成为异步生成器
+
+
+def test_new_conversation_is_written_only_after_stream_ends(client, redis, deps):
+    """新会话：流跑完才有 conversations 1 行 + messages 2 行，且 user 在前。"""
+    notebook_id = deps.notebook()
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "第一问"},
+        headers=headers_for("alice"),
+    )
+    assert resp.status_code == 200, resp.text
+
+    done = [frame for frame in parse_sse(resp.text) if frame["type"] == "done"]
+    assert len(done) == 1
+    conversation_id = done[0]["conversation_id"]
+
+    # done 帧里的 id 与库里那行会话是同一个
+    assert list(deps.repository.conversations) == [conversation_id]
+    rows = deps.repository.messages[conversation_id]
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert rows[0]["content"] == "第一问"
+    assert rows[1]["content"] == FIXED_ANSWER
+    # 提问必须排在回答前面：同一时间戳下顺序由随机 UUID 决定
+    assert rows[0]["created_at"] < rows[1]["created_at"]
+    assert [call["is_new"] for call in deps.repository.write_calls] == [True]
+
+
+@pytest.mark.asyncio
+async def test_prepare_generates_new_conversation_without_writing(deps):
+    """prepare 的新会话分支只生成 id：库里查不到它，历史直接视为空。"""
+    notebook_id = deps.notebook()
+
+    prepared = await chat_service.prepare(
+        chat_service.ChatTurn(user_id="alice", notebook_id=notebook_id, message="第一问"),
+        repository=deps.repository,
+        notebooks=deps.notebooks,
+    )
+
+    assert prepared.is_new is True
+    assert prepared.history == []
+    uuid.UUID(prepared.conversation_id)  # 是合法 UUID
+    assert deps.repository.conversations == {}
+    assert deps.repository.messages == {}
+
+
+@pytest.mark.asyncio
+async def test_prepare_existing_conversation_is_not_new(deps):
+    """续聊分支：is_new=False，历史照常从库里读。"""
+    notebook_id = deps.notebook()
+    conversation_id = await deps.repository.create_conversation(notebook_id, "旧会话")
+    deps.repository.seed_history(
+        conversation_id, [("user", "上一问"), ("assistant", "上一答")]
+    )
+
+    prepared = await chat_service.prepare(
+        chat_service.ChatTurn(
+            user_id="alice",
+            notebook_id=notebook_id,
+            message="追问",
+            conversation_id=conversation_id,
+        ),
+        repository=deps.repository,
+        notebooks=deps.notebooks,
+    )
+
+    assert prepared.is_new is False
+    assert prepared.conversation_id == conversation_id
+    assert [row["content"] for row in prepared.history] == ["上一问", "上一答"]
+
+
+def test_graph_failure_writes_nothing(client, redis, deps, monkeypatch):
+    """图抛异常：会话与消息一条都不写（不是「先写用户消息，再补助手消息」）。"""
+    import api.chat as chat_module
+
+    notebook_id = deps.notebook()
+    monkeypatch.setattr(chat_module, "graph", _ExplodingGraph())
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "第一问"},
+        headers=headers_for("alice"),
+    )
+
+    assert resp.status_code == 200
+    assert [frame["type"] for frame in parse_sse(resp.text)][-1] == "error"
+    assert deps.repository.conversations == {}
+    assert deps.repository.messages == {}
+    assert deps.repository.write_calls == []
+
+
+@pytest.mark.asyncio
+async def test_closing_stream_early_writes_nothing(deps):
+    """消费方提前 aclose 生成器：async for 之后的落库代码不执行，一条都不写。
+
+    这正是「取消」在服务端的样子：客户端断开 → 异步生成器被 close。
+    """
+    notebook_id = deps.notebook()
+    prepared = await chat_service.prepare(
+        chat_service.ChatTurn(user_id="alice", notebook_id=notebook_id, message="第一问"),
+        repository=deps.repository,
+        notebooks=deps.notebooks,
+    )
+    agen = chat_service.stream_events(
+        prepared, graph=deps.graph, learner=deps.learner, repository=deps.repository
+    )
+
+    first = await agen.__anext__()
+    assert first["type"] == "stage"
+    await agen.aclose()
+
+    assert deps.repository.conversations == {}
+    assert deps.repository.messages == {}
+    assert deps.repository.write_calls == []
+
+
+@pytest.mark.asyncio
+async def test_breaking_out_of_stream_writes_nothing(deps):
+    """看到一部分 token 就 break（用户中途取消）：本轮同样不留痕。"""
+    notebook_id = deps.notebook()
+    prepared = await chat_service.prepare(
+        chat_service.ChatTurn(user_id="alice", notebook_id=notebook_id, message="第一问"),
+        repository=deps.repository,
+        notebooks=deps.notebooks,
+    )
+    agen = chat_service.stream_events(
+        prepared, graph=deps.graph, learner=deps.learner, repository=deps.repository
+    )
+    try:
+        async for event in agen:
+            if event["type"] == "token":
+                break
+    finally:
+        await agen.aclose()
+
+    assert deps.repository.conversations == {}
+    assert deps.repository.messages == {}
+
+
+def test_second_round_reuses_conversation_and_appends_two_messages(client, redis, deps):
+    """已有会话的第二轮：不新建 conversation，只多 2 条 message，is_new=False。"""
+    notebook_id = deps.notebook()
+    headers = headers_for("alice")
+
+    conversation_id = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "第一问"},
+        headers=headers,
+    ).json()["conversation_id"]
+
+    second = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "第二问", "conversation_id": conversation_id},
+        headers=headers,
+    )
+    assert second.status_code == 200, second.text
+
+    assert list(deps.repository.conversations) == [conversation_id]
+    rows = deps.repository.messages[conversation_id]
+    assert [row["role"] for row in rows] == ["user", "assistant", "user", "assistant"]
+    assert [call["is_new"] for call in deps.repository.write_calls] == [True, False]
+
+
+# --------------------------------------------------------------------------
 # 3. 真实 PostgreSQL：重启后历史仍可读 / 检索按笔记本隔离 / 迁移幂等
 # --------------------------------------------------------------------------
 
@@ -474,6 +649,51 @@ async def test_history_survives_restart_with_new_instances(monkeypatch):
         finally:
             async with make_db() as cleanup_db:
                 await cleanup_user(cleanup_db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_write_turn_orders_messages_and_reuses_conversation_in_real_db():
+    """真实 PG 上验证两件事：1 微秒的时间差真的落库；续聊不再建会话。"""
+    from services.chat_service import ChatRepository
+    from services.notebook_service import NotebookService
+
+    user = unique_user("t_chat_write")
+    async with make_db() as db:
+        notebooks = NotebookService(session_factory=db)
+        notebook = await notebooks.create(user_id=user, title="整轮入库")
+        repo = ChatRepository(session_factory=db)
+        conversation_id = str(uuid.uuid4())
+
+        async def write(is_new: bool, question: str, answer: str) -> None:
+            await repo.write_turn(
+                conversation_id=conversation_id,
+                notebook_id=notebook["notebook_id"],
+                is_new=is_new,
+                title="整轮入库",
+                user_message=question,
+                answer=answer,
+                sources=[],
+                stages=["组织回答"],
+            )
+
+        try:
+            await write(True, "第一问", "第一答")
+            rows = await repo.load_messages(conversation_id)
+            assert [row["role"] for row in rows] == ["user", "assistant"]
+            # 1 微秒差必须真的写进 timestamp，否则顺序由随机 UUID 决定
+            assert rows[0]["created_at"] < rows[1]["created_at"]
+
+            await write(False, "第二问", "第二答")
+            rows = await repo.load_messages(conversation_id)
+            assert [row["content"] for row in rows] == [
+                "第一问",
+                "第一答",
+                "第二问",
+                "第二答",
+            ]
+        finally:
+            await cleanup_user(db, user)
 
 
 @requires_db

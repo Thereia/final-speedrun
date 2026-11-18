@@ -277,7 +277,7 @@ class InMemoryChatRepository:
     def __init__(self) -> None:
         self.conversations: dict[str, dict] = {}
         self.messages: dict[str, list[dict]] = {}
-        self.append_calls: list[dict] = []
+        self.write_calls: list[dict] = []
         self._clock = datetime(2026, 1, 1, 12, 0, 0)
 
     def _tick(self) -> datetime:
@@ -325,24 +325,60 @@ class InMemoryChatRepository:
             for meta in rows
         ]
 
-    async def append_message(
-        self, conversation_id, role, content, sources=None, stages=None
+    async def write_turn(
+        self,
+        *,
+        conversation_id,
+        notebook_id,
+        is_new,
+        title,
+        user_message,
+        answer,
+        sources=None,
+        stages=None,
     ) -> None:
-        if conversation_id not in self.messages:
-            raise AssertionError(f"向不存在的会话写消息：{conversation_id}")
+        """与真实仓储同语义：整轮一次写；is_new 时连 conversations 行也一起建。"""
         now = self._tick()
+        if is_new:
+            self.conversations[conversation_id] = {
+                "conversation_id": conversation_id,
+                "notebook_id": notebook_id,
+                "title": title,
+                "created_at": now,
+                "last_message_at": now,
+            }
+            self.messages[conversation_id] = []
+        elif conversation_id not in self.messages:
+            raise AssertionError(f"向不存在的会话写消息：{conversation_id}")
+
+        # 助手消息比提问晚 1 微秒，顺序才不会因为时间戳相同而随机（同真实仓储）
+        assistant_at = now + timedelta(microseconds=1)
         self.messages[conversation_id].append(
             {
-                "role": role,
-                "content": content,
+                "role": "user",
+                "content": user_message,
                 "created_at": now,
+                "sources": None,
+                "stages": None,
+            }
+        )
+        self.messages[conversation_id].append(
+            {
+                "role": "assistant",
+                "content": answer,
+                "created_at": assistant_at,
                 "sources": sources,
                 "stages": stages,
             }
         )
-        self.conversations[conversation_id]["last_message_at"] = now
-        self.append_calls.append(
-            {"conversation_id": conversation_id, "role": role, "content": content}
+        self.conversations[conversation_id]["last_message_at"] = assistant_at
+        self.write_calls.append(
+            {
+                "conversation_id": conversation_id,
+                "is_new": is_new,
+                "user_message": user_message,
+                "answer": answer,
+            }
         )
 
     # -- 断言辅助 --------------------------------------------------------
