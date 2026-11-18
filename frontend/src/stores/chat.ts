@@ -24,12 +24,12 @@ let messageSeq = 0
 /** 每个笔记本单独记「上次打开的会话」，刷新后能回到同一会话 */
 const CONVERSATION_KEY_PREFIX = 'chat_conversation_id:'
 
+/** 会话已不存在（被删 / 被别处删掉）时的统一提示 */
+const CONVERSATION_GONE = '会话已不存在'
+
 function conversationStorageKey(notebookId: string): string {
   return `${CONVERSATION_KEY_PREFIX}${notebookId}`
 }
-
-/** 会话已不存在（被删 / 被别处删掉）时的统一提示 */
-const CONVERSATION_GONE = '会话已不存在'
 
 /**
  * 本地列表按后端的排序口径排：置顶优先，其次最近消息倒序（NULL 排最后），最后按创建时间倒序。
@@ -456,24 +456,24 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   /**
-   * 发送一条消息并以流式方式接收回答。
+   * 跑一轮流式回答（发送与重新生成共用）。
    *
-   * 当前会话有 conversation_id 就带上去（后端校验归属并续上上下文），
-   * 没有就由后端新建会话，done 帧返回新的 conversation_id。
+   * - 只负责「把一次请求跑完并把帧写进指定消息」，增删消息由调用方决定
+   * - 取消 / 失败时调用 restore 把消息还原（重新生成必须把旧回答放回去，
+   *   否则界面上留一个半截的新回答，刷新后与库里对不上）
    */
-  async function send(content: string): Promise<void> {
-    const text = content.trim()
+  async function runStream(run: {
+    assistantId: string
+    question: string
+    regenerate?: boolean
+    /** 取消 / 失败时还原这条消息（重新生成用）；不传则按「发送」处理 */
+    restore?: () => void
+  }): Promise<void> {
     const notebook = notebookId.value
     if (notebook === null) {
       errorMessage.value = '请先打开一个笔记本'
       return
     }
-    if (text.length === 0 || isLoading.value) {
-      return
-    }
-
-    const assistantMessage = createMessage('assistant', '', { streaming: true })
-    messages.value = [...messages.value, createMessage('user', text), assistantMessage]
 
     const attempt = generation
     isLoading.value = true
@@ -484,7 +484,7 @@ export const useChatStore = defineStore('chat', () => {
     elapsedSeconds.value = 0
 
     controller = new AbortController()
-    const assistantId = assistantMessage.id
+    const { assistantId } = run
     const startedAt = Date.now()
     stopTimer()
     timer = setInterval(() => {
@@ -497,9 +497,11 @@ export const useChatStore = defineStore('chat', () => {
 
     try {
       const request: ChatRequest & ChatOptions = {
-        message: text,
+        message: run.question,
         learning_path: learningPath.value,
         conversation_id: activeConversationId.value ?? undefined,
+        // 只有重新生成才带这个字段，普通发送的请求体保持原样
+        ...(run.regenerate ? { regenerate: true } : {}),
         signal: controller.signal,
       }
 
@@ -533,7 +535,8 @@ export const useChatStore = defineStore('chat', () => {
             knowledge_points: payload.knowledge_points,
             selected_tools: payload.selected_tools,
           })
-          // 新会话第一次 done 后刷新列表，标题/条数才能出现
+          // 新会话第一次 done 后刷新列表，标题/条数才能出现；
+          // 重新生成也会走到这里，last_message_at 变了顺序可能跟着变
           void loadConversations()
         },
         onError: (message) => {
@@ -567,18 +570,111 @@ export const useChatStore = defineStore('chat', () => {
       if (isCurrent()) {
         isLoading.value = false
         currentStage.value = null
-        patchMessage(assistantId, { streaming: false })
 
-        // 一个字都没收到的占位气泡没有信息量，去掉；有内容或来源则保留
-        messages.value = messages.value.filter(
-          (message) =>
-            message.id !== assistantId ||
-            message.content.length > 0 ||
-            (message.sources?.length ?? 0) > 0,
-        )
+        if (run.restore && (cancelled.value || interrupted.value || errorMessage.value !== null)) {
+          // 重新生成没跑完：后端语义是旧回答原样保留，这里也要还原成旧回答
+          run.restore()
+        } else {
+          patchMessage(assistantId, { streaming: false })
+        }
+
+        if (!run.restore) {
+          // 发送路径：一个字都没收到的占位气泡没有信息量，去掉；有内容或来源则保留
+          messages.value = messages.value.filter(
+            (message) =>
+              message.id !== assistantId ||
+              message.content.length > 0 ||
+              (message.sources?.length ?? 0) > 0,
+          )
+        }
       }
     }
   }
+
+  /**
+   * 发送一条消息并以流式方式接收回答。
+   *
+   * 当前会话有 conversation_id 就带上去（后端校验归属并续上上下文），
+   * 没有就由后端新建会话，done 帧返回新的 conversation_id。
+   */
+  async function send(content: string): Promise<void> {
+    const text = content.trim()
+    if (notebookId.value === null) {
+      errorMessage.value = '请先打开一个笔记本'
+      return
+    }
+    if (text.length === 0 || isLoading.value) {
+      return
+    }
+
+    const assistantMessage = createMessage('assistant', '', { streaming: true })
+    messages.value = [...messages.value, createMessage('user', text), assistantMessage]
+
+    await runStream({ assistantId: assistantMessage.id, question: text })
+  }
+
+  /**
+   * 重新生成末尾那条回答。
+   *
+   * 不新增用户气泡：提问取最后一条用户消息，后端忽略请求里的 message、
+   * 从库里重跑并原地替换末尾回答。取消 / 失败时把旧回答（正文、知识点、
+   * 工具、来源、阶段）完整还原成调用前的样子。
+   */
+  async function regenerate(): Promise<void> {
+    if (!activeConversationId.value || isLoading.value) {
+      return
+    }
+    const last = messages.value[messages.value.length - 1]
+    if (!last || last.role !== 'assistant') {
+      return
+    }
+    const question = messages.value
+      .slice()
+      .reverse()
+      .find((message) => message.role === 'user')
+      ?.content.trim()
+    if (!question) {
+      // 后端 message 仍是必填（min_length=1），没有提问就没法重跑
+      return
+    }
+
+    const snapshot: Partial<Message> = {
+      content: last.content,
+      knowledge_points: last.knowledge_points,
+      selected_tools: last.selected_tools,
+      sources: last.sources,
+      stages: last.stages,
+    }
+    const restore = (): void => {
+      patchMessage(last.id, { ...snapshot, streaming: false })
+    }
+
+    // 同一口气泡清空重跑：不新增助手气泡，也不新增用户气泡
+    patchMessage(last.id, {
+      content: '',
+      streaming: true,
+      knowledge_points: undefined,
+      selected_tools: undefined,
+      sources: undefined,
+      stages: undefined,
+    })
+
+    await runStream({
+      assistantId: last.id,
+      question,
+      regenerate: true,
+      restore,
+    })
+  }
+
+  /** 末尾那条助手消息能否重新生成：有会话、不在流式中、末尾是助手消息 */
+  const canRegenerate = computed<boolean>(() => {
+    if (isLoading.value || !activeConversationId.value) {
+      return false
+    }
+    const last = messages.value[messages.value.length - 1]
+    return Boolean(last && last.role === 'assistant' && !last.streaming)
+  })
 
   // 组件卸载时别留下定时器和在途请求（页面刷新时浏览器会自行中断）
   onScopeDispose(() => {
@@ -603,7 +699,9 @@ export const useChatStore = defineStore('chat', () => {
     stageLabel,
     elapsedSeconds,
     hasMessages,
+    canRegenerate,
     send,
+    regenerate,
     cancel,
     setLearningPath,
     startNewConversation,

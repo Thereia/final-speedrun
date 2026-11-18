@@ -65,6 +65,27 @@ function hasTrace(message: { stages?: string[]; selected_tools?: string[] }): bo
   return Boolean(message.stages?.length || message.selected_tools?.length)
 }
 
+/** 是不是列表里最后一条消息：只有最后一条回答能「重新生成」 */
+function isLastMessage(message: Message): boolean {
+  return chatStore.messages[chatStore.messages.length - 1]?.id === message.id
+}
+
+/**
+ * 回答下面那条操作行何时出现：
+ * 复制要求有正文；重新生成只要求它是末尾那条（哪怕上一版是空回答也能重试）。
+ */
+function showsActions(message: Message): boolean {
+  if (message.role !== 'assistant' || message.streaming) {
+    return false
+  }
+  return message.content.trim().length > 0 || (isLastMessage(message) && chatStore.canRegenerate)
+}
+
+/** 重新生成末尾那条回答：清空同一条气泡重跑，不新增用户/助手气泡 */
+function regenerate(): void {
+  void chatStore.regenerate()
+}
+
 function traceSummary(message: { stages?: string[]; selected_tools?: string[] }): string {
   const parts: string[] = []
   if (message.stages?.length) parts.push(`${message.stages.length} 个阶段`)
@@ -159,19 +180,24 @@ onMounted(scrollToBottom)
         <span v-for="point in message.knowledge_points" :key="point" class="chip">{{ point }}</span>
       </div>
 
-      <!-- 复制的是消息正文，不是 DOM 文本：知识点 / 来源标签不能混进去 -->
-      <div
-        v-if="message.role === 'assistant' && !message.streaming && message.content.trim()"
-        class="msg__actions"
-      >
+      <div v-if="showsActions(message)" class="msg__actions">
         <button
+          v-if="message.content.trim()"
           type="button"
-          class="msg__copy"
+          class="msg__action msg__copy"
           aria-live="polite"
           :aria-label="copiedMessageId === message.id ? '已复制' : '复制这条回答'"
           @click="copyMessage(message)"
         >
           {{ copiedMessageId === message.id ? '已复制' : failedMessageId === message.id ? '复制失败' : '复制' }}
+        </button>
+        <button
+          v-if="isLastMessage(message) && chatStore.canRegenerate"
+          type="button"
+          class="msg__action msg__regenerate"
+          @click="regenerate"
+        >
+          重新生成
         </button>
       </div>
 
@@ -383,7 +409,7 @@ onMounted(scrollToBottom)
   margin-top: 2px;
 }
 
-.msg__copy {
+.msg__action {
   position: relative;
   padding: 1px 8px;
   border: 1px solid var(--color-border);
@@ -397,7 +423,7 @@ onMounted(scrollToBottom)
     border-color 0.12s ease;
 }
 
-.msg__copy:hover {
+.msg__action:hover {
   border-color: var(--color-accent);
   color: var(--color-accent);
 }
@@ -494,8 +520,8 @@ onMounted(scrollToBottom)
     margin: -13px 0 0;
   }
 
-  /* 复制按钮只有一行字高：用伪元素把命中区扩到 44，视觉尺寸不变 */
-  .msg__copy::before {
+  /* 复制/重新生成只有一行字高：用伪元素把命中区扩到 44，视觉尺寸不变 */
+  .msg__action::before {
     content: '';
     position: absolute;
     inset: -12px -10px;

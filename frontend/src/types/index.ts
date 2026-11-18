@@ -81,6 +81,11 @@ export interface ChatRequest {
   learning_path: LearningPath
   /** null/undefined = 新会话；复用已有会话时先校验归属 */
   conversation_id?: string
+  /**
+   * 重新生成上一条回答：message 会被后端忽略（提问从库里取），
+   * 末尾那条 assistant 被新回答原地替换、不新增用户消息。
+   */
+  regenerate?: boolean
 }
 
 /** 发送对话时可选的控制项（不参与 JSON 序列化） */
