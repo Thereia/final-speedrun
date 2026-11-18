@@ -84,6 +84,25 @@ describe('消息的元信息展示', () => {
     expect(wrapper.find('.msg__trace').exists()).toBe(false)
   })
 
+  it('工具那一行是「工具：a、b」；没有工具时整行不渲染', async () => {
+    seedMessage({
+      stages: ['选择工具'],
+      selected_tools: ['knowledge_explainer', 'quiz_generator'],
+    })
+    const wrapper = mount(MessageList)
+    await wrapper.find('.msg__trace summary').trigger('click')
+
+    expect(wrapper.get('.msg__trace-tools').text()).toBe(
+      '工具：knowledge_explainer、quiz_generator',
+    )
+
+    // 空数组不能写成「工具：无」
+    seedMessage({ stages: ['选择工具'], selected_tools: [] })
+    const empty = mount(MessageList)
+    await empty.find('.msg__trace summary').trigger('click')
+    expect(empty.find('.msg__trace-tools').exists()).toBe(false)
+  })
+
   it('用户消息不渲染流程框', () => {
     const store = useChatStore()
     store.messages = [

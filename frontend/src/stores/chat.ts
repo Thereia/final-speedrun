@@ -162,6 +162,8 @@ export const useChatStore = defineStore('chat', () => {
       content: item.content,
       sources: item.sources ?? undefined,
       stages: item.stages ?? undefined,
+      // 旧消息没有这一列（null）：空数组与 undefined 都不渲染「工具」那一行
+      selected_tools: item.selected_tools?.length ? item.selected_tools : undefined,
       timestamp: item.created_at,
     }))
   }

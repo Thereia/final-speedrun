@@ -50,6 +50,11 @@ export interface ChatHistoryMessage {
   sources: ChatSource[] | null
   /** 本轮经过的处理阶段（assistant 才有）；缺了它历史会话就看不到流程框 */
   stages?: string[] | null
+  /**
+   * 本轮选中的工具名（assistant 才有，旧消息是 null）。
+   * 这一列是后加的：不映射的话历史会话永远看不到「工具：…」那一行。
+   */
+  selected_tools?: string[] | null
 }
 
 /** 会话摘要（GET /notebooks/{id}/conversations 的 conversations 元素） */

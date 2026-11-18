@@ -83,8 +83,9 @@ onMounted(scrollToBottom)
           <ol v-if="message.stages?.length" class="msg__trace-stages">
             <li v-for="(stage, i) in message.stages" :key="`${message.id}-s${i}`">{{ stage }}</li>
           </ol>
+          <!-- 空数组 / null 时整行不渲染：不写「工具：无」这种废话 -->
           <p v-if="message.selected_tools?.length" class="msg__trace-tools">
-            用到工具：<code v-for="tool in message.selected_tools" :key="tool">{{ tool }}</code>
+            工具：{{ message.selected_tools.join('、') }}
           </p>
         </div>
       </details>
@@ -374,13 +375,7 @@ onMounted(scrollToBottom)
 
 .msg__trace-tools {
   margin: 6px 0 0;
-}
-
-.msg__trace-tools code {
-  margin-right: 6px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background-color: var(--color-surface-2);
+  overflow-wrap: anywhere;
 }
 
 .md-body :deep(a) {
