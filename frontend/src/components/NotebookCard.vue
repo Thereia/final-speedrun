@@ -194,4 +194,31 @@ function formatCreatedAt(iso: string): string {
 .notebook-card__action--danger {
   color: var(--color-danger);
 }
+
+/* 触屏才放大：桌面保持 26px 的轻量触发器 */
+@media (pointer: coarse) {
+  .notebook-card__menu {
+    top: 2px;
+    right: 2px;
+  }
+
+  .notebook-card__menu-trigger {
+    width: 44px;
+    height: 44px;
+  }
+
+  /* 触发器变大后要给它让位，否则标题会压在「⋯」下面 */
+  .notebook-card__title {
+    padding-right: 44px;
+  }
+
+  .notebook-card__actions {
+    top: 46px;
+  }
+
+  .notebook-card__action {
+    min-height: 44px;
+    padding: 0 12px;
+  }
+}
 </style>

@@ -104,4 +104,13 @@ function select(path: LearningPath): void {
     display: none;
   }
 }
+
+/* 触屏才放大命中区域：桌面保持现在的视觉尺寸。必须放在窄屏规则之后，否则被覆盖 */
+@media (pointer: coarse) {
+  .path-toggle__btn {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 12px;
+  }
+}
 </style>

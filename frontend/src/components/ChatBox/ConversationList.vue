@@ -169,4 +169,18 @@ function formatTime(iso: string | null): string {
   color: var(--color-text-muted);
   font-size: 11px;
 }
+
+/* 触屏才放大：桌面保持紧凑 */
+@media (pointer: coarse) {
+  .conversation-list__create {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 12px;
+  }
+
+  /* 列表项本身是整行按钮，已接近 44px；显式兜底，防止字号变化后掉到线下 */
+  .conversation-list__item {
+    min-height: 44px;
+  }
+}
 </style>

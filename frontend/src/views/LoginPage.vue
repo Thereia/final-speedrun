@@ -248,4 +248,20 @@ async function handleSubmit(): Promise<void> {
   font-size: 12px;
   color: var(--color-text-muted);
 }
+
+/* 触屏才放大命中区域：桌面保持现在的视觉尺寸 */
+@media (pointer: coarse) {
+  .login__tabs button {
+    min-height: 44px;
+    padding: 0 8px;
+  }
+
+  .login__field input {
+    min-height: 44px;
+  }
+
+  .login__submit {
+    min-height: 44px;
+  }
+}
 </style>

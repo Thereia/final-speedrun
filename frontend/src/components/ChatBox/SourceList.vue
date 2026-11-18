@@ -136,4 +136,12 @@ function isTruncated(text: string): boolean {
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+
+/* 触屏才放大：折叠标题用 padding + 负 margin 撑命中区，列表密度不变 */
+@media (pointer: coarse) {
+  .sources__summary {
+    padding: 13px 10px;
+    margin: -8px 0;
+  }
+}
 </style>

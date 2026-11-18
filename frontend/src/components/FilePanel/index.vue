@@ -453,4 +453,50 @@ async function onDelete(file: NotebookFile): Promise<void> {
   cursor: not-allowed;
   opacity: 0.4;
 }
+
+/*
+ * 触屏才放大命中区域：桌面保持现在的视觉尺寸。
+ * 勾选框与「移除」都用伪元素向外扩，不把整行列表项强行拉到 44px 高，
+ * 否则文件列表在手机上会变得很稀。
+ */
+@media (pointer: coarse) {
+  .file-panel__dropzone {
+    min-height: 44px;
+  }
+
+  /*
+   * 勾选框：本身只有 ~20px，用 44px 高的 label 承接点击，再用负 margin 抵掉
+   * 多出来的高度，行为高度不变（不加高整行却拿到完整命中区）。
+   * 宽度靠伪元素左右各扩 9px，避免挤压文件名。
+   */
+  .file-panel__toggle {
+    position: relative;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    margin: -9px 0;
+  }
+
+  .file-panel__toggle::before {
+    content: '';
+    position: absolute;
+    inset: 0 -9px;
+  }
+
+  .file-panel__toggle input {
+    width: 20px;
+    height: 20px;
+  }
+
+  .file-panel__delete {
+    position: relative;
+    padding: 6px 10px;
+  }
+
+  .file-panel__delete::before {
+    content: '';
+    position: absolute;
+    inset: -8px -6px;
+  }
+}
 </style>

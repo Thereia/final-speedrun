@@ -423,4 +423,20 @@ function logout(): void {
     padding: 24px 16px;
   }
 }
+
+/* 触屏才放大命中区域：桌面保持现在的视觉尺寸（header 56px 高，44px 按钮正好放得下） */
+@media (pointer: coarse) {
+  .notebooks-home__primary,
+  .notebooks-home__logout,
+  .notebooks-home__create-submit,
+  .notebooks-home__create-cancel {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 14px;
+  }
+
+  .notebooks-home__create-input {
+    min-height: 44px;
+  }
+}
 </style>

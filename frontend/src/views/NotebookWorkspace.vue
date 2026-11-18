@@ -159,4 +159,13 @@ function newConversation(): void {
     min-height: 160px;
   }
 }
+
+/* 触屏才放大：桌面保持现在的视觉尺寸（header 至少 56px，放大不会撑高） */
+@media (pointer: coarse) {
+  .workspace__back {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 12px;
+  }
+}
 </style>

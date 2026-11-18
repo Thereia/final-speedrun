@@ -385,4 +385,16 @@ onMounted(scrollToBottom)
   border: none;
   border-top: 1px solid var(--color-border);
 }
+
+/*
+ * 「本轮流程」是 <summary>，本身只有一行文字高。
+ * 触屏上把它撑到 44px：上下各 13px 内边距配负 margin-top，
+ * 往下不会盖住回答气泡（否则那半截命中区实际点不到）。
+ */
+@media (pointer: coarse) {
+  .msg__trace-summary {
+    padding: 13px 0;
+    margin: -13px 0 0;
+  }
+}
 </style>
