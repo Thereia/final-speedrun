@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { useChatStore } from '../../stores/chat'
+import LearningPathToggle from '../LearningPathToggle/index.vue'
 import InputBar from './InputBar.vue'
 import MessageList from './MessageList.vue'
 
@@ -10,6 +11,9 @@ const chatStore = useChatStore()
   <section class="chat-box" :data-stage="chatStore.currentStage?.id ?? undefined" aria-label="对话">
     <header class="chat-box__header">
       <h2 class="chat-box__title">对话</h2>
+      <!-- 三条学习路径是产品的核心承诺，但重构工作区时这个切换器被漏掉了，
+           导致 learning_path 永远发默认值 C，A/B 两条分支在界面上完全不可达 -->
+      <LearningPathToggle />
     </header>
 
     <p v-if="chatStore.isLoading" class="chat-box__waiting" role="status">
@@ -85,6 +89,11 @@ const chatStore = useChatStore()
 }
 
 .chat-box__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
   display: flex;
   align-items: baseline;
   justify-content: space-between;

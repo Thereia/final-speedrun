@@ -1,0 +1,54 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+import { mount, flushPromises } from '@vue/test-utils'
+
+vi.mock('../api/chat', () => ({
+  streamNotebookChat: vi.fn(),
+  listConversations: vi.fn().mockResolvedValue([]),
+  loadConversationMessages: vi.fn().mockResolvedValue([]),
+}))
+vi.mock('../api/notebooks', () => ({
+  listNotebooks: vi.fn().mockResolvedValue([]),
+  getNotebook: vi.fn(),
+  createNotebook: vi.fn(),
+  renameNotebook: vi.fn(),
+  deleteNotebook: vi.fn(),
+}))
+vi.mock('../api/files', () => ({
+  uploadNotebookFile: vi.fn(),
+  deleteNotebookFile: vi.fn(),
+  setNotebookFileEnabled: vi.fn(),
+}))
+
+import ChatBox from '../components/ChatBox/index.vue'
+import { useChatStore } from '../stores/chat'
+
+describe('三条学习路径必须在界面上可达', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+  })
+
+  it('对话区渲染出路径切换器，三个选项都在', async () => {
+    const wrapper = mount(ChatBox)
+    await flushPromises()
+
+    expect(wrapper.find('.path-toggle').exists()).toBe(true)
+    const labels = wrapper.findAll('.path-toggle__label').map((n) => n.text())
+    expect(labels).toEqual(['日常解释', '深度理解', '考试专注'])
+  })
+
+  it('点「考试专注」会真的改掉 store 里的 learningPath（而不是永远 C）', async () => {
+    const store = useChatStore()
+    const wrapper = mount(ChatBox)
+    await flushPromises()
+    expect(store.learningPath).toBe('C')
+
+    const buttons = wrapper.findAll('.path-toggle__btn')
+    await buttons[2].trigger('click')
+
+    expect(store.learningPath).toBe('B')
+    expect(buttons[2].classes()).toContain('path-toggle__btn--active')
+  })
+})
