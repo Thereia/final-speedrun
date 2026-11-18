@@ -60,10 +60,19 @@ export interface ChatHistoryMessage {
 /** 会话摘要（GET /notebooks/{id}/conversations 的 conversations 元素） */
 export interface ConversationSummary {
   conversation_id: string
-  title: string
+  /** 老数据可能没有标题：后端这个字段是可空的 */
+  title: string | null
   created_at: string
   last_message_at: string | null
   message_count: number
+  /** 置顶会话排最前；后端排序口径是 is_pinned DESC, last_message_at DESC */
+  is_pinned: boolean
+}
+
+/** PATCH /notebooks/{id}/conversations/{cid} 请求体：两个字段至少给一个 */
+export interface ConversationUpdate {
+  title?: string
+  is_pinned?: boolean
 }
 
 /** POST /notebooks/{id}/chat/stream 请求体（归属人由后端从 JWT 取） */

@@ -34,6 +34,19 @@ function selectConversation(conversationId: string): void {
 function newConversation(): void {
   chatStore.startNewConversation()
 }
+
+/** 会话管理的三个动作交给 store：重命名 / 置顶 / 删除各自处理 404 与错误文案 */
+function renameConversation(conversationId: string, nextTitle: string): void {
+  void chatStore.renameConversation(conversationId, nextTitle)
+}
+
+function pinConversation(conversationId: string, pinned: boolean): void {
+  void chatStore.pinConversation(conversationId, pinned)
+}
+
+function removeConversation(conversationId: string): void {
+  void chatStore.removeConversation(conversationId)
+}
 </script>
 
 <template>
@@ -53,6 +66,9 @@ function newConversation(): void {
           :loading="chatStore.isLoadingConversations"
           @select="selectConversation"
           @create="newConversation"
+          @rename="renameConversation"
+          @pin="pinConversation"
+          @remove="removeConversation"
         />
       </aside>
 

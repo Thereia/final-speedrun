@@ -6,6 +6,7 @@ import type {
   ChatSource,
   ChatStreamEvent,
   ConversationSummary,
+  ConversationUpdate,
 } from '../types'
 
 /**
@@ -252,4 +253,36 @@ export async function loadConversationMessages(
     )}/messages`,
   )
   return data.messages ?? []
+}
+
+/**
+ * PATCH /notebooks/{id}/conversations/{cid} —— 重命名 / 置顶。
+ *
+ * 两个字段至少给一个（后端空 PATCH 按 422 拒绝）；返回更新后的会话摘要。
+ * 标题为空或超过 100 字同样 422，前端不需要自己截断，把后端的文案展示出来即可。
+ */
+export async function updateConversation(
+  notebookId: string,
+  conversationId: string,
+  patch: ConversationUpdate,
+): Promise<ConversationSummary> {
+  const { data } = await http.patch<ConversationSummary>(
+    `/notebooks/${encodeURIComponent(notebookId)}/conversations/${encodeURIComponent(
+      conversationId,
+    )}`,
+    patch,
+  )
+  return data
+}
+
+/** DELETE /notebooks/{id}/conversations/{cid} —— 删除会话及其全部消息（204，无 body） */
+export async function deleteConversation(
+  notebookId: string,
+  conversationId: string,
+): Promise<void> {
+  await http.delete(
+    `/notebooks/${encodeURIComponent(notebookId)}/conversations/${encodeURIComponent(
+      conversationId,
+    )}`,
+  )
 }

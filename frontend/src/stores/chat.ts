@@ -1,9 +1,11 @@
 import { computed, onScopeDispose, ref } from 'vue'
 import { defineStore } from 'pinia'
 import {
+  deleteConversation as apiDeleteConversation,
   listConversations,
   loadConversationMessages,
   streamNotebookChat,
+  updateConversation as apiUpdateConversation,
 } from '../api/chat'
 import type {
   ChatHistoryMessage,
@@ -24,6 +26,47 @@ const CONVERSATION_KEY_PREFIX = 'chat_conversation_id:'
 
 function conversationStorageKey(notebookId: string): string {
   return `${CONVERSATION_KEY_PREFIX}${notebookId}`
+}
+
+/** 会话已不存在（被删 / 被别处删掉）时的统一提示 */
+const CONVERSATION_GONE = '会话已不存在'
+
+/**
+ * 本地列表按后端的排序口径排：置顶优先，其次最近消息倒序（NULL 排最后），最后按创建时间倒序。
+ * 置顶 / 取消置顶 / 重命名之后就靠它把顺序立刻摆正，不必等下一次刷新。
+ */
+function sortConversations(list: ConversationSummary[]): ConversationSummary[] {
+  const timeValue = (iso: string | null): number => {
+    if (!iso) {
+      return Number.NEGATIVE_INFINITY
+    }
+    const value = Date.parse(iso)
+    return Number.isNaN(value) ? Number.NEGATIVE_INFINITY : value
+  }
+  return [...list].sort((a, b) => {
+    if (a.is_pinned !== b.is_pinned) {
+      return a.is_pinned ? -1 : 1
+    }
+    const lastA = timeValue(a.last_message_at)
+    const lastB = timeValue(b.last_message_at)
+    if (lastA !== lastB) {
+      return lastB > lastA ? 1 : -1
+    }
+    const createdA = timeValue(a.created_at)
+    const createdB = timeValue(b.created_at)
+    if (createdA !== createdB) {
+      return createdB > createdA ? 1 : -1
+    }
+    return 0
+  })
+}
+
+/** 接口错误里的 HTTP 状态码（axios 拦截器已把失败收敛成 ApiRequestError） */
+function statusOf(error: unknown): number | undefined {
+  if (typeof error !== 'object' || error === null) {
+    return undefined
+  }
+  return (error as { status?: number }).status
 }
 
 function createMessage(
@@ -168,6 +211,132 @@ export const useChatStore = defineStore('chat', () => {
     }))
   }
 
+  /** 第 404 种失败：会话已被删掉，从列表移除并把当前会话切回「新会话」 */
+  function dropConversation(conversationId: string, message: string | null): void {
+    conversations.value = conversations.value.filter(
+      (item) => item.conversation_id !== conversationId,
+    )
+    if (activeConversationId.value === conversationId) {
+      forgetActiveConversation()
+    }
+    if (message) {
+      errorMessage.value = message
+    }
+  }
+
+  /** 把列表里的某一项换成后端返回的最新值，并按后端口径重排 */
+  function replaceConversation(updated: ConversationSummary): void {
+    conversations.value = sortConversations(
+      conversations.value.map((item) =>
+        item.conversation_id === updated.conversation_id ? updated : item,
+      ),
+    )
+  }
+
+  /** 丢掉当前会话的本地状态（新对话 / 当前会话被删）：消息、指针、在途请求一起清 */
+  function forgetActiveConversation(): void {
+    generation += 1
+    controller?.abort()
+    controller = null
+    stopTimer()
+    isLoading.value = false
+    messages.value = []
+    activeConversationId.value = null
+    persistConversation(null)
+    cancelled.value = false
+    interrupted.value = false
+    currentStage.value = null
+    elapsedSeconds.value = 0
+  }
+
+  /**
+   * 重命名会话：成功后只更新这一项，不重新拉整个列表。
+   *
+   * 失败文案用后端 envelope 的 message（例如「会话标题不能为空」）；
+   * 404 说明会话已被删，按「已不存在」处理并从列表移除，而不是整页报错。
+   */
+  async function renameConversation(conversationId: string, title: string): Promise<boolean> {
+    const notebook = notebookId.value
+    if (!notebook) {
+      return false
+    }
+    errorMessage.value = null
+    try {
+      const updated = await apiUpdateConversation(notebook, conversationId, { title })
+      if (notebookId.value !== notebook) {
+        return false
+      }
+      replaceConversation(updated)
+      return true
+    } catch (error) {
+      if (notebookId.value !== notebook) {
+        return false
+      }
+      if (statusOf(error) === 404) {
+        dropConversation(conversationId, CONVERSATION_GONE)
+        return false
+      }
+      errorMessage.value = messageOf(error, '重命名会话失败')
+      return false
+    }
+  }
+
+  /** 置顶 / 取消置顶：按后端排序口径重排本地列表，顺序立刻正确 */
+  async function pinConversation(conversationId: string, isPinned: boolean): Promise<boolean> {
+    const notebook = notebookId.value
+    if (!notebook) {
+      return false
+    }
+    errorMessage.value = null
+    try {
+      const updated = await apiUpdateConversation(notebook, conversationId, {
+        is_pinned: isPinned,
+      })
+      if (notebookId.value !== notebook) {
+        return false
+      }
+      replaceConversation(updated)
+      return true
+    } catch (error) {
+      if (notebookId.value !== notebook) {
+        return false
+      }
+      if (statusOf(error) === 404) {
+        dropConversation(conversationId, CONVERSATION_GONE)
+        return false
+      }
+      errorMessage.value = messageOf(error, isPinned ? '置顶会话失败' : '取消置顶失败')
+      return false
+    }
+  }
+
+  /** 删除会话：成功即从列表移除；第二次删（404）同样移除并提示「会话已不存在」 */
+  async function removeConversation(conversationId: string): Promise<boolean> {
+    const notebook = notebookId.value
+    if (!notebook) {
+      return false
+    }
+    errorMessage.value = null
+    try {
+      await apiDeleteConversation(notebook, conversationId)
+      if (notebookId.value !== notebook) {
+        return false
+      }
+      dropConversation(conversationId, null)
+      return true
+    } catch (error) {
+      if (notebookId.value !== notebook) {
+        return false
+      }
+      if (statusOf(error) === 404) {
+        dropConversation(conversationId, CONVERSATION_GONE)
+        return false
+      }
+      errorMessage.value = messageOf(error, '删除会话失败')
+      return false
+    }
+  }
+
   /** 拉取当前笔记本的会话列表；拉取失败返回 false（调用方不要据此清本地指针） */
   async function loadConversations(): Promise<boolean> {
     const notebook = notebookId.value
@@ -277,16 +446,8 @@ export const useChatStore = defineStore('chat', () => {
 
   /** 开启新会话：清空消息与当前会话，但保留会话列表 */
   function startNewConversation(): void {
-    generation += 1
-    cancel()
-    messages.value = []
-    activeConversationId.value = null
-    persistConversation(null)
+    forgetActiveConversation()
     errorMessage.value = null
-    cancelled.value = false
-    interrupted.value = false
-    currentStage.value = null
-    elapsedSeconds.value = 0
   }
 
   /** 兼容旧调用名：等价于开启新会话 */
@@ -450,5 +611,8 @@ export const useChatStore = defineStore('chat', () => {
     loadForNotebook,
     loadConversations,
     selectConversation,
+    renameConversation,
+    pinConversation,
+    removeConversation,
   }
 })

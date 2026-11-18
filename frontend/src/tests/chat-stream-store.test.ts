@@ -20,6 +20,7 @@ const CONVERSATION: ConversationSummary = {
   created_at: '2026-11-17T08:00:00Z',
   last_message_at: '2026-11-17T08:05:00Z',
   message_count: 2,
+  is_pinned: false,
 }
 
 const HISTORY: ChatHistoryMessage[] = [

@@ -245,6 +245,7 @@ describe('会话与历史消息接口', () => {
         created_at: '2026-11-17T08:00:00Z',
         last_message_at: '2026-11-17T08:05:00Z',
         message_count: 4,
+        is_pinned: false,
       },
     ]
     const getSpy = vi.spyOn(http, 'get').mockResolvedValue({ data: { conversations } })
