@@ -88,6 +88,8 @@ class MessageItem(BaseModel):
     sources: list[ChatSource] | None = None
     # 本轮经过的处理阶段（中文文案）。没有这一列时历史会话看不到「本轮流程」。
     stages: list[str] | None = None
+    # 本轮选中的工具名。Pydantic 不加字段会静默丢掉——历史会话的工具列表因此一直丢。
+    selected_tools: list[str] | None = None
 
 
 class MessageListResponse(BaseModel):

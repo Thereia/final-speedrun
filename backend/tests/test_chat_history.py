@@ -675,6 +675,7 @@ async def test_write_turn_orders_messages_and_reuses_conversation_in_real_db():
                 answer=answer,
                 sources=[],
                 stages=["组织回答"],
+                selected_tools=["knowledge_explainer", "quiz_generator"],
             )
 
         try:
@@ -683,6 +684,12 @@ async def test_write_turn_orders_messages_and_reuses_conversation_in_real_db():
             assert [row["role"] for row in rows] == ["user", "assistant"]
             # 1 微秒差必须真的写进 timestamp，否则顺序由随机 UUID 决定
             assert rows[0]["created_at"] < rows[1]["created_at"]
+            # 工具列表随消息落库，用户行是 NULL
+            assert rows[1]["selected_tools"] == [
+                "knowledge_explainer",
+                "quiz_generator",
+            ]
+            assert rows[0]["selected_tools"] is None
 
             await write(False, "第二问", "第二答")
             rows = await repo.load_messages(conversation_id)
@@ -864,6 +871,58 @@ def test_user_message_has_no_stages(client, redis, deps):
 
     assert rows[0]["role"] == "user"
     assert not rows[0].get("stages"), f"用户消息不该有 stages：{rows[0]}"
+
+
+def test_assistant_message_persists_selected_tools(client, redis, deps):
+    """本轮选中的工具必须随消息落库，否则历史会话回看时工具列表就丢了。"""
+    notebook_id = deps.notebook()
+    deps.ingestion.seed(
+        notebook_id,
+        [{"doc_title": "操作系统", "chunk_index": 0, "score": 0.9, "content": "时间片轮转"}],
+    )
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "时间片"},
+        headers=headers_for("alice"),
+    )
+    assert resp.status_code == 200, resp.text
+
+    conversation_id = resp.json()["conversation_id"]
+    rows = deps.repository.messages[conversation_id]
+    assert rows[0]["selected_tools"] is None, "用户提问不该带工具列表"
+    assert rows[1]["selected_tools"] == ["knowledge_explainer", "quiz_generator"]
+
+
+def test_history_endpoint_returns_selected_tools(client, redis, deps):
+    """读历史消息的接口要带 selected_tools：Pydantic 模型少字段会**静默**丢掉。"""
+    notebook_id = deps.notebook()
+    deps.ingestion.seed(notebook_id, [])
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "问一句"},
+        headers=headers_for("alice"),
+    )
+    conversation_id = resp.json()["conversation_id"]
+
+    hist = client.get(
+        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}/messages",
+        headers=headers_for("alice"),
+    )
+    assert hist.status_code == 200, hist.text
+    messages = hist.json()["messages"]
+    assert messages[0]["selected_tools"] is None
+    assert messages[1]["selected_tools"] == ["knowledge_explainer", "quiz_generator"]
+
+
+def test_message_model_and_api_item_declare_selected_tools():
+    """列、读取链路、Pydantic 响应模型三处都要有，漏一处就静默丢字段。"""
+    from api.chat import MessageItem
+    from storage.models import Message
+
+    assert "selected_tools" in Message.__table__.columns
+    assert "selected_tools" in MessageItem.model_fields
 
 
 def test_history_endpoint_returns_stages(client, redis, deps):

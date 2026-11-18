@@ -195,6 +195,9 @@ class Message(Base):
     # 本轮经过的处理阶段（中文文案，按到达顺序）。只对 assistant 行有意义。
     # 不持久化的话，点开历史会话就看不到「本轮流程」——它原先只活在前端内存里。
     stages = Column(JSONB)
+    # 本轮选中的工具名（如 ["knowledge_explainer", "quiz_generator"]）。
+    # 原先只出现在 done 帧里，历史会话回看时工具列表会丢。只对 assistant 行有意义。
+    selected_tools = Column(JSONB)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (Index("ix_messages_conv", "conversation_id", "created_at"),)

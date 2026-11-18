@@ -336,6 +336,7 @@ class InMemoryChatRepository:
         answer,
         sources=None,
         stages=None,
+        selected_tools=None,
     ) -> None:
         """与真实仓储同语义：整轮一次写；is_new 时连 conversations 行也一起建。"""
         now = self._tick()
@@ -360,6 +361,7 @@ class InMemoryChatRepository:
                 "created_at": now,
                 "sources": None,
                 "stages": None,
+                "selected_tools": None,
             }
         )
         self.messages[conversation_id].append(
@@ -369,6 +371,7 @@ class InMemoryChatRepository:
                 "created_at": assistant_at,
                 "sources": sources,
                 "stages": stages,
+                "selected_tools": selected_tools,
             }
         )
         self.conversations[conversation_id]["last_message_at"] = assistant_at

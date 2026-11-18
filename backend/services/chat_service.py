@@ -188,14 +188,16 @@ class ChatRepository:
     async def load_messages(self, conversation_id: str) -> list[dict]:
         """按 created_at 升序取全部消息（截断在内存里做，见 select_recent）。
 
-        一并带出 sources：历史面板要展示「这条回答引用了哪些切片」，而喂模型的
-        那一侧只取 content，多带一个字段不影响 prompt。
+        一并带出 sources / stages / selected_tools：历史面板要展示「这条回答引用了
+        哪些切片、经过哪些阶段、选了哪些工具」，而喂模型的那一侧只取 content，
+        多带几个字段不影响 prompt。
         """
         async with self._session() as session:
             rows = (
                 await session.execute(
                     text(
-                        "SELECT role, content, sources, stages, created_at FROM messages "
+                        "SELECT role, content, sources, stages, selected_tools, "
+                        "created_at FROM messages "
                         "WHERE conversation_id = :cid ORDER BY created_at, id"
                     ),
                     {"cid": uuid.UUID(str(conversation_id))},
@@ -208,6 +210,7 @@ class ChatRepository:
                 "content": row["content"],
                 "sources": row["sources"],
                 "stages": row["stages"],
+                "selected_tools": row["selected_tools"],
                 "created_at": row["created_at"],
             }
             for row in rows
@@ -253,6 +256,7 @@ class ChatRepository:
         answer: str,
         sources: list[dict] | None = None,
         stages: list[str] | None = None,
+        selected_tools: list[str] | None = None,
     ) -> None:
         """把整轮问答一次写进库（新会话时连同 conversations 行）。
 
@@ -284,21 +288,24 @@ class ChatRepository:
                     },
                 )
 
-            # 用户消息：sources / stages 对本行无意义，明确写 NULL
+            # 用户消息：sources / stages / selected_tools 对本行无意义，明确写 NULL
             await session.execute(
                 text(
                     "INSERT INTO messages "
-                    "(id, conversation_id, role, content, sources, stages, created_at) "
-                    "VALUES (:id, :cid, 'user', :content, NULL, NULL, :now)"
+                    "(id, conversation_id, role, content, sources, stages, "
+                    "selected_tools, created_at) "
+                    "VALUES (:id, :cid, 'user', :content, NULL, NULL, NULL, :now)"
                 ),
                 {"id": uuid.uuid4(), "cid": cid, "content": user_message, "now": now},
             )
             await session.execute(
                 text(
                     "INSERT INTO messages "
-                    "(id, conversation_id, role, content, sources, stages, created_at) "
+                    "(id, conversation_id, role, content, sources, stages, "
+                    "selected_tools, created_at) "
                     "VALUES (:id, :cid, 'assistant', :content, "
-                    "CAST(:sources AS jsonb), CAST(:stages AS jsonb), :now)"
+                    "CAST(:sources AS jsonb), CAST(:stages AS jsonb), "
+                    "CAST(:selected_tools AS jsonb), :now)"
                 ),
                 {
                     "id": uuid.uuid4(),
@@ -306,6 +313,9 @@ class ChatRepository:
                     "content": answer,
                     "sources": _json(sources) if sources is not None else None,
                     "stages": _json(stages) if stages is not None else None,
+                    "selected_tools": (
+                        _json(selected_tools) if selected_tools is not None else None
+                    ),
                     "now": assistant_at,
                 },
             )
@@ -446,6 +456,7 @@ async def load_conversation_messages(
             "created_at": _iso(row.get("created_at")),
             "sources": row.get("sources"),
             "stages": row.get("stages"),
+            "selected_tools": row.get("selected_tools"),
         }
         for row in rows
     ]
@@ -620,6 +631,7 @@ async def stream_events(
         answer=answer,
         sources=sources,
         stages=stage_labels,
+        selected_tools=final_state.get("selected_tools", []),
     )
 
     yield events.done(
