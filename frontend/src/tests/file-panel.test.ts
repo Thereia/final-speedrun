@@ -2,6 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 
 const filesApi = vi.hoisted(() => ({
   uploadNotebookFile: vi.fn(),
@@ -73,6 +74,98 @@ describe('文件面板（上传无类别、无勾选）', () => {
     expect(boxes).toHaveLength(2)
     expect(boxes[0].attributes('aria-label')).toMatch(/文件 os-0\.docx/)
     expect(wrapper.get('input[type="file"]').attributes('accept')).toBe('.pdf,.docx')
+    // 批量上传：文件输入允许多选
+    expect(wrapper.get('input[type="file"]').attributes('multiple')).toBeDefined()
+  })
+
+  it('一次选中多个文件：串行上传、逐个给状态，成功后刷新列表', async () => {
+    const { wrapper, notebooksStore } = await mountPanel()
+    filesApi.uploadNotebookFile
+      .mockResolvedValueOnce({ file_id: 'f-3', title: 'os-3.docx', chunk_count: 4, deduped: false })
+      .mockResolvedValueOnce({ file_id: 'f-4', title: 'os-4.pdf', chunk_count: 2, deduped: false })
+    notebooksApi.getNotebook.mockResolvedValue(detail(['f-1', 'f-2', 'f-3', 'f-4']))
+
+    const input = wrapper.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', {
+      value: [new File(['x'], 'os-3.docx'), new File(['y'], 'os-4.pdf')],
+      configurable: true,
+    })
+    await input.trigger('change')
+    await flushPromises()
+
+    expect(filesApi.uploadNotebookFile).toHaveBeenCalledTimes(2)
+    expect(filesApi.uploadNotebookFile).toHaveBeenNthCalledWith(1, 'nb-1', expect.any(File))
+    expect(filesApi.uploadNotebookFile).toHaveBeenNthCalledWith(2, 'nb-1', expect.any(File))
+
+    const rows = wrapper.findAll('.file-panel__queue-item')
+    expect(rows).toHaveLength(2)
+    expect(rows[0]?.text()).toContain('os-3.docx')
+    expect(rows[0]?.text()).toContain('已上传')
+    expect(rows[1]?.text()).toContain('os-4.pdf')
+    expect(rows[1]?.classes()).toContain('file-panel__queue-item--success')
+    expect(notebooksStore.files).toHaveLength(4)
+  })
+
+  it('批量上传里一个失败不影响其余文件，失败行显示文件名与原因', async () => {
+    const { wrapper } = await mountPanel()
+    filesApi.uploadNotebookFile
+      .mockResolvedValueOnce({ file_id: 'f-3', title: 'os-3.docx', chunk_count: 4, deduped: false })
+      .mockRejectedValueOnce(new Error('解析失败：文档已加密'))
+      .mockResolvedValueOnce({ file_id: 'f-5', title: 'os-5.docx', chunk_count: 1, deduped: false })
+
+    const input = wrapper.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', {
+      value: [
+        new File(['x'], 'os-3.docx'),
+        new File(['y'], 'broken.docx'),
+        new File(['z'], 'os-5.docx'),
+      ],
+      configurable: true,
+    })
+    await input.trigger('change')
+    await flushPromises()
+
+    expect(filesApi.uploadNotebookFile).toHaveBeenCalledTimes(3)
+    const rows = wrapper.findAll('.file-panel__queue-item')
+    expect(rows).toHaveLength(3)
+    expect(rows[1]?.classes()).toContain('file-panel__queue-item--failed')
+    expect(rows[1]?.text()).toContain('broken.docx')
+    expect(rows[1]?.text()).toContain('解析失败：文档已加密')
+    // 失败行要能被读屏播报，但不能因此挡住其余文件继续上传
+    expect(rows[1]?.attributes('role')).toBe('alert')
+    expect(rows[2]?.classes()).toContain('file-panel__queue-item--success')
+  })
+
+  it('上传中显示「正在上传 1/2：文件名」，不画假进度条', async () => {
+    const { wrapper } = await mountPanel()
+    const firstUpload: { release?: (value: unknown) => void } = {}
+    filesApi.uploadNotebookFile
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            firstUpload.release = resolve
+          }),
+      )
+      .mockResolvedValueOnce({ file_id: 'f-4', title: 'b.pdf', chunk_count: 2, deduped: false })
+
+    const input = wrapper.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', {
+      value: [new File(['a'], 'a.docx'), new File(['b'], 'b.pdf')],
+      configurable: true,
+    })
+    await input.trigger('change')
+    await nextTick()
+
+    expect(wrapper.get('.file-panel__upload-text').text()).toBe('正在上传 1/2：a.docx')
+    expect(wrapper.get('.file-panel__queue-item').text()).toContain('上传中…')
+    // 没有真实进度就不画进度条
+    expect(wrapper.find('[role="progressbar"]').exists()).toBe(false)
+
+    firstUpload.release?.({ file_id: 'f-3', title: 'a.docx', chunk_count: 4, deduped: false })
+    await flushPromises()
+
+    expect(wrapper.get('.file-panel__upload-text').text()).toContain('点击或拖拽上传')
+    expect(wrapper.findAll('.file-panel__queue-item')).toHaveLength(2)
   })
 
   it('上传文件不选类别，成功后刷新列表并提示', async () => {
@@ -93,22 +186,19 @@ describe('文件面板（上传无类别、无勾选）', () => {
     await input.trigger('change')
     await flushPromises()
 
-    expect(filesApi.uploadNotebookFile).toHaveBeenCalledWith(
-      'nb-1',
-      expect.any(File),
-      expect.any(Function),
-    )
+    expect(filesApi.uploadNotebookFile).toHaveBeenCalledWith('nb-1', expect.any(File))
     expect(notebooksStore.files).toHaveLength(3)
-    expect(wrapper.text()).toContain('已上传：os-3.docx')
+    expect(wrapper.get('.file-panel__queue-item').text()).toContain('os-3.docx')
+    expect(wrapper.get('.file-panel__queue-item').text()).toContain('已上传 · 4 个切片')
     expect(wrapper.findAll('.file-panel__item')).toHaveLength(3)
   })
 
-  it('上传重复内容时提示已复用', async () => {
+  it('上传重复内容时提示已复用（中性文案，不算失败）', async () => {
     const { wrapper } = await mountPanel()
     filesApi.uploadNotebookFile.mockResolvedValue({
       file_id: 'f-1',
       title: 'os-0.docx',
-      chunk_count: 0,
+      chunk_count: 7,
       deduped: true,
     })
 
@@ -120,7 +210,10 @@ describe('文件面板（上传无类别、无勾选）', () => {
     await input.trigger('change')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('内容已存在，直接复用')
+    const row = wrapper.get('.file-panel__queue-item')
+    expect(row.classes()).toContain('file-panel__queue-item--success')
+    expect(row.text()).toContain('已在笔记本中')
+    expect(row.text()).not.toContain('失败')
   })
 
   it('不支持的文件类型不发请求，直接给错误提示', async () => {
@@ -135,7 +228,7 @@ describe('文件面板（上传无类别、无勾选）', () => {
     await flushPromises()
 
     expect(filesApi.uploadNotebookFile).not.toHaveBeenCalled()
-    expect(wrapper.text()).toContain('只支持 PDF 和 DOCX 格式')
+    expect(wrapper.get('.file-panel__queue-item').text()).toContain('只支持 PDF 和 DOCX 格式')
   })
 
   it('拒绝 pptx 时给出「另存为 PDF」的下一步，而不是只报格式不支持', async () => {

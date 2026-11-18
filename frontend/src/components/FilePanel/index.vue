@@ -1,98 +1,71 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue'
 import { useFilesStore } from '../../stores/files'
+import type { UploadTask } from '../../stores/files'
 import { useNotebooksStore } from '../../stores/notebooks'
 import type { NotebookFile } from '../../api/notebooks'
 
 const props = defineProps<{ notebookId: string }>()
 
-const ACCEPTED_SUFFIXES = ['.pdf', '.docx']
-/** PPT 单独给「怎么转」的指引：只回一句「不支持」用户没有下一步可做 */
-const PPT_SUFFIXES = ['.ppt', '.pptx']
-/** 上传结果提示的停留时长：够看清，又不至于一直挂在面板上 */
-const FEEDBACK_TTL_MS = 4000
+/** 全部成功的队列停一会儿再收起：够看清，又不至于一直挂在面板上 */
+const QUEUE_HIDE_DELAY_MS = 6000
 
 const filesStore = useFilesStore()
 const notebooksStore = useNotebooksStore()
 
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const isDragging = ref(false)
-const feedback = ref<{ kind: 'success' | 'error'; text: string } | null>(null)
-let feedbackTimer: ReturnType<typeof setTimeout> | null = null
+let queueTimer: ReturnType<typeof setTimeout> | null = null
 
 const files = computed(() => filesStore.files)
+const uploadCurrent = computed(() => filesStore.uploadCurrent)
 
-function showFeedback(kind: 'success' | 'error', text: string): void {
-  if (feedbackTimer !== null) {
-    clearTimeout(feedbackTimer)
+function clearQueueTimer(): void {
+  if (queueTimer !== null) {
+    clearTimeout(queueTimer)
+    queueTimer = null
   }
-  feedback.value = { kind, text }
-  feedbackTimer = setTimeout(() => {
-    feedback.value = null
-    feedbackTimer = null
-  }, FEEDBACK_TTL_MS)
 }
 
-function clearFeedback(): void {
-  if (feedbackTimer !== null) {
-    clearTimeout(feedbackTimer)
-    feedbackTimer = null
+/**
+ * 队列什么时候收起：有失败就一直留着（用户要读原因），全成功才延时清空。
+ */
+function scheduleQueueHide(): void {
+  clearQueueTimer()
+  if (filesStore.uploadTasks.length === 0) {
+    return
   }
-  feedback.value = null
+  const hasFailure = filesStore.uploadTasks.some((task) => task.status === 'failed')
+  if (hasFailure) {
+    return
+  }
+  queueTimer = setTimeout(() => {
+    filesStore.clearUploadTasks()
+    queueTimer = null
+  }, QUEUE_HIDE_DELAY_MS)
 }
 
-onUnmounted(() => {
-  if (feedbackTimer !== null) {
-    clearTimeout(feedbackTimer)
-    feedbackTimer = null
-  }
-})
+onUnmounted(clearQueueTimer)
 
 /** 上传不再选类别：文件直接进当前笔记本 */
 function openFilePicker(): void {
   fileInputRef.value?.click()
 }
 
-function inferSuffix(fileName: string): string {
-  const index = fileName.lastIndexOf('.')
-  return index >= 0 ? fileName.slice(index).toLowerCase() : ''
-}
-
-async function handleFile(file: File): Promise<void> {
-  if (filesStore.isUploading) {
+/** 选中的文件按顺序逐个上传（串行，见 files store 的 uploadMany） */
+async function handleFiles(list: FileList | null | undefined): Promise<void> {
+  const selected = list ? Array.from(list) : []
+  if (selected.length === 0) {
     return
   }
-
-  const suffix = inferSuffix(file.name)
-  if (!ACCEPTED_SUFFIXES.includes(suffix)) {
-    // 拒绝的事实不变，但 PPT 用户多半手里就有原文件，告诉他另存为 PDF 就能继续
-    showFeedback(
-      'error',
-      PPT_SUFFIXES.includes(suffix)
-        ? '暂不支持 PPT。请先在 PowerPoint 里「另存为 PDF」再上传，这样才能正确解析文字与版式。'
-        : '只支持 PDF 和 DOCX 格式',
-    )
-    return
-  }
-
-  clearFeedback()
-  const result = await filesStore.upload(props.notebookId, file)
-  if (result) {
-    showFeedback(
-      'success',
-      result.deduped ? `已加入：${result.title}（内容已存在，直接复用）` : `已上传：${result.title}`,
-    )
-  } else {
-    showFeedback('error', filesStore.errorMessage ?? '上传失败，请重试')
-  }
+  clearQueueTimer()
+  await filesStore.uploadMany(props.notebookId, selected)
+  scheduleQueueHide()
 }
 
 function onFileChange(event: Event): void {
   const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (file) {
-    void handleFile(file)
-  }
+  void handleFiles(input.files)
   // 允许重复选择同一个文件
   input.value = ''
 }
@@ -111,19 +84,16 @@ function onDragLeave(): void {
 function onDrop(event: DragEvent): void {
   event.preventDefault()
   isDragging.value = false
-  const file = event.dataTransfer?.files[0]
-  if (file) {
-    void handleFile(file)
+  if (filesStore.isUploading) {
+    return
   }
+  void handleFiles(event.dataTransfer?.files)
 }
 
 /** 二次确认后从笔记本移除该文件（后端按引用计数决定是否真删文件本体） */
 /** 停用只影响本笔记本检索，不删文件——所以用开关而不是删除 */
 async function onToggle(file: NotebookFile, enabled: boolean): Promise<void> {
-  const ok = await filesStore.toggleEnabled(props.notebookId, file.file_id, enabled)
-  if (!ok) {
-    showFeedback('error', filesStore.errorMessage ?? '切换文件状态失败')
-  }
+  await filesStore.toggleEnabled(props.notebookId, file.file_id, enabled)
 }
 
 async function onDelete(file: NotebookFile): Promise<void> {
@@ -134,11 +104,12 @@ async function onDelete(file: NotebookFile): Promise<void> {
   if (!confirmed) {
     return
   }
-  clearFeedback()
-  const removed = await filesStore.remove(props.notebookId, file.file_id)
-  if (!removed) {
-    showFeedback('error', filesStore.errorMessage ?? '删除文件失败')
-  }
+  await filesStore.remove(props.notebookId, file.file_id)
+}
+
+/** 失败行要能一眼看到原因，失败文案已经在 store 里组装好 */
+function taskRole(task: UploadTask): 'alert' | undefined {
+  return task.status === 'failed' ? 'alert' : undefined
 }
 </script>
 
@@ -168,42 +139,36 @@ async function onDelete(file: NotebookFile): Promise<void> {
           class="file-panel__input"
           type="file"
           accept=".pdf,.docx"
+          multiple
           @change="onFileChange"
         />
         <span class="file-panel__upload-text">
-          {{
-            filesStore.isUploading
-              ? `上传中… ${filesStore.uploadProgress}%`
-              : '点击或拖拽上传 PDF / DOCX'
-          }}
+          <template v-if="uploadCurrent">
+            正在上传 {{ uploadCurrent.index }}/{{ uploadCurrent.total }}：{{ uploadCurrent.name }}
+          </template>
+          <template v-else>点击或拖拽上传 PDF / DOCX</template>
         </span>
         <span class="file-panel__upload-hint">上传后直接作为本笔记本的检索来源</span>
       </div>
 
-      <div
-        v-if="filesStore.isUploading"
-        class="file-panel__progress"
-        role="progressbar"
-        :aria-valuenow="filesStore.uploadProgress"
-        aria-valuemin="0"
-        aria-valuemax="100"
-      >
-        <div
-          class="file-panel__progress-bar"
-          :style="{ width: `${filesStore.uploadProgress}%` }"
-        />
-      </div>
+      <!--
+        队列逐文件给状态：不画进度条（拿不到真实进度的阶段画出来就是假的），
+        只显示「正在上传 2/5：xxx.pdf」+ 每个文件自己的结果。
+      -->
+      <ul v-if="filesStore.uploadTasks.length > 0" class="file-panel__queue">
+        <li
+          v-for="task in filesStore.uploadTasks"
+          :key="task.id"
+          class="file-panel__queue-item"
+          :class="`file-panel__queue-item--${task.status}`"
+          :role="taskRole(task)"
+        >
+          <span class="file-panel__queue-name" :title="task.name">{{ task.name }}</span>
+          <span class="file-panel__queue-message">{{ task.message }}</span>
+        </li>
+      </ul>
 
-      <p
-        v-if="feedback"
-        class="file-panel__feedback"
-        :class="`file-panel__feedback--${feedback.kind}`"
-        :role="feedback.kind === 'error' ? 'alert' : undefined"
-      >
-        {{ feedback.text }}
-      </p>
-
-      <p v-else-if="filesStore.errorMessage" class="file-panel__feedback file-panel__feedback--error" role="alert">
+      <p v-if="filesStore.errorMessage" class="file-panel__feedback file-panel__feedback--error" role="alert">
         {{ filesStore.errorMessage }}
       </p>
     </div>
@@ -319,32 +284,64 @@ async function onDelete(file: NotebookFile): Promise<void> {
 .file-panel__upload-text {
   color: var(--color-text);
   font-size: var(--font-size-ui);
+  overflow-wrap: anywhere;
 }
 
 .file-panel__upload-hint {
   font-size: var(--font-size-aux);
 }
 
-.file-panel__progress {
-  height: 6px;
-  overflow: hidden;
-  border-radius: 999px;
-  background-color: var(--color-surface-2);
+/* 上传队列：逐文件一行状态，失败行用危险色，成功行用弱化的成功色 */
+.file-panel__queue {
+  margin: 0;
+  padding: 0;
+  /* 文件多的时候别把下面的文件列表整个挤掉 */
+  max-height: 120px;
+  overflow-y: auto;
+  list-style: none;
 }
 
-.file-panel__progress-bar {
-  height: 100%;
-  background-color: var(--color-accent);
-  transition: width 0.2s ease;
+.file-panel__queue-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 0;
+  border-top: 1px dashed var(--color-border);
+  font-size: var(--font-size-aux);
+  line-height: 1.6;
+}
+
+.file-panel__queue-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-panel__queue-message {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.file-panel__queue-item--uploading .file-panel__queue-message {
+  color: var(--color-accent);
+}
+
+.file-panel__queue-item--success .file-panel__queue-message {
+  color: var(--color-success);
+}
+
+.file-panel__queue-item--failed .file-panel__queue-message {
+  color: var(--color-danger);
 }
 
 .file-panel__feedback {
   margin: 0;
   font-size: var(--font-size-aux);
-}
-
-.file-panel__feedback--success {
-  color: var(--color-success);
 }
 
 .file-panel__feedback--error {
