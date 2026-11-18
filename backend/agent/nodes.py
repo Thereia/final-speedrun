@@ -103,7 +103,10 @@ def extract_knowledge_points(
     state: AgentState, writer: StreamWriter = None
 ) -> AgentState:
     """节点3：从检索内容中提取知识点"""
-    _emit(writer, events.stage("extract_kp"))
+    _emit(
+        writer,
+        events.stage("extract_kp", f"基于 {len(state['retrieved_context'])} 段检索结果"),
+    )
     context_text = "\n".join(r["content"] for r in state["retrieved_context"])
     last_message = state["messages"][-1].content if state["messages"] else ""
 
@@ -121,7 +124,10 @@ def analyze_understanding_gaps(
     state: AgentState, writer: StreamWriter = None
 ) -> AgentState:
     """节点4A（路径A）：识别理解障碍"""
-    _emit(writer, events.stage("analyze_a"))
+    _emit(
+        writer,
+        events.stage("analyze_a", f"针对 {len(state['knowledge_points'])} 个知识点"),
+    )
     kp_text = "、".join(state["knowledge_points"])
     last_message = state["messages"][-1].content if state["messages"] else ""
 
@@ -141,7 +147,10 @@ def analyze_exam_points(
     state: AgentState, writer: StreamWriter = None
 ) -> AgentState:
     """节点4B（路径B）：识别高频考点"""
-    _emit(writer, events.stage("analyze_b"))
+    _emit(
+        writer,
+        events.stage("analyze_b", f"基于 {len(state['retrieved_context'])} 段原文"),
+    )
     context_text = "\n".join(r["content"] for r in state["retrieved_context"])
 
     result = _llm_json(f"""从以下课程内容中识别高频考点。
@@ -153,9 +162,22 @@ def analyze_exam_points(
     return {**state, "exam_points": result.get("exam_points", [])}
 
 
+def _analysis_summary(state: AgentState) -> str:
+    """给 select_tools 的阶段帧一句「我拿到了什么」，按路径取不同口径。"""
+    path = state.get("learning_path", "C")
+    if path == "A":
+        return f"{len(state.get('understanding_gaps', []))} 条理解障碍"
+    if path == "B":
+        return f"{len(state.get('exam_points', []))} 个考点"
+    return f"{len(state.get('knowledge_points', []))} 个知识点"
+
+
 def select_tools(state: AgentState, writer: StreamWriter = None) -> AgentState:
     """节点5：根据路径和分析结果选择工具"""
-    _emit(writer, events.stage("select_tools"))
+    _emit(
+        writer,
+        events.stage("select_tools", _analysis_summary(state)),
+    )
     path = state["learning_path"]
     available_tools = [t.name for t in PATH_TOOLS.get(path, ALL_TOOLS)]
 
@@ -239,7 +261,10 @@ async def execute_tools(
     ContextVar 能跟过来：asyncio.to_thread 会复制当前上下文，工具里的
     `_session_id.get()` 照样拿得到本轮会话（见 tools/learning_tools.py）。
     """
-    _emit(writer, events.stage("execute_tools"))
+    _emit(
+        writer,
+        events.stage("execute_tools", f"计划执行 {len(state.get('selected_tools', []))} 个工具"),
+    )
 
     pref = state.get("user_preference", {})
     output_format = pref.get("output_format", "一两行背景引入+公式+适用场景")
@@ -302,7 +327,10 @@ async def compose_response(
     同时攒起来作为 final_response。一次性 JSON 路径不消费事件，直接用
     final_response——两条端点的答案文本因此来自同一份增量序列，不会各写各的。
     """
-    _emit(writer, events.stage("compose"))
+    _emit(
+        writer,
+        events.stage("compose", f"整合 {len(state.get('tool_results', []))} 个工具结果"),
+    )
 
     tool_outputs = "\n\n".join(
         f"### {r['tool']}\n{r['result']}" for r in state["tool_results"]

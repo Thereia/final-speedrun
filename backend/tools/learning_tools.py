@@ -72,7 +72,7 @@ def comparison_generator(concepts: str, output_format: str = "Markdown 表格") 
 
 
 @tool
-def knowledge_explainer(concept: str, depth: str = "detailed", output_format: str = "一两行背景引入+公式+适用场景") -> str:
+def knowledge_explainer(concept: str, depth: str = "detailed", output_format: str = "一两行背景引入+要点+适用场景") -> str:
     """深入讲解一个知识点，包含背景、原理、公式和场景。
 
     Args:
@@ -83,14 +83,18 @@ def knowledge_explainer(concept: str, depth: str = "detailed", output_format: st
     depth_instruction = {
         "brief": "简明扼要，100 字以内，只给核心结论",
         "detailed": "适中详细，300 字以内，给背景+原理+例子",
-        "deep": "深入全面，500 字以内，给背景+原理+公式推导+边界情况",
+        "deep": "深入全面，500 字以内，给背景+原理+推导+边界情况",
     }.get(depth, "适中详细，300 字以内")
 
+    # 公式是可选项而不是必填项：默认模板曾写死「公式」，导致问「实验三怎么评分」
+    # 这类根本没有公式的问题也会被硬塞一个无关公式。要求模型自己判断。
     prompt = f"""请讲解以下知识点，严格按照格式输出。
 
 知识点：{concept}
 输出格式：{output_format}
-深度要求：{depth_instruction}"""
+深度要求：{depth_instruction}
+
+注意：只有当这个知识点本身存在公式时才给出公式；没有就跳过，不要为了凑格式编造。"""
     return _call_llm(prompt)
 
 

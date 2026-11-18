@@ -44,9 +44,21 @@ STAGE_LABELS: dict[str, str] = {
 SOURCE_FIELDS = ("doc_title", "chunk_index", "score", "content")
 
 
-def stage(stage_id: str) -> dict[str, Any]:
-    """阶段推进帧。stage_id 必须在 STAGE_LABELS 里，拼错会在这里立刻炸掉。"""
-    return {"type": "stage", "stage": stage_id, "label": STAGE_LABELS[stage_id]}
+def stage(stage_id: str, detail: str | None = None) -> dict[str, Any]:
+    """阶段推进帧。stage_id 必须在 STAGE_LABELS 里，拼错会在这里立刻炸掉。
+
+    detail 是可选的**真实数据**摘要（「基于 3 段检索结果」「选用 3 个工具」）。
+    只给 label 的话，界面上的「本轮流程」永远只有六个固定词，用户看不出
+    agent 到底拿到了什么、做了什么决策。
+    """
+    frame: dict[str, Any] = {
+        "type": "stage",
+        "stage": stage_id,
+        "label": STAGE_LABELS[stage_id],
+    }
+    if detail:
+        frame["detail"] = detail
+    return frame
 
 
 def sources(retrieved_context: Iterable[dict]) -> dict[str, Any]:

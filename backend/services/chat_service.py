@@ -528,9 +528,14 @@ async def stream_events(
                 elif chunk["type"] == "sources":
                     sources = chunk.get("sources", [])
                 elif chunk["type"] == "stage":
+                    # 阶段文案 + 该步拿到的真实数据，拼成一行存库。
+                    # 只存节点名的话，历史会话里的「本轮流程」永远只有六个固定词。
                     label = chunk.get("label")
-                    if label and label not in stage_labels:
-                        stage_labels.append(label)
+                    if label:
+                        detail = chunk.get("detail")
+                        text = f"{label} · {detail}" if detail else label
+                        if text not in stage_labels:
+                            stage_labels.append(text)
                 yield chunk
         else:
             final_state = chunk

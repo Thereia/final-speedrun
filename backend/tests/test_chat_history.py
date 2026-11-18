@@ -665,3 +665,33 @@ def test_history_endpoint_returns_stages(client, redis, deps):
     assert hist.status_code == 200, hist.text
     assistant = [m for m in hist.json()["messages"] if m["role"] == "assistant"][0]
     assert assistant.get("stages"), f"历史接口没返回 stages：{assistant}"
+
+
+def test_stage_records_carry_real_data(client, redis, deps):
+    """阶段记录不能只有节点名，要带上该步拿到的真实数据。
+
+    只存「检索文档」「提取知识点」这类固定词的话，界面上的「本轮流程」等于什么
+    都没说；用户也分不清 agent 是查到了东西还是空手而归。
+    """
+    notebook_id = deps.notebook()
+    deps.ingestion.seed(
+        notebook_id,
+        [
+            {"doc_title": "操作系统", "chunk_index": 0, "score": 0.9, "content": "时间片轮转"},
+            {"doc_title": "操作系统", "chunk_index": 1, "score": 0.7, "content": "调度算法"},
+        ],
+    )
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "时间片"},
+        headers=headers_for("alice"),
+    )
+    rows = deps.repository.messages[resp.json()["conversation_id"]]
+    stages = rows[1]["stages"]
+
+    joined = " | ".join(stages)
+    # 至少有一处带上了数字（检索到几段 / 几个知识点 / 几个工具）
+    assert any(ch.isdigit() for stage in stages for ch in stage), f"阶段记录里没有任何真实数据：{joined}"
+    # 并且保留了「标签 · 数据」的格式，前端与历史渲染才一致
+    assert any(" · " in stage for stage in stages), f"阶段记录缺少「标签 · 数据」格式：{joined}"
