@@ -325,12 +325,20 @@ class InMemoryChatRepository:
             for meta in rows
         ]
 
-    async def append_message(self, conversation_id, role, content, sources=None) -> None:
+    async def append_message(
+        self, conversation_id, role, content, sources=None, stages=None
+    ) -> None:
         if conversation_id not in self.messages:
             raise AssertionError(f"向不存在的会话写消息：{conversation_id}")
         now = self._tick()
         self.messages[conversation_id].append(
-            {"role": role, "content": content, "created_at": now, "sources": sources}
+            {
+                "role": role,
+                "content": content,
+                "created_at": now,
+                "sources": sources,
+                "stages": stages,
+            }
         )
         self.conversations[conversation_id]["last_message_at"] = now
         self.append_calls.append(

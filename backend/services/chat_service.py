@@ -34,7 +34,7 @@ graph / learner / repository / notebook_service 都由调用方传入（默认�
 import json
 import uuid
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import AsyncIterator, Iterable
 
 import structlog
@@ -180,7 +180,7 @@ class ChatRepository:
             rows = (
                 await session.execute(
                     text(
-                        "SELECT role, content, sources, created_at FROM messages "
+                        "SELECT role, content, sources, stages, created_at FROM messages "
                         "WHERE conversation_id = :cid ORDER BY created_at, id"
                     ),
                     {"cid": uuid.UUID(str(conversation_id))},
@@ -192,6 +192,7 @@ class ChatRepository:
                 "role": row["role"],
                 "content": row["content"],
                 "sources": row["sources"],
+                "stages": row["stages"],
                 "created_at": row["created_at"],
             }
             for row in rows
@@ -232,6 +233,7 @@ class ChatRepository:
         role: str,
         content: str,
         sources: list[dict] | None = None,
+        stages: list[str] | None = None,
     ) -> None:
         """写一条消息，并把会话的 last_message_at 推到这条消息的时间。"""
         cid = uuid.UUID(str(conversation_id))
@@ -240,8 +242,9 @@ class ChatRepository:
             await session.execute(
                 text(
                     "INSERT INTO messages "
-                    "(id, conversation_id, role, content, sources, created_at) "
-                    "VALUES (:id, :cid, :role, :content, CAST(:sources AS jsonb), :now)"
+                    "(id, conversation_id, role, content, sources, stages, created_at) "
+                    "VALUES (:id, :cid, :role, :content, CAST(:sources AS jsonb), "
+                    "CAST(:stages AS jsonb), :now)"
                 ),
                 {
                     "id": uuid.uuid4(),
@@ -249,6 +252,7 @@ class ChatRepository:
                     "role": role,
                     "content": content,
                     "sources": _json(sources) if sources is not None else None,
+                    "stages": _json(stages) if stages is not None else None,
                     "now": now,
                 },
             )
@@ -323,7 +327,17 @@ def _title_from(message: str) -> str:
 
 
 def _iso(value: datetime | None) -> str | None:
-    return value.isoformat() if value is not None else None
+    """把库里的时间序列化成带时区的 ISO 8601。
+
+    库里存的是 naive UTC（`datetime.utcnow()`）。直接 `.isoformat()` 会得到
+    `2026-11-17T14:33:00`——没有时区信息，前端 `new Date()` 会按**本地**解析，
+    于是会话列表与历史消息统一差 8 小时。补上 UTC 标记后前端才能正确换算。
+    """
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat()
 
 
 # --------------------------------------------------------------------------
@@ -372,6 +386,7 @@ async def load_conversation_messages(
             "content": row["content"],
             "created_at": _iso(row.get("created_at")),
             "sources": row.get("sources"),
+            "stages": row.get("stages"),
         }
         for row in rows
     ]
@@ -499,6 +514,8 @@ async def stream_events(
     final_state: dict = {}
     answer_parts: list[str] = []
     sources: list[dict] = []
+    # 本轮经过的阶段（中文文案，按到达顺序去重）。落库后历史会话也能看到流程。
+    stage_labels: list[str] = []
 
     async for mode, chunk in graph.astream(
         _initial_state(prepared), stream_mode=STREAM_MODES
@@ -510,13 +527,19 @@ async def stream_events(
                     answer_parts.append(chunk.get("text", ""))
                 elif chunk["type"] == "sources":
                     sources = chunk.get("sources", [])
+                elif chunk["type"] == "stage":
+                    label = chunk.get("label")
+                    if label and label not in stage_labels:
+                        stage_labels.append(label)
                 yield chunk
         else:
             final_state = chunk
 
     # 作答正文以"用户实际看到的 token 序列"为准；两者本应一致，取不到时回落到状态
     answer = "".join(answer_parts) or final_state.get("final_response", "")
-    await repo.append_message(conversation_id, "assistant", answer, sources)
+    await repo.append_message(
+        conversation_id, "assistant", answer, sources, stage_labels
+    )
 
     yield events.done(
         conversation_id=conversation_id,

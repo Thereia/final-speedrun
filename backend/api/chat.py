@@ -84,6 +84,8 @@ class MessageItem(BaseModel):
     content: str
     created_at: str | None = None
     sources: list[ChatSource] | None = None
+    # 本轮经过的处理阶段（中文文案）。没有这一列时历史会话看不到「本轮流程」。
+    stages: list[str] | None = None
 
 
 class MessageListResponse(BaseModel):

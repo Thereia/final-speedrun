@@ -599,3 +599,69 @@ async def test_migrations_are_rerunnable_after_legacy_tables_are_dropped():
     assert report.notebooks_created == 0
     assert report.files_created == 0
     assert report.chunks_copied == 0
+
+
+def test_assistant_message_persists_stages(client, redis, deps):
+    """「本轮流程」必须随消息落库。
+
+    原先 stages 只在流式过程中存在前端内存里，点开历史会话就从数据库重建消息——
+    没有 stages，流程框直接消失（用户实测到「原本有，点一下左侧会话就没了」）。
+    """
+    notebook_id = deps.notebook()
+    deps.ingestion.seed(
+        notebook_id,
+        [{"doc_title": "操作系统", "chunk_index": 0, "score": 0.9, "content": "时间片轮转"}],
+    )
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "时间片"},
+        headers=headers_for("alice"),
+    )
+    assert resp.status_code == 200, resp.text
+
+    conversation_id = resp.json()["conversation_id"]
+    assistant = deps.repository.messages[conversation_id][1]
+
+    assert assistant["role"] == "assistant"
+    stages = assistant.get("stages")
+    assert stages, f"assistant 消息没有持久化 stages：{assistant}"
+    assert all(isinstance(x, str) and x for x in stages), stages
+    assert len(stages) == len(set(stages)), f"阶段有重复：{stages}"
+
+
+def test_user_message_has_no_stages(client, redis, deps):
+    """用户提问不经过图，stages 必须为空。"""
+    notebook_id = deps.notebook()
+    deps.ingestion.seed(notebook_id, [])
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "随便问问"},
+        headers=headers_for("alice"),
+    )
+    rows = deps.repository.messages[resp.json()["conversation_id"]]
+
+    assert rows[0]["role"] == "user"
+    assert not rows[0].get("stages"), f"用户消息不该有 stages：{rows[0]}"
+
+
+def test_history_endpoint_returns_stages(client, redis, deps):
+    """读历史消息的接口也要带 stages，否则前端仍旧渲染不出流程框。"""
+    notebook_id = deps.notebook()
+    deps.ingestion.seed(notebook_id, [])
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "问一句"},
+        headers=headers_for("alice"),
+    )
+    conversation_id = resp.json()["conversation_id"]
+
+    hist = client.get(
+        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}/messages",
+        headers=headers_for("alice"),
+    )
+    assert hist.status_code == 200, hist.text
+    assistant = [m for m in hist.json()["messages"] if m["role"] == "assistant"][0]
+    assert assistant.get("stages"), f"历史接口没返回 stages：{assistant}"

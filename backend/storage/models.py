@@ -9,6 +9,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import declarative_base
@@ -147,6 +148,9 @@ class NotebookFile(Base):
         nullable=False,
     )
     display_name = Column(String(500))
+    # 是否参与本笔记本的检索。默认启用；用户可以临时停用而不必删文件
+    # （删文件会连带影响其他引用同一份内容的笔记本）。
+    is_enabled = Column(Boolean, default=True, nullable=False, server_default=text("true"))
     added_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (
@@ -188,6 +192,9 @@ class Message(Base):
     role = Column(String(20), nullable=False)
     content = Column(Text, nullable=False)
     sources = Column(JSONB)
+    # 本轮经过的处理阶段（中文文案，按到达顺序）。只对 assistant 行有意义。
+    # 不持久化的话，点开历史会话就看不到「本轮流程」——它原先只活在前端内存里。
+    stages = Column(JSONB)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (Index("ix_messages_conv", "conversation_id", "created_at"),)
