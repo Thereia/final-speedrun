@@ -108,7 +108,17 @@ onMounted(scrollToBottom)
         :sources="message.sources"
       />
 
+      <!-- 没有任何检索片段时要说清答案的来源，否则用户会以为它是基于笔记本里的文件 -->
+      <p
+        v-if="message.role === 'assistant' && !message.streaming && !message.sources?.length"
+        class="msg__no-source"
+      >
+        本次回答未使用任何文件，基于模型通用知识
+      </p>
+
+      <!-- 加标签：这些灰块原先没有任何说明，陌生用户会当成「参考来源」的延续 -->
       <div v-if="message.role === 'assistant' && message.knowledge_points?.length" class="msg__chips">
+        <span class="msg__chips-label">知识点</span>
         <span v-for="point in message.knowledge_points" :key="point" class="chip">{{ point }}</span>
       </div>
 
@@ -197,6 +207,12 @@ onMounted(scrollToBottom)
   }
 }
 
+.msg__chips-label {
+  margin-right: 6px;
+  font-size: 12px;
+  color: var(--color-text-muted);
+}
+
 .msg__chips {
   display: flex;
   flex-wrap: wrap;
@@ -274,6 +290,13 @@ onMounted(scrollToBottom)
   padding: 4px 10px;
   border-left: 3px solid var(--color-accent);
   color: var(--color-text-muted);
+}
+
+.msg__no-source {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--color-text-muted);
+  font-style: italic;
 }
 
 .msg__time {

@@ -51,6 +51,7 @@ describe('登录后的页面切换（列表 ⇄ 工作区）', () => {
     localStorage.setItem('access_token', 'token-1')
     localStorage.setItem('username', 'alice')
     api.listNotebooks.mockReset().mockResolvedValue([NOTEBOOK])
+    api.createNotebook.mockReset()
     api.getNotebook.mockReset().mockResolvedValue({
       notebook_id: 'nb-1',
       title: '操作系统复习',
@@ -118,6 +119,36 @@ describe('登录后的页面切换（列表 ⇄ 工作区）', () => {
     expect(wrapper.text()).toContain('进程和线程的区别？')
     expect(wrapper.text()).toContain('线程是调度的基本单位。')
     expect(wrapper.text()).toContain('进程与线程')
+  })
+
+  it('新建笔记本成功后直接进入该笔记本的工作区，不用再点卡片', async () => {
+    const created = {
+      notebook_id: 'nb-2',
+      title: '数据结构',
+      created_at: '2026-11-17T10:00:00Z',
+      updated_at: '2026-11-17T10:00:00Z',
+      file_count: 0,
+    }
+    api.createNotebook.mockResolvedValue(created)
+    api.getNotebook.mockResolvedValue({
+      notebook_id: 'nb-2',
+      title: '数据结构',
+      created_at: '2026-11-17T10:00:00Z',
+      files: [],
+    })
+
+    const wrapper = mountApp()
+    await flushPromises()
+
+    await wrapper.get('.notebooks-home__actions .notebooks-home__primary').trigger('click')
+    await wrapper.get('.notebooks-home__create-input').setValue('数据结构')
+    await wrapper.get('.notebooks-home__create').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.find('.workspace').exists()).toBe(true)
+    expect(wrapper.find('.notebooks-home').exists()).toBe(false)
+    expect(api.getNotebook).toHaveBeenCalledWith('nb-2')
+    expect(localStorage.getItem('notebook_active_id')).toBe('nb-2')
   })
 
   it('未登录仍显示登录页', async () => {

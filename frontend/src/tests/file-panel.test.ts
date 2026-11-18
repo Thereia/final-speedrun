@@ -138,6 +138,24 @@ describe('文件面板（上传无类别、无勾选）', () => {
     expect(wrapper.text()).toContain('只支持 PDF 和 DOCX 格式')
   })
 
+  it('拒绝 pptx 时给出「另存为 PDF」的下一步，而不是只报格式不支持', async () => {
+    const { wrapper } = await mountPanel()
+
+    const input = wrapper.get('input[type="file"]')
+    Object.defineProperty(input.element, 'files', {
+      value: [new File(['x'], '第3讲.pptx')],
+      configurable: true,
+    })
+    await input.trigger('change')
+    await flushPromises()
+
+    expect(filesApi.uploadNotebookFile).not.toHaveBeenCalled()
+    const alert = wrapper.get('[role="alert"]').text()
+    expect(alert).toContain('暂不支持 PPT')
+    // 关键：告诉用户怎么继续，而不是把路堵死
+    expect(alert).toContain('另存为 PDF')
+  })
+
   it('二次确认后移除文件，列表立即更新', async () => {
     const { wrapper, notebooksStore } = await mountPanel()
     filesApi.deleteNotebookFile.mockResolvedValue(undefined)

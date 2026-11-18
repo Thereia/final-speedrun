@@ -341,14 +341,16 @@ export const useChatStore = defineStore('chat', () => {
       }
 
       await streamNotebookChat(notebook, request, {
-        onStage: (stage, label) => {
+        onStage: (stage, label, detail) => {
           if (!isCurrent()) return
           currentStage.value = { id: stage, label }
-          // 累积到该条消息，回答结束后仍能看到走过哪些阶段
+          // 累积到该条消息，回答结束后仍能看到走过哪些阶段；
+          // 有真实数据（检索到几段、选了几个工具）就一起记，与后端落库格式保持一致
+          const text = detail ? `${label} · ${detail}` : label
           const target = messages.value.find((m) => m.id === assistantId)
           const done = target?.stages ?? []
-          if (!done.includes(label)) {
-            patchMessage(assistantId, { stages: [...done, label] })
+          if (!done.includes(text)) {
+            patchMessage(assistantId, { stages: [...done, text] })
           }
         },
         onSources: (sources: ChatSource[]) => {

@@ -20,7 +20,7 @@ import type {
 /** 流式对话的回调集合；调用方（chat store）只关心事件，不关心字节流 */
 export interface ChatStreamHandlers {
   /** stage 是稳定 id（retrieve/...），label 是中文文案 */
-  onStage?: (stage: string, label: string) => void
+  onStage?: (stage: string, label: string, detail?: string) => void
   onSources?: (sources: ChatSource[]) => void
   onToken?: (text: string) => void
   onDone?: (payload: {
@@ -130,7 +130,7 @@ export function parseSseFrame(rawFrame: string): ChatStreamEvent | null {
 function dispatch(event: ChatStreamEvent, handlers: ChatStreamHandlers): void {
   switch (event.type) {
     case 'stage':
-      handlers.onStage?.(event.stage, event.label)
+      handlers.onStage?.(event.stage, event.label, event.detail)
       break
     case 'sources':
       handlers.onSources?.(event.sources ?? [])

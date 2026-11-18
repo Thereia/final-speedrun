@@ -78,16 +78,20 @@ describe('notebooks store', () => {
     expect(store.isLoading).toBe(false)
   })
 
-  it('createNotebook 把新笔记本插到最前面，空标题不发请求', async () => {
+  it('createNotebook 把新笔记本插到最前面并返回摘要，空标题不发请求', async () => {
     api.createNotebook.mockResolvedValue(summary({ notebook_id: 'nb-9', title: '新笔记本' }))
 
     const store = useNotebooksStore()
     store.notebooks = [summary()]
 
-    await expect(store.createNotebook('   ')).resolves.toBe(false)
+    await expect(store.createNotebook('   ')).resolves.toBeNull()
     expect(api.createNotebook).not.toHaveBeenCalled()
 
-    await expect(store.createNotebook('  新笔记本  ')).resolves.toBe(true)
+    // 返回创建结果本身，列表页据此直接打开新笔记本
+    await expect(store.createNotebook('  新笔记本  ')).resolves.toMatchObject({
+      notebook_id: 'nb-9',
+      title: '新笔记本',
+    })
     expect(api.createNotebook).toHaveBeenCalledWith('新笔记本')
     expect(store.notebooks.map((notebook) => notebook.notebook_id)).toEqual(['nb-9', 'nb-1'])
   })

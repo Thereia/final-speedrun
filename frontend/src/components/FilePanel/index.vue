@@ -7,6 +7,8 @@ import type { NotebookFile } from '../../api/notebooks'
 const props = defineProps<{ notebookId: string }>()
 
 const ACCEPTED_SUFFIXES = ['.pdf', '.docx']
+/** PPT 单独给「怎么转」的指引：只回一句「不支持」用户没有下一步可做 */
+const PPT_SUFFIXES = ['.ppt', '.pptx']
 /** 上传结果提示的停留时长：够看清，又不至于一直挂在面板上 */
 const FEEDBACK_TTL_MS = 4000
 
@@ -61,8 +63,15 @@ async function handleFile(file: File): Promise<void> {
     return
   }
 
-  if (!ACCEPTED_SUFFIXES.includes(inferSuffix(file.name))) {
-    showFeedback('error', '只支持 PDF 和 DOCX 格式')
+  const suffix = inferSuffix(file.name)
+  if (!ACCEPTED_SUFFIXES.includes(suffix)) {
+    // 拒绝的事实不变，但 PPT 用户多半手里就有原文件，告诉他另存为 PDF 就能继续
+    showFeedback(
+      'error',
+      PPT_SUFFIXES.includes(suffix)
+        ? '暂不支持 PPT。请先在 PowerPoint 里「另存为 PDF」再上传，这样才能正确解析文字与版式。'
+        : '只支持 PDF 和 DOCX 格式',
+    )
     return
   }
 

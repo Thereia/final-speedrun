@@ -93,3 +93,41 @@ describe('消息的元信息展示', () => {
     expect(wrapper.find('.msg__trace').exists()).toBe(false)
   })
 })
+
+describe('回答的来源性质要标清楚', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+  })
+
+  it('没有检索片段时明确告知「未使用任何文件」', () => {
+    seedMessage({ sources: [] })
+    const wrapper = mount(MessageList)
+    expect(wrapper.find('.msg__no-source').exists()).toBe(true)
+    expect(wrapper.text()).toContain('未使用任何文件')
+  })
+
+  it('有检索片段时不显示这句（避免自相矛盾）', () => {
+    seedMessage({
+      sources: [{ doc_title: '操作系统', chunk_index: 0, score: 0.9, content: '时间片' }],
+    })
+    const wrapper = mount(MessageList)
+    expect(wrapper.find('.msg__no-source').exists()).toBe(false)
+  })
+})
+
+describe('知识点灰块必须有标签', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+  })
+
+  it('知识点区块显示「知识点」标签，避免被当成参考来源', () => {
+    seedMessage({ knowledge_points: ['时间片', '调度算法'] })
+    const wrapper = mount(MessageList)
+    const chips = wrapper.find('.msg__chips')
+    expect(chips.exists()).toBe(true)
+    expect(chips.text()).toContain('知识点')
+    expect(wrapper.findAll('.chip')).toHaveLength(2)
+  })
+})

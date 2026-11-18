@@ -31,10 +31,14 @@ function cancelCreate(): void {
 
 async function submitCreate(): Promise<void> {
   const created = await notebooksStore.createNotebook(newTitle.value)
-  if (created) {
-    isCreating.value = false
-    newTitle.value = ''
+  if (!created) {
+    // 失败时留在列表，错误文案由 store.errorMessage 渲染
+    return
   }
+  isCreating.value = false
+  newTitle.value = ''
+  // 新笔记本是空的，停在列表只会让用户再点一次；复用卡片的 open 事件直接进工作区
+  emit('open', created.notebook_id)
 }
 
 function onCardRename(notebookId: string, title: string): void {
@@ -115,7 +119,10 @@ function logout(): void {
       <div v-else-if="!notebooksStore.hasNotebooks" class="notebooks-home__empty">
         <p class="notebooks-home__empty-title">还没有笔记本</p>
         <p class="notebooks-home__empty-hint">
-          新建一个笔记本开始：把课件放进去，就能基于它提问。
+          新建一个笔记本，把课程材料传进去，就能基于这些材料提问。
+        </p>
+        <p class="notebooks-home__empty-hint">
+          一个笔记本可以放同一门课的多份 PDF / DOCX。
         </p>
         <button type="button" class="notebooks-home__primary" @click="startCreate">
           新建笔记本
@@ -134,6 +141,18 @@ function logout(): void {
             @rename="onCardRename"
             @delete="onCardDelete"
           />
+        </li>
+        <!-- 占位卡和真实卡片同尺寸：只有一本笔记本时页面不至于只剩一张卡片 -->
+        <li class="notebooks-home__grid-item">
+          <button
+            type="button"
+            class="notebooks-home__placeholder"
+            aria-label="新建笔记本"
+            @click="startCreate"
+          >
+            <span class="notebooks-home__placeholder-plus" aria-hidden="true">+</span>
+            <span class="notebooks-home__placeholder-label">新建笔记本</span>
+          </button>
         </li>
       </ul>
     </main>
@@ -336,7 +355,46 @@ function logout(): void {
 }
 
 .notebooks-home__grid-item {
+  display: grid;
   min-width: 0;
+}
+
+/* 占位卡：虚线边框 + 加号，尺寸跟随网格单元，与真实卡片同宽同高 */
+.notebooks-home__placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 100%;
+  /* 与真实卡片的内容高度相当，保证同一行的两张卡等高 */
+  min-height: 80px;
+  padding: 16px;
+  border: 1px dashed var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: transparent;
+  color: var(--color-text-muted);
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.notebooks-home__placeholder:hover {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent-soft);
+  color: var(--color-text);
+}
+
+.notebooks-home__placeholder-plus {
+  font-size: 20px;
+  font-weight: 300;
+  line-height: 1;
+}
+
+.notebooks-home__placeholder-label {
+  font-size: 12.5px;
 }
 
 @media (max-width: 640px) {

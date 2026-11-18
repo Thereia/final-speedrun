@@ -54,22 +54,22 @@ export const useNotebooksStore = defineStore('notebooks', () => {
 
   /**
    * 新建笔记本；成功后插到列表最前面。
-   * @returns 是否创建成功（标题为空或请求失败返回 false）
+   * @returns 创建出的笔记本摘要（调用方拿 ID 直接进入工作区）；标题为空或请求失败返回 null
    */
-  async function createNotebook(title: string): Promise<boolean> {
+  async function createNotebook(title: string): Promise<NotebookSummary | null> {
     const trimmed = title.trim()
     if (trimmed.length === 0 || isSaving.value) {
-      return false
+      return null
     }
     isSaving.value = true
     errorMessage.value = null
     try {
       const created = await createNotebookApi(trimmed)
       notebooks.value = [created, ...notebooks.value]
-      return true
+      return created
     } catch (error) {
       errorMessage.value = messageOf(error, '新建笔记本失败')
-      return false
+      return null
     } finally {
       isSaving.value = false
     }

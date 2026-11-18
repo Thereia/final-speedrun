@@ -44,13 +44,15 @@ describe('笔记本列表页', () => {
     api.deleteNotebook.mockReset()
   })
 
-  it('没有笔记本时显示空态并引导「新建一个笔记本开始」', async () => {
+  it('没有笔记本时显示空态并写清用途', async () => {
     const wrapper = mountHome()
     await flushPromises()
 
     const empty = wrapper.get('.notebooks-home__empty')
     expect(empty.text()).toContain('还没有笔记本')
-    expect(empty.text()).toContain('新建一个笔记本开始')
+    // 不只是一句「还没有」：讲清建来干什么、一个本能放什么
+    expect(empty.text()).toContain('新建一个笔记本，把课程材料传进去')
+    expect(empty.text()).toContain('同一门课的多份 PDF / DOCX')
     expect(wrapper.findAll('.notebook-card')).toHaveLength(0)
   })
 
@@ -71,7 +73,52 @@ describe('笔记本列表页', () => {
     expect(cards[1]?.text()).toContain('0 个来源')
   })
 
-  it('点「新建笔记本」输入名称后创建，卡片立刻出现', async () => {
+  it('创建成功后直接发出 open 进入新笔记本的工作区', async () => {
+    api.createNotebook.mockResolvedValue(
+      summary({ notebook_id: 'nb-9', title: '操作系统复习' }),
+    )
+    const wrapper = mountHome()
+    await flushPromises()
+
+    await wrapper.get('.notebooks-home__primary').trigger('click')
+    await wrapper.get('.notebooks-home__create-input').setValue('操作系统复习')
+    await wrapper.get('.notebooks-home__create').trigger('submit')
+    await flushPromises()
+
+    // 复用卡片的 open 事件，省掉「再点一次卡片」这一步
+    expect(wrapper.emitted('open')).toEqual([['nb-9']])
+  })
+
+  it('创建失败时留在列表并显示错误，不发出 open', async () => {
+    api.createNotebook.mockRejectedValue(new Error('标题重复'))
+    const wrapper = mountHome()
+    await flushPromises()
+
+    await wrapper.get('.notebooks-home__primary').trigger('click')
+    await wrapper.get('.notebooks-home__create-input').setValue('操作系统复习')
+    await wrapper.get('.notebooks-home__create').trigger('submit')
+    await flushPromises()
+
+    expect(wrapper.emitted('open')).toBeUndefined()
+    expect(wrapper.get('[role="alert"]').text()).toContain('标题重复')
+  })
+
+  it('有笔记本时网格里补一张同尺寸的「新建笔记本」占位卡', async () => {
+    api.listNotebooks.mockResolvedValue([summary()])
+    const wrapper = mountHome()
+    await flushPromises()
+
+    // 一张真实卡片 + 一张占位卡，同处一个网格，尺寸由网格统一拉伸
+    expect(wrapper.findAll('.notebooks-home__grid-item')).toHaveLength(2)
+    expect(wrapper.findAll('.notebook-card')).toHaveLength(1)
+    const placeholder = wrapper.get('.notebooks-home__placeholder')
+    expect(placeholder.text()).toContain('新建笔记本')
+
+    await placeholder.trigger('click')
+    expect(wrapper.find('.notebooks-home__create').exists()).toBe(true)
+  })
+
+  it('空态里创建成功后卡片立刻出现在列表', async () => {
     api.createNotebook.mockResolvedValue(
       summary({ notebook_id: 'nb-9', title: '操作系统复习' }),
     )

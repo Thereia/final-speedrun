@@ -85,7 +85,7 @@ export interface ChatOptions {
  * - error：流打开之后出错只能走这里
  */
 export type ChatStreamEvent =
-  | { type: 'stage'; stage: string; label: string }
+  | { type: 'stage'; stage: string; label: string; detail?: string }
   | { type: 'sources'; sources: ChatSource[] }
   | { type: 'token'; text: string }
   | {
