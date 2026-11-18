@@ -21,7 +21,7 @@ from typing import AsyncIterator, Literal
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from agent import events
 from auth.dependencies import get_current_user
@@ -43,7 +43,9 @@ router = APIRouter(prefix="/notebooks", tags=["chat"])
 
 
 class ChatRequest(BaseModel):
-    message: str
+    # 上限 4000 字：正常提问远低于此。不设限的话，超长输入会被原样送去上游，
+    # 上游返回 400 后再以 error 帧透出给用户（实测 5 万字符会触发）。
+    message: str = Field(min_length=1, max_length=4000)
     learning_path: Literal["A", "B", "C"] = "C"
     # 空/缺省 = 在本笔记本内新开会话；给定则续聊（不属于本笔记本时按 404 处理）
     conversation_id: str | None = None

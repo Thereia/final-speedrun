@@ -11,6 +11,8 @@ from sqlalchemy import text
 import uuid
 import structlog
 
+from exceptions import ValidationError
+
 logger = structlog.get_logger()
 
 
@@ -69,7 +71,19 @@ class FileIngestionService:
         """
         doc_type = Path(file_path).suffix.lower().lstrip(".")
         parser = self._get_parser(doc_type)
-        parsed: ParsedDocument = parser.parse(file_path)
+        try:
+            parsed: ParsedDocument = parser.parse(file_path)
+        except Exception as exc:
+            # 解析器对损坏文件/改名的 zip 会抛各自的格式异常（PyMuPDF 的
+            # FzErrorFormat、python-docx 的 BadZipFile 等）。它们不是 AppException
+            # 的子类，会一路冒到全局处理器变成英文 "Internal Server Error"，
+            # 用户完全不知道发生了什么。这里统一转成 422 的可读错误。
+            logger.warning(
+                "document_parse_failed", file=Path(file_path).name, error=str(exc)[:200]
+            )
+            raise ValidationError(
+                "文件无法解析，可能已损坏或格式不符（仅支持文本型 PDF 与 DOCX）"
+            ) from exc
 
         texts = [chunk.content for chunk in parsed.chunks]
         embeddings = self.embedding_service.embed_batch(texts)

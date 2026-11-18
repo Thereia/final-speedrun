@@ -27,6 +27,9 @@ from storage.database import get_session
 
 logger = structlog.get_logger()
 
+# 文件名上限：数据库列是 VARCHAR(500)，留余量取 200
+MAX_FILENAME_CHARS = 200
+
 SUPPORTED_SUFFIXES = {".pdf", ".docx"}
 
 
@@ -74,6 +77,12 @@ class FileService:
             raise ValidationError("只支持 PDF 和 DOCX 格式")
         if not content:
             raise ValidationError("文件内容为空")
+        # 数据库 original_filename 是 VARCHAR(500)，超长会让写库直接 500。
+        # 在入口挡掉，给出可读原因。
+        if len(safe_name) > MAX_FILENAME_CHARS:
+            raise ValidationError(
+                f"文件名过长（最多 {MAX_FILENAME_CHARS} 个字符），请改短后重试"
+            )
 
         sha256 = hashlib.sha256(content).hexdigest()
         existing = await self._find_file(user_id, sha256)
@@ -325,3 +334,59 @@ def _uuid_or_none(value: str) -> uuid.UUID | None:
 
 # 进程级单例：无状态，HTTP 层直接复用
 file_service = FileService(notebook_service=notebook_service)
+
+
+# ----------------------------------------------------------------------
+# 孤儿文件清扫
+# ----------------------------------------------------------------------
+
+# 上传中途的文件不能被误删，所以只清「超过这个时间还没入库」的
+ORPHAN_MIN_AGE_SECONDS = 3600
+
+
+async def sweep_orphan_files(
+    *, min_age_seconds: int = ORPHAN_MIN_AGE_SECONDS
+) -> int:
+    """删掉存储目录里没有任何 files 行引用的文件，返回删除数量。
+
+    为什么需要它：PyMuPDF 在 `fitz.open()` 抛格式异常时**不会释放内部文件句柄**，
+    于是上传失败后的 `unlink()` 在 Windows 上抛 WinError 32（文件被占用），被
+    `_remove_stored_file` 的 `except OSError` 吞掉——文件就永远留在了磁盘上，
+    而 API 层已经没有任何入口能删它（files 表里没有对应行）。
+
+    启动时扫一遍是最省事、也最不容易漏的兜底：不管当时删没删掉，重启就清干净。
+    """
+    import time
+
+    store = Path(FILE_STORE_DIR)
+    if not store.is_dir():
+        return 0
+
+    async with get_session() as session:
+        known = {
+            row[0]
+            for row in (
+                await session.execute(text("SELECT id FROM files"))
+            ).all()
+        }
+
+    now = time.time()
+    removed = 0
+    for path in store.iterdir():
+        if not path.is_file():
+            continue
+        try:
+            stem = uuid.UUID(path.stem)
+        except ValueError:
+            continue  # 非 UUID 命名的东西不动，避免误删人工放进去的文件
+        if stem in known:
+            continue
+        try:
+            if now - path.stat().st_mtime < min_age_seconds:
+                continue  # 可能正在上传，跳过
+            path.unlink()
+            removed += 1
+            logger.info("orphan_file_swept", file_path=str(path))
+        except OSError as exc:
+            logger.warning("orphan_file_sweep_failed", file_path=str(path), error=str(exc))
+    return removed

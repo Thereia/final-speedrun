@@ -31,6 +31,15 @@ async def lifespan(app: FastAPI):
     logger.info("application_startup")
     await init_db()
     await init_redis()
+    # 清理上次上传失败留下的孤儿文件（解析器在失败路径上不释放句柄，删不掉）
+    try:
+        from services.file_service import sweep_orphan_files
+
+        swept = await sweep_orphan_files()
+        if swept:
+            logger.info("orphan_files_swept_on_startup", count=swept)
+    except Exception as exc:  # 清扫失败不能拖垮启动
+        logger.warning("orphan_file_sweep_unavailable", error=str(exc))
     yield
     logger.info("application_shutdown")
     await close_db()

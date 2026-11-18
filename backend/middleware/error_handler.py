@@ -67,4 +67,4 @@ def setup_exception_handlers(app: FastAPI) -> None:
     async def generic_exception_handler(request: Request, exc: Exception):
         # 堆栈只进日志；响应里不带异常细节，避免泄露数据库连接串、文件路径等
         logger.error("unhandled_exception trace_id=%s", _trace_id(request), exc_info=exc)
-        return _error_response(request, 500, {"code": 500, "message": "Internal Server Error"})
+        return _error_response(request, 500, {"code": 500, "message": "服务器内部错误，请稍后重试（可凭 trace_id 查日志）"})

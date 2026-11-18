@@ -266,7 +266,9 @@ def test_unhandled_exception_returns_500_with_trace_id():
     assert resp.status_code == 500
     assert resp.json() == {
         "code": 500,
-        "message": "Internal Server Error",
+        # 文案改中文：原先直接返回英文 "Internal Server Error"，
+        # 用户看不懂发生了什么，也不知道可以凭 trace_id 找日志
+        "message": "服务器内部错误，请稍后重试（可凭 trace_id 查日志）",
         "trace_id": resp.headers["X-Trace-Id"],
     }
     assert "数据库连接串" not in resp.text  # 异常细节只进日志，不进响应
