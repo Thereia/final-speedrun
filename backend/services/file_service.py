@@ -134,6 +134,35 @@ class FileService:
     # 删除（引用计数）
     # ------------------------------------------------------------------
 
+    async def set_enabled(
+        self, *, notebook_id: str, user_id: str, file_id: str, enabled: bool
+    ) -> None:
+        """启用/停用某文件在本笔记本的检索参与度。
+
+        停用不等于删除：文件仍在列表里、chunks 与其它笔记本的引用都不受影响，
+        只是本笔记本的检索不再命中它。删除会连带影响引用同一份内容的其它笔记本，
+        所以「先放着不用」必须靠这个开关而不是靠删。
+        """
+        await self.notebook_service.require_notebook(notebook_id, user_id)
+
+        nid = _uuid_or_none(notebook_id)
+        if nid is None:
+            raise NotFoundException("笔记本不存在")
+        fid = _uuid_or_none(file_id)
+        if fid is None:
+            raise NotFoundException("文件不在该笔记本中")
+
+        async with self._session() as session:
+            result = await session.execute(
+                text(
+                    "UPDATE notebook_files SET is_enabled = :enabled "
+                    "WHERE notebook_id = :notebook_id AND file_id = :file_id"
+                ),
+                {"enabled": enabled, "notebook_id": nid, "file_id": fid},
+            )
+            if result.rowcount == 0:
+                raise NotFoundException("文件不在该笔记本中")
+
     async def remove(self, *, notebook_id: str, user_id: str, file_id: str) -> None:
         """从笔记本移除文件；该文件在所有笔记本引用归零时才真删。"""
         await self.notebook_service.require_notebook(notebook_id, user_id)

@@ -332,3 +332,97 @@ async def test_dedup_is_scoped_per_user(monkeypatch, tmp_path):
         finally:
             await cleanup_user(db, alice)
             await cleanup_user(db, bob)
+
+
+@pytest.mark.asyncio
+async def test_disabled_file_drops_out_of_retrieval(monkeypatch, tmp_path):
+    """停用后检索不再命中该文件，但文件仍在列表里、chunks 与关系都没被删。
+
+    这是「先放着不用」的正确实现：删除会连带影响引用同一份内容的其它笔记本，
+    停用只作用于本笔记本。
+    """
+    from parsers.ingestion import FileIngestionService
+
+    user = unique_user("t_toggle")
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, tmp_path / "store") as (
+                client,
+                _nb,
+                fs,
+                stub,
+            ):
+                headers = headers_for(user)
+                notebook_id = await _create_notebook(client, headers)
+                uploaded = await _upload(client, notebook_id, headers)
+                assert uploaded.status_code == 200, uploaded.text
+                file_id = uploaded.json()["file_id"]
+
+                async def detail():
+                    got = await client.get(
+                        f"/api/notebooks/{notebook_id}", headers=headers
+                    )
+                    return got.json()
+
+                # 默认启用
+                assert (await detail())["files"][0]["is_enabled"] is True
+
+                # 停用
+                resp = await client.patch(
+                    f"/api/notebooks/{notebook_id}/files/{file_id}",
+                    json={"enabled": False},
+                    headers=headers,
+                )
+                assert resp.status_code == 204, resp.text
+                assert (await detail())["files"][0]["is_enabled"] is False
+                # 文件没被删
+                assert len((await detail())["files"]) == 1
+
+                # 检索确实不再命中（走真实的 search 实现，不是断言 SQL 文本）
+                ingestion = FileIngestionService(embedding_service=stub)
+                disabled_hits = await ingestion.search(
+                    query="测试", notebook_id=notebook_id
+                )
+                assert disabled_hits == [], f"停用后仍检索到内容：{disabled_hits}"
+
+                # 重新启用 → 恢复命中
+                resp = await client.patch(
+                    f"/api/notebooks/{notebook_id}/files/{file_id}",
+                    json={"enabled": True},
+                    headers=headers,
+                )
+                assert resp.status_code == 204
+                enabled_hits = await ingestion.search(
+                    query="测试", notebook_id=notebook_id
+                )
+                assert enabled_hits, "重新启用后应当能检索到内容"
+        finally:
+            await cleanup_user(db, user)
+
+
+@pytest.mark.asyncio
+async def test_toggle_others_file_is_rejected(monkeypatch, tmp_path):
+    """对别人的笔记本开关文件必须被拒（归属校验先于操作）。"""
+    alice, bob = unique_user("t_toggle_a"), unique_user("t_toggle_b")
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, tmp_path / "store") as (
+                client,
+                _nb,
+                fs,
+                stub,
+            ):
+                alice_headers = headers_for(alice)
+                notebook_id = await _create_notebook(client, alice_headers)
+                uploaded = await _upload(client, notebook_id, alice_headers)
+                file_id = uploaded.json()["file_id"]
+
+                resp = await client.patch(
+                    f"/api/notebooks/{notebook_id}/files/{file_id}",
+                    json={"enabled": False},
+                    headers=headers_for(bob),
+                )
+                assert resp.status_code in (403, 404), resp.text
+        finally:
+            await cleanup_user(db, alice)
+            await cleanup_user(db, bob)

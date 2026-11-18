@@ -157,13 +157,14 @@ class NotebookService:
                     text(
                         "SELECT nf.file_id, "
                         "       COALESCE(nf.display_name, f.original_filename) AS title, "
-                        "       f.doc_type, COUNT(c.id) AS chunk_count, nf.added_at "
+                        "       f.doc_type, COUNT(c.id) AS chunk_count, nf.added_at, "
+                        "       nf.is_enabled "
                         "FROM notebook_files nf "
                         "JOIN files f ON f.id = nf.file_id "
                         "LEFT JOIN chunks c ON c.file_id = nf.file_id "
                         "WHERE nf.notebook_id = :notebook_id "
                         "GROUP BY nf.file_id, nf.display_name, f.original_filename, "
-                        "         f.doc_type, nf.added_at "
+                        "         f.doc_type, nf.added_at, nf.is_enabled "
                         "ORDER BY nf.added_at"
                     ),
                     {"notebook_id": uuid.UUID(notebook["notebook_id"])},
@@ -181,6 +182,7 @@ class NotebookService:
                     "title": row["title"],
                     "doc_type": row["doc_type"],
                     "chunk_count": row["chunk_count"],
+                    "is_enabled": row["is_enabled"],
                     "added_at": self._iso(row["added_at"]),
                 }
                 for row in rows

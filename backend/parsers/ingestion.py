@@ -141,7 +141,7 @@ class FileIngestionService:
             FROM chunks c
             JOIN files f ON f.id = c.file_id
             JOIN notebook_files nf ON nf.file_id = c.file_id
-            WHERE nf.notebook_id = :notebook_id
+            WHERE nf.notebook_id = :notebook_id AND nf.is_enabled
             ORDER BY c.embedding <=> CAST(:query_vec AS vector)
             LIMIT :limit
         """

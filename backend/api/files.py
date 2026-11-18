@@ -15,6 +15,12 @@ from services.file_service import file_service
 router = APIRouter(prefix="/notebooks", tags=["files"])
 
 
+class FileEnabledUpdate(BaseModel):
+    """停用只影响本笔记本的检索，不删文件、不影响其它笔记本。"""
+
+    enabled: bool
+
+
 class UploadFileResponse(BaseModel):
     file_id: str
     title: str
@@ -40,6 +46,22 @@ async def upload_file_to_notebook(
         content=await file.read(),
     )
     return UploadFileResponse(**result)
+
+
+@router.patch("/{notebook_id}/files/{file_id}", status_code=204)
+async def set_file_enabled(
+    notebook_id: str,
+    file_id: str,
+    payload: FileEnabledUpdate,
+    current_user: str = Depends(get_current_user),
+):
+    """启用/停用文件。停用后本笔记本检索不再命中它，但文件仍在列表里。"""
+    await file_service.set_enabled(
+        notebook_id=notebook_id,
+        user_id=current_user,
+        file_id=file_id,
+        enabled=payload.enabled,
+    )
 
 
 @router.delete("/{notebook_id}/files/{file_id}", status_code=204)

@@ -27,6 +27,8 @@ class NotebookFileItem(BaseModel):
     doc_type: str
     chunk_count: int
     added_at: str | None = None
+    # 是否参与本笔记本的检索。停用不等于删除（见 services/file_service.set_enabled）
+    is_enabled: bool = True
 
 
 class NotebookSummary(BaseModel):
