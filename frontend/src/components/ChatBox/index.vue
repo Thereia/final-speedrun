@@ -1,16 +1,45 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import { useChatStore } from '../../stores/chat'
+import {
+  buildConversationMarkdown,
+  conversationTitle,
+  downloadMarkdown,
+  exportFileName,
+} from '../../lib/conversation-export'
 import LearningPathToggle from '../LearningPathToggle/index.vue'
 import InputBar from './InputBar.vue'
 import MessageList from './MessageList.vue'
 
 const chatStore = useChatStore()
+
+/** 一条消息都没有时没有可导出的内容 */
+const canExport = computed<boolean>(() =>
+  chatStore.messages.some((message) => message.content.trim().length > 0),
+)
+
+/** 当前会话导出为 Markdown：标题 + 每条消息的角色 / 时间 / 正文 */
+function exportConversation(): void {
+  const title = conversationTitle(chatStore.currentConversation?.title, chatStore.messages)
+  downloadMarkdown(exportFileName(title), buildConversationMarkdown(title, chatStore.messages))
+}
 </script>
 
 <template>
   <section class="chat-box" :data-stage="chatStore.currentStage?.id ?? undefined" aria-label="对话">
     <header class="chat-box__header">
-      <h2 class="chat-box__title">对话</h2>
+      <div class="chat-box__heading">
+        <h2 class="chat-box__title">对话</h2>
+        <button
+          type="button"
+          class="chat-box__export"
+          :disabled="!canExport"
+          title="导出当前会话为 Markdown"
+          @click="exportConversation"
+        >
+          导出 .md
+        </button>
+      </div>
       <!-- 三条学习路径是产品的核心承诺，但重构工作区时这个切换器被漏掉了，
            导致 learning_path 永远发默认值 C，A/B 两条分支在界面上完全不可达 -->
       <LearningPathToggle />
@@ -88,18 +117,22 @@ const chatStore = useChatStore()
   background-color: var(--color-bg);
 }
 
+/* 标题 + 导出靠左成组，学习路径切换靠右；窄屏放不下就整体换行 */
 .chat-box__header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
   flex-wrap: wrap;
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
   gap: 8px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--color-border);
+}
+
+.chat-box__heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
 }
 
 .chat-box__title {
@@ -109,6 +142,26 @@ const chatStore = useChatStore()
   letter-spacing: 0.3px;
 }
 
+.chat-box__export {
+  position: relative;
+  padding: 2px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-aux);
+}
+
+.chat-box__export:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
+.chat-box__export:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .chat-box__error {
   margin: 0;
   padding: 8px 16px;
@@ -116,5 +169,14 @@ const chatStore = useChatStore()
   background-color: rgba(248, 113, 113, 0.12);
   color: var(--color-danger);
   font-size: var(--font-size-aux);
+}
+
+/* 触屏才放大命中区域：导出按钮只有一行字高，用伪元素扩到 44，视觉尺寸不变 */
+@media (pointer: coarse) {
+  .chat-box__export::before {
+    content: '';
+    position: absolute;
+    inset: -12px -10px;
+  }
 }
 </style>

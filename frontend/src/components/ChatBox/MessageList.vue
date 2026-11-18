@@ -1,11 +1,47 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref, watch } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useChatStore } from '../../stores/chat'
+import { copyText } from '../../lib/clipboard'
 import { renderMarkdown } from '../../lib/markdown'
+import type { Message } from '../../types'
 import SourceList from './SourceList.vue'
 
 const chatStore = useChatStore()
 const listRef = ref<HTMLElement | null>(null)
+
+/** 「已复制 / 复制失败」的提示停留时长 */
+const COPY_FEEDBACK_MS = 1500
+
+const copiedMessageId = ref<string | null>(null)
+const failedMessageId = ref<string | null>(null)
+let copyTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearCopyTimer(): void {
+  if (copyTimer !== null) {
+    clearTimeout(copyTimer)
+    copyTimer = null
+  }
+}
+
+/**
+ * 复制一条回答。
+ *
+ * 必须复制消息的 markdown 正文（content），不能从 DOM 里抄 textContent——
+ * 那样会把「知识点」「检索到的相关片段」这些界面标签一起带走。
+ */
+async function copyMessage(message: Message): Promise<void> {
+  const ok = await copyText(message.content)
+  clearCopyTimer()
+  copiedMessageId.value = ok ? message.id : null
+  failedMessageId.value = ok ? null : message.id
+  copyTimer = setTimeout(() => {
+    copiedMessageId.value = null
+    failedMessageId.value = null
+    copyTimer = null
+  }, COPY_FEEDBACK_MS)
+}
+
+onUnmounted(clearCopyTimer)
 
 /** 当天只给时分（14:07），跨天补上日期（11-17 14:07） */
 function formatTime(iso: string): string {
@@ -121,6 +157,22 @@ onMounted(scrollToBottom)
       <div v-if="message.role === 'assistant' && message.knowledge_points?.length" class="msg__chips">
         <span class="msg__chips-label">知识点</span>
         <span v-for="point in message.knowledge_points" :key="point" class="chip">{{ point }}</span>
+      </div>
+
+      <!-- 复制的是消息正文，不是 DOM 文本：知识点 / 来源标签不能混进去 -->
+      <div
+        v-if="message.role === 'assistant' && !message.streaming && message.content.trim()"
+        class="msg__actions"
+      >
+        <button
+          type="button"
+          class="msg__copy"
+          aria-live="polite"
+          :aria-label="copiedMessageId === message.id ? '已复制' : '复制这条回答'"
+          @click="copyMessage(message)"
+        >
+          {{ copiedMessageId === message.id ? '已复制' : failedMessageId === message.id ? '复制失败' : '复制' }}
+        </button>
       </div>
 
       <time v-if="message.timestamp" class="msg__time" :datetime="message.timestamp">
@@ -325,6 +377,31 @@ onMounted(scrollToBottom)
   font-style: italic;
 }
 
+.msg__actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.msg__copy {
+  position: relative;
+  padding: 1px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-aux);
+  line-height: 1.6;
+  transition:
+    color 0.12s ease,
+    border-color 0.12s ease;
+}
+
+.msg__copy:hover {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+}
+
 .msg__time {
   display: block;
   margin-top: 4px;
@@ -415,6 +492,13 @@ onMounted(scrollToBottom)
   .msg__trace-summary {
     padding: 13px 0;
     margin: -13px 0 0;
+  }
+
+  /* 复制按钮只有一行字高：用伪元素把命中区扩到 44，视觉尺寸不变 */
+  .msg__copy::before {
+    content: '';
+    position: absolute;
+    inset: -12px -10px;
   }
 }
 </style>
