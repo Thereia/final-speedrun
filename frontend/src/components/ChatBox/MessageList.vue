@@ -71,6 +71,24 @@ onMounted(scrollToBottom)
       class="msg"
       :class="`msg--${message.role}`"
     >
+      <details
+        v-if="message.role === 'assistant' && hasTrace(message)"
+        class="msg__trace"
+      >
+        <summary class="msg__trace-summary">
+          本轮流程
+          <span class="msg__trace-count">{{ traceSummary(message) }}</span>
+        </summary>
+        <div class="msg__trace-body">
+          <ol v-if="message.stages?.length" class="msg__trace-stages">
+            <li v-for="(stage, i) in message.stages" :key="`${message.id}-s${i}`">{{ stage }}</li>
+          </ol>
+          <p v-if="message.selected_tools?.length" class="msg__trace-tools">
+            用到工具：<code v-for="tool in message.selected_tools" :key="tool">{{ tool }}</code>
+          </p>
+        </div>
+      </details>
+
       <div class="msg__bubble">
         <div
           v-if="message.role === 'assistant'"
@@ -89,24 +107,6 @@ onMounted(scrollToBottom)
         v-if="message.role === 'assistant' && message.sources?.length"
         :sources="message.sources"
       />
-
-      <details
-        v-if="message.role === 'assistant' && hasTrace(message)"
-        class="msg__trace"
-      >
-        <summary class="msg__trace-summary">
-          本轮流程
-          <span class="msg__trace-count">{{ traceSummary(message) }}</span>
-        </summary>
-        <div class="msg__trace-body">
-          <ol v-if="message.stages?.length" class="msg__trace-stages">
-            <li v-for="(stage, i) in message.stages" :key="`${message.id}-s${i}`">{{ stage }}</li>
-          </ol>
-          <p v-if="message.selected_tools?.length" class="msg__trace-tools">
-            用到工具：<code v-for="tool in message.selected_tools" :key="tool">{{ tool }}</code>
-          </p>
-        </div>
-      </details>
 
       <div v-if="message.role === 'assistant' && message.knowledge_points?.length" class="msg__chips">
         <span v-for="point in message.knowledge_points" :key="point" class="chip">{{ point }}</span>

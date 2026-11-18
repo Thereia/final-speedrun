@@ -95,8 +95,9 @@ describe('笔记本工作区（文件 + 会话 + 对话）', () => {
     expect(wrapper.text()).toContain('os-ch3.docx')
     expect(wrapper.text()).toContain('3 切片')
     expect(wrapper.find('.chat-box').exists()).toBe(true)
-    // 不再有勾选框
-    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false)
+    // 勾选框存在，但语义是「启停」而非「选择」；类别下拉已彻底删除
+    expect(wrapper.find('select').exists()).toBe(false)
+    expect(wrapper.findAll('input[type="checkbox"]').length).toBeGreaterThan(0)
   })
 
   it('左栏显示会话列表，点会话加载历史消息', async () => {

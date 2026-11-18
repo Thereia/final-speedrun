@@ -24,6 +24,8 @@ export interface NotebookFile {
   doc_type: string
   chunk_count: number
   added_at: string
+  /** 是否参与本笔记本检索；停用不等于删除 */
+  is_enabled?: boolean
 }
 
 /** 单个笔记本详情（含文件列表） */

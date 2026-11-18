@@ -109,6 +109,14 @@ function onDrop(event: DragEvent): void {
 }
 
 /** 二次确认后从笔记本移除该文件（后端按引用计数决定是否真删文件本体） */
+/** 停用只影响本笔记本检索，不删文件——所以用开关而不是删除 */
+async function onToggle(file: NotebookFile, enabled: boolean): Promise<void> {
+  const ok = await filesStore.toggleEnabled(props.notebookId, file.file_id, enabled)
+  if (!ok) {
+    showFeedback('error', filesStore.errorMessage ?? '切换文件状态失败')
+  }
+}
+
 async function onDelete(file: NotebookFile): Promise<void> {
   if (filesStore.deletingFileId) {
     return
@@ -202,9 +210,25 @@ async function onDelete(file: NotebookFile): Promise<void> {
     <ul v-else class="file-panel__list">
       <li v-for="file in files" :key="file.file_id" class="file-panel__item">
         <span class="file-panel__type" aria-hidden="true">{{ file.doc_type.toUpperCase() }}</span>
+        <label class="file-panel__toggle">
+          <input
+            type="checkbox"
+            :checked="file.is_enabled !== false"
+            :disabled="filesStore.togglingFileId !== null"
+            :aria-label="`${file.is_enabled === false ? '启用' : '停用'}文件 ${file.title}`"
+            @change="onToggle(file, ($event.target as HTMLInputElement).checked)"
+          />
+        </label>
         <span class="file-panel__body">
-          <span class="file-panel__name" :title="file.title">{{ file.title }}</span>
-          <span class="file-panel__meta">{{ file.chunk_count }} 切片</span>
+          <span
+            class="file-panel__name"
+            :class="{ 'file-panel__name--off': file.is_enabled === false }"
+            :title="file.title"
+          >{{ file.title }}</span>
+          <span class="file-panel__meta">
+            {{ file.chunk_count }} 切片
+            <template v-if="file.is_enabled === false"> · 已停用，不参与检索</template>
+          </span>
         </span>
         <button
           type="button"
@@ -357,6 +381,17 @@ async function onDelete(file: NotebookFile): Promise<void> {
   font-weight: 600;
   letter-spacing: 0.5px;
   line-height: 1.5;
+}
+
+.file-panel__toggle {
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.file-panel__name--off {
+  opacity: 0.5;
+  text-decoration: line-through;
 }
 
 .file-panel__body {

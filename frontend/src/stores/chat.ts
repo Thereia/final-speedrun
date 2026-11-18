@@ -161,6 +161,7 @@ export const useChatStore = defineStore('chat', () => {
       role: item.role,
       content: item.content,
       sources: item.sources ?? undefined,
+      stages: item.stages ?? undefined,
       timestamp: item.created_at,
     }))
   }

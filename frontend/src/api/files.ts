@@ -54,3 +54,17 @@ export async function deleteNotebookFile(
     `/notebooks/${encodeURIComponent(notebookId)}/files/${encodeURIComponent(fileId)}`,
   )
 }
+
+/**
+ * 启用/停用文件在本笔记本的检索参与度。
+ *
+ * 停用不等于删除：文件仍在列表里，chunks 与其它笔记本的引用都不受影响，
+ * 只是本笔记本的检索不再命中它。想「先放着不用」应该用它而不是删除。
+ */
+export async function setNotebookFileEnabled(
+  notebookId: string,
+  fileId: string,
+  enabled: boolean,
+): Promise<void> {
+  await http.patch(`/notebooks/${notebookId}/files/${fileId}`, { enabled })
+}

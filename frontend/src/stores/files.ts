@@ -1,6 +1,10 @@
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { deleteNotebookFile, uploadNotebookFile } from '../api/files'
+import {
+  deleteNotebookFile,
+  setNotebookFileEnabled,
+  uploadNotebookFile,
+} from '../api/files'
 import type { NotebookUploadResponse } from '../api/files'
 import { useNotebooksStore } from './notebooks'
 
@@ -21,6 +25,8 @@ export const useFilesStore = defineStore('files', () => {
   const uploadingName = ref<string | null>(null)
   /** 正在删除的文件 ID（按钮据此禁用，避免重复提交） */
   const deletingFileId = ref<string | null>(null)
+  /** 正在切换启停状态的文件 id（防重复点击） */
+  const togglingFileId = ref<string | null>(null)
   /** 最近一次失败的可读文案 */
   const errorMessage = ref<string | null>(null)
 
@@ -85,6 +91,25 @@ export const useFilesStore = defineStore('files', () => {
     }
   }
 
+  /** 启用/停用某文件；成功后刷新列表以同步 is_enabled */
+  async function toggleEnabled(notebookId: string, fileId: string, enabled: boolean): Promise<boolean> {
+    if (togglingFileId.value) {
+      return false
+    }
+    togglingFileId.value = fileId
+    errorMessage.value = null
+    try {
+      await setNotebookFileEnabled(notebookId, fileId, enabled)
+      await refresh(notebookId)
+      return true
+    } catch (error) {
+      errorMessage.value = messageOf(error, enabled ? '启用文件失败' : '停用文件失败')
+      return false
+    } finally {
+      togglingFileId.value = null
+    }
+  }
+
   function clearError(): void {
     errorMessage.value = null
   }
@@ -95,9 +120,11 @@ export const useFilesStore = defineStore('files', () => {
     uploadProgress,
     uploadingName,
     deletingFileId,
+    togglingFileId,
     errorMessage,
     upload,
     remove,
+    toggleEnabled,
     clearError,
   }
 })

@@ -48,6 +48,8 @@ export interface ChatHistoryMessage {
   created_at: string
   /** user 消息为 null；assistant 消息可能带引用来源 */
   sources: ChatSource[] | null
+  /** 本轮经过的处理阶段（assistant 才有）；缺了它历史会话就看不到流程框 */
+  stages?: string[] | null
 }
 
 /** 会话摘要（GET /notebooks/{id}/conversations 的 conversations 元素） */

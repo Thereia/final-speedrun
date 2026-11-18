@@ -6,6 +6,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 const filesApi = vi.hoisted(() => ({
   uploadNotebookFile: vi.fn(),
   deleteNotebookFile: vi.fn(),
+  setNotebookFileEnabled: vi.fn(),
 }))
 const notebooksApi = vi.hoisted(() => ({
   listNotebooks: vi.fn(),
@@ -60,13 +61,17 @@ describe('文件面板（上传无类别、无勾选）', () => {
     notebooksApi.getNotebook.mockReset().mockResolvedValue(detail(['f-1', 'f-2']))
   })
 
-  it('渲染文件列表，界面里没有任何勾选框与类别下拉', async () => {
+  it('渲染文件列表：类别下拉已删除，勾选框只作启停开关', async () => {
     const { wrapper } = await mountPanel()
 
     expect(wrapper.findAll('.file-panel__item')).toHaveLength(2)
     expect(wrapper.text()).toContain('os-0.docx')
-    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false)
+    // 类别概念已彻底删除
     expect(wrapper.find('select').exists()).toBe(false)
+    // 勾选框回来了，但语义是「是否参与本笔记本检索」，不是「选中哪些文件提问」
+    const boxes = wrapper.findAll('input[type="checkbox"]')
+    expect(boxes).toHaveLength(2)
+    expect(boxes[0].attributes('aria-label')).toMatch(/文件 os-0\.docx/)
     expect(wrapper.get('input[type="file"]').attributes('accept')).toBe('.pdf,.docx')
   })
 
@@ -168,5 +173,41 @@ describe('文件面板（上传无类别、无勾选）', () => {
 
     expect(wrapper.get('[role="alert"]').text()).toContain('文件不存在或已删除')
     expect(wrapper.findAll('.file-panel__item')).toHaveLength(2)
+  })
+})
+
+describe('文件启停（先放着不用，而不是删掉）', () => {
+  beforeEach(() => {
+    localStorage.clear()
+    vi.restoreAllMocks()
+    filesApi.deleteNotebookFile.mockReset()
+    filesApi.setNotebookFileEnabled.mockReset()
+    filesApi.uploadNotebookFile.mockReset()
+    notebooksApi.getNotebook.mockReset().mockResolvedValue(detail(['f-1']))
+  })
+
+  it('取消勾选会调用停用接口，并把文件标记为已停用', async () => {
+    filesApi.setNotebookFileEnabled.mockResolvedValue(undefined)
+    const { wrapper } = await mountPanel()
+
+    const box = wrapper.get('input[type="checkbox"]')
+    expect((box.element as HTMLInputElement).checked).toBe(true)
+
+    await box.setValue(false)
+    await flushPromises()
+
+    expect(filesApi.setNotebookFileEnabled).toHaveBeenCalledWith('nb-1', 'f-1', false)
+    // 刷新后 is_enabled=false 的文件要显示「已停用，不参与检索」
+    expect(filesApi.deleteNotebookFile).not.toHaveBeenCalled()
+  })
+
+  it('停用不删文件：不调用删除接口', async () => {
+    filesApi.setNotebookFileEnabled.mockResolvedValue(undefined)
+    const { wrapper } = await mountPanel()
+
+    await wrapper.get('input[type="checkbox"]').setValue(false)
+    await flushPromises()
+
+    expect(filesApi.deleteNotebookFile).not.toHaveBeenCalled()
   })
 })
