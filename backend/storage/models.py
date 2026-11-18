@@ -170,6 +170,10 @@ class Conversation(Base):
         nullable=False,
     )
     title = Column(String(200))
+    # 是否置顶。置顶会话在列表里排最前（排序见 services/chat_service.py）。
+    is_pinned = Column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     last_message_at = Column(DateTime)
 

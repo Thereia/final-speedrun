@@ -529,6 +529,172 @@ def test_second_round_reuses_conversation_and_appends_two_messages(client, redis
 
 
 # --------------------------------------------------------------------------
+# 会话管理：重命名 / 置顶 / 删除（B3）
+# --------------------------------------------------------------------------
+
+
+def _new_conversation(client, notebook_id: str, message: str, user: str = "alice") -> str:
+    """跑一轮对话拿一个真实会话 id（新会话走流结束落库那条路）。"""
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": message},
+        headers=headers_for(user),
+    )
+    assert resp.status_code == 200, resp.text
+    return resp.json()["conversation_id"]
+
+
+def _list_ids(client, notebook_id: str, user: str = "alice") -> list[str]:
+    resp = client.get(
+        f"/api/notebooks/{notebook_id}/conversations", headers=headers_for(user)
+    )
+    assert resp.status_code == 200, resp.text
+    return [row["conversation_id"] for row in resp.json()["conversations"]]
+
+
+def test_conversation_can_be_renamed(client, redis, deps):
+    """改名后返回更新后的摘要，列表也立刻反映新标题。"""
+    notebook_id = deps.notebook()
+    headers = headers_for("alice")
+    conversation_id = _new_conversation(client, notebook_id, "原问题")
+
+    resp = client.patch(
+        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}",
+        json={"title": "  新标题  "},
+        headers=headers,
+    )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["conversation_id"] == conversation_id
+    assert body["title"] == "新标题"  # 前后空白被 strip
+    assert body["is_pinned"] is False
+    assert body["message_count"] == 2
+    assert body["created_at"] and body["last_message_at"]
+
+    listing = client.get(
+        f"/api/notebooks/{notebook_id}/conversations", headers=headers
+    ).json()["conversations"]
+    assert listing[0]["title"] == "新标题"
+    assert listing[0]["is_pinned"] is False
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},  # 两个字段都没给：空 PATCH 是客户端 bug
+        {"title": "   "},  # strip 后为空
+        {"title": "长" * 101},  # 超过 100 字（不静默截断）
+    ],
+)
+def test_conversation_patch_rejects_bad_payload(client, redis, deps, payload):
+    notebook_id = deps.notebook()
+    headers = headers_for("alice")
+    conversation_id = _new_conversation(client, notebook_id, "问一句")
+
+    resp = client.patch(
+        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}",
+        json=payload,
+        headers=headers,
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["code"] == 422
+
+
+def test_pinned_conversation_sorts_first_and_unpin_restores(client, redis, deps):
+    """置顶排最前；取消置顶后回到按最近消息的排序。"""
+    notebook_id = deps.notebook()
+    headers = headers_for("alice")
+
+    first = _new_conversation(client, notebook_id, "第一问")
+    second = _new_conversation(client, notebook_id, "第二问")
+    third = _new_conversation(client, notebook_id, "第三问")
+    assert _list_ids(client, notebook_id) == [third, second, first]
+
+    pinned = client.patch(
+        f"/api/notebooks/{notebook_id}/conversations/{first}",
+        json={"is_pinned": True},
+        headers=headers,
+    )
+    assert pinned.status_code == 200, pinned.text
+    assert pinned.json()["is_pinned"] is True
+    assert _list_ids(client, notebook_id) == [first, third, second]
+
+    unpinned = client.patch(
+        f"/api/notebooks/{notebook_id}/conversations/{first}",
+        json={"is_pinned": False},
+        headers=headers,
+    )
+    assert unpinned.status_code == 200, unpinned.text
+    assert unpinned.json()["is_pinned"] is False
+    assert _list_ids(client, notebook_id) == [third, second, first]
+
+
+def test_conversation_patch_and_delete_require_ownership(client, redis, deps):
+    """跨账号 403；同一用户拿别的笔记本的会话 id 则 404（不区分 403）。"""
+    alice = headers_for("alice")
+
+    bob_notebook = deps.notebook("bob")
+    bob_conversation = _new_conversation(client, bob_notebook, "bob 的提问", user="bob")
+
+    for method, kwargs in (("patch", {"json": {"title": "改"}}), ("delete", {})):
+        resp = getattr(client, method)(
+            f"/api/notebooks/{bob_notebook}/conversations/{bob_conversation}",
+            headers=alice,
+            **kwargs,
+        )
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["code"] == 403
+    # bob 的会话没被 alice 动过
+    assert bob_conversation in deps.repository.conversations
+
+    mine = deps.notebook()
+    other = deps.notebook()
+    conversation_id = _new_conversation(client, mine, "我的提问")
+
+    patched = client.patch(
+        f"/api/notebooks/{other}/conversations/{conversation_id}",
+        json={"title": "改"},
+        headers=alice,
+    )
+    assert patched.status_code == 404
+    deleted = client.delete(
+        f"/api/notebooks/{other}/conversations/{conversation_id}", headers=alice
+    )
+    assert deleted.status_code == 404
+
+
+def test_delete_conversation_removes_it_and_second_delete_is_404(client, redis, deps):
+    notebook_id = deps.notebook()
+    headers = headers_for("alice")
+    conversation_id = _new_conversation(client, notebook_id, "要删的会话")
+    assert len(deps.repository.messages[conversation_id]) == 2
+
+    resp = client.delete(
+        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}", headers=headers
+    )
+
+    assert resp.status_code == 204, resp.text
+    assert resp.content == b""
+    assert conversation_id not in deps.repository.conversations
+    assert conversation_id not in deps.repository.messages
+    assert _list_ids(client, notebook_id) == []
+
+    # 第二次删除按 404（不是幂等 204）
+    again = client.delete(
+        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}", headers=headers
+    )
+    assert again.status_code == 404
+    # 历史消息也取不到了
+    messages = client.get(
+        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}/messages",
+        headers=headers,
+    )
+    assert messages.status_code == 404
+
+
+# --------------------------------------------------------------------------
 # 3. 真实 PostgreSQL：重启后历史仍可读 / 检索按笔记本隔离 / 迁移幂等
 # --------------------------------------------------------------------------
 
@@ -701,6 +867,152 @@ async def test_write_turn_orders_messages_and_reuses_conversation_in_real_db():
             ]
         finally:
             await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_conversation_pin_and_rename_in_real_db():
+    """真实 PG 上验证置顶排序与 COALESCE 局部更新（内存替身测不到这段 SQL）。"""
+    from services.chat_service import ChatRepository
+    from services.notebook_service import NotebookService
+
+    user = unique_user("t_conv_pin")
+    async with make_db() as db:
+        notebooks = NotebookService(session_factory=db)
+        notebook = await notebooks.create(user_id=user, title="置顶")
+        repo = ChatRepository(session_factory=db)
+        older, newer = str(uuid.uuid4()), str(uuid.uuid4())
+
+        async def write(cid: str, is_new: bool, question: str) -> None:
+            await repo.write_turn(
+                conversation_id=cid,
+                notebook_id=notebook["notebook_id"],
+                is_new=is_new,
+                title=question,
+                user_message=question,
+                answer="答",
+            )
+
+        try:
+            await write(older, True, "旧会话")
+            await write(newer, True, "新会话")
+            rows = await repo.list_conversations(notebook["notebook_id"])
+            assert [row["conversation_id"] for row in rows] == [newer, older]
+
+            updated = await repo.update_conversation(older, is_pinned=True)
+            assert updated["conversation_id"] == older
+            assert updated["is_pinned"] is True
+            assert updated["title"] == "旧会话"  # 没传 title 就保持原值
+            assert updated["message_count"] == 2
+
+            rows = await repo.list_conversations(notebook["notebook_id"])
+            assert [row["conversation_id"] for row in rows] == [older, newer]
+            assert rows[0]["is_pinned"] is True
+
+            # 只改标题，不动置顶状态
+            renamed = await repo.update_conversation(older, title="改名后")
+            assert renamed["title"] == "改名后"
+            assert renamed["is_pinned"] is True
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_delete_conversation_removes_messages_in_real_db():
+    """真实库上删会话：conversations 与它的 messages 都不能留残留行。"""
+    from sqlalchemy import text
+
+    from services.chat_service import ChatRepository, delete_conversation
+    from services.notebook_service import NotebookService
+
+    user = unique_user("t_conv_delete")
+    async with make_db() as db:
+        notebooks = NotebookService(session_factory=db)
+        notebook = await notebooks.create(user_id=user, title="删除会话")
+        repo = ChatRepository(session_factory=db)
+        conversation_id = str(uuid.uuid4())
+        try:
+            await repo.write_turn(
+                conversation_id=conversation_id,
+                notebook_id=notebook["notebook_id"],
+                is_new=True,
+                title="要删的会话",
+                user_message="问一句",
+                answer="答一句",
+                selected_tools=[],
+            )
+            assert len(await repo.load_messages(conversation_id)) == 2
+
+            await delete_conversation(
+                notebook["notebook_id"],
+                conversation_id,
+                user,
+                repository=repo,
+                notebooks=notebooks,
+            )
+
+            assert await repo.get_conversation(conversation_id) is None
+            async with db() as session:
+                left = (
+                    await session.execute(
+                        text(
+                            "SELECT COUNT(*) FROM messages "
+                            "WHERE conversation_id = :cid"
+                        ),
+                        {"cid": uuid.UUID(conversation_id)},
+                    )
+                ).scalar_one()
+            assert left == 0, "删会话后 messages 里还有残留行"
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_migration_006_conversation_pin_is_idempotent(monkeypatch):
+    """迁移 006 重复执行不报错、不重复加列，且列确实存在。
+
+    迁移脚本内部用的是进程级全局引擎（storage.database.get_session）。测试里必须
+    换成 make_db 的 NullPool 工厂：全局引擎的连接池会把连接绑在创建它的 event loop
+    上，换一个测试的 loop 再复用就会 "Event loop is closed"，还会污染后面的模块。
+    """
+    import importlib.util
+    import sys
+    from pathlib import Path
+
+    from sqlalchemy import text
+
+    backend_root = Path(__file__).resolve().parents[1]
+    name = "migration_006_conversation_pin"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            name, backend_root / "migrations" / "006_conversation_pin.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    migration = sys.modules[name]
+
+    async with make_db() as db:
+        monkeypatch.setattr(migration, "get_session", db)
+        await migration.up()  # 先保证列存在（新库上这里是新增）
+        assert await migration.up() is False, "第二次执行不该重复加列"
+
+        async with db() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT data_type, is_nullable, column_default "
+                        "FROM information_schema.columns "
+                        "WHERE table_name = 'conversations' AND column_name = 'is_pinned'"
+                    )
+                )
+            ).mappings().first()
+    assert row is not None, "conversations.is_pinned 不存在"
+    assert row["data_type"] == "boolean"
+    assert row["is_nullable"] == "NO"
+    assert "false" in (row["column_default"] or "")
 
 
 @requires_db

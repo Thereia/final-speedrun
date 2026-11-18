@@ -56,7 +56,7 @@ from agent import events
 from agent.graph import graph as default_graph
 from agent.state import AgentState
 from config import get_settings
-from exceptions import NotFoundException
+from exceptions import NotFoundException, ValidationError
 from preferences.learner import PreferenceLearner
 from services.notebook_service import NotebookService, notebook_service
 from storage.database import get_session
@@ -217,18 +217,20 @@ class ChatRepository:
         ]
 
     async def list_conversations(self, notebook_id: str) -> list[dict]:
-        """笔记本内的会话列表：最近消息倒序，附消息条数（左侧历史会话列表用）。"""
+        """笔记本内的会话列表：置顶优先，其次最近消息倒序（左侧历史会话列表用）。"""
         async with self._session() as session:
             rows = (
                 await session.execute(
                     text(
                         "SELECT c.id, c.title, c.created_at, c.last_message_at, "
-                        "       COUNT(m.id) AS message_count "
+                        "       c.is_pinned, COUNT(m.id) AS message_count "
                         "FROM conversations c "
                         "LEFT JOIN messages m ON m.conversation_id = c.id "
                         "WHERE c.notebook_id = :nid "
                         "GROUP BY c.id "
-                        "ORDER BY c.last_message_at DESC NULLS LAST, c.created_at DESC"
+                        "ORDER BY c.is_pinned DESC, "
+                        "         c.last_message_at DESC NULLS LAST, "
+                        "         c.created_at DESC"
                     ),
                     {"nid": uuid.UUID(str(notebook_id))},
                 )
@@ -241,9 +243,67 @@ class ChatRepository:
                 "created_at": _iso(row["created_at"]),
                 "last_message_at": _iso(row["last_message_at"]),
                 "message_count": row["message_count"],
+                "is_pinned": bool(row["is_pinned"]),
             }
             for row in rows
         ]
+
+    async def update_conversation(
+        self,
+        conversation_id: str,
+        *,
+        title: str | None = None,
+        is_pinned: bool | None = None,
+    ) -> dict | None:
+        """改标题 / 置顶状态（只改传入的字段），返回更新后的会话摘要。
+
+        COALESCE 让「没传」与「传了 false」区分得开：没传 = NULL = 保持原值，
+        is_pinned=false 是有效值。CAST 不能省：asyncpg 无法推断 NULL 参数的类型。
+        """
+        cid = uuid.UUID(str(conversation_id))
+        async with self._session() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "UPDATE conversations "
+                        "SET title = COALESCE(CAST(:title AS varchar), title), "
+                        "    is_pinned = COALESCE(CAST(:is_pinned AS boolean), is_pinned) "
+                        "WHERE id = :cid "
+                        "RETURNING id, title, created_at, last_message_at, is_pinned, "
+                        "  (SELECT COUNT(*) FROM messages m "
+                        "   WHERE m.conversation_id = conversations.id) AS message_count"
+                    ),
+                    {"title": title, "is_pinned": is_pinned, "cid": cid},
+                )
+            ).mappings().first()
+
+        if row is None:
+            return None
+        return {
+            "conversation_id": str(row["id"]),
+            "title": row["title"],
+            "created_at": _iso(row["created_at"]),
+            "last_message_at": _iso(row["last_message_at"]),
+            "message_count": row["message_count"],
+            "is_pinned": bool(row["is_pinned"]),
+        }
+
+    async def delete_conversation(self, conversation_id: str) -> None:
+        """删会话并连带删掉它的消息。
+
+        显式删 messages 而不依赖 FK 的 ON DELETE CASCADE：建表路径（create_all）
+        与历史库的约束状态不一定一致，显式删在两个 session 之上都成立，而且
+        「先删子行再删父行」在同一个事务里，语义一眼可见。
+        """
+        cid = uuid.UUID(str(conversation_id))
+        async with self._session() as session:
+            await session.execute(
+                text("DELETE FROM messages WHERE conversation_id = :cid"), {"cid": cid}
+            )
+            await session.execute(
+                text("DELETE FROM conversations WHERE id = :cid"), {"cid": cid}
+            )
+        logger.info("conversation_deleted", conversation_id=str(conversation_id))
 
     async def write_turn(
         self,
@@ -460,6 +520,89 @@ async def load_conversation_messages(
         }
         for row in rows
     ]
+
+
+# 会话标题长度：与笔记本标题同口径（strip 后 1..100 字）。超长直接 422 而不是
+# 静默截断——截断会让用户以为改成功了，却在列表里看到被砍掉一截的标题。
+CONVERSATION_TITLE_MAX_CHARS = 100
+
+
+def _normalize_conversation_title(title: str) -> str:
+    normalized = (title or "").strip()
+    if not normalized:
+        raise ValidationError("会话标题不能为空")
+    if len(normalized) > CONVERSATION_TITLE_MAX_CHARS:
+        raise ValidationError(
+            f"会话标题过长（最多 {CONVERSATION_TITLE_MAX_CHARS} 字）"
+        )
+    return normalized
+
+
+async def update_conversation(
+    notebook_id: str,
+    conversation_id: str,
+    user_id: str,
+    *,
+    title: str | None = None,
+    is_pinned: bool | None = None,
+    repository: ChatRepository | None = None,
+    notebooks: NotebookService | None = None,
+) -> dict:
+    """重命名 / 置顶会话（只改传入的字段），返回更新后的会话摘要。
+
+    归属口径与读历史一致：**先判笔记本归属，再碰会话**；不属于该笔记本的会话
+    一律 404，不区分 403——否则 conversation_id 就成了一条跨笔记本探测信道。
+    """
+    repo = repository or default_repository
+    notebooks = notebooks or notebook_service
+    notebook = await notebooks.require_notebook(notebook_id, user_id)
+
+    conversation = await repo.get_conversation(conversation_id)
+    if conversation is None or conversation["notebook_id"] != notebook["notebook_id"]:
+        raise NotFoundException("会话不存在")
+
+    normalized_title = (
+        _normalize_conversation_title(title) if title is not None else None
+    )
+    updated = await repo.update_conversation(
+        conversation["conversation_id"],
+        title=normalized_title,
+        is_pinned=is_pinned,
+    )
+    # 权限判定之后行被并发删掉：结果与「本来就没有」一致
+    if updated is None:
+        raise NotFoundException("会话不存在")
+    logger.info(
+        "conversation_updated",
+        conversation_id=conversation["conversation_id"],
+        title_changed=normalized_title is not None,
+        is_pinned=is_pinned,
+    )
+    return updated
+
+
+async def delete_conversation(
+    notebook_id: str,
+    conversation_id: str,
+    user_id: str,
+    *,
+    repository: ChatRepository | None = None,
+    notebooks: NotebookService | None = None,
+) -> None:
+    """删除会话，连带它的全部消息。
+
+    第二次删除按 404 处理（不是幂等 204）：服务端不猜调用方意图，删一个已经不在
+    的会话更可能是客户端状态过期，应该让它知道。
+    """
+    repo = repository or default_repository
+    notebooks = notebooks or notebook_service
+    notebook = await notebooks.require_notebook(notebook_id, user_id)
+
+    conversation = await repo.get_conversation(conversation_id)
+    if conversation is None or conversation["notebook_id"] != notebook["notebook_id"]:
+        raise NotFoundException("会话不存在")
+
+    await repo.delete_conversation(conversation["conversation_id"])
 
 
 # --------------------------------------------------------------------------

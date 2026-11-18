@@ -6,6 +6,8 @@
     POST /api/notebooks/{notebook_id}/chat/stream                SSE 逐帧
     GET  /api/notebooks/{notebook_id}/conversations              历史会话列表
     GET  /api/notebooks/{notebook_id}/conversations/{id}/messages 某个会话的消息
+    PATCH  .../conversations/{id}                                重命名 / 置顶
+    DELETE .../conversations/{id}                                删除会话及其消息
 
 这里只做三件事：参数校验、身份注入、把服务层的结果编码成 JSON 或 SSE。
 归属校验、会话定位、历史加载、消息落库都在 services/chat_service.py——两个对话
@@ -21,7 +23,7 @@ from typing import AsyncIterator, Literal
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from agent import events
 from auth.dependencies import get_current_user
@@ -30,11 +32,13 @@ from services.chat_service import (
     default_graph as graph,  # 模块级持有，测试可整体替换
     default_learner as learner,
     default_repository as repository,
+    delete_conversation,
     list_conversations,
     load_conversation_messages,
     prepare,
     run,
     stream_events,
+    update_conversation,
 )
 from services.notebook_service import notebook_service as notebooks
 
@@ -75,6 +79,21 @@ class ConversationItem(BaseModel):
     created_at: str | None = None
     last_message_at: str | None = None
     message_count: int = 0
+    # 置顶会话在列表里排最前；前端据此渲染图钉状态
+    is_pinned: bool = False
+
+
+class ConversationUpdate(BaseModel):
+    """PATCH 请求体：两个字段至少给一个，否则 422（空 PATCH 是客户端 bug）。"""
+
+    title: str | None = None
+    is_pinned: bool | None = None
+
+    @model_validator(mode="after")
+    def _require_at_least_one_field(self):
+        if self.title is None and self.is_pinned is None:
+            raise ValueError("至少提供 title 或 is_pinned 之一")
+        return self
 
 
 class ConversationListResponse(BaseModel):
@@ -218,6 +237,49 @@ async def get_conversation_messages(
         notebooks=notebooks,
     )
     return MessageListResponse(messages=[MessageItem(**item) for item in items])
+
+
+@router.patch(
+    "/{notebook_id}/conversations/{conversation_id}",
+    response_model=ConversationItem,
+)
+async def patch_conversation(
+    notebook_id: str,
+    conversation_id: str,
+    req: ConversationUpdate,
+    current_user: str = Depends(get_current_user),
+):
+    """重命名 / 置顶会话；两个字段至少给一个。
+
+    归属口径与读历史一致：别的笔记本的会话 id 一律 404，不给跨笔记本探测留信道。
+    标题为空或超过 100 字按 422 拒绝（不静默截断）。
+    """
+    data = await update_conversation(
+        notebook_id,
+        conversation_id,
+        current_user,
+        title=req.title,
+        is_pinned=req.is_pinned,
+        repository=repository,
+        notebooks=notebooks,
+    )
+    return ConversationItem(**data)
+
+
+@router.delete("/{notebook_id}/conversations/{conversation_id}", status_code=204)
+async def remove_conversation(
+    notebook_id: str,
+    conversation_id: str,
+    current_user: str = Depends(get_current_user),
+):
+    """删除会话，连带它的全部消息。第二次删除（或别人的会话）返回 404。"""
+    await delete_conversation(
+        notebook_id,
+        conversation_id,
+        current_user,
+        repository=repository,
+        notebooks=notebooks,
+    )
 
 
 def _frame(event: dict) -> str:

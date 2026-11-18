@@ -278,6 +278,7 @@ class InMemoryChatRepository:
         self.conversations: dict[str, dict] = {}
         self.messages: dict[str, list[dict]] = {}
         self.write_calls: list[dict] = []
+        self.deleted: list[str] = []
         self._clock = datetime(2026, 1, 1, 12, 0, 0)
 
     def _tick(self) -> datetime:
@@ -291,6 +292,7 @@ class InMemoryChatRepository:
             "conversation_id": conversation_id,
             "notebook_id": notebook_id,
             "title": title,
+            "is_pinned": False,
             "created_at": now,
             "last_message_at": now,
         }
@@ -309,8 +311,12 @@ class InMemoryChatRepository:
             for meta in self.conversations.values()
             if meta["notebook_id"] == notebook_id
         ]
+        # 与真实仓储同一套排序：置顶优先，再按最近消息倒序
         rows.sort(
-            key=lambda meta: meta["last_message_at"] or meta["created_at"], reverse=True
+            key=lambda meta: (
+                not meta["is_pinned"],
+                -(meta["last_message_at"] or meta["created_at"]).timestamp(),
+            )
         )
         return [
             {
@@ -321,9 +327,42 @@ class InMemoryChatRepository:
                     meta["last_message_at"].isoformat() if meta["last_message_at"] else None
                 ),
                 "message_count": len(self.messages[meta["conversation_id"]]),
+                "is_pinned": meta["is_pinned"],
             }
             for meta in rows
         ]
+
+    async def update_conversation(
+        self,
+        conversation_id: str,
+        *,
+        title: str | None = None,
+        is_pinned: bool | None = None,
+    ) -> dict | None:
+        meta = self.conversations.get(conversation_id)
+        if meta is None:
+            return None
+        if title is not None:
+            meta["title"] = title
+        if is_pinned is not None:
+            meta["is_pinned"] = is_pinned
+        return {
+            "conversation_id": meta["conversation_id"],
+            "title": meta["title"],
+            "created_at": meta["created_at"].isoformat(),
+            "last_message_at": (
+                meta["last_message_at"].isoformat()
+                if meta["last_message_at"]
+                else None
+            ),
+            "message_count": len(self.messages[conversation_id]),
+            "is_pinned": meta["is_pinned"],
+        }
+
+    async def delete_conversation(self, conversation_id: str) -> None:
+        self.conversations.pop(conversation_id, None)
+        self.messages.pop(conversation_id, None)
+        self.deleted.append(conversation_id)
 
     async def write_turn(
         self,
@@ -345,6 +384,7 @@ class InMemoryChatRepository:
                 "conversation_id": conversation_id,
                 "notebook_id": notebook_id,
                 "title": title,
+                "is_pinned": False,
                 "created_at": now,
                 "last_message_at": now,
             }
