@@ -193,6 +193,12 @@ compose → 只看到工具输出，看不到原文 → 断定「材料未给出
 - 以后：真正值得做的是**扫描件 / 图片型 PDF 的 OCR**——学生拍课件远比 pptx 常见
 
 **8 · 空笔记本回答未标注来源性质**（小）
+
+> 对照参考产品：[官方帮助页](https://support.google.com/notebooklm/answer/16179559) 明确写着
+> 「Chat responses in Gemini Notebook **only use data from your sources**……you may get
+> "Gemini Notebook can't answer this question"」。也就是 **NotebookLM 会拒答**，而我们用
+> 通用知识兜底。这是产品定位差异不是 bug：拒答不编造但显得死板，兜底不碰壁但用户分
+> 不清答案来自材料还是模型。至少要把「本次回答未使用任何文件」标出来。
 - 现在：明确提示「本次回答未使用任何文件」；顺带修掉「问什么都夹公式+适用场景」的 `output_format` 模板强迫
 - 以后：无来源时显式切换成「通用问答模式」，与「基于材料的问答」在 UI 上区分
 
@@ -258,6 +264,8 @@ compose → 只看到工具输出，看不到原文 → 断定「材料未给出
 | 2026-11-17 | 历史按 token 预算截断（默认 6000，至少保留最近 4 条） | 首字延迟随 prompt 长度陡增；下限防止单条超长消息把历史切成 0 条 |
 | 2026-11-17 | 会话标题取首条用户消息前 20 字，不调 LLM | 标题只用于列表辨识，多一次 LLM 调用换不来价值 |
 | 2026-11-17 | 不加 `category` 自动分类，直接删掉该概念 | 分类被当成了能力边界：「没有试卷 PDF 就不能帮你备考」是错的，课件里本来就有考点 |
+| 2026-11-18 | 文件勾选走「笔记本级持久化」，不改回「请求传 file_ids」 | 查了官方说明：[Gemini Notebook 帮助页](https://support.google.com/notebooklm/answer/16179559) 写明「Select which sources in your notebook the model should use to answer your questions」，即勾选是**笔记本内的来源选择**，不是每次提问的临时参数。另有第三方 PC 实测（[probefolio 2026-10-11](https://probefolio.com/articles/notebooklm-source-bulk-delete/)）证实「全部取消勾选不会删除资料，勾选解除 ≠ 删除」。技术上还有一条：请求传参会在 `file_ids: []`（一个都没）与字段缺失（全部都要）之间留歧义，而那正是本项目最早踩过的 bug | 
+| 2026-11-18 | 勾选状态是否跨会话持久，**未验证** | 官方文档没写；第三方文章用「一時的に」暗示临时性，但那是作者措辞不是官方行为。不猜 |
 
 ---
 
