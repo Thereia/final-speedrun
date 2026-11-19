@@ -52,6 +52,8 @@
 
         <p v-if="error" class="login__error" role="alert">{{ error }}</p>
 
+        <p v-if="auth.notice" class="login__notice" role="status">{{ auth.notice }}</p>
+
         <button class="login__submit" type="submit" :disabled="loading">
           {{ loading ? '处理中…' : mode === 'login' ? '登录' : '注册并登录' }}
         </button>
@@ -221,6 +223,17 @@ async function handleSubmit(): Promise<void> {
   margin: 0;
   font-size: 13px;
   color: var(--color-danger);
+}
+
+/* 改密 / 删号这类「成功但需要你知道」的提示：中性蓝，不与错误抢颜色 */
+.login__notice {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid rgba(79, 156, 249, 0.35);
+  border-radius: var(--radius-sm);
+  background-color: rgba(79, 156, 249, 0.1);
+  font-size: var(--font-size-ui);
+  color: var(--color-text);
 }
 
 .login__submit {

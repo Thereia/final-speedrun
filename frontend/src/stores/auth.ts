@@ -23,6 +23,12 @@ interface TokenResponse {
 export const useAuthStore = defineStore('auth', () => {
   const accessToken = ref<string | null>(localStorage.getItem('access_token'))
   const username = ref<string | null>(localStorage.getItem('username'))
+  /**
+   * 登出原因，只在登录页展示一次。
+   * 改密 / 删号的成功提示必须活到登录页——调用 logout() 会立刻卸载发起的弹层，
+   * 提示留在弹层里等于没提示。
+   */
+  const notice = ref('')
 
   const isLoggedIn = computed<boolean>(() => !!accessToken.value)
 
@@ -40,6 +46,7 @@ export const useAuthStore = defineStore('auth', () => {
       password,
     })
     persistTokens(res.data, usernameInput)
+    notice.value = ''
   }
 
   async function register(usernameInput: string, password: string): Promise<void> {
@@ -48,9 +55,32 @@ export const useAuthStore = defineStore('auth', () => {
       password,
     })
     persistTokens(res.data, usernameInput)
+    notice.value = ''
   }
 
-  function logout(): void {
+  /**
+   * 修改密码。成功返回 true，失败原样抛给调用方展示后端 message。
+   *
+   * 后端改密成功后会吊销已签发的 access token，因此调用方必须接着 `logout()`；
+   * 这里不自动登出，保持「store 只做请求、界面决定去向」的分工。
+   */
+  async function changePassword(oldPassword: string, newPassword: string): Promise<boolean> {
+    await apiClient.post('/auth/password', {
+      old_password: oldPassword,
+      new_password: newPassword,
+    })
+    return true
+  }
+
+  /** 删除账号。成功后同样需要调用方 `logout()`；失败抛错。 */
+  async function deleteAccount(password: string): Promise<boolean> {
+    // DELETE 的 body 必须放在 config.data 里，axios 没有第二个数据参数
+    await apiClient.delete('/auth/account', { data: { password } })
+    return true
+  }
+
+  function logout(message = ''): void {
+    notice.value = message
     accessToken.value = null
     username.value = null
     localStorage.removeItem('access_token')
@@ -60,8 +90,10 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.removeItem('chat_session_id')
   }
 
-  // 监听 axios 拦截器广播的登录态失效事件（token 过期/被吊销时触发）
-  window.addEventListener(AUTH_LOGOUT_EVENT, logout)
+  // 监听 axios 拦截器广播的登录态失效事件（token 过期/被吊销时触发）。
+  // 必须包一层箭头函数：addEventListener 会把 Event 当第一个参数传进来，
+  // 直接挂 logout 会让它收到的事件对象变成「登出提示文案」。
+  window.addEventListener(AUTH_LOGOUT_EVENT, () => logout())
 
   // 拦截器自动续期成功后只写了 localStorage，这里把响应式状态跟上，
   // 免得界面上还挂着旧 token（刷新页面时会再从 localStorage 恢复一次）
@@ -73,5 +105,15 @@ export const useAuthStore = defineStore('auth', () => {
     accessToken.value = tokens.access_token
   })
 
-  return { accessToken, username, isLoggedIn, login, register, logout }
+  return {
+    accessToken,
+    username,
+    notice,
+    isLoggedIn,
+    login,
+    register,
+    changePassword,
+    deleteAccount,
+    logout,
+  }
 })

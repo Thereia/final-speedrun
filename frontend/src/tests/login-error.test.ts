@@ -15,6 +15,7 @@ vi.mock('../api/index', async (importOriginal) => {
 })
 
 import LoginPage from '../views/LoginPage.vue'
+import { useAuthStore } from '../stores/auth'
 
 async function mountAndSubmit(rawMessage: string) {
   postMock.mockRejectedValue(new Error(rawMessage))
@@ -46,5 +47,18 @@ describe('登录/注册的错误文案', () => {
     expect(wrapper.get('.login__error').text()).toBe(expected)
     expect(wrapper.get('.login__error').text()).not.toContain('Value error')
     expect(wrapper.get('.login__error').text()).not.toContain('Assertion failed')
+  })
+
+  it('改密 / 删号后回到登录页能看到提示', () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const auth = useAuthStore()
+    auth.logout('密码已修改，请重新登录')
+
+    const wrapper = mount(LoginPage, { global: { plugins: [pinia] } })
+
+    expect(wrapper.get('.login__notice').text()).toBe('密码已修改，请重新登录')
+    // 提示由 store 跨页携带：弹层在 logout 那一刻就被卸载了，写在本页只会丢
+    expect(auth.notice).toBe('密码已修改，请重新登录')
   })
 })

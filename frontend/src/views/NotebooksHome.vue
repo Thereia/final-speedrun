@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref } from 'vue'
 import NotebookCard from '../components/NotebookCard.vue'
+import AccountDialog from '../components/ui/AccountDialog.vue'
 import ConfirmDialog from '../components/ui/ConfirmDialog.vue'
 import TextInputDialog from '../components/ui/TextInputDialog.vue'
 import { useAuthStore } from '../stores/auth'
@@ -19,6 +20,9 @@ const createInputRef = ref<HTMLInputElement | null>(null)
 /** 卡片菜单触发的两个弹层目标；null 表示没打开 */
 const renameTarget = ref<{ id: string; title: string } | null>(null)
 const deleteTarget = ref<{ id: string; title: string } | null>(null)
+
+/** 账号弹层（改密码 / 删账号） */
+const isAccountOpen = ref(false)
 
 /** 文案与原生的 confirm 保持一致，删除后果写全 */
 const deleteMessage = computed(() =>
@@ -97,6 +101,9 @@ function logout(): void {
       <div class="notebooks-home__actions">
         <button type="button" class="notebooks-home__primary" @click="startCreate">
           新建笔记本
+        </button>
+        <button type="button" class="notebooks-home__account" @click="isAccountOpen = true">
+          账号
         </button>
         <button type="button" class="notebooks-home__logout" title="退出登录" @click="logout">
           退出
@@ -197,6 +204,8 @@ function logout(): void {
       @confirm="onDeleteConfirm"
       @cancel="deleteTarget = null"
     />
+
+    <AccountDialog :open="isAccountOpen" @close="isAccountOpen = false" />
   </div>
 </template>
 
@@ -265,6 +274,7 @@ function logout(): void {
   background-color: #6fb0ff;
 }
 
+.notebooks-home__account,
 .notebooks-home__logout {
   padding: 5px 10px;
   border: 1px solid var(--color-border);
@@ -272,6 +282,11 @@ function logout(): void {
   background-color: transparent;
   color: var(--color-text-muted);
   font-size: var(--font-size-ui);
+}
+
+.notebooks-home__account:hover {
+  border-color: rgba(79, 156, 249, 0.5);
+  color: var(--color-text);
 }
 
 .notebooks-home__logout:hover {
@@ -468,6 +483,7 @@ function logout(): void {
 /* 触屏才放大命中区域：桌面保持现在的视觉尺寸（header 56px 高，44px 按钮正好放得下） */
 @media (pointer: coarse) {
   .notebooks-home__primary,
+  .notebooks-home__account,
   .notebooks-home__logout,
   .notebooks-home__create-submit,
   .notebooks-home__create-cancel {
