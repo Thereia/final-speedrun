@@ -91,6 +91,7 @@ def _seed_sources(deps: Deps, notebook_id: str) -> None:
                 "chunk_index": 0,
                 "score": 0.91,
                 "content": "时间片轮转让每个进程轮流使用 CPU",
+                "file_id": "file-op-sys",
                 "page_number": 3,
             },
             {
@@ -98,6 +99,7 @@ def _seed_sources(deps: Deps, notebook_id: str) -> None:
                 "chunk_index": 2,
                 "score": 0.53,
                 "content": "进程调度的目标是公平与吞吐",
+                "file_id": "file-op-sys",
                 "page_number": 5,
             },
         ],
@@ -226,10 +228,20 @@ def test_json_endpoint_returns_conversation_id_and_sources(client, redis, deps):
     assert body["conversation_id"]
     assert body["response"] == FIXED_ANSWER
     assert [row["doc_title"] for row in body["sources"]] == ["操作系统", "操作系统"]
-    # 契约字段逐个对上，前端不多不少刚够渲染
-    assert set(body["sources"][0]) == {"doc_title", "chunk_index", "score", "content"}
+    # 契约字段逐个对上，前端不多不少刚够渲染（后两个是原文定位要的）
+    assert set(body["sources"][0]) == {
+        "doc_title",
+        "chunk_index",
+        "score",
+        "content",
+        "file_id",
+        "page_number",
+    }
     assert body["sources"][1]["chunk_index"] == 2
     assert body["sources"][1]["score"] == pytest.approx(0.53)
+    # 页码原样透传（不是 0-based，也不是被截断的字符串）
+    assert [row["file_id"] for row in body["sources"]] == ["file-op-sys", "file-op-sys"]
+    assert [row["page_number"] for row in body["sources"]] == [3, 5]
 
 
 def test_chat_request_contract_has_no_user_id_or_document_ids():

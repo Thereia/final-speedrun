@@ -32,6 +32,12 @@ MAX_FILENAME_CHARS = 200
 
 SUPPORTED_SUFFIXES = {".pdf", ".docx"}
 
+# 下载接口按 doc_type 给 media_type：PDF 要 application/pdf 浏览器才会内联预览
+MEDIA_TYPES = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+}
+
 
 class FileService:
     """笔记本内文件的用例编排。"""
@@ -249,6 +255,73 @@ class FileService:
             user_id=user_id,
             file_deleted=orphan_path is not None,
         )
+
+    # ------------------------------------------------------------------
+    # 取原文件
+    # ------------------------------------------------------------------
+
+    async def open_for_download(
+        self, *, notebook_id: str, user_id: str, file_id: str
+    ) -> dict:
+        """按 id 取回本笔记本内某个文件的原件（原文定位的地基）。
+
+        Returns:
+            {"path": Path, "media_type": str, "filename": str}
+
+        三道校验缺一不可，失败一律 404「文件不存在」：
+
+        1. 笔记本归属复用 require_notebook：不存在 404、他人所有 403（与其它
+           文件接口同口径）；
+        2. 文件必须在这个笔记本里。如果 file 存在但不在该笔记本就返回 403，
+           接口就成了跨笔记本的存在性探测信道；
+        3. file_path 来自数据库，解析后必须仍在 file_store_dir 内。脏数据不能
+           把这个接口变成任意文件读取器。
+
+        停用的文件照常返回：停用只影响检索，数据没删。
+        """
+        await self.notebook_service.require_notebook(notebook_id, user_id)
+
+        nid = _uuid_or_none(notebook_id)
+        fid = _uuid_or_none(file_id)
+        if nid is None or fid is None:
+            raise NotFoundException("文件不存在")
+
+        async with self._session() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT f.original_filename, f.file_path, f.doc_type "
+                        "FROM files f "
+                        "JOIN notebook_files nf ON nf.file_id = f.id "
+                        "WHERE nf.notebook_id = :notebook_id AND f.id = :file_id"
+                    ),
+                    {"notebook_id": nid, "file_id": fid},
+                )
+            ).mappings().first()
+
+        if row is None or not row["file_path"]:
+            raise NotFoundException("文件不存在")
+
+        root = self.file_store_dir.resolve()
+        resolved = Path(row["file_path"]).resolve()
+        if not resolved.is_relative_to(root):
+            logger.warning(
+                "file_download_outside_store",
+                file_id=str(fid),
+                file_path=str(row["file_path"]),
+                file_store=str(root),
+            )
+            raise NotFoundException("文件不存在")
+        if not resolved.is_file():
+            # 行还在、盘上没了：对调用方就是「取不到」，不是 500
+            raise NotFoundException("文件不存在")
+
+        doc_type = (row["doc_type"] or resolved.suffix.lstrip(".")).lower()
+        return {
+            "path": resolved,
+            "media_type": MEDIA_TYPES.get(doc_type, "application/octet-stream"),
+            "filename": row["original_filename"] or resolved.name,
+        }
 
     # ------------------------------------------------------------------
     # 内部

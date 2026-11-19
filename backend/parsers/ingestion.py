@@ -140,8 +140,9 @@ class FileIngestionService:
     ) -> list[dict]:
         """在指定笔记本内做向量检索。
 
-        返回的每一行都带 doc_title（本笔记本内的展示名，没有则回落原始文件名）
-        与 score（余弦相似度，1 - 距离），直接就是 sources 帧需要的形状。
+        返回的每一行都带 doc_title（本笔记本内的展示名，没有则回落原始文件名）、
+        score（余弦相似度，1 - 距离）、file_id 与 page_number（DOCX 是 NULL），
+        直接就是 sources 帧需要的形状——前端靠后两个字段做「原文定位」。
         """
         query_vector = self.embedding_service.embed_text(query)
 
@@ -150,6 +151,7 @@ class FileIngestionService:
                 c.content,
                 c.page_number,
                 c.chunk_index,
+                f.id AS file_id,
                 COALESCE(nf.display_name, f.original_filename) AS doc_title,
                 1 - (c.embedding <=> CAST(:query_vec AS vector)) AS score
             FROM chunks c

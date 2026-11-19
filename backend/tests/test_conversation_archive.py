@@ -167,14 +167,12 @@ async def test_unarchive_sets_archived_at_back_to_null(monkeypatch):
         assert archived.status_code == 200, archived.text
         archived_at = await _archived_at(db, conversation_id)
         assert archived_at is not None
-        # archived_at 必须和 created_at 同一把尺子（都是 UTC naive）。裸 now() 存进
-        # timestamp 列会按服务器 TimeZone 换算，在 +08 的库上会差 8 小时。
-        created_at = await fetch_scalar(
-            db,
-            "SELECT created_at FROM conversations WHERE id = :cid",
-            {"cid": uuid.UUID(conversation_id)},
-        )
-        assert abs((archived_at - created_at).total_seconds()) < 300
+        # 与库自己的 UTC 时钟比，不与宿主 datetime.utcnow() 比：本机 PG 在虚拟机上，
+        # 实测与宿主差 1226 秒，跨时钟比较会让人误判成代码写错（这条曾因此红过）。
+        # 裸 now() 存进 timestamp 列会按服务器 TimeZone 换算（+08 差 8 小时），
+        # 用库时钟比较仍然抓得住这个 bug。
+        db_utc_now = await fetch_scalar(db, "SELECT now() AT TIME ZONE 'UTC'")
+        assert abs((archived_at - db_utc_now).total_seconds()) < 60
 
         unarchived = await _patch(
             client, notebook_id, conversation_id, {"is_archived": False}, user

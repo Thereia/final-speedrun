@@ -87,6 +87,8 @@ def test_messages_are_persisted_with_role_and_sources(api_client, deps):
                 "chunk_index": 0,
                 "score": 0.9,
                 "content": "时间片轮转",
+                "file_id": "file-op-sys",
+                "page_number": 3,
             }
         ],
     )
@@ -105,7 +107,15 @@ def test_messages_are_persisted_with_role_and_sources(api_client, deps):
         ("assistant", FIXED_ANSWER),
     ]
     assert rows[1]["sources"] == [
-        {"doc_title": "操作系统", "chunk_index": 0, "score": 0.9, "content": "时间片轮转"}
+        {
+            "doc_title": "操作系统",
+            "chunk_index": 0,
+            "score": 0.9,
+            "content": "时间片轮转",
+            # 原文定位字段随帧落库：回看历史会话也能点回原文件的那一页
+            "file_id": "file-op-sys",
+            "page_number": 3,
+        }
     ]
     assert rows[0]["sources"] is None
     # 会话的最后消息时间跟着推进

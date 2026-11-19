@@ -398,6 +398,10 @@ async def test_disabled_file_drops_out_of_retrieval(monkeypatch, tmp_path):
                     query="测试", notebook_id=notebook_id
                 )
                 assert enabled_hits, "重新启用后应当能检索到内容"
+                # 检索结果要能定位回原文：file_id 指向这条命中的文件；
+                # DOCX 没有页概念，page_number 必须是 NULL（不是 0/1）
+                assert str(enabled_hits[0]["file_id"]) == file_id
+                assert enabled_hits[0]["page_number"] is None
         finally:
             await cleanup_user(db, user)
 

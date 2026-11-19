@@ -14,7 +14,7 @@
 帧形状（每帧必有 type）：
 
     {"type": "stage",   "stage": "retrieve", "label": "检索文档"}
-    {"type": "sources", "sources": [{"doc_title", "chunk_index", "score", "content"}]}
+    {"type": "sources", "sources": [{"doc_title", "chunk_index", "score", "content", "file_id", "page_number"}]}
     {"type": "token",   "text": "时间片"}
     {"type": "done",    "conversation_id": "...", "knowledge_points": [...], "selected_tools": [...]}
     {"type": "error",   "message": "..."}
@@ -39,9 +39,18 @@ STAGE_LABELS: dict[str, str] = {
 
 # 检索结果 → sources 帧的字段映射。
 #
-# 只挑这四个字段：前端展示"这条回答引用了哪一段"，需要标题、片序号、相似度和
-# 片段正文；page_number 之类的元数据留在图状态里，不占线宽。
-SOURCE_FIELDS = ("doc_title", "chunk_index", "score", "content")
+# 前四个字段让前端说清"这条回答引用了哪一段"（标题、片序号、相似度、正文）；
+# 后两个是「原文定位」的地基：file_id 配 GET /notebooks/{nid}/files/{fid}/raw
+# 取回原文件，page_number 决定翻到第几页。DOCX 没有页概念，page_number 如实给
+# null（不要填 0/1，前端据此判断"这个来源只能整篇打开"）。
+SOURCE_FIELDS = (
+    "doc_title",
+    "chunk_index",
+    "score",
+    "content",
+    "file_id",
+    "page_number",
+)
 
 
 def stage(stage_id: str, detail: str | None = None) -> dict[str, Any]:
@@ -62,7 +71,11 @@ def stage(stage_id: str, detail: str | None = None) -> dict[str, Any]:
 
 
 def sources(retrieved_context: Iterable[dict]) -> dict[str, Any]:
-    """引用来源帧：把检索结果映射成前端认的四个字段。"""
+    """引用来源帧：把检索结果映射成前端认的六个字段。
+
+    file_id / page_number 缺失时一律给 None：空串会被调用方当真值拼出
+    `/files//raw`，而 0 会被当成第一页——把"不知道"伪装成一个有效值都是错的。
+    """
     return {
         "type": "sources",
         "sources": [
@@ -71,6 +84,13 @@ def sources(retrieved_context: Iterable[dict]) -> dict[str, Any]:
                 "chunk_index": int(row.get("chunk_index") or 0),
                 "score": round(float(row.get("score") or 0.0), 4),
                 "content": str(row.get("content") or ""),
+                # 空串同样折成 None：它不可能是合法 file_id，留着只会被拼成 /files//raw
+                "file_id": str(row["file_id"]) if row.get("file_id") else None,
+                "page_number": (
+                    int(row["page_number"])
+                    if row.get("page_number") is not None
+                    else None
+                ),
             }
             for row in retrieved_context
         ],

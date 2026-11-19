@@ -59,12 +59,20 @@ class ChatRequest(BaseModel):
 
 
 class ChatSource(BaseModel):
-    """回答引用的检索片段（字段映射见 agent/events.py 的 SOURCE_FIELDS）。"""
+    """回答引用的检索片段（字段映射见 agent/events.py 的 SOURCE_FIELDS）。
+
+    后两个字段必须带默认值：历史消息存的是旧 JSON，里面没有它们，缺省值能让
+    回看旧会话照常 200（不给默认值就是 422）。
+    """
 
     doc_title: str
     chunk_index: int
     score: float
     content: str
+    # 原文定位：拿 file_id 请求 GET /notebooks/{nid}/files/{fid}/raw
+    file_id: str | None = None
+    # DOCX 没有页概念，这里就是 None（不是 0/1）
+    page_number: int | None = None
 
 
 class ChatResponse(BaseModel):

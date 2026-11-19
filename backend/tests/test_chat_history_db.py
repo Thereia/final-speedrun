@@ -439,6 +439,10 @@ async def test_retrieval_only_hits_current_notebook(monkeypatch, db, user):
         assert [row["content"] for row in rows_a] == ["A 独有的内容：时间片轮转"]
         assert [row["content"] for row in rows_b] == ["B 独有的内容：死锁避免"]
         assert [row["doc_title"] for row in rows_a] == ["A 的讲义"]
+        # 原文定位要的两个字段必须一路从 SQL 带出来：file_id 能取回原件，
+        # page_number 决定翻到第几页（PDF 解析器写的是 1-based 页码）
+        assert [str(row["file_id"]) for row in rows_a] == [str(file_a)]
+        assert [row["page_number"] for row in rows_a] == [1]
     finally:
         await cleanup_user(db, user)
 
