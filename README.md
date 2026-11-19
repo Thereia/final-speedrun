@@ -161,13 +161,23 @@ users ──(username)── notebooks ──< notebook_files >── files ─�
 
 ## 测试
 
+后端按依赖分层，默认那条命令**不连 PG/Redis**：
+
 ```bash
-cd backend && .venv\Scripts\python -m pytest -q      # 16 个测试文件
-cd frontend && pnpm test                             # 29 个测试文件
-cd frontend && pnpm build                            # 构建即校验（类型 + 产物）
+cd backend
+.venv\Scripts\python -m pytest -q                          # 默认：188 passed，约 6s，不碰外部服务
+.venv\Scripts\python -m pytest -m integration -q          # 46 passed：需要真实 PostgreSQL（部分还要 Redis）
+.venv\Scripts\python -m pytest -m "unit or integration" -q  # 全量 234
 ```
 
-部分后端用例需要真实 PostgreSQL + Redis（192.168.153.129 那套），纯单测用内存替身。
+- `unit`：只依赖内存替身 / 纯函数
+- `integration`：真库用例；库不可达时自动 skip。默认不收集，避免「skip 也算绿」
+- `e2e`：保留标记，留给真进程 + 真 LLM 的用例
+
+```bash
+cd frontend && pnpm test     # 33 个文件 / 219 条
+cd frontend && pnpm build    # 构建即校验（vue-tsc 类型 + 产物）
+```
 
 ## 目录结构
 

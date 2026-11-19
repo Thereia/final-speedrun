@@ -42,6 +42,7 @@
 | **README 按现状重写** | `README.md` | 303 → 209 行；删掉 documents/category 旧 API 与已删表，补迁移、SSE 帧、已知限制 |
 | **会话归档** | `conversations.archived_at` + 迁移 007 + 列表底部折叠分组 | `31eaa1d`、`53ba8f0`；归档不删数据、排序不变 |
 | **账号设置** | 改密码 + 注销账号（硬删除）+ 账号级失效 | `63f43ba`、`dca40ee`；旧的 access/refresh 都立刻失效 |
+| **测试分层** | `pyproject.toml` 的 `addopts = -m 'not integration'` + unit / integration 标记 | 默认 188 / 6s，`-m integration` 46 / 13s，全量 234 |
 
 完整验收记录见 `docs/verification-streaming.md`（流式对话）与 `docs/verification-notebooks.md`（笔记本数据模型 + 消息持久化）。
 
@@ -328,8 +329,8 @@ compose → 只看到工具输出，看不到原文 → 断定「材料未给出
 - 以后：加 CI（build + pytest + pnpm test + build 产物校验）
 
 **16 · 测试基建收敛**（中）
-- 现在：后端测试 **7388 行** vs 生产 **5828 行**（2026-11-19 实测，原写 5155 已过时；前端 4414 vs 5857）；`graphify god-nodes` 前 12 名里 8 个是测试辅助函数（`make_db`/`db`/`cleanup_user`/`headers_for`/`FakeRedis`/`make_client`/`unique_user`/`InMemoryChatRepository`），图谱已看不出业务核心
-- 以后：抽公共夹具、按 unit / integration / e2e 打标记分层，让「默认跑的快」和「要真库的慢」可以分开执行
+- **分层已完成**（`94bcf85` 之后）：默认 `pytest` **188 passed / 6s**（`-m 'not integration'`），`-m integration` **46 passed / 13s**，全量 `-m "unit or integration"` **234 passed / 18s**。混合文件（chat_history / archive）模块级打 `unit`、库用例另带 `integration`，所以 `-m unit` 会把它们选中并在无库时跳过；默认命令不受影响
+- **剩余**：抽公共夹具。后端测试 **7388 行** vs 生产 **5828 行**（2026-11-19 实测；前端 4414 vs 5857）；`graphify god-nodes` 前 12 名里 8 个是测试辅助函数（`make_db`/`db`/`cleanup_user`/`headers_for`/`FakeRedis`/`make_client`/`unique_user`/`InMemoryChatRepository`），图谱仍看不出业务核心
 
 **17 · 笔记本的删除 / 重命名仍是原生 `confirm` / `prompt`**（小）
 - 现在：会话管理已经改成自绘菜单与确认弹层；笔记本卡片仍用系统弹窗，按钮尺寸不可控（触屏偏小）
@@ -397,6 +398,7 @@ advisory lock（`storage/database.py`）的验证靠两件事：6 进程在 SQL 
 | 2026-11-18 | **触控放大只写在 `@media (pointer: coarse)`** | 桌面保持现有视觉密度；用 padding / 伪元素扩命中区，不把列表行整体拉高。教训：折叠标题不能用负 margin 偷高度——看着 44px 实际下半截被盖住，点不到 |
 | 2026-11-19 | **先做甲轨（非 agent），乙轨暂缓** | 用户决定：外壳补好再动 agent。基线证明写入语义可靠、证据链断裂——先补外壳不阻断后续 |
 | 2026-11-19 | **job 化必须等 ADR-002** | 曾有过「趁重构前先做」的想法，被代码证据否掉：取消语义挂在生成器尾部（`chat_service.py:845`）、token 帧无 seq（`events.py:80`）。先做等于按旧帧契约签字 |
+| 2026-11-19 | **测试默认不跑 integration** | 原先「全绿」把两件事混成一件：真跑过的单元用例，和因连不上库而 skip 的集成用例，退出码都是 0。现在默认命令固定 `-m 'not integration'`，要真库必须显式 `-m integration`。这样「默认绿」至少证明跑过 |
 | 2026-11-19 | **注销是硬删除，不做软删/恢复期** | 用户决定：注册没有门槛，账号删了就删了。级联显式删除（messages → conversations → notebook_files → chunks → files → notebooks → user_preferences → users），事务提交后再删磁盘；同名重注册时清掉 `deleted_user` 标记 |
 | 2026-11-19 | **账号级失效用 Redis 标记 + 浮点 iat** | 删号/改密要立刻废掉所有已签发凭据，而 access 无 DB 校验、refresh 能在 7 天内续发。故用 `deleted_user` / `pwd_changed` 两个 7 天标记，鉴权依赖与 `/refresh` 共用 `check_account_state`。`iat` 用带小数的 epoch 秒——整秒分不清「先签发、后改密」。副作用：升级前无 `iat` 的 token 一律失效，需重新登录一次 |
 | 2026-11-19 | **归档用时间戳而非布尔列** | `archived_at` 非空即归档，顺带记下时间；取消归档写 NULL。SQL 必须用 CASE 区分三态（COALESCE 的 NULL 语义是「保持原值」，写不回 NULL）。时间用 `now() AT TIME ZONE 'UTC'`，与 `created_at` 的 naive UTC 对齐——裸 `now()` 在本机 `TimeZone=Asia/Shanghai` 下会偏 8 小时 |
