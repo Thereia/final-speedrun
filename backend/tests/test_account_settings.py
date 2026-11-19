@@ -3,10 +3,10 @@
 按契约打真实 PostgreSQL 与真实 Redis：
 - 密码哈希、级联删除、按 username 隔离这些语义只能靠真实库验证；
 - pwd_changed / deleted_user 标记的写入、TTL 与清除也要看真实 Redis。
-任一服务不可达时整个模块 skip（与 tests/test_chat_history.py 的约定一致）。
+任一服务不可达时整个模块 skip（与 tests/test_chat_history_db.py 的约定一致）。
 
 路由层的 get_session / account_service 通过 monkeypatch 换成 make_db 的
-NullPool 工厂，避免进程级连接池跨事件循环复用（同样见 test_chat_history）。
+NullPool 工厂，避免进程级连接池跨事件循环复用（同样见 test_chat_history_db）。
 
 运行：
     cd backend

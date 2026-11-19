@@ -3,7 +3,7 @@
 对话用例现在的依赖比之前多了一环：会话与消息要落库。为了让"帧契约、多轮上下文、
 token 预算"这些不依赖真实数据库的断言跑得又快又稳，这里提供内存版仓储、内存版
 笔记本归属校验和按请求体分派的假 LLM；真实 PostgreSQL 的验收（重启后历史仍在、
-跨笔记本检索隔离）见 tests/test_chat_history.py 里的 real DB 段。
+跨笔记本检索隔离）见 tests/test_chat_history_db.py。
 
 用法：
     from chat_test_utils import FakeLLM, InMemoryChatRepository, FakeNotebookService, ...
@@ -12,24 +12,15 @@ token 预算"这些不依赖真实数据库的断言跑得又快又稳，这里�
 from __future__ import annotations
 
 import json
-import os
-import sys
 import uuid
 from datetime import datetime, timedelta
-from pathlib import Path
 
 import httpx
 
-BACKEND_ROOT = Path(__file__).resolve().parents[1]
-os.chdir(BACKEND_ROOT)
-if str(BACKEND_ROOT) not in sys.path:
-    sys.path.insert(0, str(BACKEND_ROOT))
-
-if not (BACKEND_ROOT / ".env").exists():
-    os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost:5432/test")
-    os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
-    os.environ.setdefault("ZHIPU_API_KEY", "test-key")
-    os.environ.setdefault("SECRET_KEY", "test-secret")
+# FakeRedis / headers_for 的唯一实现在 conftest.py（进程级引导也在那里，导入它就
+# 完成了 chdir + sys.path + 默认环境变量）。这里只做 re-export，所以
+# `from chat_test_utils import headers_for` 这类老导入照旧可用。
+from conftest import FakeRedis, headers_for  # noqa: F401
 
 # 假 LLM 的固定答案：JSON 端点与 SSE 端点必须拼出同一句话
 ANSWER_PIECES = ["时间片是", "调度器分给", "进程的 CPU 时间单位。"]
@@ -160,42 +151,6 @@ class FakeLLM:
 # --------------------------------------------------------------------------
 # 假 Redis / 假四个外部依赖
 # --------------------------------------------------------------------------
-
-
-class FakeRedis:
-    """鉴权（黑名单）/ 限流只需要这几个方法，语义对齐 decode_responses=True。"""
-
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-        self.expires: dict[str, int] = {}
-        self.deleted: list[str] = []
-
-    async def get(self, key):
-        return self.values.get(key)
-
-    async def set(self, key, value, ex=None):
-        self.values[key] = value
-        return True
-
-    async def setex(self, key, ttl, value):
-        self.values[key] = value
-        self.expires[key] = ttl
-        return True
-
-    async def delete(self, *keys):
-        for key in keys:
-            self.deleted.append(key)
-            self.values.pop(key, None)
-        return 0
-
-    async def exists(self, key):
-        return 1 if key in self.values else 0
-
-    async def incr(self, key):
-        return 1
-
-    async def expire(self, key, ttl):
-        return True
 
 
 class FakeLearner:
@@ -492,13 +447,6 @@ def install_api_deps(
     monkeypatch.setattr(chat_module, "learner", learner)
     monkeypatch.setattr(chat_module, "repository", repository)
     monkeypatch.setattr(chat_module, "notebooks", notebooks)
-
-
-def headers_for(user_id: str = "alice") -> dict[str, str]:
-    from auth.jwt import create_access_token
-
-    token, _jti = create_access_token(user_id)
-    return {"Authorization": f"Bearer {token}"}
 
 
 def parse_sse(body: str) -> list[dict]:

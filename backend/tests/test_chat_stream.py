@@ -6,7 +6,7 @@
   所以这里测到的就是生产执行路径本身。
 
 真实 PostgreSQL 上的验收（重启后历史仍在、跨笔记本检索隔离、checkpoints 不写入）
-见 tests/test_chat_history.py。
+见 tests/test_chat_history_db.py。
 
 运行：
     cd backend

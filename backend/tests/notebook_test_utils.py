@@ -12,48 +12,21 @@
 
 from __future__ import annotations
 
-import os
-import socket
-import sys
-import uuid
 from contextlib import asynccontextmanager
-from pathlib import Path
 
-BACKEND_ROOT = Path(__file__).resolve().parents[1]
-os.chdir(BACKEND_ROOT)
-if str(BACKEND_ROOT) not in sys.path:
-    sys.path.insert(0, str(BACKEND_ROOT))
-
-if not (BACKEND_ROOT / ".env").exists():
-    os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost:5432/test")
-    os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
-    os.environ.setdefault("ZHIPU_API_KEY", "test-key")
-    os.environ.setdefault("SECRET_KEY", "test-secret")
-
-
-def db_available() -> bool:
-    """真实 PostgreSQL 是否可达（连接超时 1s，避免拖慢测试）。"""
-    try:
-        from sqlalchemy.engine import make_url
-
-        from config import get_settings
-
-        url = make_url(get_settings().database_url)
-        with socket.create_connection((url.host or "localhost", url.port or 5432), timeout=1):
-            return True
-    except Exception:
-        return False
-
-
-def unique_user(prefix: str = "t_nb") -> str:
-    return f"{prefix}_{uuid.uuid4().hex[:10]}"
-
-
-def headers_for(user_id: str) -> dict[str, str]:
-    from auth.jwt import create_access_token
-
-    token, _jti = create_access_token(user_id)
-    return {"Authorization": f"Bearer {token}"}
+# BACKEND_ROOT / FakeRedis / db_available / headers_for / make_db / requires_db /
+# unique_user 的唯一实现都在 conftest.py（进程级引导也在那里：导入它就完成了
+# chdir + sys.path + 默认环境变量）。这里只做 re-export，所以
+# `from notebook_test_utils import make_db` 这类老导入照旧可用。
+from conftest import (  # noqa: F401
+    BACKEND_ROOT,
+    FakeRedis,
+    db_available,
+    headers_for,
+    make_db,
+    requires_db,
+    unique_user,
+)
 
 
 class StubEmbedding:
@@ -70,71 +43,6 @@ class StubEmbedding:
     def embed_text(self, text):
         self.text_calls += 1
         return [0.01] * 2048
-
-
-class FakeRedis:
-    """鉴权/限流只需要极少几个方法；语义对齐 decode_responses=True。"""
-
-    def __init__(self) -> None:
-        self.values: dict[str, str] = {}
-        self.counters: dict[str, int] = {}
-
-    async def get(self, key):
-        return self.values.get(key)
-
-    async def set(self, key, value, ex=None):
-        self.values[key] = value
-        return True
-
-    async def setex(self, key, ttl, value):
-        self.values[key] = value
-        return True
-
-    async def delete(self, *keys):
-        for key in keys:
-            self.values.pop(key, None)
-        return 0
-
-    async def exists(self, key):
-        return 1 if key in self.values else 0
-
-    async def incr(self, key):
-        self.counters[key] = self.counters.get(key, 0) + 1
-        return self.counters[key]
-
-    async def expire(self, key, ttl):
-        return True
-
-
-@asynccontextmanager
-async def make_db():
-    """每个测试独立的 NullPool 引擎，避免连接池跨事件循环复用。
-
-    yields 一个 session 工厂（async context manager），提交/回滚语义与
-    storage.database.get_session 一致。
-    """
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-    from sqlalchemy.pool import NullPool
-
-    from config import get_settings
-
-    engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-
-    @asynccontextmanager
-    async def session_factory():
-        async with maker() as session:
-            try:
-                yield session
-                await session.commit()
-            except BaseException:
-                await session.rollback()
-                raise
-
-    try:
-        yield session_factory
-    finally:
-        await engine.dispose()
 
 
 async def fetch_all(session_factory, sql: str, params: dict | None = None):

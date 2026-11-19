@@ -8,7 +8,8 @@
 
 文档 / 文件相关的用例已随旧链路一起迁到 tests/test_notebooks_api.py 与
 tests/test_file_dedup.py（它们用真实 PostgreSQL，DB 不可达时自动 skip）；
-对话的多轮上下文与持久化在 tests/test_chat_history.py。
+对话的多轮上下文与持久化在 tests/test_chat_history_unit.py 与
+ tests/test_chat_history_db.py。
 
 测试 seam：内存假 Redis + 假 service / manager / 仓储，不依赖真实 PostgreSQL。
 

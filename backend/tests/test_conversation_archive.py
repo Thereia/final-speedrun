@@ -8,7 +8,7 @@
 COALESCE 的 NULL 恰好表示「保持原值」——这条三态 CASE 只有真库能验，内存替身
 测不到 SQL 本身。
 
-真实库不可达时整组 skip（同 tests/test_chat_history.py 的约定）。
+真实库不可达时整组 skip（同 tests/test_chat_history_db.py 的约定）。
 
 运行：
     cd backend
@@ -30,23 +30,15 @@ from main import app
 from notebook_test_utils import (
     FakeRedis,
     cleanup_user,
-    db_available,
     fetch_scalar,
     make_db,
+    requires_db,
     unique_user,
 )
 from services.chat_service import ChatRepository
 from services.notebook_service import NotebookService
 
 from chat_test_utils import FakeLearner, headers_for, install_api_deps
-
-def requires_db(test):
-    """真实服务用例：打 integration 标记，并在依赖不可达时跳过。"""
-    return pytest.mark.integration(
-        pytest.mark.skipif(
-    not db_available(), reason="需要真实 PostgreSQL（连接不可达时跳过）"
-        )(test)
-    )
 
 
 # --------------------------------------------------------------------------
