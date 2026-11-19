@@ -28,6 +28,10 @@ async_session_maker = async_sessionmaker(
     expire_on_commit=False,
 )
 
+# 建表串行化用的 advisory lock 键：同库所有进程必须一致，取个固定常量即可。
+# 不要换成 hash(数据库名) 之类：每次重启算出来的值必须相同，否则锁不住。
+_SCHEMA_LOCK_KEY = 731029
+
 
 @asynccontextmanager
 async def get_session():
@@ -64,8 +68,17 @@ async def init_db():
     注意 SQLAlchemy 2.x 的两个约束，写错了只在真正连库时才暴露：
     1. execute() 不接受裸字符串，必须用 text() 包一层
     2. metadata.create_all 是同步 API，作用在 AsyncConnection 上必须走 run_sync
+
+    多 worker 同时启动时，create_all 的 checkfirst 不是原子的：两个进程都查到
+    「表不存在」，就都会去建，输的那个撞 pg_type 唯一索引直接崩（实测 6 进程 5 崩，
+    错误是 duplicate key ... pg_type_typname_nsp_index）。所以先把「查 + 建」
+    串行化：事务级 advisory lock，提交时自动释放，进程崩了也不留死锁。
     """
     async with engine.begin() as conn:
+        # 必须最先抢锁：锁要覆盖下面「建扩展 + 检查 + 建表」整个窗口
+        await conn.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"), {"key": _SCHEMA_LOCK_KEY}
+        )
         # 创建 pgvector 扩展
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         # 创建所有表
