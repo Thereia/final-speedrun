@@ -57,7 +57,7 @@
 | 2 | README 重写 | **已完成** `eb2443a`（303 行 → 209 行） |
 | 3 | 多 worker 验证（含 `init_db` 并发建表） | **已完成** `c7a736f`：4 worker 启动（4 次 `database_initialized`、0 error）、8 并发注册全 201、5 并发建笔记本全 200；建表竞态在 SQL 层复现（6 进程 5 崩于 `pg_type_typname_nsp_index`），加锁后 6/6 过 |
 | 4 | Docker 构建验证（远端/CI；本机无 Docker） | 待做 |
-| 5 | 外壳小项：原生 confirm / 正文宽度 / 账号设置 / 会话归档 | 待做 |
+| 5 | 外壳小项：原生 confirm / 正文宽度 / 账号设置 / 会话归档 | **部分完成** `12edc2e`（confirm 弹层 + 正文 46rem）；账号设置 / 会话归档待做 |
 | 6 | 测试分层 | 待做 |
 | 7 | 原文定位（仅 PDF，需字符坐标） | 待做 |
 | 8 | 生成 job 化 | **押后**，等 ADR-002（见 P1.7） |
@@ -395,6 +395,7 @@ advisory lock（`storage/database.py`）的验证靠两件事：6 进程在 SQL 
 | 2026-11-18 | **触控放大只写在 `@media (pointer: coarse)`** | 桌面保持现有视觉密度；用 padding / 伪元素扩命中区，不把列表行整体拉高。教训：折叠标题不能用负 margin 偷高度——看着 44px 实际下半截被盖住，点不到 |
 | 2026-11-19 | **先做甲轨（非 agent），乙轨暂缓** | 用户决定：外壳补好再动 agent。基线证明写入语义可靠、证据链断裂——先补外壳不阻断后续 |
 | 2026-11-19 | **job 化必须等 ADR-002** | 曾有过「趁重构前先做」的想法，被代码证据否掉：取消语义挂在生成器尾部（`chat_service.py:845`）、token 帧无 seq（`events.py:80`）。先做等于按旧帧契约签字 |
+| 2026-11-19 | **前端测试基线纠偏：以 exit code 为准** | 交接说「前端 195 passed」，实测 HEAD `12d8541` 上 `pnpm test` **exit 1**：`ConversationList.vue` 的 `v-for` 模板 ref 拿到数组，`.focus`/`.select` 抛 TypeError，vitest 记 6 个 Unhandled Rejection。修后 31 文件 / 209 条、exit 0。条数全绿不等于通过 |
 | 2026-11-19 | **基线只记录不修复** | 首次真跑 6 轮：首 token 33.2–74.7s；答对 15% 却说「迟交扣分未提供」、说「补考记分未提供」而知识点里就有；取消 4→4、重生 4→4、重启逐字一致 |
 
 ---
