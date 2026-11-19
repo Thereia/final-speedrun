@@ -66,6 +66,7 @@ describe('会话导出入口', () => {
         last_message_at: '2026-11-18T09:00:42Z',
         message_count: 2,
         is_pinned: false,
+        is_archived: false,
       },
     ]
     store.activeConversationId = 'c-1'

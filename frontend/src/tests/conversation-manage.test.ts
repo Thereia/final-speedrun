@@ -23,6 +23,7 @@ function conversation(patch: Partial<ConversationSummary> & { conversation_id: s
     last_message_at: '2026-11-17T08:05:00Z',
     message_count: 2,
     is_pinned: false,
+    is_archived: false,
     ...patch,
   } as ConversationSummary
 }

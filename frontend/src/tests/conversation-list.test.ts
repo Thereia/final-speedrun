@@ -13,6 +13,7 @@ const CONVERSATIONS: ConversationSummary[] = [
     last_message_at: '2026-11-17T08:05:00Z',
     message_count: 4,
     is_pinned: false,
+    is_archived: false,
   },
   {
     conversation_id: 'conv-2',
@@ -21,6 +22,7 @@ const CONVERSATIONS: ConversationSummary[] = [
     last_message_at: null,
     message_count: 2,
     is_pinned: false,
+    is_archived: false,
   },
 ]
 
@@ -41,6 +43,7 @@ const PINNED: ConversationSummary = {
   last_message_at: '2026-11-15T08:05:00Z',
   message_count: 6,
   is_pinned: true,
+  is_archived: false,
 }
 
 /** 打开某一行的「⋯」菜单 */
@@ -92,14 +95,14 @@ describe('会话列表', () => {
 })
 
 describe('会话管理入口', () => {
-  it('「⋯」就地展开菜单：重命名 / 置顶 / 删除', async () => {
+  it('「⋯」就地展开菜单：重命名 / 置顶 / 归档 / 删除', async () => {
     const wrapper = mountList()
 
     expect(wrapper.find('.conversation-list__actions').exists()).toBe(false)
     await openMenu(wrapper)
 
     const items = wrapper.findAll('[role="menuitem"]')
-    expect(items.map((item) => item.text())).toEqual(['重命名', '置顶', '删除'])
+    expect(items.map((item) => item.text())).toEqual(['重命名', '置顶', '归档', '删除'])
     expect(wrapper.get('.conversation-list__trigger').attributes('aria-expanded')).toBe('true')
   })
 
@@ -183,7 +186,7 @@ describe('会话管理入口', () => {
   it('删除先自绘确认：取消不发请求', async () => {
     const wrapper = mountList()
     await openMenu(wrapper)
-    await wrapper.findAll('[role="menuitem"]')[2]?.trigger('click')
+    await wrapper.findAll('[role="menuitem"]')[3]?.trigger('click')
 
     const confirm = wrapper.get('.conversation-list__confirm')
     expect(confirm.text()).toContain('确认删除？')
@@ -198,7 +201,7 @@ describe('会话管理入口', () => {
   it('确认删除发出 remove', async () => {
     const wrapper = mountList()
     await openMenu(wrapper)
-    await wrapper.findAll('[role="menuitem"]')[2]?.trigger('click')
+    await wrapper.findAll('[role="menuitem"]')[3]?.trigger('click')
 
     await wrapper.get('.conversation-list__confirm-delete').trigger('click')
 

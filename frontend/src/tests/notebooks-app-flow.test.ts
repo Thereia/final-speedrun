@@ -38,6 +38,7 @@ const CONVERSATION: ConversationSummary = {
   last_message_at: '2026-11-17T08:05:00Z',
   message_count: 2,
   is_pinned: false,
+  is_archived: false,
 }
 
 function mountApp() {

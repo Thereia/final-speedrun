@@ -310,6 +310,43 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
+  /**
+   * 归档 / 取消归档：只换列表里的这一项，不切当前会话。
+   *
+   * 归档不会清掉置顶或标题，分组与顺序都由列表组件按最新值渲染；
+   * 404 说明会话已被删，按「已不存在」处理并从列表移除。
+   */
+  async function archiveConversation(
+    conversationId: string,
+    isArchived: boolean,
+  ): Promise<boolean> {
+    const notebook = notebookId.value
+    if (!notebook) {
+      return false
+    }
+    errorMessage.value = null
+    try {
+      const updated = await apiUpdateConversation(notebook, conversationId, {
+        is_archived: isArchived,
+      })
+      if (notebookId.value !== notebook) {
+        return false
+      }
+      replaceConversation(updated)
+      return true
+    } catch (error) {
+      if (notebookId.value !== notebook) {
+        return false
+      }
+      if (statusOf(error) === 404) {
+        dropConversation(conversationId, CONVERSATION_GONE)
+        return false
+      }
+      errorMessage.value = messageOf(error, isArchived ? '归档会话失败' : '取消归档失败')
+      return false
+    }
+  }
+
   /** 删除会话：成功即从列表移除；第二次删（404）同样移除并提示「会话已不存在」 */
   async function removeConversation(conversationId: string): Promise<boolean> {
     const notebook = notebookId.value
@@ -711,6 +748,7 @@ export const useChatStore = defineStore('chat', () => {
     selectConversation,
     renameConversation,
     pinConversation,
+    archiveConversation,
     removeConversation,
   }
 })

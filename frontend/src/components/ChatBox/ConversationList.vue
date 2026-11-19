@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import type { ConversationSummary } from '../../types'
 
 const props = defineProps<{
@@ -13,6 +13,7 @@ const emit = defineEmits<{
   create: []
   rename: [conversationId: string, title: string]
   pin: [conversationId: string, pinned: boolean]
+  archive: [conversationId: string, archived: boolean]
   remove: [conversationId: string]
 }>()
 
@@ -23,6 +24,44 @@ const rowMode = ref<{ id: string; mode: RowMode } | null>(null)
 const draftTitle = ref('')
 const renameInputRef = ref<HTMLInputElement[]>([])
 const confirmCancelRef = ref<HTMLButtonElement[]>([])
+
+/** 已归档分组默认折叠：归档是低频操作，不喧宾夺主 */
+const archivedOpen = ref(false)
+
+/** 列表条目：普通会话行，或列表底部的「已归档（N）」分组标题 */
+type ListEntry =
+  | { kind: 'conversation'; conversation: ConversationSummary }
+  | { kind: 'archived-header'; count: number }
+
+const archivedConversations = computed<ConversationSummary[]>(() =>
+  props.conversations.filter((conversation) => conversation.is_archived),
+)
+
+/**
+ * 把两组会话摊平成一个列表：未归档照旧在前，归档分组标题在底部。
+ * 行内状态机（rowMode）按会话 id 判断，两组共用同一套重命名 / 确认逻辑。
+ */
+const entries = computed<ListEntry[]>(() => {
+  const list: ListEntry[] = props.conversations
+    .filter((conversation) => !conversation.is_archived)
+    .map((conversation) => ({ kind: 'conversation' as const, conversation }))
+  if (archivedConversations.value.length === 0) {
+    return list
+  }
+  list.push({ kind: 'archived-header', count: archivedConversations.value.length })
+  if (archivedOpen.value) {
+    for (const conversation of archivedConversations.value) {
+      list.push({ kind: 'conversation', conversation })
+    }
+  }
+  return list
+})
+
+function entryKey(entry: ListEntry): string {
+  return entry.kind === 'conversation'
+    ? entry.conversation.conversation_id
+    : 'conversation-list-archived'
+}
 
 /** 历史会话标题可能为空（老数据）；给个可读兜底 */
 function titleOf(conversation: ConversationSummary): string {
@@ -71,6 +110,18 @@ function toggleMenu(conversation: ConversationSummary): void {
 function togglePin(conversation: ConversationSummary): void {
   closeRow()
   emit('pin', conversation.conversation_id, !conversation.is_pinned)
+}
+
+/** 分组标题只负责折叠 / 展开；收起时顺手关掉行内菜单，别让焦点留在看不见的行上 */
+function toggleArchived(): void {
+  closeRow()
+  archivedOpen.value = !archivedOpen.value
+}
+
+/** 归档 / 取消归档：行会换到另一组，当前会话不跟着切 */
+function toggleArchive(conversation: ConversationSummary): void {
+  closeRow()
+  emit('archive', conversation.conversation_id, !conversation.is_archived)
 }
 
 async function startRename(conversation: ConversationSummary): Promise<void> {
@@ -164,105 +215,171 @@ onUnmounted(() => {
 
     <ul v-else class="conversation-list__items">
       <li
-        v-for="conversation in props.conversations"
-        :key="conversation.conversation_id"
+        v-for="entry in entries"
+        :key="entryKey(entry)"
         class="conversation-list__row"
+        :class="{ 'conversation-list__row--group': entry.kind === 'archived-header' }"
         @keydown.esc.stop="closeRow"
       >
-        <!-- 重命名：行内 input，Enter 提交 / Esc 取消 / 失焦提交 -->
-        <div v-if="isRow(conversation, 'rename')" class="conversation-list__rename-row">
-          <input
-            ref="renameInputRef"
-            v-model="draftTitle"
-            class="conversation-list__rename"
-            maxlength="100"
-            aria-label="会话标题"
-            @keydown.enter.prevent="commitRename(conversation)"
-            @keydown.esc.prevent.stop="cancelRename"
-            @blur="commitRename(conversation)"
-          />
-        </div>
-
-        <!-- 删除确认：自绘，不用系统 confirm -->
-        <div
-          v-else-if="isRow(conversation, 'confirm')"
-          class="conversation-list__confirm"
-          role="group"
-          aria-label="确认删除会话"
+        <!-- 已归档分组标题：默认折叠，点整行展开 / 收起 -->
+        <button
+          v-if="entry.kind === 'archived-header'"
+          type="button"
+          class="conversation-list__group-toggle"
+          :aria-expanded="archivedOpen"
+          @click="toggleArchived"
         >
-          <span class="conversation-list__confirm-text">确认删除？</span>
-          <button
-            ref="confirmCancelRef"
-            type="button"
-            class="conversation-list__confirm-cancel"
-            @click="cancelDelete"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            class="conversation-list__confirm-delete"
-            @click="confirmDelete(conversation)"
-          >
-            删除
-          </button>
-        </div>
+          <span class="conversation-list__group-title">已归档（{{ entry.count }}）</span>
+          <span class="conversation-list__group-caret" aria-hidden="true">{{
+            archivedOpen ? '▾' : '▸'
+          }}</span>
+        </button>
 
         <template v-else>
-          <!-- 触发器相对「这一行标题」定位：菜单展开后行变高，⋯ 不能跟着跑到菜单那一行 -->
-          <div class="conversation-list__head">
-            <button
-              type="button"
-              class="conversation-list__item"
-              :class="{
-                'conversation-list__item--active':
-                  conversation.conversation_id === props.activeConversationId,
-              }"
-              :aria-current="
-                conversation.conversation_id === props.activeConversationId ? 'true' : undefined
-              "
-              @click="onSelect(conversation)"
-            >
-              <span class="conversation-list__item-title">{{ titleOf(conversation) }}</span>
-              <span class="conversation-list__item-meta">
-                <span v-if="conversation.is_pinned" class="conversation-list__pin">已置顶</span>
-                {{ conversation.message_count }} 条
-                <template v-if="formatTime(conversation.last_message_at)">
-                  · {{ formatTime(conversation.last_message_at) }}
-                </template>
-              </span>
-            </button>
-
-            <button
-              type="button"
-              class="conversation-list__trigger"
-              :class="{ 'conversation-list__trigger--open': isRow(conversation, 'menu') }"
-              aria-haspopup="menu"
-              :aria-expanded="isRow(conversation, 'menu')"
-              :aria-label="`会话操作：${titleOf(conversation)}`"
-              @click="toggleMenu(conversation)"
-            >
-              ⋯
-            </button>
+          <!-- 重命名：行内 input，Enter 提交 / Esc 取消 / 失焦提交 -->
+          <div
+            v-if="isRow(entry.conversation, 'rename')"
+            class="conversation-list__rename-row"
+          >
+            <input
+              ref="renameInputRef"
+              v-model="draftTitle"
+              class="conversation-list__rename"
+              maxlength="100"
+              aria-label="会话标题"
+              @keydown.enter.prevent="commitRename(entry.conversation)"
+              @keydown.esc.prevent.stop="cancelRename"
+              @blur="commitRename(entry.conversation)"
+            />
           </div>
 
-          <!-- 菜单就地展开，不做浮层：侧栏可滚动，浮层容易被裁掉一半 -->
-          <div v-if="isRow(conversation, 'menu')" class="conversation-list__actions" role="menu">
-            <button type="button" role="menuitem" class="conversation-list__action" @click="startRename(conversation)">
-              重命名
-            </button>
-            <button type="button" role="menuitem" class="conversation-list__action" @click="togglePin(conversation)">
-              {{ conversation.is_pinned ? '取消置顶' : '置顶' }}
+          <!-- 删除确认：自绘，不用系统 confirm -->
+          <div
+            v-else-if="isRow(entry.conversation, 'confirm')"
+            class="conversation-list__confirm"
+            role="group"
+            aria-label="确认删除会话"
+          >
+            <span class="conversation-list__confirm-text">确认删除？</span>
+            <button
+              ref="confirmCancelRef"
+              type="button"
+              class="conversation-list__confirm-cancel"
+              @click="cancelDelete"
+            >
+              取消
             </button>
             <button
               type="button"
-              role="menuitem"
-              class="conversation-list__action conversation-list__action--danger"
-              @click="askDelete(conversation)"
+              class="conversation-list__confirm-delete"
+              @click="confirmDelete(entry.conversation)"
             >
               删除
             </button>
           </div>
+
+          <template v-else>
+            <!-- 触发器相对「这一行标题」定位：菜单展开后行变高，⋯ 不能跟着跑到菜单那一行 -->
+            <div class="conversation-list__head">
+              <button
+                type="button"
+                class="conversation-list__item"
+                :class="{
+                  'conversation-list__item--active':
+                    entry.conversation.conversation_id === props.activeConversationId,
+                }"
+                :aria-current="
+                  entry.conversation.conversation_id === props.activeConversationId
+                    ? 'true'
+                    : undefined
+                "
+                @click="onSelect(entry.conversation)"
+              >
+                <span class="conversation-list__item-title">{{
+                  titleOf(entry.conversation)
+                }}</span>
+                <span class="conversation-list__item-meta">
+                  <!-- 归档组不显示置顶标记：置顶是「工作集」里的排序手段，归档后没有意义 -->
+                  <span
+                    v-if="entry.conversation.is_pinned && !entry.conversation.is_archived"
+                    class="conversation-list__pin"
+                    >已置顶</span
+                  >
+                  {{ entry.conversation.message_count }} 条
+                  <template v-if="formatTime(entry.conversation.last_message_at)">
+                    · {{ formatTime(entry.conversation.last_message_at) }}
+                  </template>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                class="conversation-list__trigger"
+                :class="{
+                  'conversation-list__trigger--open': isRow(entry.conversation, 'menu'),
+                }"
+                aria-haspopup="menu"
+                :aria-expanded="isRow(entry.conversation, 'menu')"
+                :aria-label="`会话操作：${titleOf(entry.conversation)}`"
+                @click="toggleMenu(entry.conversation)"
+              >
+                ⋯
+              </button>
+            </div>
+
+            <!-- 菜单就地展开，不做浮层：侧栏可滚动，浮层容易被裁掉一半 -->
+            <div
+              v-if="isRow(entry.conversation, 'menu')"
+              class="conversation-list__actions"
+              role="menu"
+            >
+              <!-- 已归档行只保留「取消归档 / 删除」：重命名与置顶在归档分组里没有意义 -->
+              <template v-if="!entry.conversation.is_archived">
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="conversation-list__action"
+                  @click="startRename(entry.conversation)"
+                >
+                  重命名
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="conversation-list__action"
+                  @click="togglePin(entry.conversation)"
+                >
+                  {{ entry.conversation.is_pinned ? '取消置顶' : '置顶' }}
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="conversation-list__action"
+                  @click="toggleArchive(entry.conversation)"
+                >
+                  归档
+                </button>
+              </template>
+              <template v-else>
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="conversation-list__action"
+                  @click="toggleArchive(entry.conversation)"
+                >
+                  取消归档
+                </button>
+              </template>
+              <button
+                type="button"
+                role="menuitem"
+                class="conversation-list__action conversation-list__action--danger"
+                @click="askDelete(entry.conversation)"
+              >
+                删除
+              </button>
+            </div>
+          </template>
         </template>
       </li>
     </ul>
@@ -326,6 +443,42 @@ onUnmounted(() => {
 
 .conversation-list__row {
   position: relative;
+}
+
+/* 已归档分组：用一条分隔线与上面的未归档会话分开 */
+.conversation-list__row--group {
+  margin-top: 4px;
+  border-top: 1px solid var(--color-border);
+}
+
+.conversation-list__group-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border: none;
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-aux);
+  text-align: left;
+}
+
+.conversation-list__group-toggle:hover {
+  background-color: var(--color-surface-3);
+  color: var(--color-text);
+}
+
+.conversation-list__group-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.conversation-list__group-caret {
+  flex: none;
+  font-size: 10px;
 }
 
 /* 标题 + 触发器是一个定位整体；菜单展开只加在这之下 */
@@ -498,6 +651,11 @@ onUnmounted(() => {
 
   /* 列表项本身是整行按钮，已接近 44px；显式兜底，防止字号变化后掉到线下 */
   .conversation-list__item {
+    min-height: 44px;
+  }
+
+  /* 分组标题同样是整行可点的折叠开关 */
+  .conversation-list__group-toggle {
     min-height: 44px;
   }
 

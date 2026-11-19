@@ -35,13 +35,17 @@ function newConversation(): void {
   chatStore.startNewConversation()
 }
 
-/** 会话管理的三个动作交给 store：重命名 / 置顶 / 删除各自处理 404 与错误文案 */
+/** 会话管理的动作交给 store：重命名 / 置顶 / 归档 / 删除各自处理 404 与错误文案 */
 function renameConversation(conversationId: string, nextTitle: string): void {
   void chatStore.renameConversation(conversationId, nextTitle)
 }
 
 function pinConversation(conversationId: string, pinned: boolean): void {
   void chatStore.pinConversation(conversationId, pinned)
+}
+
+function archiveConversation(conversationId: string, archived: boolean): void {
+  void chatStore.archiveConversation(conversationId, archived)
 }
 
 function removeConversation(conversationId: string): void {
@@ -68,6 +72,7 @@ function removeConversation(conversationId: string): void {
           @create="newConversation"
           @rename="renameConversation"
           @pin="pinConversation"
+          @archive="archiveConversation"
           @remove="removeConversation"
         />
       </aside>

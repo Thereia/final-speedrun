@@ -21,6 +21,7 @@ const CONVERSATION: ConversationSummary = {
   last_message_at: '2026-11-17T08:01:00Z',
   message_count: 2,
   is_pinned: false,
+  is_archived: false,
 }
 
 /** 让替身按剧本回调：先发正文，再发 done */

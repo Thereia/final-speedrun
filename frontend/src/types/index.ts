@@ -67,12 +67,18 @@ export interface ConversationSummary {
   message_count: number
   /** 置顶会话排最前；后端排序口径是 is_pinned DESC, last_message_at DESC */
   is_pinned: boolean
+  /**
+   * 已归档的会话在界面上归到列表底部的折叠分组。
+   * 列表接口仍返回全部会话，分组由前端按这个字段自己切。
+   */
+  is_archived: boolean
 }
 
-/** PATCH /notebooks/{id}/conversations/{cid} 请求体：两个字段至少给一个 */
+/** PATCH /notebooks/{id}/conversations/{cid} 请求体：title / is_pinned / is_archived 至少给一个 */
 export interface ConversationUpdate {
   title?: string
   is_pinned?: boolean
+  is_archived?: boolean
 }
 
 /** POST /notebooks/{id}/chat/stream 请求体（归属人由后端从 JWT 取） */

@@ -256,9 +256,9 @@ export async function loadConversationMessages(
 }
 
 /**
- * PATCH /notebooks/{id}/conversations/{cid} —— 重命名 / 置顶。
+ * PATCH /notebooks/{id}/conversations/{cid} —— 重命名 / 置顶 / 归档。
  *
- * 两个字段至少给一个（后端空 PATCH 按 422 拒绝）；返回更新后的会话摘要。
+ * title / is_pinned / is_archived 至少给一个（后端空 PATCH 按 422 拒绝）；返回更新后的会话摘要。
  * 标题为空或超过 100 字同样 422，前端不需要自己截断，把后端的文案展示出来即可。
  */
 export async function updateConversation(
