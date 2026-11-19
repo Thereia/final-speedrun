@@ -1,302 +1,208 @@
 # Final Speedrun
 
-**多路径智能学习系统** - 基于 LangGraph + FastAPI + PostgreSQL 的生产级 Agent 项目
+上传自己的课程资料，**只根据资料**回答问题的学习助手（NotebookLM 式）。单仓应用：FastAPI + LangGraph + PostgreSQL/pgvector + Vue 3，前后端同源部署。
 
----
+> 状态：核心流程可用；首次真实链路基线见 [docs/e2e-baseline.md](docs/e2e-baseline.md)。已知最大缺陷是**回答的证据链**——会说出「材料未给出」，而同一屏的知识点里就摆着原文。原因和计划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
-## 项目特色
+## 功能
 
-### Agent 编排
-- **LangGraph 状态机**：三条学习路径（理解驱动/应试驱动/日常学习），动态工具调度与条件回溯
-- **偏好学习**：规则匹配 + LLM 提取，跨会话持久化用户学习习惯
+| 能力 | 说明 |
+|---|---|
+| 资料入库 | PDF / DOCX 上传 → 解析 → 按字符切片 → 智谱 embedding-3（2048 维）→ pgvector |
+| 笔记本 | 资料归属笔记本；同一文件可进多个笔记本（内容寻址去重，第二次不重新解析/向量化） |
+| 笔记本内检索 | 只查当前笔记本里**已勾选**的文件；取消勾选 = 不用，文件仍在 |
+| 流式问答 | SSE 推送，帧类型 `stage` / `sources` / `token` / `done` / `error`；首帧约 0.01s |
+| 三条学习路径 | A 理解驱动 / B 应试驱动 / C 日常学习，工作区内可切换 |
+| 会话管理 | 重命名、置顶、删除；历史消息与「本轮流程」从库里重建 |
+| 取消与重新生成 | 取消 = 本轮不留痕；重新生成替换末尾回答，不新增提问 |
+| 引用来源 | 回答下方列出本轮检索到的片段与相似度（**不是** compose 实际引用过的内容） |
+| 账号与安全 | JWT 双 token + Redis 黑名单、登录失败锁定、限流、trace_id、统一错误 envelope |
 
-### Python 后端
-- **异步架构**：FastAPI + asyncpg + SQLAlchemy 2.0 异步 ORM
-- **PostgreSQL + pgvector**：向量语义检索（智谱 embedding-3，2048 维）
-- **Redis**：缓存热点查询 + 会话状态存储
-- **结构化日志**：structlog JSON 日志
+明确没做：正文内联引用编号、点引用跳 PDF 原文页、闪卡/进度看板/标签体系（已决定不做）、用户自调偏好面板、多 worker 与 Docker 构建验证。
 
-### 文档处理
-- **解析**：PyMuPDF（PDF）+ python-docx（DOCX）
-- **智能切片**：段落边界优先，重叠保留上下文
+## 架构
 
----
+```
+Vue 3 ──/api──▶ FastAPI ──▶ chat_service ──▶ LangGraph（8 节点）──SSE──▶ 前端
+                    │              │
+                    │              └── messages 表：历史的唯一来源（不挂 checkpointer）
+                    └── pgvector：仅当前笔记本 + 已勾选文件的切片
+```
+
+- 8 个节点：`load_context → retrieve → extract_kp → (analyze_gaps | analyze_exam) → select_tools → execute_tools → compose`，工具全部失败时回到 `select_tools` 重试一次。
+- 为什么不挂 checkpointer：两存必错（实测重建的历史会被 `add_messages` 再追加一遍，2 条变 6 条）。完整论证见 [ADR-001](docs/adr-001-message-persistence.md)。
+- 生成绑定在请求上：客户端断开即取消，整轮问答在流末尾一个事务里写入（取消则一条不写）。
 
 ## 技术栈
 
-| 组件 | 技术 |
-|------|------|
-| **Web 框架** | FastAPI 0.115+ |
-| **数据库** | PostgreSQL 16 + pgvector |
-| **向量检索** | pgvector (cosine similarity) |
-| **缓存** | Redis 7 |
-| **Agent 框架** | LangGraph 0.2+ |
-| **LLM** | 智谱 GLM-4 + embedding-3 |
-| **文档解析** | PyMuPDF + python-docx |
-| **日志** | structlog |
-| **部署** | Docker + docker-compose |
-
----
+| 层 | 选型 |
+|---|---|
+| Web | FastAPI 0.115+ / uvicorn |
+| Agent | LangGraph 0.2+（无 checkpointer） |
+| 存储 | PostgreSQL 16+ + pgvector；Redis 7 |
+| 问答模型 | 任意 OpenAI 兼容端点（默认回落智谱 `glm-4-flash`；本机实测用 opencode zen 的 `deepseek-v4.1-flash`） |
+| 向量化 | 智谱 `embedding-3`，2048 维 |
+| 前端 | Vue 3 + Vite + Pinia |
+| 日志 | structlog（JSON，带 trace_id） |
 
 ## 快速开始
 
-### 1. 环境准备
+### 1. 依赖
+
+- PostgreSQL 16+，装好 `vector` 扩展
+- Redis 7
+- Python 3.14（本机 venv；`pyproject.toml` 也声明 `>=3.14`）
+- Node 20 + pnpm（仅前端）
+
+### 2. 配置
 
 ```bash
-# 克隆仓库
-cd final-speedrun
-
-# 配置环境变量
 cp backend/.env.example backend/.env
-# 编辑 .env，填入智谱 API Key
 ```
 
-### 2. Docker 启动（推荐）
+必填：
 
-```bash
-# 启动全部服务（PostgreSQL + Redis + API）
-docker-compose up -d
+| 变量 | 用途 |
+|---|---|
+| `DATABASE_URL` | `postgresql+asyncpg://用户:密码@主机:5432/final_speedrun` |
+| `REDIS_URL` | `redis://主机:6379/0` |
+| `ZHIPU_API_KEY` | 向量化（embedding-3） |
+| `CHAT_BASE_URL` / `CHAT_API_KEY` / `CHAT_MODEL` | 问答端点。留空则回落智谱 OpenAI 兼容端点 + `glm-4-flash` |
 
-# 查看日志
-docker-compose logs -f api
+若网关要求按会话区分请求头（例如 opencode zen），再配 `CHAT_SESSION_HEADER=x-opencode-session`。
 
-# 停止服务
-docker-compose down
-```
+### 3. 建库
 
-访问 http://localhost:8000/docs 查看 API 文档。
+- **新库**：首次启动自动 `CREATE EXTENSION vector` + `create_all` 建全部表。
+- **已有库 / 升级**：`migrations/` 下的脚本按序手工执行（003 → 006），幂等，可重复跑。**必须先于新代码部署**——新代码的 SELECT/INSERT 直接引用这些列。
 
-### 3. 本地开发
+### 4. 起后端
 
 ```bash
 cd backend
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt     # Windows；Linux/macOS 用 .venv/bin/pip
 
-# 安装依赖
-pip install -r requirements.txt
-
-# 手动启动 PostgreSQL + Redis（或用 Docker）
-docker-compose up -d postgres redis
-
-# 初始化数据库（创建表 + pgvector 扩展）
-# 启动 API 时会自动执行
-
-# 启动开发服务器
-uvicorn main:app --reload --host 0.0.0.0 --port 8000
+.venv\Scripts\python -m uvicorn main:app --host 127.0.0.1 --port 8000
+curl http://127.0.0.1:8000/api/health             # {"status":"healthy"}
 ```
 
----
+### 5. 起前端
 
-## API 接口
-
-### 文档上传
 ```bash
-POST /documents/upload
-Content-Type: multipart/form-data
-
-# 示例（curl）
-curl -X POST http://localhost:8000/documents/upload \
-  -F "file=@数据库系统原理.pdf" \
-  -F "user_id=user123" \
-  -F "category=课件"
+cd frontend
+pnpm install
+pnpm dev          # http://localhost:5173，/api 代理到 8000
 ```
 
-### 对话查询
+生产构建：`pnpm build` 产物写到 `backend/frontend/dist`（已 gitignore）。后端设 `SERVE_FRONTEND=true` 时由 FastAPI 同源托管。
+
+## Docker
+
 ```bash
-POST /chat/
-Content-Type: application/json
-
-{
-  "user_id": "user123",
-  "message": "什么是 B+ 树索引？",
-  "learning_path": "A"  # A: 理解驱动 / B: 应试驱动 / C: 日常学习
-}
+docker compose up -d --build
 ```
 
-### 偏好管理
+三点必须先知道：
+
+1. `docker-compose.yml` 只透传 `ZHIPU_API_KEY`，**没有** `CHAT_*`，容器里问答会回落到 `glm-4-flash`。
+2. 镜像基于 `python:3.11-slim`，本地 venv 是 3.14；两版兼容性**未验证**。
+3. 本机没有 Docker，**这个镜像从未真正构建过**；另外它只适用于空数据卷（已有库升级要手工跑迁移）。
+
+## API
+
+统一前缀 `/api`，除注册/登录外都要 `Authorization: Bearer <access_token>`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/auth/register` `/auth/login` `/auth/logout` `/auth/refresh` | 注册直接签发 token |
+| POST | `/notebooks` | 新建笔记本 |
+| GET | `/notebooks` / `/notebooks/{id}` | 列表 / 详情（含文件与切片数） |
+| PATCH / DELETE | `/notebooks/{id}` | 重命名 / 删除（级联） |
+| POST | `/notebooks/{id}/files` | 上传（multipart，字段名 `file`），返回 `chunk_count` 与 `deduped` |
+| PATCH / DELETE | `/notebooks/{id}/files/{fid}` | 启用/停用 / 移除关系 |
+| POST | `/notebooks/{id}/chat/stream` | SSE 流式问答 |
+| POST | `/notebooks/{id}/chat` | 同一请求体的非流式版本 |
+| GET | `/notebooks/{id}/conversations` | 会话列表（置顶优先，最近消息倒序） |
+| GET / PATCH / DELETE | `/notebooks/{id}/conversations/{cid}` | 历史消息 / 重命名、置顶 / 删除 |
+| GET / PATCH | `/preferences/{user_id}` | 偏好（后端可用，前端无 UI） |
+| GET | `/health` | 健康检查 |
+
+SSE 请求体：
+
+```json
+{"message": "实验三占总评多少分？", "learning_path": "A", "conversation_id": null, "regenerate": false}
+```
+
+帧格式（每帧 `data: <json>`，中文不转义）：
+
+```
+{"type":"stage","stage":"retrieve","label":"检索文档","detail":"基于 3 段检索结果"}
+{"type":"sources","sources":[{"doc_title":"...","chunk_index":0,"score":0.57,"content":"..."}]}
+{"type":"token","text":"..."}
+{"type":"done","conversation_id":"uuid","knowledge_points":["..."],"selected_tools":["..."]}
+{"type":"error","message":"..."}
+```
+
+## 数据模型
+
+```
+users ──(username)── notebooks ──< notebook_files >── files ──< chunks
+                         │
+                         └──< conversations ──< messages
+```
+
+- `users.id` 是 UUID，但业务表的 `user_id` 存 username（JWT 的 `sub`），无外键，归属由服务层显式校验。
+- `chunks.embedding` 是 `vector(2048)`；检索用 cosine，只 JOIN 当前笔记本且 `is_enabled` 的文件。
+- `messages` 存 `role/content/sources/stages/selected_tools`；历史按 token 预算截断（默认 6000，至少保留最近 4 条）。
+- 删除文件：`notebook_files` 引用归零时才删 `files` 行，`chunks` 由级联带走。
+
+## 测试
+
 ```bash
-# 获取偏好
-GET /preferences/{user_id}
-
-# 更新偏好
-PATCH /preferences/{user_id}
-{
-  "output_format": "一两行背景引入+公式+适用场景",
-  "depth": "detailed"
-}
+cd backend && .venv\Scripts\python -m pytest -q      # 16 个测试文件
+cd frontend && pnpm test                             # 29 个测试文件
+cd frontend && pnpm build                            # 构建即校验（类型 + 产物）
 ```
 
----
+部分后端用例需要真实 PostgreSQL + Redis（192.168.153.129 那套），纯单测用内存替身。
 
-## 三条学习路径
-
-### 路径 A：理解驱动
-**目标**：深度理解，解决"看不懂"
-
-**流程**：
-1. 识别理解障碍（过于抽象/容易混淆/缺少例子）
-2. 选择工具（类比生成/对比表格/深入讲解）
-3. 科普式补充
-
-**适用场景**：首次学习新概念、复习模糊知识点
-
----
-
-### 路径 B：应试驱动
-**目标**：考点冲刺，解决"考不好"
-
-**流程**：
-1. 分析历年试卷，提取高频考点
-2. 按重要程度排序
-3. 针对性讲解 + 易混淆点对比
-
-**适用场景**：考前两周突击、刷题阶段
-
----
-
-### 路径 C：日常学习
-**目标**：知识巩固，解决"学得慢"
-
-**流程**：
-1. 课件讲解（逐层展开中间结果）
-2. 生成练习题
-3. 批改反馈 + 薄弱点追加
-
-**适用场景**：跟课进度、作业辅导
-
----
-
-## 项目结构
+## 目录结构
 
 ```
-final-speedrun/
-├── backend/
-│   ├── main.py                 # FastAPI 应用入口
-│   ├── config.py               # 配置管理
-│   ├── requirements.txt        # Python 依赖
-│   ├── agent/                  # LangGraph 状态机
-│   │   ├── state.py            # Agent 状态定义
-│   │   ├── nodes.py            # 状态机节点函数
-│   │   └── graph.py            # LangGraph 编译图
-│   ├── api/                    # FastAPI 路由
-│   │   ├── documents.py        # 文档上传/检索
-│   │   ├── chat.py             # 对话接口
-│   │   └── preferences.py      # 偏好管理
-│   ├── tools/                  # Agent 工具层
-│   │   └── learning_tools.py   # 5 个核心工具
-│   ├── parsers/                # 文档解析
-│   │   ├── base.py             # 解析基类
-│   │   ├── pdf_parser.py       # PDF 解析
-│   │   ├── docx_parser.py      # DOCX 解析
-│   │   ├── embedding.py        # 智谱 embedding-3
-│   │   └── ingestion.py        # 入库服务
-│   ├── preferences/            # 偏好学习
-│   │   ├── schemas.py          # 数据模型
-│   │   ├── manager.py          # CRUD
-│   │   └── learner.py          # 规则匹配 + LLM 提取
-│   └── storage/                # 存储层
-│       ├── models.py           # 数据库模型
-│       ├── database.py         # 异步引擎 + 会话管理
-│       └── redis_client.py     # Redis 客户端
-├── docker-compose.yml          # 服务编排
-└── README.md
+backend/
+├── main.py              # 应用入口、中间件、健康检查、静态托管
+├── config.py            # pydantic-settings + 问答客户端装配
+├── agent/               # LangGraph：graph.py 拓扑、nodes.py 8 节点、events.py 帧、state.py
+├── api/                 # auth / notebooks / files / chat / preferences
+├── services/            # chat_service（流式、落库、取消语义）、notebook/file/document
+├── storage/             # models.py、database.py、redis_client.py
+├── parsers/             # pdf_parser、docx_parser、embedding、ingestion
+├── tools/               # learning_tools：5 个 @tool
+├── preferences/         # 规则匹配 + LLM 提取（LLM 分支当前未接通）
+├── middleware/          # trace_id、限流、统一异常
+├── auth/                # JWT、密码哈希、黑名单
+├── migrations/          # 001–006，手工执行、幂等
+└── tests/               # pytest
+frontend/src/            # Vue 3：views / components / stores / api / lib
+docs/                    # ROADMAP、ADR、验收记录、基线
 ```
 
----
+## 已知限制
 
-## 偏好学习机制
+1. **回答的证据链**：compose 只读工具输出，读不到检索原文。实测两次「材料里有却说没有」，见 [e2e-baseline](docs/e2e-baseline.md)。
+2. **首 token 33–75 秒**：首字前有 3–4 段串行 LLM 调用（A/B 路径更慢），且长 prompt 会显著抬高网关 TTFT。
+3. **检索粒度**：按字符切块，短文档整篇只有 1 个 chunk，「命中 1 段」约等于整篇。
+4. **偏好学习**：LLM 提取分支要求 `recent_history`，但调用方从未传，实际只有关键词规则在工作。
+5. **生成绑定请求**：无 job 队列，关页面即取消；后台生成与完成通知未做。
+6. **未验证**：多 worker（`--workers 4`）、Docker 构建、大文件 PDF 解析质量。
 
-### 规则匹配（高频场景，零 LLM 消耗）
-- "换个例子" → 提升 `example_quality_threshold`
-- "再详细点" → 调整 `depth` 为 `deep`
-- "简单点" → 调整 `depth` 为 `brief`
+## 文档
 
-### LLM 提取（复杂意图，仅在规则未命中时调用）
-- 从最近 5 轮对话中提取偏好变化
-- 结构化输出（`output_format` / `depth`）
-
----
-
-## 核心工具
-
-| 工具 | 功能 | 路径 |
-|------|------|------|
-| **analogy_generator** | 生成通俗类比 | A, C |
-| **comparison_generator** | 生成对比表格 | A |
-| **knowledge_explainer** | 深入讲解知识点 | A, B, C |
-| **exam_point_analyzer** | 分析高频考点 | B |
-| **quiz_generator** | 生成练习题 | C |
-
----
-
-## 监控与日志
-
-### 结构化日志
-```bash
-# 查看实时日志
-docker-compose logs -f api
-
-# 日志示例
-{"event": "document_ingested", "document_id": "...", "chunks": 42, "timestamp": "2024-11-15T10:30:00"}
-{"event": "preference_rule_matched", "text": "换个例子", "timestamp": "2024-11-15T10:31:00"}
-```
-
-### Prometheus 指标（可选）
-- 访问 http://localhost:9090 查看 Prometheus
-
----
-
-## 数据库 Schema
-
-### documents（文档表）
-- `id` (UUID)
-- `user_id` (String)
-- `title` (String)
-- `doc_type` (pdf/docx)
-- `file_path` (String)
-- `category` (课件/试卷/作业)
-
-### document_chunks（切片表）
-- `id` (UUID)
-- `document_id` (UUID)
-- `content` (Text)
-- `embedding` (Vector(2048))  ← pgvector
-- `chunk_index` (Integer)
-
-### user_preferences（偏好表）
-- `user_id` (String, PK)
-- `output_format` (String)
-- `depth` (brief/detailed/deep)
-- `example_quality_threshold` (Integer 0-100)
-
----
-
-## 开发路线图
-
-- [x] 基础架构（PostgreSQL + Redis + FastAPI）
-- [x] 文档解析与入库
-- [x] 偏好学习模块
-- [x] LangGraph 三路径状态机
-- [x] 核心工具层
-- [x] API 路由
-- [ ] 前端界面（Vue 3）
-- [ ] 可视化工具（archify 集成）
-- [ ] 单元测试
-- [ ] 性能优化
-
----
-
-## 常见问题
-
-**Q: 为什么选 PostgreSQL 而不是 SQLite？**  
-A: 生产级项目需要连接池、异步并发和向量检索性能，PostgreSQL + pgvector 是主流方案。
-
-**Q: 能否支持其他 LLM？**  
-A: 可以，修改 `config.py` 和相关调用处即可切换（如 OpenAI/DeepSeek）。
-
-**Q: 如何扩展新工具？**  
-A: 在 `tools/learning_tools.py` 中用 `@tool` 装饰器定义新函数，加入 `ALL_TOOLS` 列表。
-
----
+- [docs/ROADMAP.md](docs/ROADMAP.md) —— 唯一待办台账（已完成 / 押后理由 / 已知债务 / 决策记录）
+- [docs/adr-001-message-persistence.md](docs/adr-001-message-persistence.md) —— 为什么不用 checkpointer
+- [docs/e2e-baseline.md](docs/e2e-baseline.md) —— 首次真实链路基线（2026-11-19）
+- [docs/verification-notebooks.md](docs/verification-notebooks.md) / [docs/verification-streaming.md](docs/verification-streaming.md) —— 历史验收记录
 
 ## License
 
