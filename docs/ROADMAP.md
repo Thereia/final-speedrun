@@ -55,7 +55,7 @@
 |---|---|---|
 | 1 | 真实端到端基线 | **已完成** `9109004`，见 `docs/e2e-baseline.md` |
 | 2 | README 重写 | **已完成** `eb2443a`（303 行 → 209 行） |
-| 3 | 多 worker 验证（先修 `init_db` 并发建表） | 待做 |
+| 3 | 多 worker 验证（含 `init_db` 并发建表） | **已完成** `c7a736f`：4 worker 启动（4 次 `database_initialized`、0 error）、8 并发注册全 201、5 并发建笔记本全 200；建表竞态在 SQL 层复现（6 进程 5 崩于 `pg_type_typname_nsp_index`），加锁后 6/6 过 |
 | 4 | Docker 构建验证（远端/CI；本机无 Docker） | 待做 |
 | 5 | 外壳小项：原生 confirm / 正文宽度 / 账号设置 / 会话归档 | 待做 |
 | 6 | 测试分层 | 待做 |
@@ -337,6 +337,10 @@ compose → 只看到工具输出，看不到原文 → 断定「材料未给出
 - 现在：正文最大宽度收敛到阅读区间；账号设置（改密码、删账号）与会话归档都没做，走查报告里提过
 - 以后：账号设置要新表 + 新 API + 前端；归档只需给 conversations 加状态位，比删除便宜
 
+**19 · 健康检查被限流**（小）
+- 实测：未登录 IP 30 次/分钟，20 个并发 `GET /api/health` 里出现 429。健康检查通常不该计入业务限流——k8s/负载均衡探针会因此误判
+- 以后：中间件里给 `/api/health` 开白名单，或单独给探针一个不走限流的路径
+
 ---
 
 ## 五、已知债务（不打算现在修，但必须知道）
@@ -362,6 +366,10 @@ compose → 只看到工具输出，看不到原文 → 断定「材料未给出
 **5. 迁移测试不能直接用全局引擎**
 
 `migration.up()` 内部走 `storage.database.get_session`，连接池会把连接绑在当时的 event loop 上；同一进程里后面再跑别的库测试就 `RuntimeError: Event loop is closed`（实测挂掉 `test_file_dedup`）。测试里要 monkeypatch `migration.get_session` 为 `make_db` 的 NullPool 工厂。
+
+**6. `init_db` 的建表锁没有自动化测试**
+
+advisory lock（`storage/database.py`）的验证靠两件事：6 进程在 SQL 层复现竞态、4 worker 真实启动。没有 pytest 覆盖，原因是需要空库——本机 `fs` 无 CREATEDB 权限，`vector` 扩展又不能装进临时 schema（装进 public 后 `create_all` 的 `checkfirst` 会把 public 的表当成已存在而跳过）。改 `init_db` 时请手工重跑这两项。
 
 ---
 
