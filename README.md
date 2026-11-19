@@ -13,7 +13,7 @@
 | 笔记本内检索 | 只查当前笔记本里**已勾选**的文件；取消勾选 = 不用，文件仍在 |
 | 流式问答 | SSE 推送，帧类型 `stage` / `sources` / `token` / `done` / `error`；首帧约 0.01s |
 | 三条学习路径 | A 理解驱动 / B 应试驱动 / C 日常学习，工作区内可切换 |
-| 会话管理 | 重命名、置顶、删除；历史消息与「本轮流程」从库里重建 |
+| 会话管理 | 重命名、置顶、归档（底部折叠组）、删除；历史消息与「本轮流程」从库里重建 |
 | 取消与重新生成 | 取消 = 本轮不留痕；重新生成替换末尾回答，不新增提问 |
 | 引用来源 | 回答下方列出本轮检索到的片段与相似度（**不是** compose 实际引用过的内容） |
 | 账号与安全 | JWT 双 token + Redis 黑名单、登录失败锁定、限流、trace_id、统一错误 envelope |
@@ -74,7 +74,7 @@ cp backend/.env.example backend/.env
 ### 3. 建库
 
 - **新库**：首次启动自动 `CREATE EXTENSION vector` + `create_all` 建全部表。
-- **已有库 / 升级**：`migrations/` 下的脚本按序手工执行（003 → 006），幂等，可重复跑。**必须先于新代码部署**——新代码的 SELECT/INSERT 直接引用这些列。
+- **已有库 / 升级**：`migrations/` 下的脚本按序手工执行（003 → 007），幂等，可重复跑。**必须先于新代码部署**——新代码的 SELECT/INSERT 直接引用这些列。
 
 ### 4. 起后端
 
@@ -124,7 +124,7 @@ docker compose up -d --build
 | POST | `/notebooks/{id}/chat/stream` | SSE 流式问答 |
 | POST | `/notebooks/{id}/chat` | 同一请求体的非流式版本 |
 | GET | `/notebooks/{id}/conversations` | 会话列表（置顶优先，最近消息倒序） |
-| GET / PATCH / DELETE | `/notebooks/{id}/conversations/{cid}` | 历史消息 / 重命名、置顶 / 删除 |
+| GET / PATCH / DELETE | `/notebooks/{id}/conversations/{cid}` | 历史消息 / 重命名、置顶、归档 / 删除 |
 | GET / PATCH | `/preferences/{user_id}` | 偏好（后端可用，前端无 UI） |
 | GET | `/health` | 健康检查 |
 
