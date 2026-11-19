@@ -273,7 +273,7 @@ GET    /notebooks/{notebook_id}/conversations/{conversation_id}/messages
 | 任务 | 独占文件 |
 |---|---|
 | T1 | `storage/models.py`、`migrations/**`、`services/notebook_service.py`、`services/file_service.py`、`api/notebooks.py`、`api/files.py`、`parsers/ingestion.py`、`tests/test_notebooks_api.py`、`tests/test_file_dedup.py` |
-| T3 | `services/chat_service.py`、`api/chat.py`、`api/documents.py`(删除)、`agent/graph.py`、`agent/nodes.py`、`agent/state.py`、`tests/test_chat_stream.py`、**`tests/test_integration.py`（唯一主人）**、`tests/test_chat_history.py` |
+| T3 | `services/chat_service.py`、`api/chat.py`、`api/documents.py`(删除)、`agent/graph.py`、`agent/nodes.py`、`agent/state.py`、`tests/test_chat_stream.py`、**`tests/test_integration.py`（唯一主人）**、`tests/test_chat_history_*.py`（2026-11-19 拆成 unit / db 两个文件） |
 | T2 | `views/NotebooksHome.vue`、`views/NotebookWorkspace.vue`、`stores/notebooks.ts`、`api/notebooks.ts`、`components/NotebookCard.vue`、`App.vue` |
 | T4 | `frontend/src` 其余：`stores/chat.ts`、`stores/files.ts`、`api/chat.ts`、`api/files.ts`、`components/ChatBox/**`、`components/FilePanel/**`、`types/index.ts` |
 

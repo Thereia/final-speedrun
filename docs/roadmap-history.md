@@ -16,7 +16,7 @@
 | 限流 / trace_id / 全局异常 envelope | `backend/middleware/` | 35 条测试 |
 | cache-aside（文档列表、偏好、会话归属） | `backend/cache/` + `services/` | 偏好一次对话仅 1 次查库 |
 | SSE 流式对话 + 引用来源 + 工具并发 | `services/chat_service.py`、`agent/events.py` | 首帧 <0.01s；工具并发 1.7~2.6× |
-| 对话消息持久化（去 checkpointer）+ 笔记本内检索 | `services/chat_service.py`、`migrations/002_drop_legacy_tables.py` | 进程重启实测 9/9；`tests/test_chat_history.py` 13 条 |
+| 对话消息持久化（去 checkpointer）+ 笔记本内检索 | `services/chat_service.py`、`migrations/002_drop_legacy_tables.py` | 进程重启实测 9/9；`tests/test_chat_history_db.py` 9 条 + unit 40 条 |
 | 笔记本数据模型（notebooks / files / chunks / notebook_files / conversations / messages） | `storage/models.py`、`services/` | 真实环境验收：去重 / 引用计数 / 隔离全部通过，见 `docs/verification-notebooks.md` |
 | PDF 解析端到端（上传 → 解析 → embedding → 笔记本内检索 → 引用来源） | `backend/parsers/pdf_parser.py` | `os-ch4-deadlock.pdf` 真实链路，见 `docs/verification-notebooks.md` §5 |
 | 文档级联删除 | `services/document_service.py` | 真实环境 29/29 |
