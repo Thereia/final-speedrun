@@ -11,7 +11,12 @@
 /** 消息角色 */
 export type MessageRole = 'user' | 'assistant'
 
-/** 回答引用的检索片段（对应后端 agent/events.py 的 SOURCE_FIELDS 四个字段） */
+/**
+ * 回答引用的检索片段（对应后端 agent/events.py 的 SOURCE_FIELDS）。
+ *
+ * `file_id` / `page_number` 是后追加的「原文定位」字段：旧历史消息里没有，
+ * 所以必须可选（缺了就是这个片段点不开原文）。
+ */
 export interface ChatSource {
   doc_title: string
   /** 切片在文档内的序号（0 起，展示时 +1） */
@@ -19,6 +24,10 @@ export interface ChatSource {
   /** 向量相似度，0~1；后端已四舍五入到 4 位 */
   score: number
   content: string
+  /** 片段所属文件，用于取原文件；旧消息没有这个字段 */
+  file_id?: string | null
+  /** 片段所在页码（PDF 才有，DOCX 为 null）；旧消息没有这个字段 */
+  page_number?: number | null
 }
 
 /** 前端消息模型（仅用于聊天列表渲染，不直接提交给后端） */

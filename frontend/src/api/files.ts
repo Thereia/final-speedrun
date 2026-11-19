@@ -56,6 +56,23 @@ export async function deleteNotebookFile(
 }
 
 /**
+ * 取原文件二进制（打开 PDF 原文用）。
+ *
+ * 走 `responseType: 'blob'`，否则 axios 会按 JSON 解析二进制内容。
+ * 失败照常由 apiClient 的响应拦截器收敛成 ApiRequestError 抛出。
+ */
+export async function downloadFileBlob(
+  notebookId: string,
+  fileId: string,
+): Promise<Blob> {
+  const { data } = await http.get<Blob>(
+    `/notebooks/${encodeURIComponent(notebookId)}/files/${encodeURIComponent(fileId)}/raw`,
+    { responseType: 'blob' },
+  )
+  return data
+}
+
+/**
  * 启用/停用文件在本笔记本的检索参与度。
  *
  * 停用不等于删除：文件仍在列表里，chunks 与其它笔记本的引用都不受影响，

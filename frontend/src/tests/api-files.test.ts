@@ -10,10 +10,11 @@ const httpMock = vi.hoisted(() => ({
 
 vi.mock('../api/index', () => ({ default: httpMock }))
 
-import { deleteNotebookFile, uploadNotebookFile } from '../api/files'
+import { deleteNotebookFile, downloadFileBlob, uploadNotebookFile } from '../api/files'
 
 describe('notebook files api', () => {
   beforeEach(() => {
+    httpMock.get.mockReset()
     httpMock.post.mockReset()
     httpMock.delete.mockReset()
   })
@@ -47,6 +48,17 @@ describe('notebook files api', () => {
     await uploadNotebookFile('nb-1', new File(['x'], 'os.docx'), onProgress)
 
     expect(onProgress).toHaveBeenCalledWith(50)
+  })
+
+  it('取原文件走 GET /notebooks/{id}/files/{file_id}/raw，responseType 为 blob', async () => {
+    const blob = new Blob(['%PDF-1.7'], { type: 'application/pdf' })
+    httpMock.get.mockResolvedValue({ data: blob })
+
+    await expect(downloadFileBlob('nb-1', 'f-3')).resolves.toBe(blob)
+
+    expect(httpMock.get).toHaveBeenCalledWith('/notebooks/nb-1/files/f-3/raw', {
+      responseType: 'blob',
+    })
   })
 
   it('删除走 DELETE /notebooks/{id}/files/{file_id}', async () => {
