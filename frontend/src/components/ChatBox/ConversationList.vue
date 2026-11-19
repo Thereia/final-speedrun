@@ -21,8 +21,8 @@ type RowMode = 'menu' | 'rename' | 'confirm'
 
 const rowMode = ref<{ id: string; mode: RowMode } | null>(null)
 const draftTitle = ref('')
-const renameInputRef = ref<HTMLInputElement | null>(null)
-const confirmCancelRef = ref<HTMLButtonElement | null>(null)
+const renameInputRef = ref<HTMLInputElement[]>([])
+const confirmCancelRef = ref<HTMLButtonElement[]>([])
 
 /** 历史会话标题可能为空（老数据）；给个可读兜底 */
 function titleOf(conversation: ConversationSummary): string {
@@ -77,8 +77,8 @@ async function startRename(conversation: ConversationSummary): Promise<void> {
   draftTitle.value = titleOf(conversation)
   rowMode.value = { id: conversation.conversation_id, mode: 'rename' }
   await nextTick()
-  renameInputRef.value?.focus()
-  renameInputRef.value?.select()
+  renameInputRef.value?.[0]?.focus()
+  renameInputRef.value?.[0]?.select()
 }
 
 /**
@@ -108,7 +108,7 @@ async function askDelete(conversation: ConversationSummary): Promise<void> {
   draftTitle.value = ''
   await nextTick()
   // 把焦点放到「取消」上：删错了只需要一次回车/空格就能退出来
-  confirmCancelRef.value?.focus()
+  confirmCancelRef.value?.[0]?.focus()
 }
 
 function cancelDelete(): void {
