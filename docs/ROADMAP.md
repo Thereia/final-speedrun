@@ -41,6 +41,7 @@
 | **真实链路基线（首次真跑）** | `docs/e2e-baseline.md` | 6 轮对话 + 取消/重新生成/重启；写入语义三项全过，证据链两次自相矛盾 |
 | **README 按现状重写** | `README.md` | 303 → 209 行；删掉 documents/category 旧 API 与已删表，补迁移、SSE 帧、已知限制 |
 | **会话归档** | `conversations.archived_at` + 迁移 007 + 列表底部折叠分组 | `31eaa1d`、`53ba8f0`；归档不删数据、排序不变 |
+| **账号设置** | 改密码 + 注销账号（硬删除）+ 账号级失效 | `63f43ba`、`dca40ee`；旧的 access/refresh 都立刻失效 |
 
 完整验收记录见 `docs/verification-streaming.md`（流式对话）与 `docs/verification-notebooks.md`（笔记本数据模型 + 消息持久化）。
 
@@ -58,7 +59,7 @@
 | 2 | README 重写 | **已完成** `eb2443a`（303 行 → 209 行） |
 | 3 | 多 worker 验证（含 `init_db` 并发建表） | **已完成** `c7a736f`：4 worker 启动（4 次 `database_initialized`、0 error）、8 并发注册全 201、5 并发建笔记本全 200；建表竞态在 SQL 层复现（6 进程 5 崩于 `pg_type_typname_nsp_index`），加锁后 6/6 过 |
 | 4 | Docker 构建验证（远端/CI；本机无 Docker） | 待做 |
-| 5 | 外壳小项：原生 confirm / 正文宽度 / 账号设置 / 会话归档 | **三项已完成**：confirm 弹层 + 正文 46rem（`12edc2e`）、会话归档（`31eaa1d`、`53ba8f0`）；仅剩账号设置 |
+| 5 | 外壳小项：原生 confirm / 正文宽度 / 账号设置 / 会话归档 | **已完成**：confirm 弹层 + 正文 46rem（`12edc2e`）、会话归档（`31eaa1d`、`53ba8f0`）、账号设置（`63f43ba`、`dca40ee`） |
 | 6 | 测试分层 | 待做 |
 | 7 | 原文定位（仅 PDF，需字符坐标） | 待做 |
 | 8 | 生成 job 化 | **押后**，等 ADR-002（见 P1.7） |
@@ -396,6 +397,8 @@ advisory lock（`storage/database.py`）的验证靠两件事：6 进程在 SQL 
 | 2026-11-18 | **触控放大只写在 `@media (pointer: coarse)`** | 桌面保持现有视觉密度；用 padding / 伪元素扩命中区，不把列表行整体拉高。教训：折叠标题不能用负 margin 偷高度——看着 44px 实际下半截被盖住，点不到 |
 | 2026-11-19 | **先做甲轨（非 agent），乙轨暂缓** | 用户决定：外壳补好再动 agent。基线证明写入语义可靠、证据链断裂——先补外壳不阻断后续 |
 | 2026-11-19 | **job 化必须等 ADR-002** | 曾有过「趁重构前先做」的想法，被代码证据否掉：取消语义挂在生成器尾部（`chat_service.py:845`）、token 帧无 seq（`events.py:80`）。先做等于按旧帧契约签字 |
+| 2026-11-19 | **注销是硬删除，不做软删/恢复期** | 用户决定：注册没有门槛，账号删了就删了。级联显式删除（messages → conversations → notebook_files → chunks → files → notebooks → user_preferences → users），事务提交后再删磁盘；同名重注册时清掉 `deleted_user` 标记 |
+| 2026-11-19 | **账号级失效用 Redis 标记 + 浮点 iat** | 删号/改密要立刻废掉所有已签发凭据，而 access 无 DB 校验、refresh 能在 7 天内续发。故用 `deleted_user` / `pwd_changed` 两个 7 天标记，鉴权依赖与 `/refresh` 共用 `check_account_state`。`iat` 用带小数的 epoch 秒——整秒分不清「先签发、后改密」。副作用：升级前无 `iat` 的 token 一律失效，需重新登录一次 |
 | 2026-11-19 | **归档用时间戳而非布尔列** | `archived_at` 非空即归档，顺带记下时间；取消归档写 NULL。SQL 必须用 CASE 区分三态（COALESCE 的 NULL 语义是「保持原值」，写不回 NULL）。时间用 `now() AT TIME ZONE 'UTC'`，与 `created_at` 的 naive UTC 对齐——裸 `now()` 在本机 `TimeZone=Asia/Shanghai` 下会偏 8 小时 |
 | 2026-11-19 | **前端测试基线纠偏：以 exit code 为准** | 交接说「前端 195 passed」，实测 HEAD `12d8541` 上 `pnpm test` **exit 1**：`ConversationList.vue` 的 `v-for` 模板 ref 拿到数组，`.focus`/`.select` 抛 TypeError，vitest 记 6 个 Unhandled Rejection。修后 31 文件 / 209 条、exit 0。条数全绿不等于通过 |
 | 2026-11-19 | **基线只记录不修复** | 首次真跑 6 轮：首 token 33.2–74.7s；答对 15% 却说「迟交扣分未提供」、说「补考记分未提供」而知识点里就有；取消 4→4、重生 4→4、重启逐字一致 |

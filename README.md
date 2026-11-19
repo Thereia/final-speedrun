@@ -17,6 +17,7 @@
 | 取消与重新生成 | 取消 = 本轮不留痕；重新生成替换末尾回答，不新增提问 |
 | 引用来源 | 回答下方列出本轮检索到的片段与相似度（**不是** compose 实际引用过的内容） |
 | 账号与安全 | JWT 双 token + Redis 黑名单、登录失败锁定、限流、trace_id、统一错误 envelope |
+| 账号设置 | 改密码（成功后所有旧凭据立即失效）、注销账号（硬删除并级联清理，同名可重注册） |
 
 明确没做：正文内联引用编号、点引用跳 PDF 原文页、闪卡/进度看板/标签体系（已决定不做）、用户自调偏好面板、多 worker 与 Docker 构建验证。
 
@@ -116,6 +117,7 @@ docker compose up -d --build
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | POST | `/auth/register` `/auth/login` `/auth/logout` `/auth/refresh` | 注册直接签发 token |
+| POST / DELETE | `/auth/password` / `/auth/account` | 改密码（旧密码校验）/ 注销账号（需密码） |
 | POST | `/notebooks` | 新建笔记本 |
 | GET | `/notebooks` / `/notebooks/{id}` | 列表 / 详情（含文件与切片数） |
 | PATCH / DELETE | `/notebooks/{id}` | 重命名 / 删除（级联） |
@@ -195,7 +197,8 @@ docs/                    # ROADMAP、ADR、验收记录、基线
 3. **检索粒度**：按字符切块，短文档整篇只有 1 个 chunk，「命中 1 段」约等于整篇。
 4. **偏好学习**：LLM 提取分支要求 `recent_history`，但调用方从未传，实际只有关键词规则在工作。
 5. **生成绑定请求**：无 job 队列，关页面即取消；后台生成与完成通知未做。
-6. **未验证**：多 worker（`--workers 4`）、Docker 构建、大文件 PDF 解析质量。
+6. **未验证**：Docker 构建、大文件 PDF 解析质量。
+7. **升级会让旧会话失效**：账号级失效依赖 token 里的 `iat`；升级前签发的 token 没有它，无法证明晚于改密时刻，一律按失效处理，需要重新登录一次。
 
 ## 文档
 
