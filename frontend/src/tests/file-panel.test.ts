@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
@@ -51,6 +51,25 @@ async function mountPanel() {
   })
   return { wrapper, notebooksStore, filesStore: useFilesStore() }
 }
+
+/** 弹层 Teleport 到 body，wrapper 里查不到，只能从 document 取 */
+function dialogElement(): HTMLElement | null {
+  return document.body.querySelector<HTMLElement>('.confirm-dialog')
+}
+
+function dialogButton(kind: 'confirm' | 'cancel'): HTMLButtonElement {
+  const element = document.body.querySelector<HTMLButtonElement>(
+    `.confirm-dialog__button--${kind}`,
+  )
+  if (!element) {
+    throw new Error('确认弹层未打开')
+  }
+  return element
+}
+
+afterEach(() => {
+  document.body.innerHTML = ''
+})
 
 describe('文件面板（上传无类别、无勾选）', () => {
   beforeEach(() => {
@@ -253,33 +272,46 @@ describe('文件面板（上传无类别、无勾选）', () => {
     const { wrapper, notebooksStore } = await mountPanel()
     filesApi.deleteNotebookFile.mockResolvedValue(undefined)
     notebooksApi.getNotebook.mockResolvedValue(detail(['f-2']))
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
 
     await wrapper.get('[aria-label="删除文件 os-0.docx"]').trigger('click')
+    await nextTick()
+
+    expect(dialogElement()).not.toBeNull()
+    expect(document.body.querySelector('.confirm-dialog__message')?.textContent).toContain(
+      '从笔记本移除「os-0.docx」吗？',
+    )
+    // 点「移除」之前不能先发请求，否则确认框只是装饰
+    expect(filesApi.deleteNotebookFile).not.toHaveBeenCalled()
+
+    dialogButton('confirm').click()
     await flushPromises()
 
     expect(filesApi.deleteNotebookFile).toHaveBeenCalledWith('nb-1', 'f-1')
     expect(notebooksStore.files.map((file) => file.file_id)).toEqual(['f-2'])
     expect(wrapper.findAll('.file-panel__item')).toHaveLength(1)
+    expect(dialogElement()).toBeNull()
   })
 
   it('取消确认时不发删除请求', async () => {
     const { wrapper } = await mountPanel()
-    vi.spyOn(window, 'confirm').mockReturnValue(false)
 
     await wrapper.get('[aria-label="删除文件 os-0.docx"]').trigger('click')
+    await nextTick()
+    dialogButton('cancel').click()
     await flushPromises()
 
     expect(filesApi.deleteNotebookFile).not.toHaveBeenCalled()
     expect(wrapper.findAll('.file-panel__item')).toHaveLength(2)
+    expect(dialogElement()).toBeNull()
   })
 
   it('删除失败时给出可见提示', async () => {
     const { wrapper } = await mountPanel()
     filesApi.deleteNotebookFile.mockRejectedValue(new Error('文件不存在或已删除'))
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
 
     await wrapper.get('[aria-label="删除文件 os-0.docx"]').trigger('click')
+    await nextTick()
+    dialogButton('confirm').click()
     await flushPromises()
 
     expect(wrapper.get('[role="alert"]').text()).toContain('文件不存在或已删除')

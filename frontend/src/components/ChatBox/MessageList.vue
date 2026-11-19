@@ -230,7 +230,7 @@ onMounted(scrollToBottom)
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-width: 86%;
+  max-width: min(86%, 46rem);
 }
 
 .msg--user {

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref } from 'vue'
+import ConfirmDialog from '../ui/ConfirmDialog.vue'
 import { useFilesStore } from '../../stores/files'
 import type { UploadTask } from '../../stores/files'
 import { useNotebooksStore } from '../../stores/notebooks'
@@ -15,10 +16,15 @@ const notebooksStore = useNotebooksStore()
 
 const fileInputRef = ref<HTMLInputElement | null>(null)
 const isDragging = ref(false)
+/** 等待二次确认的文件；null 表示确认弹层没打开 */
+const pendingDelete = ref<NotebookFile | null>(null)
 let queueTimer: ReturnType<typeof setTimeout> | null = null
 
 const files = computed(() => filesStore.files)
 const uploadCurrent = computed(() => filesStore.uploadCurrent)
+const deleteMessage = computed(() =>
+  pendingDelete.value ? `从笔记本移除「${pendingDelete.value.title}」吗？` : '',
+)
 
 function clearQueueTimer(): void {
   if (queueTimer !== null) {
@@ -96,12 +102,17 @@ async function onToggle(file: NotebookFile, enabled: boolean): Promise<void> {
   await filesStore.toggleEnabled(props.notebookId, file.file_id, enabled)
 }
 
-async function onDelete(file: NotebookFile): Promise<void> {
+function onDelete(file: NotebookFile): void {
   if (filesStore.deletingFileId) {
     return
   }
-  const confirmed = window.confirm(`从笔记本移除「${file.title}」吗？`)
-  if (!confirmed) {
+  pendingDelete.value = file
+}
+
+async function onDeleteConfirm(): Promise<void> {
+  const file = pendingDelete.value
+  pendingDelete.value = null
+  if (!file) {
     return
   }
   await filesStore.remove(props.notebookId, file.file_id)
@@ -215,6 +226,15 @@ function taskRole(task: UploadTask): 'alert' | undefined {
         </button>
       </li>
     </ul>
+
+    <ConfirmDialog
+      :open="pendingDelete !== null"
+      title="移除文件"
+      :message="deleteMessage"
+      confirm-text="移除"
+      @confirm="onDeleteConfirm"
+      @cancel="pendingDelete = null"
+    />
   </section>
 </template>
 

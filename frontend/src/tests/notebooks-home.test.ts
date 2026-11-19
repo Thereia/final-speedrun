@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 
 const api = vi.hoisted(() => ({
   listNotebooks: vi.fn(),
@@ -32,6 +33,31 @@ function mountHome() {
   setActivePinia(pinia)
   return mount(NotebooksHome, { global: { plugins: [pinia] } })
 }
+
+/** 弹层 Teleport 到 body，wrapper 里查不到，只能从 document 取 */
+function bySelector<T extends Element>(selector: string): T {
+  const element = document.body.querySelector<T>(selector)
+  if (!element) {
+    throw new Error(`找不到元素：${selector}`)
+  }
+  return element
+}
+
+function dialogButton(dialog: 'text-input-dialog' | 'confirm-dialog', kind: 'confirm' | 'cancel'): HTMLButtonElement {
+  return bySelector<HTMLButtonElement>(`.${dialog}__button--${kind}`)
+}
+
+async function clickDialogButton(
+  dialog: 'text-input-dialog' | 'confirm-dialog',
+  kind: 'confirm' | 'cancel',
+): Promise<void> {
+  dialogButton(dialog, kind).click()
+  await nextTick()
+}
+
+afterEach(() => {
+  document.body.innerHTML = ''
+})
 
 describe('笔记本列表页', () => {
   beforeEach(() => {
@@ -153,7 +179,6 @@ describe('笔记本列表页', () => {
       title: '操作系统（新）',
       updated_at: '2026-11-17T12:00:00Z',
     })
-    vi.spyOn(window, 'prompt').mockReturnValue('操作系统（新）')
 
     const wrapper = mountHome()
     await flushPromises()
@@ -163,30 +188,40 @@ describe('笔记本列表页', () => {
       .find((button) => button.text() === '重命名')
     expect(renameButton).toBeTruthy()
     await renameButton?.trigger('click')
+    await nextTick()
+
+    const field = bySelector<HTMLInputElement>('.text-input-dialog__input')
+    expect(field.value).toBe('操作系统复习')
+    field.value = '操作系统（新）'
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+    await nextTick()
+    await clickDialogButton('text-input-dialog', 'confirm')
     await flushPromises()
 
     expect(api.renameNotebook).toHaveBeenCalledWith('nb-1', '操作系统（新）')
     expect(wrapper.text()).toContain('操作系统（新）')
+    expect(document.body.querySelector('.text-input-dialog')).toBeNull()
   })
 
   it('取消重命名时不发请求', async () => {
     api.listNotebooks.mockResolvedValue([summary()])
-    vi.spyOn(window, 'prompt').mockReturnValue(null)
 
     const wrapper = mountHome()
     await flushPromises()
 
     const renameButton = wrapper.findAll('button').find((button) => button.text() === '重命名')
     await renameButton?.trigger('click')
+    await nextTick()
+    await clickDialogButton('text-input-dialog', 'cancel')
     await flushPromises()
 
     expect(api.renameNotebook).not.toHaveBeenCalled()
+    expect(document.body.querySelector('.text-input-dialog')).toBeNull()
   })
 
   it('确认删除后卡片消失', async () => {
     api.listNotebooks.mockResolvedValue([summary()])
     api.deleteNotebook.mockResolvedValue(undefined)
-    vi.spyOn(window, 'confirm').mockReturnValue(true)
 
     const wrapper = mountHome()
     await flushPromises()
@@ -194,6 +229,13 @@ describe('笔记本列表页', () => {
     const deleteButton = wrapper.findAll('button').find((button) => button.text() === '删除')
     expect(deleteButton).toBeTruthy()
     await deleteButton?.trigger('click')
+    await nextTick()
+
+    // 文案与原生的 confirm 一字不差
+    expect(bySelector<HTMLElement>('.confirm-dialog__message').textContent).toBe(
+      '确定删除笔记本「操作系统复习」吗？笔记本内的文件会一并移除。',
+    )
+    await clickDialogButton('confirm-dialog', 'confirm')
     await flushPromises()
 
     expect(api.deleteNotebook).toHaveBeenCalledWith('nb-1')
@@ -203,16 +245,18 @@ describe('笔记本列表页', () => {
 
   it('取消删除时保留卡片', async () => {
     api.listNotebooks.mockResolvedValue([summary()])
-    vi.spyOn(window, 'confirm').mockReturnValue(false)
 
     const wrapper = mountHome()
     await flushPromises()
 
     const deleteButton = wrapper.findAll('button').find((button) => button.text() === '删除')
     await deleteButton?.trigger('click')
+    await nextTick()
+    await clickDialogButton('confirm-dialog', 'cancel')
     await flushPromises()
 
     expect(api.deleteNotebook).not.toHaveBeenCalled()
     expect(wrapper.findAll('.notebook-card')).toHaveLength(1)
+    expect(document.body.querySelector('.confirm-dialog')).toBeNull()
   })
 })

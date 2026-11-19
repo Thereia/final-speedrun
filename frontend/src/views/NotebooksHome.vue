@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import NotebookCard from '../components/NotebookCard.vue'
+import ConfirmDialog from '../components/ui/ConfirmDialog.vue'
+import TextInputDialog from '../components/ui/TextInputDialog.vue'
 import { useAuthStore } from '../stores/auth'
 import { useNotebooksStore } from '../stores/notebooks'
 
@@ -13,6 +15,17 @@ const notebooksStore = useNotebooksStore()
 const isCreating = ref(false)
 const newTitle = ref('')
 const createInputRef = ref<HTMLInputElement | null>(null)
+
+/** 卡片菜单触发的两个弹层目标；null 表示没打开 */
+const renameTarget = ref<{ id: string; title: string } | null>(null)
+const deleteTarget = ref<{ id: string; title: string } | null>(null)
+
+/** 文案与原生的 confirm 保持一致，删除后果写全 */
+const deleteMessage = computed(() =>
+  deleteTarget.value
+    ? `确定删除笔记本「${deleteTarget.value.title}」吗？笔记本内的文件会一并移除。`
+    : '',
+)
 
 onMounted(() => {
   void notebooksStore.fetchNotebooks()
@@ -42,19 +55,30 @@ async function submitCreate(): Promise<void> {
 }
 
 function onCardRename(notebookId: string, title: string): void {
-  const nextTitle = window.prompt('重命名笔记本', title)
-  if (nextTitle === null) {
+  renameTarget.value = { id: notebookId, title }
+}
+
+/** 空值/取消都不会到这里：弹层在确认按钮上就禁用了空白输入 */
+function onRenameConfirm(value: string): void {
+  const target = renameTarget.value
+  renameTarget.value = null
+  if (!target || value.trim().length === 0) {
     return
   }
-  void notebooksStore.renameNotebook(notebookId, nextTitle)
+  void notebooksStore.renameNotebook(target.id, value)
 }
 
 function onCardDelete(notebookId: string, title: string): void {
-  const confirmed = window.confirm(`确定删除笔记本「${title}」吗？笔记本内的文件会一并移除。`)
-  if (!confirmed) {
+  deleteTarget.value = { id: notebookId, title }
+}
+
+function onDeleteConfirm(): void {
+  const target = deleteTarget.value
+  deleteTarget.value = null
+  if (!target) {
     return
   }
-  void notebooksStore.deleteNotebook(notebookId)
+  void notebooksStore.deleteNotebook(target.id)
 }
 
 function logout(): void {
@@ -156,6 +180,23 @@ function logout(): void {
         </li>
       </ul>
     </main>
+
+    <TextInputDialog
+      :open="renameTarget !== null"
+      title="重命名笔记本"
+      :initial="renameTarget?.title ?? ''"
+      label="笔记本名称"
+      @confirm="onRenameConfirm"
+      @cancel="renameTarget = null"
+    />
+
+    <ConfirmDialog
+      :open="deleteTarget !== null"
+      title="删除笔记本"
+      :message="deleteMessage"
+      @confirm="onDeleteConfirm"
+      @cancel="deleteTarget = null"
+    />
   </div>
 </template>
 
