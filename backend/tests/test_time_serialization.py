@@ -7,6 +7,7 @@
 更迷惑的是：前端自己生成的消息时间是对的（`new Date().toISOString()` 带 `Z`），
 所以同一屏里会出现两种时间并存——只有从后端读回来的那些是错的。
 """
+import pytest
 from datetime import datetime, timezone
 
 from services.chat_service import _iso
@@ -35,3 +36,7 @@ def test_serialized_value_round_trips_to_same_instant():
     parsed = datetime.fromisoformat(text)
     assert parsed.tzinfo is not None, "序列化结果没有时区标记，前端会按本地时间解析"
     assert parsed.astimezone(timezone.utc).replace(tzinfo=None) == naive_utc
+
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit

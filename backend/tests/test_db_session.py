@@ -83,3 +83,7 @@ async def test_error_path_rolls_back(monkeypatch):
     assert "rollback" in session.calls
     assert "commit" not in session.calls
     assert "close" in session.calls
+
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit

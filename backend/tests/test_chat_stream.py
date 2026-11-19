@@ -555,3 +555,7 @@ def test_execute_tools_advances_retry_counter():
 
     assert result["retry_count"] == state["retry_count"] + 1
     assert result["tool_results"] == []
+
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit

@@ -79,10 +79,14 @@ def _redis_available() -> bool:
         return False
 
 
-requires_infra = pytest.mark.skipif(
+def requires_infra(test):
+    """真实服务用例：打 integration 标记，并在依赖不可达时跳过。"""
+    return pytest.mark.integration(
+        pytest.mark.skipif(
     not db_available() or not _redis_available(),
     reason="需要真实 PostgreSQL + Redis（任一不可达时跳过）",
-)
+        )(test)
+    )
 
 
 class Env:

@@ -69,3 +69,7 @@ def test_corrupt_file_gives_readable_error(api_client: TestClient, filename, pay
     """损坏文件要么 4xx 要么 401（未登录先撞鉴权），绝不能是 500。"""
     resp = api_client.post("/api/notebooks/x/files", files={"file": (filename, payload, mime)})
     assert resp.status_code != 500, resp.text
+
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit

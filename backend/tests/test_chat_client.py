@@ -3,6 +3,7 @@
 接缝 = 发往 provider 的出网 HTTP 请求。用 httpx.MockTransport 在网络层拦截，
 断言真实发出的头，不碰 ChatClient 的内部实现。
 """
+import pytest
 import httpx
 
 from llm.chat import ChatClient
@@ -105,3 +106,7 @@ def test_json_call_also_carries_session_header():
 
     assert result == {"knowledge_points": ["进程调度"]}
     assert seen == ["sess-J"]
+
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit

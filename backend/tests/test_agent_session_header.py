@@ -6,6 +6,7 @@
 注：execute_tools / compose_response 现在是异步节点（并发跑工具、逐块出字），
 所以直接调节点时用 asyncio.run 跑它；send 出去的网络请求不变，断言也不变。
 """
+import pytest
 import asyncio
 import json
 
@@ -194,3 +195,7 @@ def test_compose_response_uses_openai_message_roles(monkeypatch):
     allowed = {"user", "assistant", "system"}
     illegal = [r for r in roles[0] if r not in allowed]
     assert not illegal, f"出现了 OpenAI 协议不接受的 role：{illegal}（完整 roles={roles[0]}）"
+
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit

@@ -13,3 +13,18 @@ dependencies = [
 [[tool.uv.index]]
 url = "https://pypi.tuna.tsinghua.edu.cn/simple"
 default = true
+
+# 测试分层：默认只跑不依赖外部服务的那批。
+#
+# 为什么要分层：integration 用例要真 PostgreSQL（部分还要 Redis），换台机器
+# 就整片 skip，退出码仍是 0——「全绿」变成了「没跑」。分开之后，默认这条
+# 命令的绿是真的跑过，慢的那批用 `-m integration` 显式要。
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# 单引号由 pytest 自己按 shell 规则切分，不要改成双引号
+addopts = "-m 'not integration' --strict-markers"
+markers = [
+    "unit: 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM",
+    "integration: 需要真实 PostgreSQL（部分还需要 Redis）；用 `pytest -m integration` 单独跑",
+    "e2e: 需要真实进程 + 真实 LLM 的端到端用例（当前为保留标记，尚无用例）",
+]

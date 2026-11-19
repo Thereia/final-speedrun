@@ -578,3 +578,6 @@ def test_user_table_registered_with_unique_username():
     assert "sessions" not in Base.metadata.tables
     assert Base.metadata.tables["users"].c.username.unique is True
 
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit

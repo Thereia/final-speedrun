@@ -935,9 +935,13 @@ async def test_cancelled_regenerate_keeps_old_answer(deps):
 # 3. 真实 PostgreSQL：重启后历史仍可读 / 检索按笔记本隔离 / 迁移幂等
 # --------------------------------------------------------------------------
 
-requires_db = pytest.mark.skipif(
+def requires_db(test):
+    """真实服务用例：打 integration 标记，并在依赖不可达时跳过。"""
+    return pytest.mark.integration(
+        pytest.mark.skipif(
     not db_available(), reason="需要真实 PostgreSQL（连接不可达时跳过）"
-)
+        )(test)
+    )
 
 
 def test_graph_has_no_checkpointer():
@@ -1567,3 +1571,6 @@ def test_stage_records_carry_real_data(client, redis, deps):
     assert any(ch.isdigit() for stage in stages for ch in stage), f"阶段记录里没有任何真实数据：{joined}"
     # 并且保留了「标签 · 数据」的格式，前端与历史渲染才一致
     assert any(" · " in stage for stage in stages), f"阶段记录缺少「标签 · 数据」格式：{joined}"
+
+# 文件内既有纯内存用例，也有需要真实库的；后者另带 integration 标记
+pytestmark = pytest.mark.unit

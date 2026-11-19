@@ -79,3 +79,7 @@ def test_env_example_documents_db_echo():
     assert "DB_ECHO=false" in text
     # 光有配置项不够，要写清用途，否则下一个人不知道什么时候该打开
     assert "SQL" in text
+
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit

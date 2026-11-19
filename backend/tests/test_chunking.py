@@ -59,3 +59,7 @@ def test_chunks_are_not_pathologically_small(chunks):
 def test_chunk_indexes_are_sequential(chunks):
     """切片序号必须连续递增，否则下游按序号重建顺序会错。"""
     assert [c.chunk_index for c in chunks] == list(range(len(chunks)))
+
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit

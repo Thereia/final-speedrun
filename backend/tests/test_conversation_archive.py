@@ -40,9 +40,13 @@ from services.notebook_service import NotebookService
 
 from chat_test_utils import FakeLearner, headers_for, install_api_deps
 
-requires_db = pytest.mark.skipif(
+def requires_db(test):
+    """真实服务用例：打 integration 标记，并在依赖不可达时跳过。"""
+    return pytest.mark.integration(
+        pytest.mark.skipif(
     not db_available(), reason="需要真实 PostgreSQL（连接不可达时跳过）"
-)
+        )(test)
+    )
 
 
 # --------------------------------------------------------------------------
@@ -384,3 +388,6 @@ def test_column_and_api_models_declare_is_archived():
     assert "is_archived" in ConversationUpdate.model_fields
     # 默认值：未归档
     assert ConversationItem(conversation_id="x").is_archived is False
+
+# 文件内既有纯内存用例，也有需要真实库的；后者另带 integration 标记
+pytestmark = pytest.mark.unit

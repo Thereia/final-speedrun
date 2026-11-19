@@ -26,9 +26,11 @@ from notebook_test_utils import (
     unique_user,
 )
 
-pytestmark = pytest.mark.skipif(
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(
     not db_available(), reason="需要真实 PostgreSQL（本测试验证唯一约束/引用计数 SQL）"
-)
+)]
 
 DOCX_MIME = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"

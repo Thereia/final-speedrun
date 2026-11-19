@@ -430,3 +430,7 @@ def test_rate_limit_fails_open_when_redis_is_down(monkeypatch):
     client = TestClient(_rate_app())
 
     assert client.get("/api/documents").status_code == 200
+
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit

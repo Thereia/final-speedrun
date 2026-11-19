@@ -319,3 +319,7 @@ async def test_rule_hit_writes_then_agent_sees_fresh_value(redis, db, manager):
 
     assert db.rows["alice"].depth == "deep"
     assert state["user_preference"]["depth"] == "deep"
+
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit

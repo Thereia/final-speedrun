@@ -6,6 +6,7 @@
 
 这个 bug 不会让任何单轮测试失败，只有在多轮对话里才暴露，所以单独锁一条。
 """
+import pytest
 import asyncio
 import json
 
@@ -144,3 +145,7 @@ def test_empty_answer_does_not_append_message(monkeypatch):
     out = asyncio.run(nodes_mod.compose_response(_state([HumanMessage(content="问")])))
 
     assert [m.type for m in out["messages"]] == ["human"], out["messages"]
+
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit

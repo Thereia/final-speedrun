@@ -338,3 +338,7 @@ def test_update_preferences_rejects_other_user(client, redis, manager):
 
     assert resp.status_code == 403
     assert manager.save_calls == []
+
+
+# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
+pytestmark = pytest.mark.unit
