@@ -40,6 +40,21 @@ def _current_window() -> int:
     return int(time.time() // 60)
 
 
+# 探针路径白名单：部署平台的存活 / 就绪探针会高频打这些地址。
+# 计入限流会让「服务被自己的限流判死」——探针收到 429，平台判定不健康并重启。
+# 显式白名单而不是「跳过非业务路径」：宽口径会把将来的新探针路径一起放过。
+EXEMPT_PATHS = frozenset({"/api/health"})
+
+
+def is_exempt_path(path: str) -> bool:
+    """是否为免限流路径。
+
+    容忍一个尾斜杠：`/api/health/` 与 `/api/health` 视为同一条，
+    否则探针换个写法就又回到 429。
+    """
+    return path.rstrip("/") in EXEMPT_PATHS
+
+
 def _jwt_secret() -> str | None:
     """取 JWT 签名密钥；config 还没接入鉴权字段时返回 None。"""
     try:
@@ -105,6 +120,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         path = request.url.path
         if not path.startswith("/api/"):
+            return await call_next(request)
+
+        # 健康检查不计数：它被限流 = 探针 429 = 平台重启一个本来健康的服务
+        if is_exempt_path(path):
             return await call_next(request)
 
         client_ip = request.client.host if request.client else "unknown"

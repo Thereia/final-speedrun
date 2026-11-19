@@ -43,7 +43,7 @@ from exceptions import (
     ValidationError,
 )
 from middleware.error_handler import setup_exception_handlers
-from middleware.rate_limit import resolve_rate_limit
+from middleware.rate_limit import is_exempt_path, resolve_rate_limit
 from middleware.request_id import RequestIDMiddleware
 
 
@@ -375,6 +375,10 @@ def _rate_app() -> FastAPI:
     async def documents():
         return {"ok": True}
 
+    @app.get("/api/health")
+    async def health_check():
+        return {"status": "healthy"}
+
     @app.get("/health")
     async def health():
         return {"ok": True}
@@ -413,6 +417,26 @@ def test_non_api_paths_are_not_rate_limited(fake_redis):
     for _ in range(50):
         assert client.get("/health").status_code == 200
     assert fake_redis.counters == {}
+
+
+def test_health_check_is_exempt_from_rate_limit(fake_redis):
+    """探针高频打健康检查也不能被限流：429 会被部署平台当成「服务不健康」。"""
+    client = TestClient(_rate_app())
+
+    for _ in range(100):
+        assert client.get("/api/health").status_code == 200
+
+    # 白名单路径不产生计数；其它 /api/ 接口照常计数
+    assert fake_redis.counters == {}
+    assert client.get("/api/documents").status_code == 200
+    assert fake_redis.counters == {"rate:testclient:12345": 1}
+
+
+def test_health_check_exemption_tolerates_trailing_slash():
+    assert is_exempt_path("/api/health")
+    assert is_exempt_path("/api/health/")
+    assert not is_exempt_path("/api/healthz")
+    assert not is_exempt_path("/api/notebooks")
 
 
 def test_rate_limit_fails_open_when_redis_is_down(monkeypatch):
