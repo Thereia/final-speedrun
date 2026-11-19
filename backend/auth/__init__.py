@@ -5,10 +5,27 @@ Redis key 模板优先取自 cache.keys（缓存层集中管理）。该模块�
 `from auth import ...`，cache.keys 可用后自动切换，无需改动调用点。
 """
 try:
-    from cache.keys import BLACKLIST_KEY, LOGIN_FAIL_KEY, LOGIN_FAIL_TTL
+    from cache.keys import (
+        ACCOUNT_STATE_TTL,
+        BLACKLIST_KEY,
+        DELETED_USER_KEY,
+        LOGIN_FAIL_KEY,
+        LOGIN_FAIL_TTL,
+        PASSWORD_CHANGED_KEY,
+    )
 except ImportError:  # pragma: no cover - cache.keys 就绪后走上一分支
     BLACKLIST_KEY = "blacklist:{jti}"
     LOGIN_FAIL_KEY = "login_fail:{username}"
     LOGIN_FAIL_TTL = 900  # 登录失败计数 / 锁定窗口，与 cache.keys 保持一致
+    ACCOUNT_STATE_TTL = 7 * 24 * 3600  # 与 refresh token 生命周期一致
+    PASSWORD_CHANGED_KEY = "pwd_changed:{username}"
+    DELETED_USER_KEY = "deleted_user:{username}"
 
-__all__ = ["BLACKLIST_KEY", "LOGIN_FAIL_KEY", "LOGIN_FAIL_TTL"]
+__all__ = [
+    "ACCOUNT_STATE_TTL",
+    "BLACKLIST_KEY",
+    "DELETED_USER_KEY",
+    "LOGIN_FAIL_KEY",
+    "LOGIN_FAIL_TTL",
+    "PASSWORD_CHANGED_KEY",
+]

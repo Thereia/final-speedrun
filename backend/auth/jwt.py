@@ -21,11 +21,17 @@ settings = get_settings()
 def _create_token(username: str, token_type: str, expires_delta: timedelta) -> tuple[str, str]:
     """签发 token，返回 (token, jti)。"""
     jti = str(uuid.uuid4())
+    issued_at = datetime.now(timezone.utc)
     payload = {
         "sub": username,
         "jti": jti,
         "type": token_type,
-        "exp": datetime.now(timezone.utc) + expires_delta,
+        # iat 用带小数的 epoch 秒，而不是 jose 对 datetime 自动取的整秒：
+        # 「改密码后旧 token 全部失效」靠 iat < pwd_changed 判断，改密与签发
+        # 完全可能落在同一秒，整秒精度会让刚签发（或刚改密前签发）的 token
+        # 无法区分先后。NumericDate 允许非整数，jose 解码后仍是 float。
+        "iat": issued_at.timestamp(),
+        "exp": issued_at + expires_delta,
     }
     token = jwt.encode(payload, settings.secret_key, algorithm=ALGORITHM)
     return token, jti

@@ -1,18 +1,29 @@
-"""账号路由：注册 / 登录 / 登出 / 刷新。
+"""账号路由：注册 / 登录 / 登出 / 刷新 / 改密码 / 注销账号。
 
 - 密码用 bcrypt 哈希落库
 - access token 15 分钟、refresh token 7 天
 - 登出把 access 与 refresh 的 jti 一并写入 Redis 黑名单，TTL = 各自剩余有效期
 - 登录失败 5 次锁定 15 分钟（Redis 计数）
+- 改密码写 pwd_changed 时刻，注销写 deleted_user 标记：账号级失效由
+  auth.dependencies.check_account_state 在 access 依赖与 /refresh 两处统一拦截
 """
+import time
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from jose import JWTError
 from pydantic import BaseModel, field_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from auth import BLACKLIST_KEY, LOGIN_FAIL_KEY, LOGIN_FAIL_TTL
-from auth.dependencies import get_current_claims, get_current_user
+from auth import (
+    ACCOUNT_STATE_TTL,
+    BLACKLIST_KEY,
+    DELETED_USER_KEY,
+    LOGIN_FAIL_KEY,
+    LOGIN_FAIL_TTL,
+    PASSWORD_CHANGED_KEY,
+)
+from auth.dependencies import check_account_state, get_current_claims, get_current_user
 from auth.jwt import (
     create_access_token,
     create_refresh_token,
@@ -20,6 +31,9 @@ from auth.jwt import (
     seconds_until_expiry,
 )
 from auth.password import BCRYPT_MAX_BYTES, hash_password, verify_password
+from cache.keys import PREFS_KEY
+from services.account_service import account_service
+from services.file_service import file_service
 from storage.database import get_session
 from storage.models import User
 from storage.redis_client import get_redis
@@ -34,6 +48,16 @@ PASSWORD_MIN_LEN = 8
 
 
 # --------------------------------------------------------------- 请求/响应模型
+
+
+def _validate_password(value: str) -> str:
+    """注册与改密共用的新密码校验。"""
+    if len(value) < PASSWORD_MIN_LEN:
+        raise ValueError(f"password 至少 {PASSWORD_MIN_LEN} 位")
+    # bcrypt 只吃前 72 字节，超长在这里挡掉，避免哈希阶段报 500
+    if len(value.encode("utf-8")) > BCRYPT_MAX_BYTES:
+        raise ValueError(f"password 不能超过 {BCRYPT_MAX_BYTES} 字节")
+    return value
 
 
 class RegisterRequest(BaseModel):
@@ -52,12 +76,21 @@ class RegisterRequest(BaseModel):
     @field_validator("password")
     @classmethod
     def _check_password(cls, v: str) -> str:
-        if len(v) < PASSWORD_MIN_LEN:
-            raise ValueError(f"password 至少 {PASSWORD_MIN_LEN} 位")
-        # bcrypt 只吃前 72 字节，超长在这里挡掉，避免哈希阶段报 500
-        if len(v.encode("utf-8")) > BCRYPT_MAX_BYTES:
-            raise ValueError(f"password 不能超过 {BCRYPT_MAX_BYTES} 字节")
-        return v
+        return _validate_password(v)
+
+
+class ChangePasswordRequest(BaseModel):
+    old_password: str
+    new_password: str
+
+    @field_validator("new_password")
+    @classmethod
+    def _check_new_password(cls, v: str) -> str:
+        return _validate_password(v)
+
+
+class DeleteAccountRequest(BaseModel):
+    password: str
 
 
 class LoginRequest(BaseModel):
@@ -90,6 +123,24 @@ async def _blacklist_token(redis, payload: dict) -> None:
     ttl = seconds_until_expiry(payload)
     if jti and ttl > 0:
         await redis.set(BLACKLIST_KEY.format(jti=jti), "1", ex=ttl)
+
+
+async def _verify_user_password(username: str, password: str) -> None:
+    """校验当前用户的密码，不对就 400。
+
+    刻意不用 401：前端 axios 拦截器把 401 当成「凭据失效」去 refresh/登出，
+    而这里只是表单里的旧密码输错，不该触发那条链路。
+    """
+    async with get_session() as session:
+        user = (
+            await session.execute(select(User).where(User.username == username))
+        ).scalar_one_or_none()
+
+    if user is None:
+        # 正常到不了：能过鉴权说明账号标记还没生效，但会话可能刚好被注销
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="账号不存在")
+    if not user.is_active or not verify_password(password, user.hashed_password):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="密码不正确")
 
 
 _dummy_hash: str | None = None
@@ -125,6 +176,10 @@ async def register(req: RegisterRequest) -> TokenResponse:
     except IntegrityError:
         # 并发注册同一用户名时由唯一索引兜底
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="用户名已存在")
+
+    redis = await get_redis()
+    # 同名重注册：不清这里的标记，新账号的 token 会被「账号不存在」直接拦下
+    await redis.delete(DELETED_USER_KEY.format(username=req.username))
 
     return _issue_tokens(req.username)
 
@@ -214,6 +269,10 @@ async def refresh_access_token(req: RefreshRequest) -> TokenResponse:
     if await redis.exists(BLACKLIST_KEY.format(jti=jti)):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token revoked")
 
+    # 单 token 黑名单之外还要看账号状态：refresh 同样是凭据，不能绕过
+    # 「删号 / 改密后旧 token 全部失效」这条线。
+    await check_account_state(redis, payload)
+
     # 用户被删除或停用后不能再换发新 token
     async with get_session() as session:
         result = await session.execute(select(User).where(User.username == username))
@@ -224,3 +283,68 @@ async def refresh_access_token(req: RefreshRequest) -> TokenResponse:
         )
 
     return _issue_tokens(username)
+
+
+@router.post("/password", status_code=status.HTTP_204_NO_CONTENT)
+async def change_password(
+    req: ChangePasswordRequest,
+    current_user: str = Depends(get_current_user),
+) -> None:
+    """修改当前用户密码；成功后之前签发的所有 token 立即失效。
+
+    「改完当前 token 也失效」是刻意的：写下的 pwd_changed 一定晚于本次请求
+    token 的 iat，所以下一次请求就会 401，前端重新登录。不做例外，避免出现
+    「同一个 token 既能改密又能继续用」的灰色地带。
+    """
+    await _verify_user_password(current_user, req.old_password)
+
+    async with get_session() as session:
+        user = (
+            await session.execute(select(User).where(User.username == current_user))
+        ).scalar_one_or_none()
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="账号不存在"
+            )
+        user.hashed_password = hash_password(req.new_password)
+
+    redis = await get_redis()
+    # 记录改密时刻而不是布尔标记：iat < 该时刻的 token 全部失效。
+    # 用 time.time() 的浮点秒，同一秒内「先签发、后改密」也能分出先后。
+    await redis.set(
+        PASSWORD_CHANGED_KEY.format(username=current_user),
+        time.time(),
+        ex=ACCOUNT_STATE_TTL,
+    )
+
+
+@router.delete("/account", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_account(
+    req: DeleteAccountRequest,
+    current_user: str = Depends(get_current_user),
+) -> None:
+    """注销当前账号：库里的数据按序显式删除，随后清磁盘与 Redis。
+
+    只按 JWT 里的 username 删，不接受任何来自请求体的用户名/用户 id。
+    """
+    await _verify_user_password(current_user, req.password)
+
+    # 事务在 delete_account 返回时已经提交；磁盘删除放在提交之后，
+    # 避免「库回滚了、文件已经没了」。
+    file_paths = await account_service.delete_account(username=current_user)
+    for path in file_paths:
+        # 复用 file_service 的目录白名单：DB 里的 file_path 万一被写坏成任意
+        # 路径，也不该让注销接口变成任意文件删除器；删失败只记日志。
+        file_service._remove_stored_file(path)
+
+    redis = await get_redis()
+    # 偏好缓存与登录失败计数都按 username 存，账号没了就不该继续占着。
+    await redis.delete(
+        PREFS_KEY.format(user_id=current_user),
+        LOGIN_FAIL_KEY.format(username=current_user),
+    )
+    # 标记存在期间，该用户名的旧 token（含 refresh）一律拒绝；
+    # TTL 跟 refresh token 生命周期一致，同名重注册时由 /register 清掉。
+    await redis.set(
+        DELETED_USER_KEY.format(username=current_user), "1", ex=ACCOUNT_STATE_TTL
+    )

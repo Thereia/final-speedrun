@@ -14,6 +14,21 @@ PREFS_TTL = 1800
 # JWT 黑名单：TTL 由调用方按 token 剩余有效期计算，不设固定值
 BLACKLIST_KEY = "blacklist:{jti}"
 
+# 账号级失效标记：TTL 统一取 refresh token 的 7 天，理由是「谁还可能带着旧凭据」。
+# access token 只有 15 分钟，但 refresh token 能在 7 天内不断换发新的 access；
+# 标记必须活到最后一个旧 refresh 自然过期，否则删号/改密后第 16 分钟起，
+# 拿旧 refresh 换发就会重新拿到可用的 access。7 天后旧 refresh 已不可能有效，
+# 标记再留着只会白占内存。
+ACCOUNT_STATE_TTL = 7 * 24 * 3600
+
+# 改密码时刻（epoch 秒，带小数以区分同一秒内的签发顺序）。
+# token 的 iat 早于它即视为改密前签发的旧凭据。
+PASSWORD_CHANGED_KEY = "pwd_changed:{username}"
+
+# 已删账号标记：值任意，存在即表示该用户名已注销。
+# 与 refresh token 生命周期绑定，见 ACCOUNT_STATE_TTL 的说明。
+DELETED_USER_KEY = "deleted_user:{username}"
+
 # 登录失败计数（防撞库的封禁判断）
 LOGIN_FAIL_KEY = "login_fail:{username}"
 LOGIN_FAIL_TTL = 900
