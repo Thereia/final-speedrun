@@ -223,13 +223,17 @@ class ChatRepository:
         ]
 
     async def list_conversations(self, notebook_id: str) -> list[dict]:
-        """笔记本内的会话列表：置顶优先，其次最近消息倒序（左侧历史会话列表用）。"""
+        """笔记本内的会话列表：置顶优先，其次最近消息倒序（左侧历史会话列表用）。
+
+        已归档的会话**照样返回**：前端自己按 is_archived 分组，服务端不帮它过滤，
+        排序口径也不因归档而变。
+        """
         async with self._session() as session:
             rows = (
                 await session.execute(
                     text(
                         "SELECT c.id, c.title, c.created_at, c.last_message_at, "
-                        "       c.is_pinned, COUNT(m.id) AS message_count "
+                        "       c.is_pinned, c.archived_at, COUNT(m.id) AS message_count "
                         "FROM conversations c "
                         "LEFT JOIN messages m ON m.conversation_id = c.id "
                         "WHERE c.notebook_id = :nid "
@@ -250,6 +254,7 @@ class ChatRepository:
                 "last_message_at": _iso(row["last_message_at"]),
                 "message_count": row["message_count"],
                 "is_pinned": bool(row["is_pinned"]),
+                "is_archived": bool(row["archived_at"]),
             }
             for row in rows
         ]
@@ -260,11 +265,18 @@ class ChatRepository:
         *,
         title: str | None = None,
         is_pinned: bool | None = None,
+        is_archived: bool | None = None,
     ) -> dict | None:
-        """改标题 / 置顶状态（只改传入的字段），返回更新后的会话摘要。
+        """改标题 / 置顶 / 归档状态（只改传入的字段），返回更新后的会话摘要。
 
-        COALESCE 让「没传」与「传了 false」区分得开：没传 = NULL = 保持原值，
-        is_pinned=false 是有效值。CAST 不能省：asyncpg 无法推断 NULL 参数的类型。
+        title 与 is_pinned 走 COALESCE：「没传」= NULL = 保持原值，false 是有效值。
+        archived_at 不能这么写——取消归档要把列写回 NULL，而 COALESCE 的 NULL
+        语义正好是「保持原值」。所以用 CASE 区分三态：没传保持、true 写当前时间、
+        false 写 NULL。CAST 不能省：asyncpg 无法推断 NULL 参数的类型。
+
+        时间用 now() AT TIME ZONE 'UTC' 而不是裸 now()：now() 是 timestamptz，直接
+        存进 timestamp 列会按服务器 TimeZone 换算（本机是 +08），与 created_at
+        （Python utcnow）差一个时区。这里固定成 UTC 的 naive 时间，同表同一把尺子。
         """
         cid = uuid.UUID(str(conversation_id))
         async with self._session() as session:
@@ -273,13 +285,24 @@ class ChatRepository:
                     text(
                         "UPDATE conversations "
                         "SET title = COALESCE(CAST(:title AS varchar), title), "
-                        "    is_pinned = COALESCE(CAST(:is_pinned AS boolean), is_pinned) "
+                        "    is_pinned = COALESCE(CAST(:is_pinned AS boolean), is_pinned), "
+                        "    archived_at = CASE CAST(:is_archived AS boolean) "
+                        "        WHEN true THEN now() AT TIME ZONE 'UTC' "
+                        "        WHEN false THEN NULL "
+                        "        ELSE archived_at "
+                        "    END "
                         "WHERE id = :cid "
                         "RETURNING id, title, created_at, last_message_at, is_pinned, "
+                        "  archived_at, "
                         "  (SELECT COUNT(*) FROM messages m "
                         "   WHERE m.conversation_id = conversations.id) AS message_count"
                     ),
-                    {"title": title, "is_pinned": is_pinned, "cid": cid},
+                    {
+                        "title": title,
+                        "is_pinned": is_pinned,
+                        "is_archived": is_archived,
+                        "cid": cid,
+                    },
                 )
             ).mappings().first()
 
@@ -292,6 +315,7 @@ class ChatRepository:
             "last_message_at": _iso(row["last_message_at"]),
             "message_count": row["message_count"],
             "is_pinned": bool(row["is_pinned"]),
+            "is_archived": bool(row["archived_at"]),
         }
 
     async def delete_conversation(self, conversation_id: str) -> None:
@@ -573,13 +597,16 @@ async def update_conversation(
     *,
     title: str | None = None,
     is_pinned: bool | None = None,
+    is_archived: bool | None = None,
     repository: ChatRepository | None = None,
     notebooks: NotebookService | None = None,
 ) -> dict:
-    """重命名 / 置顶会话（只改传入的字段），返回更新后的会话摘要。
+    """重命名 / 置顶 / 归档会话（只改传入的字段），返回更新后的会话摘要。
 
     归属口径与读历史一致：**先判笔记本归属，再碰会话**；不属于该笔记本的会话
     一律 404，不区分 403——否则 conversation_id 就成了一条跨笔记本探测信道。
+
+    三个字段互相独立：只改归档状态不会动标题和置顶，反之亦然。
     """
     repo = repository or default_repository
     notebooks = notebooks or notebook_service
@@ -596,6 +623,7 @@ async def update_conversation(
         conversation["conversation_id"],
         title=normalized_title,
         is_pinned=is_pinned,
+        is_archived=is_archived,
     )
     # 权限判定之后行被并发删掉：结果与「本来就没有」一致
     if updated is None:
@@ -605,6 +633,7 @@ async def update_conversation(
         conversation_id=conversation["conversation_id"],
         title_changed=normalized_title is not None,
         is_pinned=is_pinned,
+        is_archived=is_archived,
     )
     return updated
 

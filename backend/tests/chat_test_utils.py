@@ -293,6 +293,8 @@ class InMemoryChatRepository:
             "notebook_id": notebook_id,
             "title": title,
             "is_pinned": False,
+            # 与真实表对齐：NULL 表示未归档
+            "is_archived": False,
             "created_at": now,
             "last_message_at": now,
         }
@@ -328,6 +330,7 @@ class InMemoryChatRepository:
                 ),
                 "message_count": len(self.messages[meta["conversation_id"]]),
                 "is_pinned": meta["is_pinned"],
+                "is_archived": meta.get("is_archived", False),
             }
             for meta in rows
         ]
@@ -338,6 +341,7 @@ class InMemoryChatRepository:
         *,
         title: str | None = None,
         is_pinned: bool | None = None,
+        is_archived: bool | None = None,
     ) -> dict | None:
         meta = self.conversations.get(conversation_id)
         if meta is None:
@@ -346,6 +350,8 @@ class InMemoryChatRepository:
             meta["title"] = title
         if is_pinned is not None:
             meta["is_pinned"] = is_pinned
+        if is_archived is not None:
+            meta["is_archived"] = is_archived
         return {
             "conversation_id": meta["conversation_id"],
             "title": meta["title"],
@@ -357,6 +363,7 @@ class InMemoryChatRepository:
             ),
             "message_count": len(self.messages[conversation_id]),
             "is_pinned": meta["is_pinned"],
+            "is_archived": meta.get("is_archived", False),
         }
 
     async def delete_conversation(self, conversation_id: str) -> None:

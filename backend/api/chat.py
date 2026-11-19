@@ -6,7 +6,7 @@
     POST /api/notebooks/{notebook_id}/chat/stream                SSE 逐帧
     GET  /api/notebooks/{notebook_id}/conversations              历史会话列表
     GET  /api/notebooks/{notebook_id}/conversations/{id}/messages 某个会话的消息
-    PATCH  .../conversations/{id}                                重命名 / 置顶
+    PATCH  .../conversations/{id}                                重命名 / 置顶 / 归档
     DELETE .../conversations/{id}                                删除会话及其消息
 
 这里只做三件事：参数校验、身份注入、把服务层的结果编码成 JSON 或 SSE。
@@ -84,18 +84,25 @@ class ConversationItem(BaseModel):
     message_count: int = 0
     # 置顶会话在列表里排最前；前端据此渲染图钉状态
     is_pinned: bool = False
+    # 已归档会话仍在列表里（前端自己分组），排序口径不受归档影响
+    is_archived: bool = False
 
 
 class ConversationUpdate(BaseModel):
-    """PATCH 请求体：两个字段至少给一个，否则 422（空 PATCH 是客户端 bug）。"""
+    """PATCH 请求体：三个字段至少给一个，否则 422（空 PATCH 是客户端 bug）。"""
 
     title: str | None = None
     is_pinned: bool | None = None
+    is_archived: bool | None = None
 
     @model_validator(mode="after")
     def _require_at_least_one_field(self):
-        if self.title is None and self.is_pinned is None:
-            raise ValueError("至少提供 title 或 is_pinned 之一")
+        if (
+            self.title is None
+            and self.is_pinned is None
+            and self.is_archived is None
+        ):
+            raise ValueError("至少提供 title、is_pinned 或 is_archived 之一")
         return self
 
 
@@ -211,7 +218,11 @@ async def get_conversations(
     notebook_id: str,
     current_user: str = Depends(get_current_user),
 ):
-    """笔记本内的历史会话（左侧栏）：按最近消息倒序，含消息条数。"""
+    """笔记本内的历史会话（左侧栏）：按最近消息倒序，含消息条数。
+
+    已归档的会话也返回（is_archived=True），前端自己分成「已归档」分组；
+    排序口径是 is_pinned DESC, last_message_at DESC NULLS LAST, created_at DESC。
+    """
     items = await list_conversations(
         notebook_id,
         current_user,
@@ -253,10 +264,11 @@ async def patch_conversation(
     req: ConversationUpdate,
     current_user: str = Depends(get_current_user),
 ):
-    """重命名 / 置顶会话；两个字段至少给一个。
+    """重命名 / 置顶 / 归档会话；三个字段至少给一个。
 
     归属口径与读历史一致：别的笔记本的会话 id 一律 404，不给跨笔记本探测留信道。
-    标题为空或超过 100 字按 422 拒绝（不静默截断）。
+    标题为空或超过 100 字按 422 拒绝（不静默截断）。归档只改 archived_at，
+    不删消息、也不把会话从列表里摘掉。
     """
     data = await update_conversation(
         notebook_id,
@@ -264,6 +276,7 @@ async def patch_conversation(
         current_user,
         title=req.title,
         is_pinned=req.is_pinned,
+        is_archived=req.is_archived,
         repository=repository,
         notebooks=notebooks,
     )

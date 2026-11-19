@@ -174,6 +174,9 @@ class Conversation(Base):
     is_pinned = Column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    # 归档时间：NULL = 未归档，非空 = 已归档。归档只影响前端分组，不删数据，
+    # 会话也不会从列表里消失（排序口径与不归档时一致）。
+    archived_at = Column(DateTime)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     last_message_at = Column(DateTime)
 
