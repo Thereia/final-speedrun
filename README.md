@@ -123,6 +123,7 @@ docker compose up -d --build
 | PATCH / DELETE | `/notebooks/{id}` | 重命名 / 删除（级联） |
 | POST | `/notebooks/{id}/files` | 上传（multipart，字段名 `file`），返回 `chunk_count` 与 `deduped` |
 | PATCH / DELETE | `/notebooks/{id}/files/{fid}` | 启用/停用 / 移除关系 |
+| GET | `/notebooks/{id}/files/{fid}/raw` | 取回原文件（原文定位用；inline，归属校验，越界 404） |
 | POST | `/notebooks/{id}/chat/stream` | SSE 流式问答 |
 | POST | `/notebooks/{id}/chat` | 同一请求体的非流式版本 |
 | GET | `/notebooks/{id}/conversations` | 会话列表（置顶优先，最近消息倒序） |
@@ -205,6 +206,7 @@ docs/                    # ROADMAP、ADR、验收记录、基线
 1. **回答的证据链**：compose 只读工具输出，读不到检索原文。实测两次「材料里有却说没有」，见 [e2e-baseline](docs/e2e-baseline.md)。
 2. **首 token 33–75 秒**：首字前有 3–4 段串行 LLM 调用（A/B 路径更慢），且长 prompt 会显著抬高网关 TTFT。
 3. **检索粒度**：按字符切块，短文档整篇只有 1 个 chunk，「命中 1 段」约等于整篇。
+4. **原文定位只有地基**：sources 已带 `file_id`/`page_number`，`openPdfAt` 与取文件接口可用，但**界面上还没有入口**——等 agent 引用语义定稿后接角标。
 4. **偏好学习**：LLM 提取分支要求 `recent_history`，但调用方从未传，实际只有关键词规则在工作。
 5. **生成绑定请求**：无 job 队列，关页面即取消；后台生成与完成通知未做。
 6. **未验证**：Docker 构建、大文件 PDF 解析质量。
