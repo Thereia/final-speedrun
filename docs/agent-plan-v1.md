@@ -73,7 +73,7 @@ CREATE TABLE generation_runs (
 | 阶段 | 天 | 做什么 | 验收 |
 |---|---|---|---|
 | P0 度量 | D1 上午 | 读回 usage 分片（`llm/chat.py:105-108` 现在直接 `continue` 丢掉），逐跳记录 prompt/completion tokens | 6 用例各 1 轮，token 计数为 null 的调用 = 0 |
-| P1 可靠性骨架 | D1 下午–D3 | 008 迁移、`write_failed_turn`、seq + last_seq、超时三数、text/json 重试、前端失败气泡+重试+跳号提示 | 新增 ≥12 条测试，245 → ≥257 全绿；人为断网 1 次 → 0 行；上游 500 一次 → 1 行 failed，重试成功后 messages 行数**不变**；注入跳号 → 前端置 interrupted |
+| P1 可靠性骨架 | D1 下午–D3 | 008 迁移、复用 `write_turn(status=failed, error_code=…)` 写失败行（不另起方法）、seq + last_seq、超时三数、text/json 重试、前端失败气泡+重试+跳号提示 | 新增 ≥12 条测试，245 → ≥257 全绿；人为断网 1 次 → 0 行；上游 500 一次 → 1 行 failed，重试成功后 messages 行数**不变**；注入跳号 → 前端置 interrupted |
 | P2 证据链（ADR-002） | D4–D8 | 删 `extract_kp`/`select_tools`、证据直送 compose、编号目录前置、三态显式（未检索到/未装入/未覆盖） | 6 用例 ×3 轮 = 18 次：通过 18/18；「明写却答没有」3 → 0；事实点 5/9 → 9/9；首字 P50 ≤15s、P90 ≤20s、整轮 P50 ≤45s（取自 runs）；6 个反例违规 0（`agent-design-review.md:238-245`） |
 | P3 外壳 | D9–D10 | 失败气泡样式、取消文案、断流提示；回归取消与重新生成 | 前端 229 → ≥240 条；取消/失败重试/断流 3 场景手测各 1 次通过 |
 | P4 可复现 | D11 | Docker build + compose + CI 四命令（`ROADMAP.md:25`） | `docker compose up` 冷启动 ≤90s 且 `/api/health` 200；CI 四条命令全绿 |
