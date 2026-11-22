@@ -11,7 +11,7 @@ api/chat.py 只剩 HTTP 适配（参数校验、身份注入、把结果编码�
 
     run(turn)              一次性 JSON：把事件流收干，拼成 ChatResult
     prepare(turn)          归属校验 + 会话定位 + 历史加载（403/404 能在流打开前返回）
-    stream_events(turn)    逐帧产出事件（形状见 agent/events.py）
+    stream_events(turn)    准备状态 + 转发帧（形状见 agent/events.py，执行见 agent/runner.py）
 
 为什么不用 checkpointer
 ----------------------
@@ -24,7 +24,8 @@ api/chat.py 只剩 HTTP 适配（参数校验、身份注入、把结果编码�
 会话 id 在 prepare 阶段就生成，但**不写库**（库里还查不到它）；conversations +
 用户消息 + 助手消息由 write_turn 在 `async for` 之后、于同一个事务里一次写完。
 客户端断开时异步生成器被 close，`async for` 之后的代码根本不会执行——所以取消
-（以及图抛异常）时这个会话与这一轮问答一条记录都不留。
+（以及图抛异常）时这个会话与这一轮问答一条记录都不留。这段顺序（跑图 → 累积 →
+落库 → done）在 agent/runner.py 的 TurnRunner 里，本模块只负责准备状态与转发帧。
 
 旧实现是「用户消息开流前先落库、助手消息流结束后再写」，取消后会剩一条没人回答
 的提问，用户刷新看到的就是「我生成的内容丢了」。因此**不要**把 write_turn 挪进
@@ -57,8 +58,8 @@ import structlog
 from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import text
 
-from agent import events
 from agent.graph import graph as default_graph
+from agent.runner import TurnOutcome, TurnRunner
 from agent.state import AgentState
 from config import get_settings
 from exceptions import NotFoundException, ValidationError
@@ -72,10 +73,6 @@ logger = structlog.get_logger()
 # 进程级单例：都无状态（图没有 checkpointer；仓储只持有 session 工厂，构造时不连库），
 # 可安全复用到整个进程生命周期
 default_learner = PreferenceLearner()
-
-# 图的两种输出流：custom = 节点写的事件，values = 每个节点之后的完整状态。
-# 前者驱动 SSE，后者给收尾帧取 knowledge_points / selected_tools。
-STREAM_MODES = ["custom", "values"]
 
 # 会话标题长度：取首条用户消息的前 N 个字符，不额外调 LLM（ADR-001）
 TITLE_MAX_CHARS = 20
@@ -857,8 +854,13 @@ async def stream_events(
     调用前必须先 await prepare(turn)：本函数假定 notebook_id / conversation_id
     已校验，历史已加载。
 
-    落库发生在 `async for` **之后**：客户端断开时这个异步生成器被 close，循环
-    之后的代码不会执行，于是取消 = 本轮不留痕。不要把它挪进 finally。
+    这里只剩三件事：准备本轮状态（_initial_state）、把「这一轮是谁」翻成落库参数
+    （write_args）、把帧原样转发出去。跑图 → 累积产物 → 落库 → done 的顺序在
+    agent/runner.py 的 TurnRunner 里，本函数不再重复那段循环。
+
+    落库发生在 `async for` **之后**（TurnRunner 内部）：客户端断开时这个异步
+    生成器被 close，循环之后的代码不会执行，于是取消 = 本轮不留痕。不要把它
+    挪进 finally。
     """
     graph = default_graph if graph is None else graph
     learner = default_learner if learner is None else learner
@@ -877,61 +879,34 @@ async def stream_events(
             session_id=conversation_id,
         )
 
-    final_state: dict = {}
-    answer_parts: list[str] = []
-    sources: list[dict] = []
-    # 本轮经过的阶段（中文文案，按到达顺序去重）。落库后历史会话也能看到流程。
-    stage_labels: list[str] = []
+    # 落库参数：执行器只产出 answer / sources / stages / final_state，「这一轮是谁」
+    # 由这里补上。整轮成功才落库：会话 + 提问 + 回答在一个事务里一次写完（重新
+    # 生成时是「删末尾旧回答 + 写新回答」，不新增提问、不动会话标题）。
+    def write_args(outcome: TurnOutcome) -> dict:
+        return {
+            "conversation_id": conversation_id,
+            "notebook_id": prepared.notebook_id,
+            "is_new": prepared.is_new,
+            "title": _title_from(turn.message),
+            # 重新生成不新增提问：提问已经在库里，再写一条历史就重复了
+            "user_message": None if turn.regenerate else turn.message,
+            "answer": outcome.answer,
+            "sources": outcome.sources,
+            "stages": outcome.stages,
+            "selected_tools": outcome.final_state.get("selected_tools", []),
+            "replace_last_assistant": prepared.replace_last_assistant,
+        }
 
-    async for mode, chunk in graph.astream(
-        _initial_state(prepared), stream_mode=STREAM_MODES
-    ):
-        if mode == "custom":
-            # 节点写的帧原样转发，服务层不重排、不改写
-            if isinstance(chunk, dict) and "type" in chunk:
-                if chunk["type"] == "token":
-                    answer_parts.append(chunk.get("text", ""))
-                elif chunk["type"] == "sources":
-                    sources = chunk.get("sources", [])
-                elif chunk["type"] == "stage":
-                    # 阶段文案 + 该步拿到的真实数据，拼成一行存库。
-                    # 只存节点名的话，历史会话里的「本轮流程」永远只有六个固定词。
-                    label = chunk.get("label")
-                    if label:
-                        detail = chunk.get("detail")
-                        text = f"{label} · {detail}" if detail else label
-                        if text not in stage_labels:
-                            stage_labels.append(text)
-                yield chunk
-        else:
-            final_state = chunk
-
-    # 作答正文以"用户实际看到的 token 序列"为准；两者本应一致，取不到时回落到状态
-    answer = "".join(answer_parts) or final_state.get("final_response", "")
-
-    # 整轮成功才落库：会话 + 提问 + 回答在一个事务里一次写完（重新生成时是
-    # 「删末尾旧回答 + 写新回答」，不新增提问、不动会话标题）。
-    # 这一行必须在 async for 之后——客户端断开时异步生成器被 close，这里的代码
-    # 根本不会执行，取消因此等于「本轮不留痕」。挪进 finally 就会写一半，别动。
-    await repo.write_turn(
-        conversation_id=conversation_id,
-        notebook_id=prepared.notebook_id,
-        is_new=prepared.is_new,
-        title=_title_from(turn.message),
-        # 重新生成不新增提问：提问已经在库里，再写一条历史就重复了
-        user_message=None if turn.regenerate else turn.message,
-        answer=answer,
-        sources=sources,
-        stages=stage_labels,
-        selected_tools=final_state.get("selected_tools", []),
-        replace_last_assistant=prepared.replace_last_assistant,
-    )
-
-    yield events.done(
-        conversation_id=conversation_id,
-        knowledge_points=final_state.get("knowledge_points", []),
-        selected_tools=final_state.get("selected_tools", []),
-    )
+    runner = TurnRunner(graph, repo)
+    stream = runner.run(prepared, state_builder=_initial_state, persist=write_args)
+    try:
+        # 帧原样转发：顺序、形状、done 都归执行器管，服务层不重排、不改写
+        async for event in stream:
+            yield event
+    finally:
+        # 取消 / 出错时把内层执行器一并关掉（它停在循环里的 yield 上，跳过落库）。
+        # 这一句只清资源，不写库：persist 在生成器体内、async for 之后。
+        await stream.aclose()
 
 
 async def run(
