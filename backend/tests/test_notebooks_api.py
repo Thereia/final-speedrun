@@ -79,12 +79,17 @@ async def _upload(client, notebook_id, headers, filename="os-ch3.docx"):
 
 @pytest.mark.asyncio
 async def test_create_all_is_idempotent_and_creates_six_tables():
-    """验收 1：六张表建好，重跑建表逻辑幂等不报错。"""
+    """验收 1：六张表建好，重跑建表逻辑幂等不报错。
+
+    ADR-001 的六张表之外，migration 008 的 generation_runs 也要能从
+    create_all 这条路建出来（新库不走迁移，两条路必须给出同一套表）。
+    """
     from storage.database import Base
     from storage.models import (
         Chunk,
         Conversation,
         DocumentFile,
+        GenerationRun,
         Message,
         Notebook,
         NotebookFile,
@@ -111,6 +116,7 @@ async def test_create_all_is_idempotent_and_creates_six_tables():
             NotebookFile.__tablename__,
             Conversation.__tablename__,
             Message.__tablename__,
+            GenerationRun.__tablename__,
         } <= tables
 
 

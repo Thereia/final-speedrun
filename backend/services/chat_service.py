@@ -36,6 +36,11 @@ finally：那会让取消重新变成「写一半」。
 最近 4 条（2 轮）。参数在 config（CHAT_HISTORY_MAX_TOKENS / CHAT_HISTORY_MIN_MESSAGES）：
 本网关首字延迟随 prompt 长度陡增，上下文大小直接影响用户等待。
 
+「存全部」不等于「喂全部」：非 ok 的消息（failed / interrupted，见
+storage/models.py 的 MESSAGE_STATUS_*）**不进 prompt**——半截回答会让模型
+照着自己的半截话继续写。筛在 select_for_model，截断仍是 select_recent，
+两件事分开：历史面板照旧显示失败的半截回答，只有喂模型的那一侧滤掉。
+
 依赖注入
 --------
 graph / learner / repository / notebook_service 都由调用方传入（默认取进程级
@@ -60,6 +65,7 @@ from exceptions import NotFoundException, ValidationError
 from preferences.learner import PreferenceLearner
 from services.notebook_service import NotebookService, notebook_service
 from storage.database import get_session
+from storage.models import MESSAGE_STATUS_OK
 
 logger = structlog.get_logger()
 
@@ -197,13 +203,18 @@ class ChatRepository:
         一并带出 sources / stages / selected_tools：历史面板要展示「这条回答引用了
         哪些切片、经过哪些阶段、选了哪些工具」，而喂模型的那一侧只取 content，
         多带几个字段不影响 prompt。
+
+        status / error_code（migration 008）：这条消息的终态与失败原因码。
+        **这里一条都不滤**——历史面板要看到失败的半截回答，重新生成要靠
+        「库里最后一条 user / assistant」定位；「哪条能喂回模型」是
+        select_for_model 的职责，两件事别混在一起。
         """
         async with self._session() as session:
             rows = (
                 await session.execute(
                     text(
                         "SELECT role, content, sources, stages, selected_tools, "
-                        "created_at FROM messages "
+                        "status, error_code, created_at FROM messages "
                         "WHERE conversation_id = :cid ORDER BY created_at, id"
                     ),
                     {"cid": uuid.UUID(str(conversation_id))},
@@ -217,6 +228,8 @@ class ChatRepository:
                 "sources": row["sources"],
                 "stages": row["stages"],
                 "selected_tools": row["selected_tools"],
+                "status": row["status"],
+                "error_code": row["error_code"],
                 "created_at": row["created_at"],
             }
             for row in rows
@@ -501,6 +514,26 @@ def select_recent(
     return selected
 
 
+def select_for_model(history: Iterable[dict]) -> list[dict]:
+    """筛出能喂回模型的历史行：只留终态为 'ok' 的消息（ADR-002 §二.3）。
+
+    为什么必须筛：失败 / 中断的行里是「生成失败」的半截正文或错误文案。把它当
+    自己上一版回答喂回去，模型会顺着这半截话继续写（甚至把错误文案当结论）。
+
+    缺 status 的行按 'ok' 处理：read 路径之外的调用方（内存仓储、旧测试替身）
+    没有这一列；不这么兜，它们会在过滤这一步整片消失。真实库里该列 NOT NULL
+    DEFAULT 'ok'，不存在缺值。
+
+    过滤放在截断**之前**：非 ok 的行不该占用 token 预算，否则一条失败的长回答
+    能把真正有用的历史挤出窗口。
+    """
+    return [
+        row
+        for row in history
+        if (row.get("status") or MESSAGE_STATUS_OK) == MESSAGE_STATUS_OK
+    ]
+
+
 def _title_from(message: str) -> str:
     """用首条用户消息的前 20 个字做会话标题（不额外调 LLM）。"""
     title = " ".join((message or "").split())[:TITLE_MAX_CHARS]
@@ -569,6 +602,10 @@ async def load_conversation_messages(
             "sources": row.get("sources"),
             "stages": row.get("stages"),
             "selected_tools": row.get("selected_tools"),
+            # 终态：前端要区分「完整回答 / 失败 / 被中断」。缺值按 ok 兜底，
+            # 与 select_for_model 的兜底同一口径（内存替身没有这一列）。
+            "status": row.get("status") or MESSAGE_STATUS_OK,
+            "error_code": row.get("error_code"),
         }
         for row in rows
     ]
@@ -716,7 +753,7 @@ async def prepare(
         # 新 id 库里必然没有消息，不去查（查了也是一次空扫）
         history = []
 
-    selected = select_recent(history)
+    selected = select_recent(select_for_model(history))
 
     prepared_turn = replace(
         turn,
@@ -766,7 +803,10 @@ async def _regenerate_context(
         raise ValidationError("这个会话还没有可重新生成的提问")
     trailing = rows[last_user + 1 :]
     return (
-        rows[:last_user],
+        # 与普通轮次同一口径：失败 / 中断的行不能进 prompt，否则模型会顺着
+        # 上一轮的失败文案继续写。重新生成的「替换」语义不受影响——替换的是
+        # 末尾那条 assistant（哪怕是 failed），由 write_turn 负责。
+        select_for_model(rows[:last_user]),
         bool(trailing) and trailing[-1]["role"] == "assistant",
         rows[last_user]["content"],
     )

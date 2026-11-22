@@ -186,8 +186,20 @@ class Conversation(Base):
     )
 
 
+# 一条消息的持久化终态（ADR-002 §二.3；migration 008 加列）。
+# ok = 完整回答；failed = 生成失败（带 error_code）；interrupted = 生成中被中断。
+# 只有 ok 能喂回模型：半截回答会让模型照着自己的半截话继续写。
+MESSAGE_STATUS_OK = "ok"
+MESSAGE_STATUS_FAILED = "failed"
+MESSAGE_STATUS_INTERRUPTED = "interrupted"
+
+
 class Message(Base):
-    """对话消息（role=user/assistant；assistant 行带引用来源）"""
+    """对话消息（role=user/assistant；assistant 行带引用来源）
+
+    status / error_code 是 migration 008 加的终态列：本切片只读不写——落库仍然
+    走 write_turn 的整轮一次写入，所以新行一律靠列的 DEFAULT 落成 'ok'。
+    """
     __tablename__ = "messages"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -205,6 +217,51 @@ class Message(Base):
     # 本轮选中的工具名（如 ["knowledge_explainer", "quiz_generator"]）。
     # 原先只出现在 done 帧里，历史会话回看时工具列表会丢。只对 assistant 行有意义。
     selected_tools = Column(JSONB)
+    # 这条消息的终态：ok / failed / interrupted。默认 'ok'：整轮一次写入的旧数据
+    # 与现有写路径都不显式写它，靠列默认值落成完成态（migration 008）。
+    status = Column(
+        String(16),
+        nullable=False,
+        default=MESSAGE_STATUS_OK,
+        server_default=text("'ok'"),
+    )
+    # 失败原因码（upstream_5xx / timeout_chunk / timeout_total …），只有非 ok 才有
+    error_code = Column(String(32))
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (Index("ix_messages_conv", "conversation_id", "created_at"),)
+
+
+class GenerationRun(Base):
+    """一次生成的终态记录（ADR-002 §二.6 / docs/agent-plan-v1.md §1.2）。
+
+    **只写终态**（completed / failed），从不预写 running：没有 running 行就没有
+    「重启后永远活着的假行」，因此不需要心跳、不需要 60s 扫描器、不需要启动恢复。
+    可回答的数字只有三个：失败率、首字 P50/P90、attempts 分布。
+
+    message_id 可空且唯一：一轮失败但库里没有对应消息行时（重新生成失败只写
+    run，不动 messages），这一列就是 NULL；PG 的唯一约束不限制多行 NULL。
+
+    刻意不建外键：本切片按 agent-plan-v1 §1.2 的列定义建表，删会话后残留的
+    run 行与它的清理策略留给后续切片（已在交付说明里记为不一致项）。
+    """
+    __tablename__ = "generation_runs"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    conversation_id = Column(UUID(as_uuid=True), nullable=False)
+    message_id = Column(UUID(as_uuid=True), unique=True)
+    status = Column(String(16), nullable=False)  # completed / failed
+    error_code = Column(String(32))
+    # 同一提问重试多次时递增（口径见 agent-plan-v1 §5-1）
+    attempt_no = Column(Integer, nullable=False, default=1, server_default=text("1"))
+    first_token_ms = Column(Integer)
+    total_ms = Column(Integer)
+    frame_count = Column(Integer)
+    # server_default 与 migration 008 的 DEFAULT now() 对齐：走裸 SQL 的写入方
+    # 也能拿到时间（注意那是服务器时区的 timestamptz 换算值，写入方应显式传 UTC）。
+    created_at = Column(
+        DateTime,
+        nullable=False,
+        default=datetime.utcnow,
+        server_default=text("now()"),
+    )

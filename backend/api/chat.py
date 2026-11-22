@@ -127,6 +127,11 @@ class MessageItem(BaseModel):
     stages: list[str] | None = None
     # 本轮选中的工具名。Pydantic 不加字段会静默丢掉——历史会话的工具列表因此一直丢。
     selected_tools: list[str] | None = None
+    # 这条消息的终态（ADR-002 §二.3）：ok / failed / interrupted。旧前端忽略新字段
+    # 即可照常渲染；带默认值是为了历史 JSON 里没有它时仍 200 而不是 422。
+    status: str = "ok"
+    # 失败原因码（upstream_5xx / timeout_chunk / timeout_total …），只有非 ok 才有
+    error_code: str | None = None
 
 
 class MessageListResponse(BaseModel):
