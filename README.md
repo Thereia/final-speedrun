@@ -75,7 +75,7 @@ cp backend/.env.example backend/.env
 ### 3. 建库
 
 - **新库**：首次启动自动 `CREATE EXTENSION vector` + `create_all` 建全部表。
-- **已有库 / 升级**：`migrations/` 下的脚本按序手工执行（003 → 007），幂等，可重复跑。**必须先于新代码部署**——新代码的 SELECT/INSERT 直接引用这些列。
+- **已有库 / 升级**：`migrations/` 下的脚本按序手工执行（003 → 009），幂等，可重复跑。**必须先于新代码部署**——新代码的 SELECT/INSERT 直接引用这些列。
 
 ### 4. 起后端
 
