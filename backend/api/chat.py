@@ -321,16 +321,41 @@ def _frame(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False, separators=(',', ':'))}\n\n"
 
 
+def _with_seq(event: dict, seq: int) -> dict:
+    """给一帧补上序号（ADR-002 §二.5，注入点只在传输层）。
+
+    节点构造的帧保持纯函数、不带 seq；序号是「这一路 SSE 输出」的属性，所以在
+    编码前统一加。复制而不是原地改：同一帧对象可能已被观测点（on_event）拿去过。
+
+    done 额外带 last_seq（等于它自己的 seq）：光看 seq 有没有跳号，查不出「最后一
+    帧在传输途中丢了」——前面的序号照样稠密；带上总数，前端才能判定收全了没有。
+    """
+    sequenced = {**event, "seq": seq}
+    if event.get("type") == "done":
+        sequenced["last_seq"] = seq
+    return sequenced
+
+
 async def _sse_frames(prepared) -> AsyncIterator[str]:
+    seq = 0
     try:
         async for event in stream_events(
             prepared, graph=graph, learner=learner, repository=repository
         ):
-            yield _frame(event)
+            # 先编码成功再提交序号：编码抛错时号不消耗，后续帧仍稠密
+            next_seq = seq + 1
+            text = _frame(_with_seq(event, next_seq))
+            seq = next_seq
+            yield text
     except Exception as e:
         logger.error(
             "chat_stream_failed",
             error=str(e),
             conversation_id=getattr(prepared, "conversation_id", ""),
         )
-        yield _frame(events.error(f"对话失败: {str(e)}"))
+        # error 帧同样是这一路输出的一帧，接着已发出的序号往下编：撞号会被前端
+        # 当成重复帧丢掉，错误文案就看不见了。它不带 last_seq（这一轮没有收全）。
+        next_seq = seq + 1
+        text = _frame(_with_seq(events.error(f"对话失败: {str(e)}"), next_seq))
+        seq = next_seq
+        yield text

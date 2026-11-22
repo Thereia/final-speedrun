@@ -7,7 +7,9 @@ Postgres 与学习模式都留在服务层。这里用假执行器 + 假存储�
 2. 正文口径：``"".join(token) or final_state["final_response"]``；
 3. 落库恰好一次，参数齐全（answer / sources / stages / selected_tools）；
 4. 取消 = 不留痕：生成器被 close 时落库那一步根本不执行；
-5. 执行器抛异常：异常向上抛，且不落库（失败写库是下一刀）。
+5. 执行器抛异常：异常向上抛，且不落库（失败写库是下一刀）；
+6. 成功轮写一条 completed 运行记录（首字 / 整轮 / 帧数，时钟注入不 sleep）；
+   运行记录写失败只记日志，不影响本轮成功。
 
 这些都是**行为不变**的守卫：本切片只搬代码，不改任何一条口径。
 """
@@ -53,13 +55,17 @@ class ExplodingExecutor:
 
 
 class RecordingStore:
-    """TurnStore 的内存替身：只记录 write_turn 的调用参数。"""
+    """TurnStore 的内存替身：只记录 write_turn / write_run 的调用参数。"""
 
     def __init__(self) -> None:
         self.write_calls: list[dict] = []
+        self.runs: list[dict] = []
 
     async def write_turn(self, **kwargs) -> None:
         self.write_calls.append(kwargs)
+
+    async def write_run(self, **kwargs) -> None:
+        self.runs.append(kwargs)
 
 
 def _state(prepared) -> dict:
@@ -248,6 +254,91 @@ async def test_on_event_sees_every_frame_without_changing_them():
 
 
 # --------------------------------------------------------------------------
+# 运行记录：成功轮一条 completed，计时可注入（不在测试里等真实时间）
+# --------------------------------------------------------------------------
+
+
+class FakeClock:
+    """每次读表推进 50ms：计时只取决于调用次数，与真实时间无关。"""
+
+    def __init__(self, step: float = 0.05) -> None:
+        self._now = 0.0
+        self._step = step
+
+    def __call__(self) -> float:
+        self._now += self._step
+        return self._now
+
+
+@pytest.mark.asyncio
+async def test_successful_turn_records_completed_run_with_positive_timings():
+    """成功一轮只写一条 run（completed），首字 / 整轮 / 帧数三个数字都 > 0。
+
+    时钟由假时钟注入：断言的是「测到了正数」，不是某个墙钟阈值，测试不 sleep。
+    """
+    executor = ScriptedExecutor(
+        [
+            ("custom", events.stage("compose")),
+            ("custom", events.token("时间片")),
+            ("custom", events.token("轮转")),
+            ("values", {"knowledge_points": [], "selected_tools": []}),
+        ]
+    )
+    store = RecordingStore()
+
+    frames = [
+        frame
+        async for frame in TurnRunner(executor, store, clock=FakeClock()).run(
+            _prepared(), state_builder=_state, persist=_persist_spy([])
+        )
+    ]
+
+    assert len(store.runs) == 1, f"成功一轮应当只写一条 run：{store.runs}"
+    run = store.runs[0]
+    assert run["conversation_id"] == "conv-1"
+    assert run["status"] == "completed"
+    # 三个数字都测到了；首字不可能晚于整轮结束
+    assert run["first_token_ms"] > 0
+    assert run["total_ms"] > 0
+    assert run["total_ms"] >= run["first_token_ms"]
+    # 帧数 = 客户端实际收到的帧（stage + token×2 + done），不是只数 token
+    assert run["frame_count"] == len(frames) == 4
+    # write_turn 不动消息 id，本切片不建立 run 与消息的关联
+    assert run.get("message_id") is None
+
+
+class ExplodingRunStore(RecordingStore):
+    """消息写成功、运行记录写失败：模拟 generation_runs 表写挂。"""
+
+    async def write_run(self, **kwargs) -> None:
+        raise RuntimeError("generation_runs 写挂了")
+
+
+@pytest.mark.asyncio
+async def test_run_write_failure_does_not_break_the_successful_turn():
+    """运行记录写失败只记日志：回答已经落库，done 帧照发。
+
+    口径来自 ADR-002 §二.6：runs 是可查询的度量，不是回答的一部分——度量写失败
+    不能让用户看到的一轮成功对话变成错误。
+    """
+    executor = ScriptedExecutor(
+        [("custom", events.token("正文")), ("values", {"final_response": "正文"})]
+    )
+    store = ExplodingRunStore()
+
+    frames = [
+        frame
+        async for frame in TurnRunner(executor, store).run(
+            _prepared(), state_builder=_state, persist=_persist_spy([])
+        )
+    ]
+
+    # 消息照常写、回答照常收尾（帧序列一个不少）
+    assert len(store.write_calls) == 1
+    assert [frame["type"] for frame in frames] == ["token", "done"]
+
+
+# --------------------------------------------------------------------------
 # 取消 / 失败：落库那一步都不执行
 # --------------------------------------------------------------------------
 
@@ -322,4 +413,14 @@ def test_store_port_matches_repository_write_turn_signature():
 
     assert _param_shape(TurnStore.write_turn) == _param_shape(
         ChatRepository.write_turn
+    )
+
+
+def test_store_port_matches_repository_write_run_signature():
+    """运行记录的写入形状同样只有一处定义：端口与真实仓储逐字一致。"""
+    from agent.ports import TurnStore
+    from services.chat_service import ChatRepository
+
+    assert _param_shape(TurnStore.write_run) == _param_shape(
+        ChatRepository.write_run
     )

@@ -4,14 +4,14 @@
 一个存储接口。这里的两个 Protocol 就是后两样的形状：
 
     TurnExecutor    跑图：产出 (mode, chunk)，与 LangGraph 的 astream 同形
-    TurnStore       落库：只声明执行器用到的那一个写方法，与 write_turn 同形
+    TurnStore       落库：只声明执行器用到的两个写方法，与真实仓储同形
 
 为什么是 Protocol 而不是 import 具体实现：依赖只能向下，执行器在业务层，
 LangGraph 与 Postgres 在适配层。执行器 import 它们，等于把适配层钉进回合逻辑里，
 换成本地存储就得改执行器。两边各自满足形状即可，执行器一行不用动。
 
-TurnStore.write_turn 是 ChatRepository.write_turn 的镜像：改一边必须改另一边。
-tests/test_runner.py 里有一条签名比对用例守着这个漂移。
+TurnStore 的两个方法都是 ChatRepository 的镜像：改一边必须改另一边。
+tests/test_runner.py 里有两条签名比对用例守着这个漂移。
 """
 
 from __future__ import annotations
@@ -62,4 +62,24 @@ class TurnStore(Protocol):
         selected_tools: list[str] | None = None,
         replace_last_assistant: bool = False,
     ) -> None:
+        ...
+
+    async def write_run(
+        self,
+        *,
+        conversation_id: str,
+        status: str,
+        attempt_no: int = 1,
+        step_count: int = 1,
+        message_id: str | None = None,
+        error_code: str | None = None,
+        first_token_ms: int | None = None,
+        total_ms: int | None = None,
+        frame_count: int | None = None,
+    ) -> None:
+        """写一条生成终态记录：只写 completed / failed，从不写 running。
+
+        参数形状与 ChatRepository.write_run 逐字一致。执行器在成功轮里只用
+        conversation_id + status + 三个数字（首字耗时、整轮耗时、帧数）。
+        """
         ...

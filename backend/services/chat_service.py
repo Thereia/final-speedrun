@@ -25,7 +25,12 @@ api/chat.py 只剩 HTTP 适配（参数校验、身份注入、把结果编码�
 用户消息 + 助手消息由 write_turn 在 `async for` 之后、于同一个事务里一次写完。
 客户端断开时异步生成器被 close，`async for` 之后的代码根本不会执行——所以取消
 （以及图抛异常）时这个会话与这一轮问答一条记录都不留。这段顺序（跑图 → 累积 →
-落库 → done）在 agent/runner.py 的 TurnRunner 里，本模块只负责准备状态与转发帧。
+落库 → 运行记录 → done）在 agent/runner.py 的 TurnRunner 里，本模块只负责准备
+状态与转发帧。
+
+成功轮在消息落库之后还会写一条 generation_runs 终态记录（write_run，另一个事务）：
+首字耗时、整轮耗时、帧数。它是度量而不是回答的一部分，所以写失败时执行器只记
+日志，不影响这一轮已经成功的回答。
 
 旧实现是「用户消息开流前先落库、助手消息流结束后再写」，取消后会剩一条没人回答
 的提问，用户刷新看到的就是「我生成的内容丢了」。因此**不要**把 write_turn 挪进
@@ -450,6 +455,64 @@ class ChatRepository:
             "chat_turn_written",
             conversation_id=str(conversation_id),
             is_new=is_new,
+        )
+
+    async def write_run(
+        self,
+        *,
+        conversation_id: str,
+        status: str,
+        attempt_no: int = 1,
+        step_count: int = 1,
+        message_id: str | None = None,
+        error_code: str | None = None,
+        first_token_ms: int | None = None,
+        total_ms: int | None = None,
+        frame_count: int | None = None,
+    ) -> None:
+        """写一条生成终态记录（generation_runs，ADR-002 §二.6）。
+
+        **只写终态**（completed / failed），从不预写 running：没有 running 行就没有
+        「重启后永远活着的假行」，因此不需要心跳、不需要扫描器、不需要启动恢复。
+        调用时机由执行器保证：成功轮在 write_turn 之后调用；失败 / 取消路径本切片
+        没有写这里（也不该有）。
+
+        这次写入与回答**分开成两个事务**：run 是可查询的度量（失败率、首字
+        P50/P90、attempt 分布），不是用户看到的内容。写 run 失败不该让一轮已经
+        成功的回答变成失败——吞掉还是上抛由调用方决定，执行器选择记日志。
+
+        message_id 可空：重新生成失败只写 run、没有对应消息行；成功轮的消息 id 由
+        write_turn 内部生成且不回传，这一片先写 NULL（已记为不一致项）。
+        """
+        async with self._session() as session:
+            await session.execute(
+                text(
+                    "INSERT INTO generation_runs "
+                    "(id, conversation_id, message_id, status, error_code, "
+                    "attempt_no, step_count, first_token_ms, total_ms, frame_count, "
+                    "created_at) "
+                    "VALUES (:id, :cid, :mid, :status, :error_code, :attempt_no, "
+                    ":step_count, :first_token_ms, :total_ms, :frame_count, :now)"
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "cid": uuid.UUID(str(conversation_id)),
+                    "mid": uuid.UUID(str(message_id)) if message_id else None,
+                    "status": status,
+                    "error_code": error_code,
+                    "attempt_no": attempt_no,
+                    "step_count": step_count,
+                    "first_token_ms": first_token_ms,
+                    "total_ms": total_ms,
+                    "frame_count": frame_count,
+                    # 显式给 UTC：server_default now() 是服务器时区换算值，混用会差 8 小时
+                    "now": datetime.utcnow(),
+                },
+            )
+        logger.info(
+            "generation_run_written",
+            conversation_id=str(conversation_id),
+            status=status,
         )
 
 

@@ -233,6 +233,8 @@ class InMemoryChatRepository:
         self.conversations: dict[str, dict] = {}
         self.messages: dict[str, list[dict]] = {}
         self.write_calls: list[dict] = []
+        # 每次成功轮一条终态运行记录（与真实仓储 generation_runs 同形）
+        self.runs: list[dict] = []
         self.deleted: list[str] = []
         self._clock = datetime(2026, 1, 1, 12, 0, 0)
 
@@ -396,6 +398,34 @@ class InMemoryChatRepository:
                 "user_message": user_message,
                 "answer": answer,
                 "replace_last_assistant": replace_last_assistant,
+            }
+        )
+
+    async def write_run(
+        self,
+        *,
+        conversation_id,
+        status,
+        attempt_no=1,
+        step_count=1,
+        message_id=None,
+        error_code=None,
+        first_token_ms=None,
+        total_ms=None,
+        frame_count=None,
+    ) -> None:
+        """与真实仓储同形：成功轮一条终态记录；不预写 running。"""
+        self.runs.append(
+            {
+                "conversation_id": conversation_id,
+                "status": status,
+                "attempt_no": attempt_no,
+                "message_id": message_id,
+                "error_code": error_code,
+                "first_token_ms": first_token_ms,
+                "total_ms": total_ms,
+                "frame_count": frame_count,
+                "created_at": self._tick(),
             }
         )
 

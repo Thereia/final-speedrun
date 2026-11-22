@@ -1,4 +1,4 @@
-"""对话 HTTP 契约：SSE 帧、两端点同源、引用来源、错误呈现、工具并发。
+"""对话 HTTP 契约：SSE 帧（含 seq / last_seq）、两端点同源、引用来源、错误呈现、工具并发。
 
 测试 seam：
 - LLM / 检索 / 笔记本归属 / 会话仓储全部换成 tests/chat_test_utils.py 的替身；
@@ -20,6 +20,7 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
+from agent import events
 from agent import nodes as nodes_mod
 from agent.graph import build_graph
 from main import app
@@ -111,6 +112,24 @@ def _seed_sources(deps: Deps, notebook_id: str) -> None:
 # --------------------------------------------------------------------------
 
 
+def test_every_sse_frame_carries_a_dense_seq(client, redis, deps):
+    """每帧带 seq：从 1 开始、逐帧 +1，中间不跳号。
+
+    前端只靠这个字段判断「收全了没有」：跳号 = 中间的帧丢了，正面回答就不可信。
+    """
+    notebook_id = deps.notebook()
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "讲一下时间片轮转", "learning_path": "C"},
+        headers=headers_for("alice"),
+    )
+
+    frames = parse_sse(resp.text)
+    # 期望值是独立算出来的 1..N，不是拿实现里的计数器再算一遍
+    assert [frame["seq"] for frame in frames] == list(range(1, len(frames) + 1))
+
+
 def test_stream_endpoint_returns_event_stream_frames(client, redis, deps):
     notebook_id = deps.notebook()
 
@@ -165,6 +184,60 @@ def test_done_frame_carries_conversation_id(client, redis, deps):
     assert deps.repository.conversations[conversation_id]["notebook_id"] == notebook_id
     assert done[0]["knowledge_points"] == ["时间片轮转"]
     assert done[0]["selected_tools"] == ["knowledge_explainer", "quiz_generator"]
+
+
+def test_done_frame_carries_last_seq(client, redis, deps):
+    """done 额外带 last_seq（= 自己的 seq = 本次流的总帧数）。
+
+    只查 seq 有没有跳号查不出「尾部丢帧」：最后一帧丢了，前面的序号照样是稠密的。
+    带上总数，前端才能把「收全了」判定完整。
+    """
+    notebook_id = deps.notebook()
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "讲一下时间片轮转"},
+        headers=headers_for("alice"),
+    )
+
+    frames = parse_sse(resp.text)
+    done = frames[-1]
+    assert done["type"] == "done"
+    assert done["last_seq"] == done["seq"]
+    # 末帧总数与客户端实际收到的帧数一致：它不是另一个计数器
+    assert done["last_seq"] == len(frames)
+
+
+def test_streaming_success_records_one_completed_run(client, redis, deps):
+    """成功一轮在流收尾后写一条终态 run，帧数与前端看到的 last_seq 是同一口径。
+
+    断言跨两处实现：执行器数帧、传输层编号。两者不一致时前端就会把「收全了」
+    判错，所以这里让它们对一个数。
+    """
+    notebook_id = deps.notebook()
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "讲一下时间片轮转"},
+        headers=headers_for("alice"),
+    )
+
+    frames = parse_sse(resp.text)
+    done = frames[-1]
+    assert done["type"] == "done"
+
+    runs = deps.repository.runs
+    assert len(runs) == 1, f"成功一轮应当只写一条 run：{runs}"
+    run = runs[0]
+    assert run["conversation_id"] == done["conversation_id"]
+    assert run["status"] == "completed"
+    assert run["attempt_no"] == 1
+    assert run["message_id"] is None
+    # 帧数口径与 last_seq 一致（含 done 帧本身）
+    assert run["frame_count"] == done["last_seq"] == len(frames)
+    # 耗时来自真实计时（假 LLM 很快，只要求是非负整数，不做墙钟阈值断言）
+    assert isinstance(run["first_token_ms"], int) and run["first_token_ms"] >= 0
+    assert isinstance(run["total_ms"], int) and run["total_ms"] >= 0
 
 
 def test_path_a_and_b_emit_analysis_stages(client, redis, deps):
@@ -322,6 +395,36 @@ def test_stream_emits_error_frame_instead_of_dropping_connection(
     errors = [f for f in parse_sse(resp.text) if f["type"] == "error"]
     assert errors, "没有 error 帧"
     assert "provider 挂了" in errors[0]["message"]
+
+
+class _FailsAfterFirstFrame:
+    """先发一帧再炸：验证 error 帧接在已发出的帧之后继续编号。"""
+
+    async def astream(self, *args, **kwargs):
+        yield "custom", events.stage("retrieve")
+        raise RuntimeError("provider 挂了")
+
+
+def test_error_frame_continues_the_sequence(client, redis, deps, monkeypatch):
+    """流中途失败：error 帧也是这一路输出的一帧，seq 接着已发出的帧走。
+
+    没有 done 帧，前端因此判「不完整」；error 帧带序号则保证它不会和已收到的帧
+    撞号（撞号会被当成重复帧丢掉，错误文案就看不见了）。
+    """
+    import api.chat as chat_module
+
+    notebook_id = deps.notebook()
+    monkeypatch.setattr(chat_module, "graph", _FailsAfterFirstFrame())
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "hi"},
+        headers=headers_for("alice"),
+    )
+
+    frames = parse_sse(resp.text)
+    assert [frame["type"] for frame in frames] == ["stage", "error"]
+    assert [frame["seq"] for frame in frames] == [1, 2]
 
 
 def test_json_endpoint_still_reports_500_envelope(client, redis, deps, monkeypatch):

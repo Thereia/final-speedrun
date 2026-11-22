@@ -186,12 +186,15 @@ class Conversation(Base):
     )
 
 
-# 一条消息的持久化终态（ADR-002 §二.3；migration 008 加列）。
-# ok = 完整回答；failed = 生成失败（带 error_code）；interrupted = 生成中被中断。
-# 只有 ok 能喂回模型：半截回答会让模型照着自己的半截话继续写。
-MESSAGE_STATUS_OK = "ok"
-MESSAGE_STATUS_FAILED = "failed"
-MESSAGE_STATUS_INTERRUPTED = "interrupted"
+# 终态词表在 domain.py（存储、执行器、接口三处共用，谁都不能独占语义）。
+# 这里 re-export，避免已有 `from storage.models import MESSAGE_STATUS_OK` 全部改导入。
+from domain import (  # noqa: E402  (放在模型定义附近便于就近阅读)
+    MESSAGE_STATUS_FAILED,
+    MESSAGE_STATUS_INTERRUPTED,
+    MESSAGE_STATUS_OK,
+    RUN_STATUS_COMPLETED,
+    RUN_STATUS_FAILED,
+)
 
 
 class Message(Base):
@@ -254,6 +257,8 @@ class GenerationRun(Base):
     error_code = Column(String(32))
     # 同一提问重试多次时递增（口径见 agent-plan-v1 §5-1）
     attempt_no = Column(Integer, nullable=False, default=1, server_default=text("1"))
+    # 本轮走了几步（生成 / 工具往返）。工具循环落地前恒为 1（migration 009）。
+    step_count = Column(Integer, nullable=False, default=1, server_default=text("1"))
     first_token_ms = Column(Integer)
     total_ms = Column(Integer)
     frame_count = Column(Integer)

@@ -1,19 +1,23 @@
 """消息终态与生成记录（ADR-002 §二.3 的第一个实现切片）。
 
-这一片只落**数据结构与读路径**：migration 008 加两列 + 一张表，仓储把 status /
+这一片落**数据结构与读路径**：migration 008 加两列 + 一张表，仓储把 status /
 error_code 读出来，历史接口把它们透给前端，喂模型的历史滤掉非 ok 的行。写入行为
-（失败写库、重试替换、中断扫描、run 的写入）留给下一个切片，所以这里没有一条
-用例断言「新写入的行是 failed」——那还没有代码能写。
+（失败写库、重试替换、中断扫描）留给后续切片，所以这里没有一条用例断言「新写入的
+行是 failed」——那还没有代码能写。
 
-三组断言：
+后续切片追加的一组：**成功轮写一条 generation_runs 终态记录**（write_run，
+completed / attempt_no=1 / 三个数字），要真实 PostgreSQL 才验得到 SQL 与列形状。
+
+四组断言：
 
 1. **喂模型的历史**：失败 / 中断的半截回答不能回到 prompt 里（纯函数 + 内存替身
    两层各测一次，都不起真图、不碰真库）；
 2. **读路径**：load_messages 带出 status / error_code；历史接口把它们编码进 JSON
    （Pydantic 少一个字段就会静默丢掉，同 selected_tools / stages 的历史教训）；
-3. **迁移**：008 可重复执行（第二次返回 False），列与表的形状与 models.py 对齐。
+3. **迁移**：008 可重复执行（第二次返回 False），列与表的形状与 models.py 对齐；
+4. **写运行记录**：真实仓储插入 completed 行，attempt_no 默认 1、message_id 可空。
 
-第 2、3 组要真实 PostgreSQL（SQL 语义与 information_schema 只有真库测得准），
+第 2、3、4 组要真实 PostgreSQL（SQL 语义与 information_schema 只有真库测得准），
 真库不可达时整组 skip；第 1 组是纯内存，默认 `pytest` 就会跑。
 
 运行：
@@ -35,7 +39,13 @@ from sqlalchemy import text
 
 from chat_history_fixtures import deps, new_conversation  # noqa: F401  (deps 是夹具)
 from chat_test_utils import FIXED_ANSWER, headers_for
-from notebook_test_utils import cleanup_user, fetch_all, requires_db, unique_user
+from notebook_test_utils import (
+    cleanup_user,
+    execute,
+    fetch_all,
+    requires_db,
+    unique_user,
+)
 from services import chat_service
 
 
@@ -180,6 +190,7 @@ def test_generation_run_model_matches_migration_columns():
         "status",
         "error_code",
         "attempt_no",
+        "step_count",
         "first_token_ms",
         "total_ms",
         "frame_count",
@@ -192,6 +203,7 @@ def test_generation_run_model_matches_migration_columns():
     assert table.columns["message_id"].unique is True
     assert table.columns["attempt_no"].nullable is False
     assert table.columns["attempt_no"].default.arg == 1
+    assert table.columns["step_count"].default.arg == 1
     for name in ("error_code", "first_token_ms", "total_ms", "frame_count"):
         assert table.columns[name].nullable is True, f"{name} 应当可空"
 
@@ -298,6 +310,7 @@ async def test_migration_008_is_idempotent(monkeypatch, db):
         "status",
         "error_code",
         "attempt_no",
+        "step_count",
         "first_token_ms",
         "total_ms",
         "frame_count",
@@ -310,6 +323,7 @@ async def test_migration_008_is_idempotent(monkeypatch, db):
     assert runs["status"]["is_nullable"] == "NO"
     assert runs["attempt_no"]["is_nullable"] == "NO"
     assert runs["attempt_no"]["column_default"] == "1"
+    assert runs["step_count"]["column_default"] == "1"
     assert "now()" in (runs["created_at"]["column_default"] or "")
     for name in ("first_token_ms", "total_ms", "frame_count", "error_code"):
         assert runs[name]["is_nullable"] == "YES", f"generation_runs.{name} 应当可空"
@@ -354,6 +368,70 @@ async def test_load_messages_returns_status_from_real_db(db, user):
         assert [row["status"] for row in rows] == ["ok", "ok"]
         assert [row["error_code"] for row in rows] == [None, None]
     finally:
+        await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_write_run_inserts_one_completed_row(db, user):
+    """真实仓储写运行记录：completed、attempt_no=1、三个数字原样落库。
+
+    这一片只写成功轮的终态行；失败 / 中断没有任何代码会写 run（也不该有），
+    所以这里不断言它们。message_id 可空：write_turn 不回传消息 id，两个写入
+    方法本切片不建立关联（记为不一致项）。
+    """
+    from services.chat_service import ChatRepository
+    from services.notebook_service import NotebookService
+
+    notebooks = NotebookService(session_factory=db)
+    repo = ChatRepository(session_factory=db)
+    notebook = await notebooks.create(user_id=user, title="运行记录")
+    conversation_id = str(uuid.uuid4())
+
+    try:
+        await repo.write_turn(
+            conversation_id=conversation_id,
+            notebook_id=notebook["notebook_id"],
+            is_new=True,
+            title="运行记录",
+            user_message="问一句",
+            answer="答一句",
+        )
+        await repo.write_run(
+            conversation_id=conversation_id,
+            status="completed",
+            first_token_ms=1200,
+            total_ms=3400,
+            frame_count=17,
+        )
+
+        rows = await fetch_all(
+            db,
+            "SELECT status, attempt_no, step_count, message_id, error_code, "
+            "first_token_ms, total_ms, frame_count FROM generation_runs "
+            "WHERE conversation_id = :cid",
+            {"cid": uuid.UUID(conversation_id)},
+        )
+
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["status"] == "completed"
+        assert row["attempt_no"] == 1
+        assert row["step_count"] == 1
+        assert row["message_id"] is None
+        assert row["error_code"] is None
+        assert (row["first_token_ms"], row["total_ms"], row["frame_count"]) == (
+            1200,
+            3400,
+            17,
+        )
+    finally:
+        # generation_runs 刻意没有外键（见 models.py 的说明），cleanup_user 清不掉它
+        await execute(
+            db,
+            "DELETE FROM generation_runs WHERE conversation_id = :cid",
+            {"cid": uuid.UUID(conversation_id)},
+        )
         await cleanup_user(db, user)
 
 
