@@ -1,6 +1,6 @@
 # ADR-002 Agent 链路重做：有界工具循环、渐进落库与证据直送
 
-- 状态：提议（待用户确认后执行）
+- 状态：接受（2026-11-22 用户确认；实现按 docs/agent-plan-v1.md 分片推进）
 - 日期：2026-11-22
 - 决策者：项目负责人 + 调研与对抗评审（三份调研、一份评审、一份裁决，见 `docs/research-*.md`、`docs/agent-design-review.md`、`docs/agent-plan-v1.md`）
 
