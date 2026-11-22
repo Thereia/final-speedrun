@@ -200,8 +200,9 @@ from domain import (  # noqa: E402  (放在模型定义附近便于就近阅读)
 class Message(Base):
     """对话消息（role=user/assistant；assistant 行带引用来源）
 
-    status / error_code 是 migration 008 加的终态列：本切片只读不写——落库仍然
-    走 write_turn 的整轮一次写入，所以新行一律靠列的 DEFAULT 落成 'ok'。
+    status / error_code 是 migration 008 加的终态列。写入走 write_turn 的整轮一次
+    写入：成功行显式写 'ok'，失败行写 'failed' + 错误码（ADR-002 切片三 B1），
+    提问行则靠列的 DEFAULT 落成 'ok'。
     """
     __tablename__ = "messages"
 

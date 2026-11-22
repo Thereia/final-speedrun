@@ -21,6 +21,7 @@ import httpx
 # 完成了 chdir + sys.path + 默认环境变量）。这里只做 re-export，所以
 # `from chat_test_utils import headers_for` 这类老导入照旧可用。
 from conftest import FakeRedis, headers_for  # noqa: F401
+from domain import MESSAGE_STATUS_OK
 
 # 假 LLM 的固定答案：JSON 端点与 SSE 端点必须拼出同一句话
 ANSWER_PIECES = ["时间片是", "调度器分给", "进程的 CPU 时间单位。"]
@@ -341,11 +342,14 @@ class InMemoryChatRepository:
         stages=None,
         selected_tools=None,
         replace_last_assistant=False,
+        status=MESSAGE_STATUS_OK,
+        error_code=None,
     ) -> None:
         """与真实仓储同语义：整轮一次写；is_new 时连 conversations 行也一起建。
 
         user_message=None = 本轮不新增提问；replace_last_assistant=True = 先删掉
-        末尾那条 assistant 再写新的（重新生成）。
+        末尾那条 assistant 再写新的（重新生成）。status / error_code 是回答行的
+        终态：失败轮同样走这一个方法（正文是失败说明，不是半截回答）。
         """
         now = self._tick()
         if is_new:
@@ -378,6 +382,9 @@ class InMemoryChatRepository:
                     "sources": None,
                     "stages": None,
                     "selected_tools": None,
+                    # 提问行永远是 ok：失败的是回答，不是提问（与真实仓储的列默认值一致）
+                    "status": "ok",
+                    "error_code": None,
                 }
             )
         self.messages[conversation_id].append(
@@ -388,6 +395,8 @@ class InMemoryChatRepository:
                 "sources": sources,
                 "stages": stages,
                 "selected_tools": selected_tools,
+                "status": status,
+                "error_code": error_code,
             }
         )
         self.conversations[conversation_id]["last_message_at"] = assistant_at
@@ -398,6 +407,8 @@ class InMemoryChatRepository:
                 "user_message": user_message,
                 "answer": answer,
                 "replace_last_assistant": replace_last_assistant,
+                "status": status,
+                "error_code": error_code,
             }
         )
 
@@ -420,6 +431,7 @@ class InMemoryChatRepository:
                 "conversation_id": conversation_id,
                 "status": status,
                 "attempt_no": attempt_no,
+                "step_count": step_count,
                 "message_id": message_id,
                 "error_code": error_code,
                 "first_token_ms": first_token_ms,

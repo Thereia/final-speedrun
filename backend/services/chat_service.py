@@ -63,6 +63,7 @@ import structlog
 from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import text
 
+from agent.failures import error_code_for, failure_message
 from agent.graph import graph as default_graph
 from agent.runner import TurnOutcome, TurnRunner
 from agent.state import AgentState
@@ -71,7 +72,7 @@ from exceptions import NotFoundException, ValidationError
 from preferences.learner import PreferenceLearner
 from services.notebook_service import NotebookService, notebook_service
 from storage.database import get_session
-from storage.models import MESSAGE_STATUS_OK
+from storage.models import MESSAGE_STATUS_FAILED, MESSAGE_STATUS_OK
 
 logger = structlog.get_logger()
 
@@ -363,17 +364,27 @@ class ChatRepository:
         stages: list[str] | None = None,
         selected_tools: list[str] | None = None,
         replace_last_assistant: bool = False,
+        status: str = MESSAGE_STATUS_OK,
+        error_code: str | None = None,
     ) -> None:
         """把整轮问答一次写进库（新会话时连同 conversations 行）。
 
         唯一的写消息路径。一个 session 就是一个事务（get_session 退出时 commit）：
-        会话、提问、回答要么全在，要么全不在。调用方只在图正常跑完之后调用，所以
-        「取消 / 抛异常 = 一条都不写」是调用时机保证的，不是靠这里判断。
+        会话、提问、回答要么全在，要么全不在。调用时机由执行器保证：成功轮在图上
+        跑完之后调一次，失败轮在异常被捕获之后调一次（重新生成失败不调，只写运行
+        记录）；取消时生成器被 close，这里根本不执行，所以「取消 = 一条都不写」是
+        调用时机保证的，不是靠这里判断。
 
-        两个模式参数：
+        三个模式参数：
         - user_message=None：本轮不新增提问（重新生成时提问已经在库里，不能再写一条）
         - replace_last_assistant=True：先删掉库里末尾那条 assistant，再写新的。
           删除与写入在同一个事务里，取消时整段都不执行，旧回答原样保留。
+        - status / error_code：回答行的终态（ADR-002 切片三 B1）。默认 ok / None，
+          失败轮由服务层传 failed + 错误码，正文是 ≤200 字失败说明。形状与成功轮
+          完全一致——失败也走这一个方法、这一个事务，不许另写一条 SQL 路径。
+
+        提问行永远是 ok：失败的是回答，不是提问。它不显式写 status，靠列默认值
+        落成 'ok'（migration 008 的 DEFAULT）。
         """
         cid = uuid.UUID(str(conversation_id))
         now = datetime.utcnow()
@@ -429,10 +440,10 @@ class ChatRepository:
                 text(
                     "INSERT INTO messages "
                     "(id, conversation_id, role, content, sources, stages, "
-                    "selected_tools, created_at) "
+                    "selected_tools, status, error_code, created_at) "
                     "VALUES (:id, :cid, 'assistant', :content, "
                     "CAST(:sources AS jsonb), CAST(:stages AS jsonb), "
-                    "CAST(:selected_tools AS jsonb), :now)"
+                    "CAST(:selected_tools AS jsonb), :status, :error_code, :now)"
                 ),
                 {
                     "id": uuid.uuid4(),
@@ -443,6 +454,8 @@ class ChatRepository:
                     "selected_tools": (
                         _json(selected_tools) if selected_tools is not None else None
                     ),
+                    "status": status,
+                    "error_code": error_code,
                     "now": assistant_at,
                 },
             )
@@ -474,12 +487,12 @@ class ChatRepository:
 
         **只写终态**（completed / failed），从不预写 running：没有 running 行就没有
         「重启后永远活着的假行」，因此不需要心跳、不需要扫描器、不需要启动恢复。
-        调用时机由执行器保证：成功轮在 write_turn 之后调用；失败 / 取消路径本切片
-        没有写这里（也不该有）。
+        调用时机由执行器保证：成功轮在 write_turn 之后写 completed；失败轮在失败
+        消息之后写 failed（error_code 与消息行同一分类函数）；取消不写。
 
         这次写入与回答**分开成两个事务**：run 是可查询的度量（失败率、首字
         P50/P90、attempt 分布），不是用户看到的内容。写 run 失败不该让一轮已经
-        成功的回答变成失败——吞掉还是上抛由调用方决定，执行器选择记日志。
+        定性的对话变成另一个错误——吞掉还是上抛由调用方决定，执行器选择记日志。
 
         message_id 可空：重新生成失败只写 run、没有对应消息行；成功轮的消息 id 由
         write_turn 内部生成且不回传，这一片先写 NULL（已记为不一致项）。
@@ -918,12 +931,16 @@ async def stream_events(
     已校验，历史已加载。
 
     这里只剩三件事：准备本轮状态（_initial_state）、把「这一轮是谁」翻成落库参数
-    （write_args）、把帧原样转发出去。跑图 → 累积产物 → 落库 → done 的顺序在
-    agent/runner.py 的 TurnRunner 里，本函数不再重复那段循环。
+    （write_args / fail_args）、把帧原样转发出去。跑图 → 累积产物 → 落库 → done
+    的顺序在 agent/runner.py 的 TurnRunner 里，本函数不再重复那段循环。
 
     落库发生在 `async for` **之后**（TurnRunner 内部）：客户端断开时这个异步
     生成器被 close，循环之后的代码不会执行，于是取消 = 本轮不留痕。不要把它
     挪进 finally。
+
+    失败轮也走 TurnRunner：它先按 fail_args 写「提问 + failed 回答」（重新生成时
+    返回 None，只写运行记录），再写 failed run，最后把原样异常抛给接口层发 error
+    帧。失败写库的唯一调用点在执行器，这里只提供参数。
     """
     graph = default_graph if graph is None else graph
     learner = default_learner if learner is None else learner
@@ -936,16 +953,22 @@ async def stream_events(
     # 重新生成不学：同一句提问已经学过一遍，再跑一次会把「换个例子」这类规则
     # 又计数一遍，用户没表达任何新偏好却改了偏好。
     if not turn.regenerate:
-        await learner.learn(
-            user_id=turn.user_id,
-            user_message=turn.message,
-            session_id=conversation_id,
-        )
+        # 偏好学习是旁路：它失败不该让一轮对话一条不写（那会绕过执行器的失败留痕，
+        # 变成「用户等完却什么都没有」）。失败只记日志，本轮照常生成。
+        try:
+            await learner.learn(
+                user_id=turn.user_id,
+                user_message=turn.message,
+                session_id=conversation_id,
+            )
+        except Exception as e:
+            logger.error("preference_learn_failed", error=str(e))
 
     # 落库参数：执行器只产出 answer / sources / stages / final_state，「这一轮是谁」
     # 由这里补上。整轮成功才落库：会话 + 提问 + 回答在一个事务里一次写完（重新
     # 生成时是「删末尾旧回答 + 写新回答」，不新增提问、不动会话标题）。
-    def write_args(outcome: TurnOutcome) -> dict:
+    def turn_fields() -> dict:
+        """成功与失败共用的「这一轮是谁」：两条路径的参数形状必须一致。"""
         return {
             "conversation_id": conversation_id,
             "notebook_id": prepared.notebook_id,
@@ -953,15 +976,67 @@ async def stream_events(
             "title": _title_from(turn.message),
             # 重新生成不新增提问：提问已经在库里，再写一条历史就重复了
             "user_message": None if turn.regenerate else turn.message,
-            "answer": outcome.answer,
-            "sources": outcome.sources,
-            "stages": outcome.stages,
-            "selected_tools": outcome.final_state.get("selected_tools", []),
             "replace_last_assistant": prepared.replace_last_assistant,
         }
 
+    def message_fields(
+        *,
+        answer: str,
+        sources: list[dict],
+        stages: list[str],
+        selected_tools: list[str],
+    ) -> dict:
+        """回答行的内容字段：成功与失败共用一份，加列只改这里。"""
+        return {
+            "answer": answer,
+            "sources": sources,
+            "stages": stages,
+            "selected_tools": selected_tools,
+        }
+
+    def write_args(outcome: TurnOutcome) -> dict:
+        return {
+            **turn_fields(),
+            **message_fields(
+                answer=outcome.answer,
+                sources=outcome.sources,
+                stages=outcome.stages,
+                selected_tools=outcome.final_state.get("selected_tools", []),
+            ),
+        }
+
+    def fail_args(exc: Exception, outcome: TurnOutcome) -> dict | None:
+        """失败轮要写的消息参数；重新生成失败返回 None（旧回答原样保留）。
+
+        正文换成失败说明而不是半截回答：半截正文既不能当答案看，也不能在下一轮
+        被喂回模型。sources / stages 照写——「这一轮走到哪一步失败」是排查线索。
+        """
+        if turn.regenerate and prepared.replace_last_assistant:
+            # 有旧回答可保留时才不动消息：删/盖它会让界面与库互相打脸
+            # （前端失败也会 restore 回旧回答）。
+            # 遗留的「有提问没回答」会话 replace_last_assistant=False：这时没有
+            # 旧回答要保，失败行仍要写，否则历史里既看不到失败也没有重试入口。
+            return None
+        code = error_code_for(exc)
+        return {
+            **turn_fields(),
+            **message_fields(
+                answer=failure_message(exc),
+                sources=outcome.sources,
+                stages=outcome.stages,
+                selected_tools=outcome.final_state.get("selected_tools", []),
+            ),
+            "status": MESSAGE_STATUS_FAILED,
+            "error_code": code,
+        }
+
     runner = TurnRunner(graph, repo)
-    stream = runner.run(prepared, state_builder=_initial_state, persist=write_args)
+    stream = runner.run(
+        prepared,
+        state_builder=_initial_state,
+        persist=write_args,
+        fail=fail_args,
+    )
     try:
         # 帧原样转发：顺序、形状、done 都归执行器管，服务层不重排、不改写
         async for event in stream:

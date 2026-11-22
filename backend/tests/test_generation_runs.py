@@ -373,6 +373,46 @@ async def test_load_messages_returns_status_from_real_db(db, user):
 
 @requires_db
 @pytest.mark.asyncio
+async def test_write_turn_persists_failed_status_and_error_code(db, user):
+    """真实库写失败行：提问照写、回答行 status=failed 且 error_code 原样落库。
+
+    失败写库必须与成功写库同一形态——一个事务写完提问 + 回答。这一条验的是 SQL
+    列与参数（内存替身测不到），形状错了会在「历史里看到失败行」时才暴露。
+    """
+    from services.chat_service import ChatRepository
+    from services.notebook_service import NotebookService
+
+    notebooks = NotebookService(session_factory=db)
+    repo = ChatRepository(session_factory=db)
+    notebook = await notebooks.create(user_id=user, title="失败行")
+    conversation_id = str(uuid.uuid4())
+    failure = "生成失败：上游服务返回错误，请稍后重试"
+
+    try:
+        await repo.write_turn(
+            conversation_id=conversation_id,
+            notebook_id=notebook["notebook_id"],
+            is_new=True,
+            title="失败行",
+            user_message="问一句",
+            answer=failure,
+            status="failed",
+            error_code="upstream_error",
+        )
+
+        rows = await repo.load_messages(conversation_id)
+
+        assert [row["role"] for row in rows] == ["user", "assistant"]
+        # 提问行永远是 ok：失败的是回答，不是提问
+        assert [row["status"] for row in rows] == ["ok", "failed"]
+        assert [row["error_code"] for row in rows] == [None, "upstream_error"]
+        assert rows[1]["content"] == failure
+    finally:
+        await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
 async def test_write_run_inserts_one_completed_row(db, user):
     """真实仓储写运行记录：completed、attempt_no=1、三个数字原样落库。
 

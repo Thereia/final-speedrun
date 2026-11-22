@@ -378,8 +378,12 @@ async def test_closing_early_persists_nothing():
 
 
 @pytest.mark.asyncio
-async def test_executor_error_propagates_without_persisting():
-    """执行器抛异常：异常原样向上抛、且不落库（失败写库是下一刀，不在本切片）。"""
+async def test_executor_error_without_fail_callback_still_records_failed_run():
+    """没给 fail 回调时只写运行记录：失败度量与「有没有消息可写」是两件事。
+
+    服务层总会给回调；没有回调是防御性默认值。但失败率是执行器这一层的观测，
+    不该因为调用方没提供消息参数就漏记。
+    """
     store = RecordingStore()
     persisted: list[TurnOutcome] = []
 
@@ -391,6 +395,89 @@ async def test_executor_error_propagates_without_persisting():
 
     assert persisted == []
     assert store.write_calls == []
+    assert [run["status"] for run in store.runs] == ["failed"]
+
+
+# --------------------------------------------------------------------------
+# 失败轮留痕：写消息（回调给参数时）→ 写 failed 运行记录 → 重新抛出
+# --------------------------------------------------------------------------
+
+
+def _fail_spy(returned: dict | None):
+    """服务层那一侧的 fail：记录入参，返回要写的消息参数（None = 只写运行记录）。"""
+
+    def seen(exc, outcome):
+        calls.append((exc, outcome))
+        return returned
+
+    calls: list[tuple[Exception, TurnOutcome]] = []
+    return seen, calls
+
+
+@pytest.mark.asyncio
+async def test_failure_writes_the_turn_then_records_failed_run_and_rethrows():
+    """异常顺序钉死：先写失败消息（同一形态），再写 failed 运行记录，最后原样抛。
+
+    写库参数由服务层拼（这一层不知道「这一轮是谁」），执行器只负责时机：写消息
+    必须发生在抛之前，否则接口层发出 error 帧、用户点重试时库里没有那条提问。
+    """
+    store = RecordingStore()
+    turn_args = {
+        "conversation_id": "conv-1",
+        "notebook_id": "nb-1",
+        "is_new": True,
+        "title": "第一问",
+        "user_message": "第一问",
+        "answer": "生成失败：provider 挂了，请稍后重试",
+        "sources": [],
+        "stages": [],
+        "status": "failed",
+        "error_code": "internal",
+    }
+    fail, fail_calls = _fail_spy(turn_args)
+
+    with pytest.raises(RuntimeError, match="provider 挂了"):
+        async for _ in TurnRunner(ExplodingExecutor(), store).run(
+            _prepared(), state_builder=_state, persist=_persist_spy([]), fail=fail
+        ):
+            pass
+
+    # 回调拿到的是「异常 + 失败前已收集的产物」，不是空壳
+    assert len(fail_calls) == 1
+    exc, outcome = fail_calls[0]
+    assert isinstance(exc, RuntimeError) and "provider 挂了" in str(exc)
+    assert outcome.answer == "前半句", "失败前已经流出的正文要交给服务层"
+    # 消息恰好写一次，参数原样传下去
+    assert store.write_calls == [turn_args]
+    # 运行记录一条 failed，error_code 与消息同一口径（来自同一个分类函数）
+    assert len(store.runs) == 1
+    run = store.runs[0]
+    assert run["status"] == "failed"
+    assert run["error_code"] == "internal"
+    assert run["attempt_no"] == 1
+    assert run["step_count"] == 1
+    # 失败前已发出的 token 帧计入；没发出的 done 帧不算
+    assert run["frame_count"] == 1
+    # 出过 token 就有首字可测；整轮耗时到失败点为止
+    assert run["first_token_ms"] is not None
+    assert run["total_ms"] is not None
+
+
+@pytest.mark.asyncio
+async def test_failure_callback_returning_none_writes_run_only():
+    """重新生成失败：消息一行不动（旧回答原样保留），只补一条 failed 运行记录。"""
+    store = RecordingStore()
+    fail, fail_calls = _fail_spy(None)
+
+    with pytest.raises(RuntimeError, match="provider 挂了"):
+        async for _ in TurnRunner(ExplodingExecutor(), store).run(
+            _prepared(), state_builder=_state, persist=_persist_spy([]), fail=fail
+        ):
+            pass
+
+    assert len(fail_calls) == 1
+    assert store.write_calls == [], "重新生成失败不许动 messages"
+    assert [run["status"] for run in store.runs] == ["failed"]
 
 
 # --------------------------------------------------------------------------
@@ -424,3 +511,27 @@ def test_store_port_matches_repository_write_run_signature():
     assert _param_shape(TurnStore.write_run) == _param_shape(
         ChatRepository.write_run
     )
+
+@pytest.mark.asyncio
+async def test_failure_callback_error_does_not_replace_original_exception():
+    """失败回调自己炸了，抛给接口层的仍必须是原始异常。
+
+    否则用户看到的错误码会变成「回调失败」的分类（internal），真正的上游错误
+    被盖掉；运行记录也应当按原始异常分类。
+    """
+    store = RecordingStore()
+
+    def broken_fail(exc, outcome):
+        raise ValueError("拼失败参数时炸了")
+
+    with pytest.raises(RuntimeError, match="provider 挂了"):
+        async for _frame in TurnRunner(ExplodingExecutor(), store).run(
+            _prepared(),
+            state_builder=_state,
+            persist=_persist_spy([]),
+            fail=broken_fail,
+        ):
+            pass
+
+    assert store.runs[-1]["status"] == "failed"
+    assert store.runs[-1]["error_code"] == "internal"

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 from typing import Any, AsyncIterator, Protocol
 
+from domain import MESSAGE_STATUS_OK
+
 
 class TurnExecutor(Protocol):
     """图执行器：按 stream_mode 产出 ``(mode, chunk)`` 的异步流。
@@ -61,7 +63,14 @@ class TurnStore(Protocol):
         stages: list[str] | None = None,
         selected_tools: list[str] | None = None,
         replace_last_assistant: bool = False,
+        status: str = MESSAGE_STATUS_OK,
+        error_code: str | None = None,
     ) -> None:
+        """写一轮问答。失败轮也走这里：status=failed + error_code，正文是失败说明。
+
+        失败与成功必须同一形态（同一个事务写完提问 + 回答），否则「重试替换该行」
+        与「历史里看到失败行」两件事都失去依据。
+        """
         ...
 
     async def write_run(

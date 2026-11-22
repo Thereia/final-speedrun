@@ -26,6 +26,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 
 from agent import events
+from agent.failures import error_code_for, failure_message
 from auth.dependencies import get_current_user
 from services.chat_service import (
     ChatTurn,
@@ -130,7 +131,7 @@ class MessageItem(BaseModel):
     # 这条消息的终态（ADR-002 §二.3）：ok / failed / interrupted。旧前端忽略新字段
     # 即可照常渲染；带默认值是为了历史 JSON 里没有它时仍 200 而不是 422。
     status: str = "ok"
-    # 失败原因码（upstream_5xx / timeout_chunk / timeout_total …），只有非 ok 才有
+    # 失败原因码（upstream_error / upstream_timeout / internal），只有非 ok 才有
     error_code: str | None = None
 
 
@@ -178,7 +179,8 @@ async def chat(
         raise
     except Exception as e:
         logger.error("chat_failed", error=str(e), notebook_id=notebook_id)
-        raise HTTPException(status_code=500, detail=f"对话失败: {str(e)}")
+        # 用户看到的是统一失败说明，不是上游报文（原文只进日志与 error_code）
+        raise HTTPException(status_code=500, detail=failure_message(e))
 
     return ChatResponse(
         conversation_id=result.conversation_id,
@@ -212,7 +214,7 @@ async def chat_stream(
         raise
     except Exception as e:
         logger.error("chat_stream_failed", error=str(e), notebook_id=notebook_id)
-        raise HTTPException(status_code=500, detail=f"对话失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=failure_message(e))
 
     return StreamingResponse(
         _sse_frames(prepared),
@@ -353,9 +355,15 @@ async def _sse_frames(prepared) -> AsyncIterator[str]:
             error=str(e),
             conversation_id=getattr(prepared, "conversation_id", ""),
         )
+        # 分类与「失败行写什么 error_code」是同一个函数（agent/failures.py）：
+        # 前端看到的 code 与库里的 error_code 因此不会各说各话。
+        # 注意：本切片前端还没消费 code（只显示 message），接入是下一片。
+        code = error_code_for(e)
         # error 帧同样是这一路输出的一帧，接着已发出的序号往下编：撞号会被前端
         # 当成重复帧丢掉，错误文案就看不见了。它不带 last_seq（这一轮没有收全）。
         next_seq = seq + 1
-        text = _frame(_with_seq(events.error(f"对话失败: {str(e)}"), next_seq))
+        text = _frame(
+            _with_seq(events.error(failure_message(e), code=code), next_seq)
+        )
         seq = next_seq
         yield text

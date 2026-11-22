@@ -378,8 +378,14 @@ async def test_prepare_existing_conversation_is_not_new(deps):
     assert [row["content"] for row in prepared.history] == ["上一问", "上一答"]
 
 
-def test_graph_failure_writes_nothing(api_client, deps, monkeypatch):
-    """图抛异常：会话与消息一条都不写（不是「先写用户消息，再补助手消息」）。"""
+def test_graph_failure_writes_a_failed_turn_instead_of_nothing(api_client, deps, monkeypatch):
+    """图抛异常：写「提问 + failed 回答」两行，而不是什么都不留。
+
+    这条用例原来是「图失败一条都不写」，被 ADR-002 切片三 B1 的失败留痕取代：
+    不写的话，用户点重试时库里最后一条 user 是**上一题**，会重跑上一题并删掉一条
+    正确回答（docs/agent-plan-v1.md §1.6）。取消仍然是零残留——见下面两条用例，
+    它们的断言一个字都没动：取消走生成器 close，失败走异常分支，两条路天然分流。
+    """
     import api.chat as chat_module
 
     notebook_id = deps.notebook()
@@ -393,9 +399,18 @@ def test_graph_failure_writes_nothing(api_client, deps, monkeypatch):
 
     assert resp.status_code == 200
     assert [frame["type"] for frame in parse_sse(resp.text)][-1] == "error"
-    assert deps.repository.conversations == {}
-    assert deps.repository.messages == {}
-    assert deps.repository.write_calls == []
+
+    # 失败写库恰好一次（执行器是唯一调用点）
+    assert len(deps.repository.write_calls) == 1
+    call = deps.repository.write_calls[0]
+    assert call["is_new"] is True
+    assert call["status"] == "failed"
+    conversation_id = call["conversation_id"]
+    rows = deps.repository.messages[conversation_id]
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert rows[1]["status"] == "failed"
+    assert rows[1]["content"].startswith("生成失败：")
+    assert [run["status"] for run in deps.repository.runs] == ["failed"]
 
 
 @pytest.mark.asyncio
@@ -806,6 +821,105 @@ def test_regenerate_without_trailing_answer_appends_one(api_client, deps):
     assert rows[1]["content"] == FIXED_ANSWER  # 上一轮回答没被误删
     assert rows[-1]["content"] == "补写的回答。"
     assert deps.repository.write_calls[-1]["replace_last_assistant"] is False
+
+
+def test_failed_regenerate_keeps_the_old_answer_and_only_writes_run(
+    api_client, deps, monkeypatch
+):
+    """重新生成失败：消息一行不动，只多一条 failed 运行记录（ADR-002 切片三 B1）。
+
+    旧回答原样保留是硬要求：前端失败时会 restore 回旧回答，后端若用 failed 行
+    覆盖，界面与库就互相打脸（docs/agent-plan-v1.md §1.3）。所以 regenerate 的
+    fail 回调返回 None，执行器只写 run、一次 write_turn 都不调。
+    """
+    import api.chat as chat_module
+
+    notebook_id = deps.notebook()
+    conversation_id = new_conversation(api_client, notebook_id, "第一问")
+
+    rows_before = [dict(row) for row in deps.repository.messages[conversation_id]]
+    calls_before = list(deps.repository.write_calls)
+    runs_before = len(deps.repository.runs)
+    assert [row["status"] for row in rows_before] == ["ok", "ok"]
+
+    monkeypatch.setattr(chat_module, "graph", ExplodingGraph())
+    resp = api_client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={
+            "message": "请求体里的这句必须被忽略",
+            "conversation_id": conversation_id,
+            "regenerate": True,
+        },
+        headers=headers_for("alice"),
+    )
+
+    assert resp.status_code == 200
+    frames = parse_sse(resp.text)
+    assert [frame["type"] for frame in frames] == ["error"]
+    assert frames[0]["code"] == "internal"
+
+    # 消息行数与内容全不变：旧回答还在，没有被失败文案替换
+    assert deps.repository.messages[conversation_id] == rows_before
+    # 没有任何消息写入（失败写库的唯一调用点在执行器，而回调这里返回了 None）
+    assert deps.repository.write_calls == calls_before
+    # 只多一条 failed 运行记录，仍挂在同一个会话上
+    assert len(deps.repository.runs) == runs_before + 1
+    run = deps.repository.runs[-1]
+    assert run["conversation_id"] == conversation_id
+    assert run["status"] == "failed"
+    assert run["error_code"] == "internal"
+    assert run["attempt_no"] == 1
+    assert run["step_count"] == 1
+
+
+def test_retry_after_failure_replaces_the_failed_answer_in_place(
+    api_client, deps, monkeypatch
+):
+    """失败后点重试：提问不新增、failed 回答被新回答原地替换，行数不变。
+
+    失败轮留痕的全部意义在这里兑现：`_regenerate_context` 取库里最后一条 user
+    （就是失败那一问），`write_turn(replace_last_assistant=True)` 删末尾 assistant
+    （就是那条 failed 行）。行数多一条或少一条都说明提问来源被写了两处。
+    """
+    import api.chat as chat_module
+
+    notebook_id = deps.notebook()
+
+    # 第一次：新提问失败，留下 user + failed 回答
+    monkeypatch.setattr(chat_module, "graph", ExplodingGraph())
+    failed = api_client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "第一问"},
+        headers=headers_for("alice"),
+    )
+    assert failed.status_code == 200
+    conversation_id = deps.repository.write_calls[-1]["conversation_id"]
+    assert [row["status"] for row in deps.repository.messages[conversation_id]] == [
+        "ok",
+        "failed",
+    ]
+
+    # 第二次：点重试（换回真实的图 + 假 LLM），提问取库里那条，回答替换 failed 行
+    monkeypatch.setattr(chat_module, "graph", deps.graph)
+    retry = api_client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={
+            "message": "请求体里的这句必须被忽略",
+            "conversation_id": conversation_id,
+            "regenerate": True,
+        },
+        headers=headers_for("alice"),
+    )
+    assert retry.status_code == 200
+    assert [frame["type"] for frame in parse_sse(retry.text)][-1] == "done"
+
+    rows = deps.repository.messages[conversation_id]
+    assert [row["role"] for row in rows] == ["user", "assistant"], "重试新增了提问行"
+    assert rows[0]["content"] == "第一问"
+    assert rows[1]["status"] == "ok"
+    assert rows[1]["content"] == FIXED_ANSWER
+    assert deps.repository.write_calls[-1]["replace_last_assistant"] is True
+    assert deps.repository.write_calls[-1]["user_message"] is None
 
 
 @pytest.mark.asyncio

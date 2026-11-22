@@ -377,6 +377,149 @@ class _FailingGraph:
         yield  # pragma: no cover - 让它成为异步生成器
 
 
+class _UpstreamFailingGraph:
+    """上游连接失败：异常里带着整段网关报文（key / trace），失败说明不许照抄。"""
+
+    PAYLOAD = '{"error":"invalid api key","trace":"secret-trace"}'
+
+    async def astream(self, *args, **kwargs):
+        import httpx
+
+        raise httpx.ConnectError(self.PAYLOAD)
+        yield  # pragma: no cover - 让它成为异步生成器
+
+
+def test_failed_new_question_leaves_a_retryable_failed_answer(
+    client, redis, deps, monkeypatch
+):
+    """新提问失败：库里「提问 + failed 回答」两行同属本轮，运行记录 also failed。
+
+    失败必须写进历史（agent-plan-v1 §1.6 的最关键裁决）：`_regenerate_context` 用
+    库里最后一条 user 当提问、`write_turn(replace_last_assistant=True)` 删末尾
+    assistant。失败不写的话，用户点重试会把**上一题**再跑一遍，还删掉一条正确回答。
+    """
+    import api.chat as chat_module
+
+    notebook_id = deps.notebook()
+    monkeypatch.setattr(chat_module, "graph", _FailsAfterFirstFrame())
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "第一问"},
+        headers=headers_for("alice"),
+    )
+
+    frames = parse_sse(resp.text)
+    assert [frame["type"] for frame in frames] == ["stage", "error"]
+    # error 帧带 code：前端据此选提示；旧前端忽略新字段也照常工作
+    assert frames[-1]["code"] == "internal"
+    assert "provider 挂了" in frames[-1]["message"]
+
+    # 失败写库只有一个调用点（执行器），接口层不许再补一次
+    assert len(deps.repository.write_calls) == 1
+    call = deps.repository.write_calls[0]
+    assert call["status"] == "failed"
+    assert call["error_code"] == "internal"
+    assert call["is_new"] is True
+
+    conversation_id = call["conversation_id"]
+    rows = deps.repository.messages[conversation_id]
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert rows[0]["content"] == "第一问"
+    answer = rows[1]
+    assert answer["status"] == "failed"
+    assert answer["error_code"] == "internal"
+    # 正文是失败说明，不是半截回答（这一轮还没吐过 token）
+    assert answer["content"].startswith("生成失败：")
+    assert len(answer["content"]) <= 200
+    assert answer["content"] == call["answer"]
+
+    # 运行记录：一条 failed，error_code 与消息行同一口径
+    assert len(deps.repository.runs) == 1
+    run = deps.repository.runs[0]
+    assert run["conversation_id"] == conversation_id
+    assert run["status"] == "failed"
+    assert run["error_code"] == answer["error_code"]
+    assert run["attempt_no"] == 1
+    assert run["step_count"] == 1
+    # 失败前发出过 1 帧 stage；error 帧由传输层发，不在执行器的计数里
+    assert run["frame_count"] == 1
+    # 没有 token 就没有首字可测（None 才是「没测到」，0 是「测到了约等于零」）
+    assert run["first_token_ms"] is None
+    assert run["total_ms"] is not None
+
+    # 历史接口把 failed 行原样透出：前端据此渲染失败气泡 + 重试按钮
+    hist = client.get(
+        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}/messages",
+        headers=headers_for("alice"),
+    )
+    assert hist.status_code == 200, hist.text
+    messages = hist.json()["messages"]
+    assert [(m["role"], m["status"]) for m in messages] == [
+        ("user", "ok"),
+        ("assistant", "failed"),
+    ]
+    assert messages[1]["error_code"] == "internal"
+    assert messages[1]["content"] == answer["content"]
+
+
+def test_failed_answer_text_hides_the_upstream_payload(client, redis, deps, monkeypatch):
+    """失败说明是 ≤200 字中文文案，不是网关报文的复读机（agent-plan-v1 §5-2）。"""
+    import api.chat as chat_module
+
+    notebook_id = deps.notebook()
+    monkeypatch.setattr(chat_module, "graph", _UpstreamFailingGraph())
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "第一问"},
+        headers=headers_for("alice"),
+    )
+
+    frames = parse_sse(resp.text)
+    assert frames[-1]["code"] == "upstream_error"
+
+    conversation_id = deps.repository.write_calls[0]["conversation_id"]
+    answer = deps.repository.messages[conversation_id][1]
+    assert answer["status"] == "failed"
+    assert answer["error_code"] == "upstream_error"
+    assert len(answer["content"]) <= 200
+    assert "invalid api key" not in answer["content"]
+    assert "secret-trace" not in answer["content"]
+    assert answer["content"].startswith("生成失败：")
+
+
+def test_failed_turn_still_reports_the_original_error_when_run_write_fails(
+    client, redis, deps, monkeypatch
+):
+    """运行记录写失败只记日志：用户仍拿到 code 的 error 帧，而不是「数据库写挂了」。
+
+    度量表不能把已经定性的失败改成另一个错误——原始异常必须照旧抛到接口层。
+    """
+    import api.chat as chat_module
+
+    async def exploding_write_run(**kwargs):
+        raise RuntimeError("generation_runs 写挂了")
+
+    monkeypatch.setattr(deps.repository, "write_run", exploding_write_run)
+    notebook_id = deps.notebook()
+    monkeypatch.setattr(chat_module, "graph", _FailsAfterFirstFrame())
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "第一问"},
+        headers=headers_for("alice"),
+    )
+
+    frames = parse_sse(resp.text)
+    assert [frame["type"] for frame in frames] == ["stage", "error"]
+    assert frames[-1]["code"] == "internal"
+    assert "generation_runs 写挂了" not in frames[-1]["message"]
+    # 消息仍然写进去了：失败写库与运行记录是两个事务
+    assert len(deps.repository.write_calls) == 1
+    assert deps.repository.write_calls[0]["status"] == "failed"
+
+
 def test_stream_emits_error_frame_instead_of_dropping_connection(
     client, redis, deps, monkeypatch
 ):
@@ -428,6 +571,7 @@ def test_error_frame_continues_the_sequence(client, redis, deps, monkeypatch):
 
 
 def test_json_endpoint_still_reports_500_envelope(client, redis, deps, monkeypatch):
+    """一次性 JSON 端点失败：仍是 500 envelope，但失败轮同样留痕（同一条执行路径）。"""
     import api.chat as chat_module
 
     notebook_id = deps.notebook()
@@ -441,7 +585,11 @@ def test_json_endpoint_still_reports_500_envelope(client, redis, deps, monkeypat
 
     assert resp.status_code == 500
     assert resp.json()["code"] == 500
-    assert "对话失败" in resp.json()["message"]
+    # 用户看到统一失败说明，不透出上游报文
+    assert resp.json()["message"].startswith("生成失败：")
+    # 两个端点共用 stream_events：失败写库不该只在 SSE 那条路上发生
+    assert len(deps.repository.write_calls) == 1
+    assert deps.repository.write_calls[0]["status"] == "failed"
 
 
 def test_stream_requires_token(client, redis, deps):

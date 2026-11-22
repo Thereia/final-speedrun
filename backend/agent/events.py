@@ -17,7 +17,7 @@
     {"type": "sources", "sources": [{"doc_title", "chunk_index", "score", "content", "file_id", "page_number"}]}
     {"type": "token",   "text": "时间片"}
     {"type": "done",    "conversation_id": "...", "knowledge_points": [...], "selected_tools": [...]}
-    {"type": "error",   "message": "..."}
+    {"type": "error",   "message": "...", "code": "upstream_error"}   # code 可选
 """
 
 from typing import Any, Iterable
@@ -121,6 +121,14 @@ def done(
     }
 
 
-def error(message: str) -> dict[str, Any]:
-    """错误帧：流已经打开之后出错只能走这里，不能靠断开连接表达失败。"""
-    return {"type": "error", "message": message}
+def error(message: str, code: str | None = None) -> dict[str, Any]:
+    """错误帧：流已经打开之后出错只能走这里，不能靠断开连接表达失败。
+
+    code 是可选的失败分类（upstream_error / upstream_timeout / internal，见
+    agent/failures.py）：前端据此选提示与重试策略。旧前端忽略新字段即可照常
+    显示 message，所以缺省时不写这个键，而不是写 null。
+    """
+    frame: dict[str, Any] = {"type": "error", "message": message}
+    if code:
+        frame["code"] = code
+    return frame
