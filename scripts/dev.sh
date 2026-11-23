@@ -31,6 +31,15 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# 端口预检：旧进程没关干净时 Vite 会换端口，而浏览器仍指向 5173
+for port in 8000 5173; do
+  if { exec 3<>"/dev/tcp/127.0.0.1/$port"; } 2>/dev/null; then
+    exec 3>&-
+    echo "端口 $port 已被占用：先关掉旧的 uvicorn / Vite 进程，再重新运行。" >&2
+    exit 1
+  fi
+done
+
 cd "$backend"
 "$python" -m uvicorn main:app --host 127.0.0.1 --port 8000 --reload &
 backend_pid=$!

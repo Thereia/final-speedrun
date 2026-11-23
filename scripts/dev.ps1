@@ -20,6 +20,24 @@ if (-not (Test-Path (Join-Path $frontend "node_modules"))) {
     throw "frontend/node_modules 不存在。先执行：cd frontend; pnpm install"
 }
 
+# 端口预检：旧进程没关干净时，Vite 会换到 5174，而这里仍打开 5173——用户看到的是旧代码
+foreach ($port in 8000, 5173) {
+    $occupied = $false
+    try {
+        $occupied = [bool](Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction Stop)
+    } catch {
+        # 没有 Get-NetTCPConnection 时退回 .NET 探测
+        $client = New-Object System.Net.Sockets.TcpClient
+        try {
+            $client.Connect("127.0.0.1", $port)
+            $occupied = $true
+        } catch { } finally { $client.Dispose() }
+    }
+    if ($occupied) {
+        throw "端口 $port 已被占用：先关掉旧的 uvicorn / Vite 进程，再重新运行。"
+    }
+}
+
 Write-Host "启动后端 http://127.0.0.1:8000 ..." -ForegroundColor Cyan
 $backendProc = Start-Process -FilePath $python `
     -ArgumentList "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000", "--reload" `
