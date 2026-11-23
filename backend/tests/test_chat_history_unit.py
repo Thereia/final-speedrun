@@ -17,6 +17,7 @@ tests/test_chat_history_db.py，由 `pytest -m integration` 单独跑；两边�
     .venv\\Scripts\\python.exe -m pytest tests/test_chat_history_unit.py -v
 """
 
+import asyncio
 import uuid
 from datetime import datetime
 
@@ -32,6 +33,13 @@ from chat_history_fixtures import (
 )
 from chat_test_utils import FIXED_ANSWER, headers_for, parse_sse
 from services import chat_service
+
+
+async def _drain_background() -> None:
+    """等中断写库的后台任务跑完（取消语境里只能事后等）。"""
+    from agent.runner import drain_background_writes
+
+    await drain_background_writes()
 
 
 # 纯内存用例：不碰真库，默认 `pytest` 就会跑
@@ -414,10 +422,11 @@ def test_graph_failure_writes_a_failed_turn_instead_of_nothing(api_client, deps,
 
 
 @pytest.mark.asyncio
-async def test_closing_stream_early_writes_nothing(deps):
-    """消费方提前 aclose 生成器：async for 之后的落库代码不执行，一条都不写。
+async def test_closing_stream_early_writes_interrupted(deps):
+    """消费方提前 aclose：本轮留下「已中断」记录，而不是整轮消失。
 
-    这正是「取消」在服务端的样子：客户端断开 → 异步生成器被 close。
+    这是 ADR-002 对旧「取消零残留」的取代：提问与半截回答都保留，状态是
+    interrupted，用户可以重试。
     """
     notebook_id = deps.notebook()
     prepared = await chat_service.prepare(
@@ -432,15 +441,20 @@ async def test_closing_stream_early_writes_nothing(deps):
     first = await agen.__anext__()
     assert first["type"] == "stage"
     await agen.aclose()
+    await _drain_background()
 
-    assert deps.repository.conversations == {}
-    assert deps.repository.messages == {}
-    assert deps.repository.write_calls == []
+    conversation_id = prepared.conversation_id
+    assert conversation_id in deps.repository.conversations
+    rows = deps.repository.messages[conversation_id]
+    assert [row["role"] for row in rows] == ["user", "assistant"]
+    assert rows[1]["status"] == "interrupted"
+    assert rows[1]["error_code"] == "cancelled"
+    assert [run["status"] for run in deps.repository.runs] == ["interrupted"]
 
 
 @pytest.mark.asyncio
-async def test_breaking_out_of_stream_writes_nothing(deps):
-    """看到一部分 token 就 break（用户中途取消）：本轮同样不留痕。"""
+async def test_breaking_out_of_stream_writes_interrupted(deps):
+    """看到一部分 token 就 break（用户中途取消）：半截正文随记录保留。"""
     notebook_id = deps.notebook()
     prepared = await chat_service.prepare(
         chat_service.ChatTurn(user_id="alice", notebook_id=notebook_id, message="第一问"),
@@ -450,15 +464,20 @@ async def test_breaking_out_of_stream_writes_nothing(deps):
     agen = chat_service.stream_events(
         prepared, graph=deps.graph, learner=deps.learner, repository=deps.repository
     )
+    seen = []
     try:
         async for event in agen:
             if event["type"] == "token":
+                seen.append(event["text"])
                 break
     finally:
         await agen.aclose()
+    await _drain_background()
 
-    assert deps.repository.conversations == {}
-    assert deps.repository.messages == {}
+    rows = deps.repository.messages[prepared.conversation_id]
+    assert rows[1]["status"] == "interrupted"
+    assert rows[1]["content"] == "".join(seen)
+    assert [run["status"] for run in deps.repository.runs] == ["interrupted"]
 
 
 def test_second_round_reuses_conversation_and_appends_two_messages(api_client, deps):
@@ -962,6 +981,7 @@ async def test_cancelled_regenerate_keeps_old_answer(deps):
     first = await agen.__anext__()
     assert first["type"] == "stage"
     await agen.aclose()
+    await _drain_background()
 
     rows = deps.repository.messages[conversation_id]
     assert [row["content"] for row in rows] == ["第一问", "旧回答"]

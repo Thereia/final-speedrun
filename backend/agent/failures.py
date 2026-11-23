@@ -25,6 +25,9 @@ from __future__ import annotations
 ERROR_CODE_UPSTREAM = "upstream_error"
 ERROR_CODE_UPSTREAM_TIMEOUT = "upstream_timeout"
 ERROR_CODE_INTERNAL = "internal"
+# 取消不是错误分类（error_code_for 永远不返回它）；这里只给「已中断」记录一个
+# 固定码，避免执行器和服务层各写一遍字面量。
+ERROR_CODE_CANCELLED = "cancelled"
 
 # 上游 SDK 的顶层包名。按模块名判而不是 import 它们：agent/ 这一层不认识
 # Postgres / LangChain / 具体厂商 SDK（ADR-002 §二.1 的依赖方向），而且换一个

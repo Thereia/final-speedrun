@@ -19,14 +19,13 @@ api/chat.py 只剩 HTTP 适配（参数校验、身份注入、把结果编码�
 喂进 `state["messages"]`。两边同时存会让 add_messages 把重建的历史当成新消息追加
 （实测 2 条变 6 条）。所以「哪条历史进得了 prompt」只有这里一处决定。
 
-落库时机：整轮结束一次写入，**取消 = 本轮不留痕**
-------------------------------------------------
+落库时机：整轮结束时按终态写一次（ADR-002）
+-------------------------------------------
 会话 id 在 prepare 阶段就生成，但**不写库**（库里还查不到它）；conversations +
-用户消息 + 助手消息由 write_turn 在 `async for` 之后、于同一个事务里一次写完。
-客户端断开时异步生成器被 close，`async for` 之后的代码根本不会执行——所以取消
-（以及图抛异常）时这个会话与这一轮问答一条记录都不留。这段顺序（跑图 → 累积 →
-落库 → 运行记录 → done）在 agent/runner.py 的 TurnRunner 里，本模块只负责准备
-状态与转发帧。
+用户消息 + 助手消息由 write_turn 在一个事务里一次写完。成功与失败都在流结束后
+写；取消（客户端断开）由执行器在 finally 里甩一个独立任务写「已中断」——消息
+与运行记录都会留，用户可以重试。这段顺序（跑图 → 累积 → 落库 → 运行记录 →
+done）在 agent/runner.py 的 TurnRunner 里，本模块只负责准备状态与转发帧。
 
 成功轮在消息落库之后还会写一条 generation_runs 终态记录（write_run，另一个事务）：
 首字耗时、整轮耗时、帧数。它是度量而不是回答的一部分，所以写失败时执行器只记
@@ -63,7 +62,7 @@ import structlog
 from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import text
 
-from agent.failures import error_code_for, failure_message
+from agent.failures import ERROR_CODE_CANCELLED, error_code_for, failure_message
 from agent.graph import graph as default_graph
 from agent.runner import TurnOutcome, TurnRunner
 from agent.state import AgentState
@@ -72,7 +71,11 @@ from exceptions import NotFoundException, ValidationError
 from preferences.learner import PreferenceLearner
 from services.notebook_service import NotebookService, notebook_service
 from storage.database import get_session
-from storage.models import MESSAGE_STATUS_FAILED, MESSAGE_STATUS_OK
+from storage.models import (
+    MESSAGE_STATUS_FAILED,
+    MESSAGE_STATUS_INTERRUPTED,
+    MESSAGE_STATUS_OK,
+)
 
 logger = structlog.get_logger()
 
@@ -372,13 +375,14 @@ class ChatRepository:
         唯一的写消息路径。一个 session 就是一个事务（get_session 退出时 commit）：
         会话、提问、回答要么全在，要么全不在。调用时机由执行器保证：成功轮在图上
         跑完之后调一次，失败轮在异常被捕获之后调一次（重新生成失败不调，只写运行
-        记录）；取消时生成器被 close，这里根本不执行，所以「取消 = 一条都不写」是
-        调用时机保证的，不是靠这里判断。
+        记录），取消时由执行器另起任务调一次（status=interrupted）。三条路径互斥
+        由执行器的终态认领保证，不靠本方法判断。
 
         三个模式参数：
         - user_message=None：本轮不新增提问（重新生成时提问已经在库里，不能再写一条）
         - replace_last_assistant=True：先删掉库里末尾那条 assistant，再写新的。
-          删除与写入在同一个事务里，取消时整段都不执行，旧回答原样保留。
+          删除与写入在同一个事务里；取消时执行器的 interrupt 回调会跳过本方法，
+          旧回答原样保留。
         - status / error_code：回答行的终态（ADR-002 切片三 B1）。默认 ok / None，
           失败轮由服务层传 failed + 错误码，正文是 ≤200 字失败说明。形状与成功轮
           完全一致——失败也走这一个方法、这一个事务，不许另写一条 SQL 路径。
@@ -485,10 +489,10 @@ class ChatRepository:
     ) -> None:
         """写一条生成终态记录（generation_runs，ADR-002 §二.6）。
 
-        **只写终态**（completed / failed），从不预写 running：没有 running 行就没有
-        「重启后永远活着的假行」，因此不需要心跳、不需要扫描器、不需要启动恢复。
-        调用时机由执行器保证：成功轮在 write_turn 之后写 completed；失败轮在失败
-        消息之后写 failed（error_code 与消息行同一分类函数）；取消不写。
+        **只写终态**（completed / failed / interrupted），从不预写 running：没有
+        running 行就没有「重启后永远活着的假行」，因此不需要心跳、不需要扫描器、
+        不需要启动恢复。调用时机由执行器保证：成功 completed、失败 failed、取消
+        interrupted（error_code=cancelled）。
 
         这次写入与回答**分开成两个事务**：run 是可查询的度量（失败率、首字
         P50/P90、attempt 分布），不是用户看到的内容。写 run 失败不该让一轮已经
@@ -818,8 +822,8 @@ async def prepare(
             history = await repo.load_messages(conversation_id)
             replace_last_assistant = False
     else:
-        # 只生成 id，**不落库**：整轮正常结束后 write_turn 才 INSERT conversations。
-        # 取消 / 异常时库里连会话都不会有，不会留下空会话或半轮问答。
+        # 只生成 id，**不落库**：幂等写由 write_turn 在整轮结束（成功 / 失败 /
+        # 已中断）时补上 conversations 行；不会出现空会话或半轮问答。
         conversation_id = str(uuid.uuid4())
         is_new = True
         replace_last_assistant = False
@@ -934,9 +938,10 @@ async def stream_events(
     （write_args / fail_args）、把帧原样转发出去。跑图 → 累积产物 → 落库 → done
     的顺序在 agent/runner.py 的 TurnRunner 里，本函数不再重复那段循环。
 
-    落库发生在 `async for` **之后**（TurnRunner 内部）：客户端断开时这个异步
-    生成器被 close，循环之后的代码不会执行，于是取消 = 本轮不留痕。不要把它
-    挪进 finally。
+    落库发生在 `async for` **之后**（TurnRunner 内部）：正常完成时一次事务写入。
+    客户端断开时生成器被 close，执行器会在 finally 里甩一个独立任务写「已中断」
+    （提问 + 半截回答或一句说明 + interrupted 运行记录）；重新生成且有旧回答时
+    只写运行记录。
 
     失败轮也走 TurnRunner：它先按 fail_args 写「提问 + failed 回答」（重新生成时
     返回 None，只写运行记录），再写 failed run，最后把原样异常抛给接口层发 error
@@ -1005,6 +1010,26 @@ async def stream_events(
             ),
         }
 
+    def interrupt_args(outcome: TurnOutcome) -> dict | None:
+        """取消时写「已中断」：半截正文照写（用户已经看过），没有正文就写一句说明。
+
+        重新生成且有旧回答可保留时返回 None（旧回答不动）；遗留「有提问没回答」
+        的会话仍然写，否则用户点了取消后历史里什么都没有。
+        """
+        if turn.regenerate and prepared.replace_last_assistant:
+            return None
+        return {
+            **turn_fields(),
+            **message_fields(
+                answer=outcome.answer.strip() or "生成已中断",
+                sources=outcome.sources,
+                stages=outcome.stages,
+                selected_tools=outcome.final_state.get("selected_tools", []),
+            ),
+            "status": MESSAGE_STATUS_INTERRUPTED,
+            "error_code": ERROR_CODE_CANCELLED,
+        }
+
     def fail_args(exc: Exception, outcome: TurnOutcome) -> dict | None:
         """失败轮要写的消息参数；重新生成失败返回 None（旧回答原样保留）。
 
@@ -1036,6 +1061,7 @@ async def stream_events(
         state_builder=_initial_state,
         persist=write_args,
         fail=fail_args,
+        interrupt=interrupt_args,
     )
     try:
         # 帧原样转发：顺序、形状、done 都归执行器管，服务层不重排、不改写

@@ -42,6 +42,10 @@ async def lifespan(app: FastAPI):
         logger.warning("orphan_file_sweep_unavailable", error=str(exc))
     yield
     logger.info("application_shutdown")
+    # 取消触发的「已中断」写库是独立任务，退出前等它落地
+    from agent.runner import drain_background_writes
+
+    await drain_background_writes()
     await close_db()
     await close_redis()
 

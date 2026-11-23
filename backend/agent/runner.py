@@ -30,14 +30,15 @@
 整轮 = 到 write_turn 返回为止（失败轮是到异常发生的那一刻为止，不含写库耗时）。
 一个 token 帧都没有时首字为 None——那一轮没有「首字」可言，不能填 0 假装测到了。
 
-取消语义：落库这一行**不在 finally 里**。客户端断开时这个异步生成器被 close，
-循环之后的代码根本不会执行，于是取消 = 本轮不留痕（消息与运行记录都不写）；
-挪进 finally 就会写一半。CancelledError 不继承 Exception，所以失败分支也不会
-把取消误判成失败。
+取消语义（ADR-002：取消 = 留下「已中断」痕迹）：客户端断开时生成器被 close，
+成功落库那一行不会执行；finally 里把「已中断」写库甩给一个独立任务（取消语境里
+await 会立刻再抛 CancelledError，直接 await 跑不到）。CancelledError 不继承
+Exception，所以失败分支不会把取消误判成失败。
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -46,9 +47,9 @@ from typing import Any
 import structlog
 
 from agent import events
-from agent.failures import error_code_for
+from agent.failures import ERROR_CODE_CANCELLED, error_code_for
 from agent.ports import TurnExecutor, TurnStore
-from domain import RUN_STATUS_COMPLETED, RUN_STATUS_FAILED
+from domain import RUN_STATUS_COMPLETED, RUN_STATUS_FAILED, RUN_STATUS_INTERRUPTED
 
 logger = structlog.get_logger()
 
@@ -56,8 +57,8 @@ logger = structlog.get_logger()
 # 前者驱动 SSE，后者给收尾帧取 knowledge_points / selected_tools。
 STREAM_MODES = ["custom", "values"]
 
-# 运行记录的状态只有终态（ADR-002 §二.6）：成功写 completed，失败写 failed；
-# 从不预写 running。取消仍然一条都不写。
+# 运行记录的状态只有终态（ADR-002 §二.6）：成功 completed、失败 failed、
+# 取消 interrupted；从不预写 running。
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,27 @@ PersistArgs = Callable[[TurnOutcome], dict[str, Any]]
 # 「重新生成失败不动 messages」是服务层返回 None 表达的，执行器不判断 regenerate。
 FailArgs = Callable[[Exception, TurnOutcome], dict[str, Any] | None]
 
+# interrupt：被取消时已收集的产物 → 要写的消息参数；None 表示只写运行记录。
+# 与 fail 同形但不带异常，因为取消不是错误。
+InterruptArgs = Callable[[TurnOutcome], dict[str, Any] | None]
+
+# 取消发生在协程被取消的上下文里，await 一进去就会被再次取消；写库只能甩给
+# 独立任务。这里持有引用，避免任务被垃圾回收提前取消。
+_BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
+
+
+async def drain_background_writes() -> None:
+    """等所有「已中断」写库任务结束（进程退出前调用，测试用它替代 sleep）。"""
+    # 逐个 await 并显式 discard：await 一个已完成的任务不会让出事件循环，
+    # 用 gather 套 while 会在「任务已完成、done 回调还没跑」时原地空转。
+    while _BACKGROUND_TASKS:
+        task = next(iter(_BACKGROUND_TASKS))
+        try:
+            await task
+        except BaseException:  # 任务内部已吞异常，这里只防取消
+            pass
+        _BACKGROUND_TASKS.discard(task)
+
 # on_event：每产出一帧之后的观测点（日志 / 计数）。它只**看**帧，不改变帧。
 EventListener = Callable[[dict], None]
 
@@ -102,7 +124,7 @@ class TurnRunner:
 
     成功：恰好一次 write_turn + 一条 completed run + done 帧。
     失败：按 fail 回调写一次 write_turn（可为 0 次）+ 一条 failed run，然后原样抛出。
-    取消：什么都不写。
+    取消：按 interrupt 回调写一次 write_turn（可为 0 次）+ 一条 interrupted run。
     """
 
     def __init__(
@@ -128,6 +150,7 @@ class TurnRunner:
         state_builder: Callable[[Any], dict],
         persist: PersistArgs,
         fail: FailArgs | None = None,
+        interrupt: InterruptArgs | None = None,
         on_event: EventListener | None = None,
     ) -> AsyncIterator[dict]:
         """跑一轮，逐帧产出事件，最后落库并产出 done 帧；失败则留痕后重新抛出。
@@ -152,75 +175,193 @@ class TurnRunner:
         # 实际转发给传输层的帧数（done 帧在收尾时 +1）
         frame_count = 0
 
+        terminal_claimed = False
         try:
-            async for mode, chunk in self._executor.astream(
-                state, stream_mode=STREAM_MODES
-            ):
-                if mode == "custom":
-                    # 节点写的帧原样转发：这里只做累积，不重排、不改写
-                    if isinstance(chunk, dict) and "type" in chunk:
-                        if chunk["type"] == "token":
-                            if first_token_at is None:
-                                first_token_at = self._clock()
-                            answer_parts.append(chunk.get("text", ""))
-                        elif chunk["type"] == "sources":
-                            sources = chunk.get("sources", [])
-                        elif chunk["type"] == "stage":
-                            # 阶段文案 + 该步拿到的真实数据，拼成一行存库。
-                            # 只存节点名的话，历史会话里的「本轮流程」永远只有六个固定词。
-                            label = chunk.get("label")
-                            if label:
-                                detail = chunk.get("detail")
-                                text = f"{label} · {detail}" if detail else label
-                                if text not in stage_labels:
-                                    stage_labels.append(text)
-                        frame_count += 1
-                        self._notify(on_event, chunk)
-                        yield chunk
-                else:
-                    final_state = chunk
-        except Exception as exc:
-            # CancelledError 不继承 Exception：取消仍走「生成器被 close」那条路。
-            # 失败路径必须先写库再抛，否则接口层发出 error 帧、用户点重试时库里
-            # 没有那条提问（重新生成则会把上一题再跑一遍）。
-            await self._write_failure(
+            try:
+                async for mode, chunk in self._executor.astream(
+                    state, stream_mode=STREAM_MODES
+                ):
+                    if mode == "custom":
+                        # 节点写的帧原样转发：这里只做累积，不重排、不改写
+                        if isinstance(chunk, dict) and "type" in chunk:
+                            if chunk["type"] == "token":
+                                if first_token_at is None:
+                                    first_token_at = self._clock()
+                                answer_parts.append(chunk.get("text", ""))
+                            elif chunk["type"] == "sources":
+                                sources = chunk.get("sources", [])
+                            elif chunk["type"] == "stage":
+                                # 阶段文案 + 该步拿到的真实数据，拼成一行存库。
+                                # 只存节点名的话，历史会话里的「本轮流程」永远只有六个固定词。
+                                label = chunk.get("label")
+                                if label:
+                                    detail = chunk.get("detail")
+                                    text = f"{label} · {detail}" if detail else label
+                                    if text not in stage_labels:
+                                        stage_labels.append(text)
+                            frame_count += 1
+                            self._notify(on_event, chunk)
+                            yield chunk
+                    else:
+                        final_state = chunk
+            except Exception as exc:
+                # CancelledError 不继承 Exception：取消仍走「生成器被 close」那条路。
+                # 失败路径必须先写库再抛，否则接口层发出 error 帧、用户点重试时库里
+                # 没有那条提问（重新生成则会把上一题再跑一遍）。
+                terminal_claimed = True
+                await self._write_failure(
+                    state["conversation_id"],
+                    exc,
+                    self._outcome(answer_parts, sources, stage_labels, final_state),
+                    fail=fail,
+                    started_at=started_at,
+                    first_token_at=first_token_at,
+                    finished_at=self._clock(),
+                    frame_count=frame_count,
+                )
+                raise
+
+            # 作答正文以「用户实际看到的 token 序列」为准；两者本应一致，取不到时回落到状态
+            outcome = self._outcome(answer_parts, sources, stage_labels, final_state)
+
+            # 先认领终态再写库：写库这两个 await 期间若被取消或抛错，finally
+            # 不能再补一条「已中断」——同一轮会变成两条 assistant。
+            terminal_claimed = True
+            try:
+                # 这一行必须在 async for 之后：客户端断开时生成器 close，循环之后
+                # 的代码不会执行，由 finally 的独立任务写「已中断」。
+                await self._store.write_turn(**persist(outcome))
+            except asyncio.CancelledError:
+                # 写库事务被取消会回滚（storage/database.py 里显式 rollback），
+                # 这一轮此时没有任何终态；交回 finally 写「已中断」。
+                terminal_claimed = False
+                raise
+            except Exception as write_exc:
+                # 写库失败属于「这一轮失败」，不是取消：走失败留痕，再原样上抛。
+                await self._write_failure(
+                    state["conversation_id"],
+                    write_exc,
+                    outcome,
+                    fail=fail,
+                    started_at=started_at,
+                    first_token_at=first_token_at,
+                    finished_at=self._clock(),
+                    frame_count=frame_count,
+                )
+                raise
+
+            # 消息写完再记一条终态运行记录：它是度量（首字 / 整轮 / 帧数），不是回答的
+            # 一部分。整轮耗时到这里为止，不把写记录自己的耗时算进去。
+            await self._record_run(
                 state["conversation_id"],
-                exc,
-                self._outcome(answer_parts, sources, stage_labels, final_state),
-                fail=fail,
+                status=RUN_STATUS_COMPLETED,
                 started_at=started_at,
                 first_token_at=first_token_at,
                 finished_at=self._clock(),
+                frame_count=frame_count + 1,  # done 帧也在收尾时发出去
+            )
+
+            frame = events.done(
+                conversation_id=state["conversation_id"],
+                knowledge_points=final_state.get("knowledge_points", []),
+                selected_tools=final_state.get("selected_tools", []),
+            )
+            self._notify(on_event, frame)
+            yield frame
+        finally:
+            # 生成器被 close（客户端断开 / 任务取消）时，走到这里说明终态还没被
+            # 认领：成功、失败路径都在第一个 await 之前把 terminal_claimed 置真。
+            # 取消语境里 await 会立刻再抛 CancelledError，所以只能把写库甩给独立
+            # 任务；进程退出前由 drain_background_writes 等它跑完。
+            if not terminal_claimed:
+                self._schedule_interrupt(
+                    state["conversation_id"],
+                    self._outcome(answer_parts, sources, stage_labels, final_state),
+                    interrupt=interrupt,
+                    started_at=started_at,
+                    first_token_at=first_token_at,
+                    finished_at=self._clock(),
+                    frame_count=frame_count,
+                )
+
+    def _schedule_interrupt(
+        self,
+        conversation_id: str,
+        outcome: TurnOutcome,
+        *,
+        interrupt: InterruptArgs | None,
+        started_at: float,
+        first_token_at: float | None,
+        finished_at: float,
+        frame_count: int,
+    ) -> None:
+        """把「已中断」写库甩给独立任务（取消上下文里不能 await）。"""
+        task = asyncio.create_task(
+            self._write_interrupted(
+                conversation_id,
+                outcome,
+                interrupt=interrupt,
+                started_at=started_at,
+                first_token_at=first_token_at,
+                finished_at=finished_at,
                 frame_count=frame_count,
             )
-            raise
-
-        # 作答正文以「用户实际看到的 token 序列」为准；两者本应一致，取不到时回落到状态
-        outcome = self._outcome(answer_parts, sources, stage_labels, final_state)
-
-        # 整轮成功才落库。这一行必须在 async for 之后、**不能**挪进 finally：
-        # 客户端断开时异步生成器被 close，这里的代码根本不会执行，取消因此等于
-        # 「本轮不留痕」；放进 finally 就会写一半，用户刷新看到半截回答。
-        await self._store.write_turn(**persist(outcome))
-
-        # 消息写完再记一条终态运行记录：它是度量（首字 / 整轮 / 帧数），不是回答的
-        # 一部分。整轮耗时到这里为止，不把写记录自己的耗时算进去。
-        await self._record_run(
-            state["conversation_id"],
-            status=RUN_STATUS_COMPLETED,
-            started_at=started_at,
-            first_token_at=first_token_at,
-            finished_at=self._clock(),
-            frame_count=frame_count + 1,  # done 帧也在收尾时发出去
         )
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
 
-        frame = events.done(
-            conversation_id=state["conversation_id"],
-            knowledge_points=final_state.get("knowledge_points", []),
-            selected_tools=final_state.get("selected_tools", []),
-        )
-        self._notify(on_event, frame)
-        yield frame
+    async def _write_interrupted(
+        self,
+        conversation_id: str,
+        outcome: TurnOutcome,
+        *,
+        interrupt: InterruptArgs | None,
+        started_at: float,
+        first_token_at: float | None,
+        finished_at: float,
+        frame_count: int,
+    ) -> None:
+        """写「已中断」：消息（回调给了参数时）+ 一条 interrupted 运行记录。
+
+        与失败路径同一套纪律：两次写入各自吞异常只记日志；取消不是错误，不需要
+        向外抛任何东西。半截正文照写——用户已经看到了它，历史里应当一致。
+        """
+        try:
+            if interrupt is not None:
+                # 回调自己抛错也要继续写运行记录（与失败路径同一纪律）
+                try:
+                    args = interrupt(outcome)
+                except Exception as e:
+                    logger.error(
+                        "interrupt_args_failed",
+                        conversation_id=conversation_id,
+                        error=str(e),
+                    )
+                    args = None
+                if args is not None:
+                    try:
+                        await self._store.write_turn(**args)
+                    except Exception as e:
+                        logger.error(
+                            "interrupted_turn_write_failed",
+                            conversation_id=conversation_id,
+                            error=str(e),
+                        )
+            await self._record_run(
+                conversation_id,
+                status=RUN_STATUS_INTERRUPTED,
+                error_code=ERROR_CODE_CANCELLED,
+                started_at=started_at,
+                first_token_at=first_token_at,
+                finished_at=finished_at,
+                frame_count=frame_count,
+            )
+        except Exception as e:  # 回调本身抛错也不能让任务炸掉
+            logger.error(
+                "interrupted_turn_failed",
+                conversation_id=conversation_id,
+                error=str(e),
+            )
 
     @staticmethod
     def _outcome(
@@ -301,7 +442,7 @@ class TurnRunner:
         finished_at: float,
         frame_count: int,
     ) -> None:
-        """写一条终态运行记录（completed / failed，从不写 running）。
+        """写一条终态运行记录（completed / failed / interrupted，从不写 running）。
 
         写失败只记日志、不上抛：这时回答已经落库（或失败已被处理）、用户也快看到
         done / error 帧了，运行记录只是一张度量表——不能让度量写失败把一轮已经

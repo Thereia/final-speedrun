@@ -194,6 +194,7 @@ from domain import (  # noqa: E402  (放在模型定义附近便于就近阅读)
     MESSAGE_STATUS_OK,
     RUN_STATUS_COMPLETED,
     RUN_STATUS_FAILED,
+    RUN_STATUS_INTERRUPTED,
 )
 
 

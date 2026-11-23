@@ -11,3 +11,4 @@ MESSAGE_STATUS_INTERRUPTED = "interrupted"
 
 RUN_STATUS_COMPLETED = "completed"
 RUN_STATUS_FAILED = "failed"
+RUN_STATUS_INTERRUPTED = "interrupted"

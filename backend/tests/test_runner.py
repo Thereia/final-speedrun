@@ -6,7 +6,7 @@ Postgres 与学习模式都留在服务层。这里用假执行器 + 假存储�
 1. 帧顺序：custom 帧原样转发、done 在最后，一个不少一个不多；
 2. 正文口径：``"".join(token) or final_state["final_response"]``；
 3. 落库恰好一次，参数齐全（answer / sources / stages / selected_tools）；
-4. 取消 = 不留痕：生成器被 close 时落库那一步根本不执行；
+4. 取消 = 留「已中断」痕迹：生成器被 close 时，独立任务写一条 interrupted 记录；
 5. 执行器抛异常：异常向上抛，且不落库（失败写库是下一刀）；
 6. 成功轮写一条 completed 运行记录（首字 / 整轮 / 帧数，时钟注入不 sleep）；
    运行记录写失败只记日志，不影响本轮成功。
@@ -16,6 +16,7 @@ Postgres 与学习模式都留在服务层。这里用假执行器 + 假存储�
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -26,6 +27,13 @@ from agent import events
 from agent.runner import STREAM_MODES, TurnOutcome, TurnRunner
 
 pytestmark = pytest.mark.unit
+
+
+async def _drain_background() -> None:
+    """等执行器甩出去的「已中断」写库任务跑完（取消语境里不能 await，只能事后等）。"""
+    from agent.runner import drain_background_writes
+
+    await drain_background_writes()
 
 
 # --------------------------------------------------------------------------
@@ -344,11 +352,11 @@ async def test_run_write_failure_does_not_break_the_successful_turn():
 
 
 @pytest.mark.asyncio
-async def test_closing_early_persists_nothing():
-    """取消 = 不留痕：只消费两帧就 aclose，persist 与写库都不发生。
+async def test_closing_early_persists_interrupted():
+    """取消 = 留下「已中断」：只消费两帧就 aclose，独立任务写一条记录。
 
-    这正是「客户端断开」在服务端的样子（异步生成器被 close）。落库若被挪进
-    finally，这条用例就会先红——它是那一行的守门人。
+    写库放在 finally 里、甩给独立任务：取消语境里 await 会立刻再抛
+    CancelledError，直接 await 写库根本跑不到。
     """
     executor = ScriptedExecutor(
         [
@@ -361,20 +369,33 @@ async def test_closing_early_persists_nothing():
     store = RecordingStore()
     persisted: list[TurnOutcome] = []
 
+    def interrupt(outcome: TurnOutcome) -> dict:
+        return {
+            "conversation_id": "conv-1",
+            "answer": outcome.answer or "生成已中断",
+            "status": "interrupted",
+            "error_code": "cancelled",
+        }
+
     stream = TurnRunner(executor, store).run(
-        _prepared(), state_builder=_state, persist=_persist_spy(persisted)
+        _prepared(),
+        state_builder=_state,
+        persist=_persist_spy(persisted),
+        interrupt=interrupt,
     )
     first = await stream.__anext__()
     second = await stream.__anext__()
     assert (first["type"], second["type"]) == ("stage", "token")
 
     await stream.aclose()
+    await _drain_background()
 
+    # 成功路径的落库没有执行，中断路径的写库执行了一次
     assert persisted == []
-    assert store.write_calls == []
-    # 关闭之后不会再有 done 帧
-    with pytest.raises(StopAsyncIteration):
-        await stream.__anext__()
+    assert [call["status"] for call in store.write_calls] == ["interrupted"]
+    assert store.write_calls[0]["answer"] == "第一段"  # 只消费到第一个 token
+    assert [run["status"] for run in store.runs] == ["interrupted"]
+    assert store.runs[0]["error_code"] == "cancelled"
 
 
 @pytest.mark.asyncio
@@ -535,3 +556,118 @@ async def test_failure_callback_error_does_not_replace_original_exception():
 
     assert store.runs[-1]["status"] == "failed"
     assert store.runs[-1]["error_code"] == "internal"
+
+class _ExplodingWriteStore(RecordingStore):
+    """write_turn 抛错：模拟「消息写库失败」。"""
+
+    async def write_turn(self, **kwargs):
+        self.write_calls.append(kwargs)
+        raise RuntimeError("db down")
+
+
+class _SlowWriteStore(RecordingStore):
+    """write_turn 开始后挂住：模拟「写库事务被取消、回滚」。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def write_turn(self, **kwargs):
+        self.write_calls.append(kwargs)
+        self.started.set()
+        await self.release.wait()
+
+
+class _BlockingRunStore(RecordingStore):
+    """消息已写完、运行记录挂住：模拟「成功落库后、收尾前被取消」。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def write_run(self, **kwargs):
+        self.started.set()
+        await self.release.wait()
+        await super().write_run(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_success_write_failure_is_recorded_as_failure_not_interrupt():
+    """消息写库失败属于「这一轮失败」，不能落成「已中断」。"""
+    executor = ScriptedExecutor(
+        [("custom", events.token("正文")), ("values", {"final_response": "正文"})]
+    )
+    store = _ExplodingWriteStore()
+
+    def fail(exc, outcome):
+        return {"conversation_id": "conv-1", "answer": "失败说明", "status": "failed"}
+
+    with pytest.raises(RuntimeError, match="db down"):
+        async for _frame in TurnRunner(executor, store).run(
+            _prepared(),
+            state_builder=_state,
+            persist=_persist_spy([]),
+            fail=fail,
+        ):
+            pass
+    await _drain_background()
+
+    assert [run["status"] for run in store.runs] == ["failed"]
+    # 成功写库失败一次（没带 status，默认 ok）+ 失败路径补写一次 failed
+    assert [call.get("status", "ok") for call in store.write_calls] == ["ok", "failed"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_success_write_falls_back_to_interrupted():
+    """写库事务被取消会回滚：这一轮没有终态，必须补一条「已中断」。"""
+    executor = ScriptedExecutor(
+        [("custom", events.token("正文")), ("values", {"final_response": "正文"})]
+    )
+    store = _SlowWriteStore()
+
+    async def consume():
+        async for _frame in TurnRunner(executor, store).run(
+            _prepared(), state_builder=_state, persist=_persist_spy([])
+        ):
+            pass
+
+    task = asyncio.create_task(consume())
+    await store.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    store.release.set()
+    await _drain_background()
+
+    assert [run["status"] for run in store.runs] == ["interrupted"]
+    # 没有 interrupt 回调时只写运行记录；消息写入这一次被取消（真实库会回滚）
+    assert [call.get("status", "ok") for call in store.write_calls] == ["ok"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_write_succeeded_does_not_add_interrupted_row():
+    """消息已写好、收尾阶段取消：终态已认领，不能再补一条「已中断」。"""
+    executor = ScriptedExecutor(
+        [("custom", events.token("正文")), ("values", {"final_response": "正文"})]
+    )
+    store = _BlockingRunStore()
+
+    async def consume():
+        async for _frame in TurnRunner(executor, store).run(
+            _prepared(), state_builder=_state, persist=_persist_spy([])
+        ):
+            pass
+
+    task = asyncio.create_task(consume())
+    await store.started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    store.release.set()
+    await _drain_background()
+
+    assert len(store.write_calls) == 1
+    assert store.write_calls[0].get("status", "ok") == "ok"
+    assert all(run["status"] != "interrupted" for run in store.runs)
