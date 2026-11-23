@@ -24,7 +24,6 @@ from agent import events
 from agent import nodes as nodes_mod
 from agent.graph import build_graph
 from main import app
-from tools import learning_tools
 
 from chat_test_utils import (
     FIXED_ANSWER,
@@ -153,14 +152,7 @@ def test_stream_endpoint_returns_event_stream_frames(client, redis, deps):
 
     # stage 覆盖本轮路径上的全部阶段，且都有中文 label
     stages = [frame["stage"] for frame in frames if frame["type"] == "stage"]
-    assert stages == [
-        "load_context",
-        "retrieve",
-        "extract_kp",
-        "select_tools",
-        "execute_tools",
-        "compose",
-    ]
+    assert stages == ["load_context", "retrieve", "compose"]
     for frame in frames:
         if frame["type"] == "stage":
             assert frame["label"], f"阶段缺 label：{frame}"
@@ -182,8 +174,9 @@ def test_done_frame_carries_conversation_id(client, redis, deps):
     conversation_id = done[0]["conversation_id"]
     # 会话确实落库了，且属于这个笔记本
     assert deps.repository.conversations[conversation_id]["notebook_id"] == notebook_id
-    assert done[0]["knowledge_points"] == ["时间片轮转"]
-    assert done[0]["selected_tools"] == ["knowledge_explainer", "quiz_generator"]
+    # 证据直达后，图里不再有「提炼知识点 / 选工具」两步；两个字段保留为空列表
+    assert done[0]["knowledge_points"] == []
+    assert done[0]["selected_tools"] == []
 
 
 def test_done_frame_carries_last_seq(client, redis, deps):
@@ -238,20 +231,6 @@ def test_streaming_success_records_one_completed_run(client, redis, deps):
     # 耗时来自真实计时（假 LLM 很快，只要求是非负整数，不做墙钟阈值断言）
     assert isinstance(run["first_token_ms"], int) and run["first_token_ms"] >= 0
     assert isinstance(run["total_ms"], int) and run["total_ms"] >= 0
-
-
-def test_path_a_and_b_emit_analysis_stages(client, redis, deps):
-    notebook_id = deps.notebook()
-
-    for path, expected in (("A", "analyze_a"), ("B", "analyze_b")):
-        resp = client.post(
-            f"/api/notebooks/{notebook_id}/chat/stream",
-            json={"message": "讲一下进程调度", "learning_path": path},
-            headers=headers_for("alice"),
-        )
-
-        stages = [f["stage"] for f in parse_sse(resp.text) if f["type"] == "stage"]
-        assert expected in stages, f"路径 {path} 缺 {expected} 阶段：{stages}"
 
 
 # --------------------------------------------------------------------------
@@ -721,103 +700,6 @@ def test_sse_frames_leave_the_app_incrementally(client, redis, deps):
     assert len(chunks) >= 3, f"响应体被攒成了一块：{chunks}"
     assert "load_context" in chunks[0], f"首块不是最早的事件：{chunks[0]}"
     assert '"type":"done"' in chunks[-1], f"末块不是收尾帧：{chunks[-1]}"
-
-
-# --------------------------------------------------------------------------
-# 工具并发：用区间重叠判并发，不用挂钟阈值
-# --------------------------------------------------------------------------
-
-
-class _RecordingTool:
-    """假工具：记录进入/退出时刻，模拟工具内部的同步 LLM 调用。"""
-
-    def __init__(self, name: str, spans: dict[str, tuple[float, float]], sleep: float):
-        self.name = name
-        self._spans = spans
-        self._sleep = sleep
-
-    def invoke(self, args):
-        import time
-
-        enter = time.perf_counter()
-        time.sleep(self._sleep)
-        exit_ = time.perf_counter()
-        self._spans[self.name] = (enter, exit_)
-        return f"{self.name} 的输出"
-
-
-def _tool_state(tool_names: list[str]) -> dict:
-    return {
-        "user_id": "alice",
-        "notebook_id": str(uuid.uuid4()),
-        "conversation_id": str(uuid.uuid4()),
-        "learning_path": "C",
-        "messages": [],
-        "retrieved_context": [{"content": "时间片轮转"}],
-        "knowledge_points": ["时间片轮转", "进程调度"],
-        "understanding_gaps": [],
-        "exam_points": [],
-        "selected_tools": tool_names,
-        "tool_results": [],
-        "user_preference": {},
-        "final_response": "",
-        "retry_count": 0,
-    }
-
-
-def test_execute_tools_runs_concurrently(monkeypatch):
-    """3 个工具的执行区间必须有两段重叠。
-
-    只判重叠、不判总耗时：挂钟阈值在 CI 上会被调度抖动打脸，而"两个工具同时在跑"
-    这件事本身才是并发的定义。
-    """
-    spans: dict[str, tuple[float, float]] = {}
-    names = ["knowledge_explainer", "quiz_generator", "analogy_generator"]
-    for name in names:
-        monkeypatch.setattr(learning_tools, name, _RecordingTool(name, spans, sleep=0.2))
-
-    result = asyncio.run(nodes_mod.execute_tools(_tool_state(names)))
-
-    assert [r["tool"] for r in result["tool_results"]] == names, "结果顺序变了"
-    assert len(spans) == 3
-
-    ordered = sorted(spans.values())
-    overlaps = [
-        (a, b)
-        for i, a in enumerate(ordered)
-        for b in ordered[i + 1:]
-        if b[0] < a[1]  # b 在 a 退出前进入 → 区间重叠
-    ]
-    assert overlaps, f"3 个工具没有同时在跑，实际区间：{ordered}"
-
-
-def test_execute_tools_keeps_going_when_one_tool_fails(monkeypatch):
-    class _Broken:
-        name = "quiz_generator"
-
-        def invoke(self, args):
-            raise RuntimeError("出题失败")
-
-    monkeypatch.setattr(learning_tools, "quiz_generator", _Broken())
-    monkeypatch.setattr(
-        learning_tools, "knowledge_explainer", _RecordingTool("knowledge_explainer", {}, 0.0)
-    )
-
-    result = asyncio.run(
-        nodes_mod.execute_tools(_tool_state(["quiz_generator", "knowledge_explainer"]))
-    )
-
-    assert [r["tool"] for r in result["tool_results"]] == ["knowledge_explainer"]
-
-
-def test_execute_tools_advances_retry_counter():
-    """工具全挂时 retry_count 要推进，否则图会在 select_tools 上空转。"""
-    state = _tool_state([])
-
-    result = asyncio.run(nodes_mod.execute_tools(state))
-
-    assert result["retry_count"] == state["retry_count"] + 1
-    assert result["tool_results"] == []
 
 
 # 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM

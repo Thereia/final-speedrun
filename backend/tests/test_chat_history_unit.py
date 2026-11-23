@@ -1072,7 +1072,7 @@ def test_assistant_message_persists_selected_tools(api_client, deps):
     conversation_id = resp.json()["conversation_id"]
     rows = deps.repository.messages[conversation_id]
     assert rows[0]["selected_tools"] is None, "用户提问不该带工具列表"
-    assert rows[1]["selected_tools"] == ["knowledge_explainer", "quiz_generator"]
+    assert rows[1]["selected_tools"] == []
 
 
 def test_history_endpoint_returns_selected_tools(api_client, deps):
@@ -1094,7 +1094,7 @@ def test_history_endpoint_returns_selected_tools(api_client, deps):
     assert hist.status_code == 200, hist.text
     messages = hist.json()["messages"]
     assert messages[0]["selected_tools"] is None
-    assert messages[1]["selected_tools"] == ["knowledge_explainer", "quiz_generator"]
+    assert messages[1]["selected_tools"] == []
 
 
 def test_message_model_and_api_item_declare_selected_tools():

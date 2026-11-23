@@ -120,11 +120,15 @@ def _state(conversation_id: str) -> dict:
     }
 
 
-def test_extract_knowledge_points_forwards_conversation_id(monkeypatch):
-    """节点拿到的 state['conversation_id'] 必须真的出现在发给 provider 的头上。"""
+def test_compose_forwards_conversation_id(monkeypatch):
+    """生成节点拿到的 state['conversation_id'] 必须真的出现在发给 provider 的头上。"""
     seen = _install_client(monkeypatch)
+    state = _state("sess-NODE-1")
+    state["retrieved_context"] = [
+        {"number": 1, "doc_title": "讲义", "page_number": 3, "content": "进程调度是核心功能"}
+    ]
 
-    nodes_mod.extract_knowledge_points(_state("sess-NODE-1"))
+    asyncio.run(nodes_mod.compose_response(state))
 
     assert seen == ["sess-NODE-1"]
 
@@ -132,28 +136,14 @@ def test_extract_knowledge_points_forwards_conversation_id(monkeypatch):
 def test_two_conversations_never_share_a_header(monkeypatch):
     """同一份代码跑两个会话，出网头必须跟着 state 走，不能粘住上一个会话。"""
     seen = _install_client(monkeypatch)
-
-    nodes_mod.extract_knowledge_points(_state("sess-NODE-1"))
-    nodes_mod.extract_knowledge_points(_state("sess-NODE-2"))
+    for conversation_id in ("sess-NODE-1", "sess-NODE-2"):
+        state = _state(conversation_id)
+        state["retrieved_context"] = [
+            {"number": 1, "doc_title": "讲义", "page_number": 3, "content": "原文"}
+        ]
+        asyncio.run(nodes_mod.compose_response(state))
 
     assert seen == ["sess-NODE-1", "sess-NODE-2"]
-
-
-def test_tools_inherit_the_session_of_the_running_turn(monkeypatch):
-    """execute_tools 里调用的工具，其 LLM 请求也要带上当前会话头。
-
-    工具是 LangChain @tool，schema 会暴露给模型，不能把 session_id 做成参数，
-    所以走模块内 ContextVar：在 execute_tools 同一线程里 set，工具里 get。
-    """
-    seen = _install_client(monkeypatch, reply="类比：进程调度像调度员派活")
-
-    state = _state("sess-TOOL-1")
-    state["knowledge_points"] = ["进程调度"]
-    state["selected_tools"] = ["analogy_generator"]
-
-    asyncio.run(nodes_mod.execute_tools(state))
-
-    assert seen == ["sess-TOOL-1"], f"工具调用未带会话头，实际收到 {seen}"
 
 
 def test_compose_response_uses_openai_message_roles(monkeypatch):
