@@ -44,6 +44,7 @@ STAGE_LABELS: dict[str, str] = {
 # 取回原文件，page_number 决定翻到第几页。DOCX 没有页概念，page_number 如实给
 # null（不要填 0/1，前端据此判断"这个来源只能整篇打开"）。
 SOURCE_FIELDS = (
+    "number",
     "doc_title",
     "chunk_index",
     "score",
@@ -80,6 +81,8 @@ def sources(retrieved_context: Iterable[dict]) -> dict[str, Any]:
         "type": "sources",
         "sources": [
             {
+                # 证据编号：写回答时用它标 [n]，前端用它把角标连到片段
+                "number": int(row["number"]) if row.get("number") else None,
                 "doc_title": str(row.get("doc_title") or ""),
                 "chunk_index": int(row.get("chunk_index") or 0),
                 "score": round(float(row.get("score") or 0.0), 4),

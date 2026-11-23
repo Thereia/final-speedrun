@@ -25,6 +25,7 @@ def test_sources_carry_file_id_and_page_number():
     frame = events.sources(
         [
             {
+                "number": 1,
                 "doc_title": "操作系统讲义",
                 "chunk_index": 2,
                 "score": 0.91234,
@@ -38,6 +39,7 @@ def test_sources_carry_file_id_and_page_number():
     assert frame["type"] == "sources"
     assert frame["sources"] == [
         {
+            "number": 1,
             "doc_title": "操作系统讲义",
             "chunk_index": 2,
             "score": 0.9123,

@@ -199,3 +199,52 @@ def test_compose_response_uses_openai_message_roles(monkeypatch):
 
 # 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
 pytestmark = pytest.mark.unit
+
+def _capture_client(monkeypatch, reply: str = "回答正文"):
+    """拦截发给 provider 的请求体，供断言 prompt 内容。"""
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["body"] = json.loads(request.content)
+        return _reply(request.content, reply)
+
+    client = ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setattr(nodes_mod, "_llm", client)
+    return captured
+
+
+def test_compose_feeds_numbered_evidence_not_tool_outputs(monkeypatch):
+    """写回答的 prompt 必须带编号原文；工具复述不得再充当事实来源。"""
+    captured = _capture_client(monkeypatch)
+    state = _state("conv-1")
+    state["retrieved_context"] = [
+        {"number": 1, "doc_title": "讲义", "page_number": 3, "content": "原文A"},
+        {"number": 2, "doc_title": "讲义", "page_number": None, "content": "原文B"},
+    ]
+    state["tool_results"] = [{"tool": "knowledge_explainer", "result": "工具复述的内容"}]
+
+    asyncio.run(nodes_mod.compose_response(state))
+
+    prompt = captured["body"]["messages"][-1]["content"]
+    assert "[1] 讲义 · 第 3 页" in prompt
+    assert "[2] 讲义 · 页码未知" in prompt
+    assert "资料未覆盖" in prompt
+    assert "工具复述的内容" not in prompt
+
+
+def test_compose_with_no_evidence_says_so(monkeypatch):
+    """零命中时 prompt 明确写「没有检索到任何片段」，且仍要求只用资料作答。"""
+    captured = _capture_client(monkeypatch)
+    state = _state("conv-1")
+    state["retrieved_context"] = []
+
+    asyncio.run(nodes_mod.compose_response(state))
+
+    prompt = captured["body"]["messages"][-1]["content"]
+    assert "（本轮没有检索到任何片段）" in prompt
+    assert "资料未覆盖" in prompt

@@ -91,6 +91,7 @@ def test_messages_are_persisted_with_role_and_sources(api_client, deps):
         notebook_id,
         [
             {
+                "number": 1,
                 "doc_title": "操作系统",
                 "chunk_index": 0,
                 "score": 0.9,
@@ -116,6 +117,7 @@ def test_messages_are_persisted_with_role_and_sources(api_client, deps):
     ]
     assert rows[1]["sources"] == [
         {
+            "number": 1,
             "doc_title": "操作系统",
             "chunk_index": 0,
             "score": 0.9,

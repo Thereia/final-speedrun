@@ -93,8 +93,9 @@ async def retrieve_documents(
         notebook_id=state["notebook_id"],
         limit=5,
     )
-    # 引用来源就是这一跳的检索结果：范围由笔记本决定，前端拿到的 sources
-    # 因此天然与「本轮实际检索范围」一致。
+    # 编号在进入状态前就分配好：写回答、引用校验、前端角标用的是同一套编号，
+    # 不靠「列表下标」这种各算各的口径。
+    results = [{**row, "number": index} for index, row in enumerate(results, 1)]
     _emit(writer, events.sources(results))
     return {**state, "retrieved_context": results}
 
@@ -327,14 +328,32 @@ async def compose_response(
     同时攒起来作为 final_response。一次性 JSON 路径不消费事件，直接用
     final_response——两条端点的答案文本因此来自同一份增量序列，不会各写各的。
     """
-    _emit(
-        writer,
-        events.stage("compose", f"整合 {len(state.get('tool_results', []))} 个工具结果"),
-    )
+    evidence = state.get("retrieved_context", [])
+    _emit(writer, events.stage("compose", f"基于 {len(evidence)} 段原文"))
 
-    tool_outputs = "\n\n".join(
-        f"### {r['tool']}\n{r['result']}" for r in state["tool_results"]
+    # 证据直达：每一段带编号、文档名、页码，生成端只看它，不再看「工具复述」。
+    # 页码缺失时写「页码未知」，不猜第一页。
+    evidence_text = "\n\n".join(
+        (
+            f"[{row.get('number')}] {row.get('doc_title') or '资料'}"
+            f" · 第 {row['page_number']} 页\n{row.get('content') or ''}"
+        )
+        if row.get("page_number") is not None
+        else (
+            f"[{row.get('number')}] {row.get('doc_title') or '资料'}"
+            f" · 页码未知\n{row.get('content') or ''}"
+        )
+        for row in evidence
     )
+    if not evidence_text:
+        evidence_text = "（本轮没有检索到任何片段）"
+
+    mode = {
+        "A": "理解驱动：先用直觉/类比讲清楚，再给原理和适用场景",
+        "B": "应试驱动：突出考点、重要程度、易错点，语言紧凑",
+        "C": "日常学习：直接回答问题，需要时给例子",
+    }.get(state.get("learning_path", "C"), "日常学习：直接回答问题")
+
     # LangChain 的 message.type 是 human / ai / system，OpenAI 兼容协议只认
     # user / assistant / system。直接透传会被拒：
     #   400 chat message role `human` is not supported by the router
@@ -347,16 +366,19 @@ async def compose_response(
     messages = history + [
         {
             "role": "user",
-            "content": f"""请整合以下工具输出，给用户一个连贯的回答。
+            "content": f"""请只依据下面这些资料片段回答用户问题。
 
 用户问题：{last_message}
-工具输出：
-{tool_outputs}
+
+资料片段：
+{evidence_text}
 
 要求：
+- 只能使用上面的片段作为事实依据；片段里没写的，直接说「资料未覆盖」，不要用常识补
+- 引用具体内容时在句末标编号，例如 [1]；编号必须是上面出现过的
+- 回答组织方式：{mode}
 - 按用户偏好格式输出：{state.get('user_preference', {}).get('output_format', '')}
-- 自然连贯，不要逐工具分段
-- 结尾可以提示用户是否需要进一步深入某个点""",
+- 用中文，简洁直接""",
         }
     ]
 
