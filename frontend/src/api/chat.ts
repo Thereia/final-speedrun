@@ -30,6 +30,8 @@ export interface ChatStreamHandlers {
     selected_tools: string[]
   }) => void
   onError?: (message: string) => void
+  /** 序号有缺口或收尾总数对不上：回答可能不完整，调用方应标记为可重试 */
+  onIncomplete?: () => void
 }
 
 function streamUrl(notebookId: string): string {
@@ -198,6 +200,30 @@ export async function streamNotebookChat(
   const decoder = new TextDecoder()
   let buffer = ''
 
+  // 序号校验（ADR-002 §二.5）：seq 从 1 稠密递增，done.last_seq 是总数。
+  // 缺口和总数对不上都说明中途丢过帧；正文看可能好好的，但也可能缺了一句。
+  let expectedSeq = 1
+  let lastSeq = 0
+  let seqGap = false
+  let sawError = false
+  let doneLastSeq: number | null = null
+
+  const observe = (event: ChatStreamEvent): void => {
+    if (typeof event.seq === 'number') {
+      if (event.seq !== expectedSeq) {
+        seqGap = true
+      }
+      expectedSeq = event.seq + 1
+      lastSeq = event.seq
+    }
+    if (event.type === 'error') {
+      sawError = true
+    }
+    if (event.type === 'done' && typeof event.last_seq === 'number') {
+      doneLastSeq = event.last_seq
+    }
+  }
+
   /** 从缓冲里切出所有完整帧（空行分隔，兼容 \r\n） */
   const flushFrames = (): void => {
     for (;;) {
@@ -209,6 +235,7 @@ export async function streamNotebookChat(
       buffer = buffer.slice(match.index + match[0].length)
       const event = parseSseFrame(rawFrame)
       if (event) {
+        observe(event)
         dispatch(event, handlers)
       }
     }
@@ -229,8 +256,14 @@ export async function streamNotebookChat(
   if (buffer.trim().length > 0) {
     const event = parseSseFrame(buffer)
     if (event) {
+      observe(event)
       dispatch(event, handlers)
     }
+  }
+
+  // error 帧已经表达了失败，不再报「不完整」；否则才按序号判断。
+  if (!sawError && (seqGap || (doneLastSeq !== null && doneLastSeq !== lastSeq))) {
+    handlers.onIncomplete?.()
   }
 }
 

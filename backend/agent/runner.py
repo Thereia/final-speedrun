@@ -49,6 +49,7 @@ import structlog
 from agent import events
 from agent.failures import ERROR_CODE_CANCELLED, error_code_for
 from agent.ports import TurnExecutor, TurnStore
+from config import get_settings
 from domain import RUN_STATUS_COMPLETED, RUN_STATUS_FAILED, RUN_STATUS_INTERRUPTED
 
 logger = structlog.get_logger()
@@ -133,6 +134,9 @@ class TurnRunner:
         store: TurnStore,
         *,
         clock: Callable[[], float] | None = None,
+        first_token_timeout: float | None = None,
+        chunk_timeout: float | None = None,
+        total_timeout: float | None = None,
     ) -> None:
         """clock 是可替换的单调时钟（默认 time.perf_counter）。
 
@@ -142,6 +146,19 @@ class TurnRunner:
         self._executor = executor
         self._store = store
         self._clock = clock or time.perf_counter
+        # 懒取 Settings：模块导入时就固化数值会让 .env / 测试的 monkeypatch 失效
+        settings = get_settings()
+        self._first_token_timeout = (
+            first_token_timeout
+            if first_token_timeout is not None
+            else settings.chat_first_token_timeout_s
+        )
+        self._chunk_timeout = (
+            chunk_timeout if chunk_timeout is not None else settings.chat_chunk_timeout_s
+        )
+        self._total_timeout = (
+            total_timeout if total_timeout is not None else settings.chat_total_timeout_s
+        )
 
     async def run(
         self,
@@ -178,9 +195,29 @@ class TurnRunner:
         terminal_claimed = False
         try:
             try:
-                async for mode, chunk in self._executor.astream(
+                iterator = self._executor.astream(
                     state, stream_mode=STREAM_MODES
-                ):
+                ).__aiter__()
+                while True:
+                    # 首字与分片各有一个等待上限，整轮另有一把总闸；取最小值，
+                    # 总闸先到仍报 TimeoutError（分类为上游超时）。
+                    elapsed = self._clock() - started_at
+                    if first_token_at is None:
+                        # 首字闸从「开跑」算起，不能被前面的 stage/sources 帧重置
+                        wait_for = self._first_token_timeout - elapsed
+                    else:
+                        wait_for = self._chunk_timeout
+                    remaining = self._total_timeout - elapsed
+                    if remaining <= 0 or wait_for <= 0:
+                        raise TimeoutError(
+                            "整轮生成超时" if remaining <= 0 else "首字等待超时"
+                        )
+                    try:
+                        mode, chunk = await asyncio.wait_for(
+                            iterator.__anext__(), timeout=min(wait_for, remaining)
+                        )
+                    except StopAsyncIteration:
+                        break
                     if mode == "custom":
                         # 节点写的帧原样转发：这里只做累积，不重排、不改写
                         if isinstance(chunk, dict) and "type" in chunk:

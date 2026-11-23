@@ -57,7 +57,11 @@ function exportConversation(): void {
     </p>
 
     <p v-if="chatStore.interrupted" class="chat-box__interrupted" role="alert">
-      连接中断，已保留已生成的内容，可重新发送重试
+      {{
+        chatStore.incomplete
+          ? (chatStore.errorMessage ?? '回答可能不完整，可重试')
+          : '连接中断，已保留已生成的内容，可重新发送重试'
+      }}
     </p>
 
     <p v-else-if="chatStore.errorMessage" class="chat-box__error" role="alert">

@@ -124,6 +124,8 @@ export const useChatStore = defineStore('chat', () => {
   const cancelled = ref(false)
   /** 流式中途断开（不是用户取消、也不是后端 error 帧）：内容已保留，可重试 */
   const interrupted = ref(false)
+  /** 帧序号有缺口 / 总数对不上：回答可能少了一句，但生成本身已完成 */
+  const incomplete = ref(false)
   /** 当前阶段：stage 是稳定 id，label 是中文文案（显示用 label） */
   const currentStage = ref<{ id: string; label: string } | null>(null)
   /** 本次请求已等待的秒数 */
@@ -245,6 +247,7 @@ export const useChatStore = defineStore('chat', () => {
     persistConversation(null)
     cancelled.value = false
     interrupted.value = false
+    incomplete.value = false
     currentStage.value = null
     elapsedSeconds.value = 0
   }
@@ -411,6 +414,7 @@ export const useChatStore = defineStore('chat', () => {
     errorMessage.value = null
     cancelled.value = false
     interrupted.value = false
+    incomplete.value = false
     try {
       const history = await loadConversationMessages(notebook, conversationId)
       if (notebookId.value !== notebook) {
@@ -448,6 +452,7 @@ export const useChatStore = defineStore('chat', () => {
       errorMessage.value = null
       cancelled.value = false
       interrupted.value = false
+    incomplete.value = false
       currentStage.value = null
       elapsedSeconds.value = 0
       isLoading.value = false
@@ -517,6 +522,7 @@ export const useChatStore = defineStore('chat', () => {
     errorMessage.value = null
     cancelled.value = false
     interrupted.value = false
+    incomplete.value = false
     currentStage.value = null
     elapsedSeconds.value = 0
 
@@ -581,6 +587,14 @@ export const useChatStore = defineStore('chat', () => {
           sawTerminalFrame = true
           errorMessage.value = message
         },
+        onIncomplete: () => {
+          // 序号有缺口 / 总数对不上：正文可能缺一句。不复用 interrupted——
+          // 生成本身已完成，重新生成时不该把界面还原成旧回答。
+          if (!isCurrent()) return
+          sawTerminalFrame = true
+          incomplete.value = true
+          errorMessage.value = '回答可能不完整，可重试'
+        },
       })
 
       // 流正常关闭但没收到 done：多半是连接被中途掐断
@@ -608,7 +622,13 @@ export const useChatStore = defineStore('chat', () => {
         isLoading.value = false
         currentStage.value = null
 
-        if (run.restore && (cancelled.value || interrupted.value || errorMessage.value !== null)) {
+        // 不完整（incomplete）不在还原条件里：库里已经是新回答，界面跟着库走
+        if (
+          run.restore &&
+          (cancelled.value ||
+            interrupted.value ||
+            (errorMessage.value !== null && !incomplete.value))
+        ) {
           // 重新生成没跑完：后端语义是旧回答原样保留，这里也要还原成旧回答
           run.restore()
         } else {
@@ -732,6 +752,7 @@ export const useChatStore = defineStore('chat', () => {
     errorMessage,
     cancelled,
     interrupted,
+    incomplete,
     currentStage,
     stageLabel,
     elapsedSeconds,

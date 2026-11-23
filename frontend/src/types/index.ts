@@ -118,7 +118,7 @@ export interface ChatOptions {
  * - done：收尾，带 conversation_id 与知识点/工具信息
  * - error：流打开之后出错只能走这里
  */
-export type ChatStreamEvent =
+export type ChatStreamEvent = (
   | { type: 'stage'; stage: string; label: string; detail?: string }
   | { type: 'sources'; sources: ChatSource[] }
   | { type: 'token'; text: string }
@@ -129,3 +129,8 @@ export type ChatStreamEvent =
       selected_tools: string[]
     }
   | { type: 'error'; message: string }
+) &
+  ChatStreamEventSeq
+
+/** 传输层加的序号：seq 从 1 稠密递增，done 额外带 last_seq（总数）。 */
+export type ChatStreamEventSeq = { seq?: number; last_seq?: number }

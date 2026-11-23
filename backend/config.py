@@ -57,6 +57,12 @@ class Settings(BaseSettings):
     # 否则模型当场失忆。
     chat_history_min_messages: int = 4
 
+    # 对话链路的三级超时（秒）：首字、相邻分片、整轮。只影响流式生成。
+    # 走 Settings 而不是 os.getenv：.env / docker-compose 的配置才真的生效。
+    chat_first_token_timeout_s: float = 60
+    chat_chunk_timeout_s: float = 60
+    chat_total_timeout_s: float = 180
+
     # Application
     app_env: str = "development"
     log_level: str = "INFO"

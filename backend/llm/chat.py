@@ -21,11 +21,19 @@ asyncio.to_thread 会），隐式注头会在同步节点里静默失效。
 """
 
 import json
+import random
+import time
 from functools import lru_cache
 from typing import Any, Iterator
 
 import httpx
-from openai import OpenAI
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    OpenAI,
+    RateLimitError,
+)
 
 # 与 zhipuai / openai SDK 默认超时对齐：连接 8s，读写 300s。
 # 不指定的话自定义 httpx.Client 会退化成 httpx 默认的 5 秒，长回答会被掐断。
@@ -58,14 +66,23 @@ class ChatClient:
         session_header: str | None = None,
         default_headers: dict[str, str] | None = None,
         http_client: httpx.Client | None = None,
+        max_retries: int = 2,
+        retry_backoff: tuple[float, float] = (1.0, 3.0),
+        retry_jitter: float = 0.3,
     ) -> None:
         self._model = model
         self._session_header = session_header or None
+        self._max_retries = max_retries
+        self._retry_backoff = retry_backoff
+        self._retry_jitter = retry_jitter
         self._client = OpenAI(
             base_url=base_url,
             api_key=api_key,
             default_headers=default_headers or None,
             http_client=http_client or _make_http_client(),
+            # 重试策略由本类统一持有：SDK 自己再重试一次会让「最多 2 次」变成 6 次，
+            # 也会让流式请求被 SDK 悄悄重放。
+            max_retries=0,
         )
 
     def _session_headers(self, session_id: str | None) -> dict[str, str] | None:
@@ -74,9 +91,34 @@ class ChatClient:
             return {self._session_header: session_id}
         return None
 
+    def _create(self, **kwargs: Any) -> Any:
+        """带重试的 create：连接错误、超时、429、5xx 各重试 max_retries 次。
+
+        只用于 text() / json()：流式一旦开始就不能重放（用户已经看到半截正文），
+        所以 stream() 刻意不走这里。
+        """
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                return self._client.chat.completions.create(**kwargs)
+            except (RateLimitError, APIConnectionError, APITimeoutError) as exc:
+                last_exc = exc
+            except APIStatusError as exc:
+                # 4xx（除 429）是请求本身的问题，重试没有意义
+                if exc.status_code < 500:
+                    raise
+                last_exc = exc
+            if attempt >= self._max_retries:
+                # 抛原始异常（不能裸 raise：这里已经不在 except 块里），
+                # 上层才能按 upstream_* 分类、保住原始错误信息
+                assert last_exc is not None
+                raise last_exc
+            delay = self._retry_backoff[min(attempt, len(self._retry_backoff) - 1)]
+            time.sleep(delay + random.uniform(0, self._retry_jitter))
+
     def text(self, messages: list, *, session_id: str | None = None) -> str:
         """调用 LLM 返回纯文本。"""
-        response = self._client.chat.completions.create(
+        response = self._create(
             model=self._model,
             messages=messages,
             extra_headers=self._session_headers(session_id),
@@ -118,7 +160,7 @@ class ChatClient:
         """调用 LLM 并要求返回 JSON 对象，直接解析成 dict。"""
         if isinstance(messages, str):
             messages = [{"role": "user", "content": messages}]
-        response = self._client.chat.completions.create(
+        response = self._create(
             model=self._model,
             messages=messages,
             response_format={"type": "json_object"},

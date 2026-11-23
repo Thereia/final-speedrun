@@ -271,4 +271,104 @@ describe('会话与历史消息接口', () => {
     await expect(loadConversationMessages(NOTEBOOK_ID, 'conv-1')).resolves.toEqual(messages)
     expect(getSpy).toHaveBeenCalledWith('/notebooks/nb-1/conversations/conv-1/messages')
   })
+
+  it('序号有缺口时回调 onIncomplete（帧丢了，可能少一句）', async () => {
+    fetchMock.mockResolvedValue(
+      okResponse([
+        'data: {"type":"token","text":"前","seq":1}\n\n',
+        'data: {"type":"token","text":"后","seq":3}\n\n',
+        `data: ${JSON.stringify({
+          type: 'done',
+          conversation_id: 'conv-1',
+          knowledge_points: [],
+          selected_tools: [],
+          seq: 4,
+          last_seq: 4,
+        })}\n\n`,
+      ]),
+    )
+
+    const onIncomplete = vi.fn()
+    await streamNotebookChat(NOTEBOOK_ID, REQUEST, { onIncomplete })
+
+    expect(onIncomplete).toHaveBeenCalledTimes(1)
+  })
+
+  it('序号连续且 done.last_seq 对得上时不报不完整', async () => {
+    fetchMock.mockResolvedValue(
+      okResponse([
+        'data: {"type":"token","text":"一","seq":1}\n\n',
+        'data: {"type":"token","text":"二","seq":2}\n\n',
+        `data: ${JSON.stringify({
+          type: 'done',
+          conversation_id: 'conv-1',
+          knowledge_points: [],
+          selected_tools: [],
+          seq: 3,
+          last_seq: 3,
+        })}\n\n`,
+      ]),
+    )
+
+    const onIncomplete = vi.fn()
+    await streamNotebookChat(NOTEBOOK_ID, REQUEST, { onIncomplete })
+
+    expect(onIncomplete).not.toHaveBeenCalled()
+  })
+
+  it('error 帧已表达失败时，不再额外报「不完整」', async () => {
+    fetchMock.mockResolvedValue(
+      okResponse(['data: {"type":"error","message":"生成失败","code":"internal"}\n\n']),
+    )
+
+    const onError = vi.fn()
+    const onIncomplete = vi.fn()
+    await streamNotebookChat(NOTEBOOK_ID, REQUEST, { onError, onIncomplete })
+
+    expect(onError).toHaveBeenCalledWith('生成失败')
+    expect(onIncomplete).not.toHaveBeenCalled()
+  })
+
+
+  it('旧后端帧不带 seq 时不误报不完整', async () => {
+    fetchMock.mockResolvedValue(
+      okResponse([
+        'data: {"type":"token","text":"旧"}\n\n',
+        `data: ${JSON.stringify({
+          type: 'done',
+          conversation_id: 'conv-1',
+          knowledge_points: [],
+          selected_tools: [],
+        })}\n\n`,
+      ]),
+    )
+
+    const onIncomplete = vi.fn()
+    await streamNotebookChat(NOTEBOOK_ID, REQUEST, { onIncomplete })
+
+    expect(onIncomplete).not.toHaveBeenCalled()
+  })
+
+  it('done.last_seq 与最后一帧对不上时判不完整（尾部丢帧）', async () => {
+    fetchMock.mockResolvedValue(
+      okResponse([
+        'data: {"type":"token","text":"一","seq":1}\n\n',
+        'data: {"type":"token","text":"二","seq":2}\n\n',
+        `data: ${JSON.stringify({
+          type: 'done',
+          conversation_id: 'conv-1',
+          knowledge_points: [],
+          selected_tools: [],
+          seq: 3,
+          last_seq: 2,
+        })}\n\n`,
+      ]),
+    )
+
+    const onIncomplete = vi.fn()
+    await streamNotebookChat(NOTEBOOK_ID, REQUEST, { onIncomplete })
+
+    expect(onIncomplete).toHaveBeenCalledTimes(1)
+  })
+
 })

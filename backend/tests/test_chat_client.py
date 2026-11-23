@@ -110,3 +110,144 @@ def test_json_call_also_carries_session_header():
 
 # 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
 pytestmark = pytest.mark.unit
+
+def _retry_client(attempts: list[int], status: int):
+    """每次请求都记一笔；前两次按 status 失败，之后成功。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        if len(attempts) < 3:
+            return httpx.Response(status, json={"error": {"message": "boom"}})
+        return httpx.Response(200, json=_completion("ok"))
+
+    return ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        retry_backoff=(0.0, 0.0),
+        retry_jitter=0.0,
+    )
+
+
+def test_text_retries_5xx_then_succeeds():
+    """5xx 是暂时性错误：重试到上限之前恢复就正常返回。"""
+    attempts: list[int] = []
+    client = _retry_client(attempts, 500)
+
+    assert client.text([{"role": "user", "content": "问"}]) == "ok"
+    assert len(attempts) == 3  # 首次 + 2 次重试
+
+
+def test_text_gives_up_after_two_retries():
+    """一直 5xx：最多三次请求，然后把错误抛给上层（由执行器记失败）。"""
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(500, json={"error": {"message": "boom"}})
+
+    client = ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        retry_backoff=(0.0, 0.0),
+        retry_jitter=0.0,
+    )
+
+    with pytest.raises(Exception):
+        client.text([{"role": "user", "content": "问"}])
+    assert len(attempts) == 3
+
+
+def test_stream_does_not_retry():
+    """流式一旦开始就不能重放：失败只发一次请求，由上层记失败。"""
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(500, json={"error": {"message": "boom"}})
+
+    client = ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        retry_backoff=(0.0, 0.0),
+        retry_jitter=0.0,
+    )
+
+    with pytest.raises(Exception):
+        list(client.stream([{"role": "user", "content": "问"}]))
+    assert len(attempts) == 1
+
+def test_text_does_not_retry_4xx():
+    """4xx 是请求本身的问题：只发一次，且原始异常类型不变。"""
+    import openai
+
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(400, json={"error": {"message": "bad request"}})
+
+    client = ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        retry_backoff=(0.0, 0.0),
+        retry_jitter=0.0,
+    )
+
+    with pytest.raises(openai.BadRequestError):
+        client.text([{"role": "user", "content": "问"}])
+    assert len(attempts) == 1
+
+
+def test_text_retries_429_then_succeeds():
+    """429 是限流，属于可重试；恢复后正常返回。"""
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        if len(attempts) == 1:
+            return httpx.Response(429, json={"error": {"message": "slow down"}})
+        return httpx.Response(200, json=_completion("ok"))
+
+    client = ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        retry_backoff=(0.0, 0.0),
+        retry_jitter=0.0,
+    )
+
+    assert client.text([{"role": "user", "content": "问"}]) == "ok"
+    assert len(attempts) == 2
+
+
+def test_retry_exhaustion_raises_original_error_type():
+    """重试用尽抛的是原始 APIStatusError，不是 RuntimeError（否则错误码会变成 internal）。"""
+    import openai
+
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(503, json={"error": {"message": "unavailable"}})
+
+    client = ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        retry_backoff=(0.0, 0.0),
+        retry_jitter=0.0,
+    )
+
+    with pytest.raises(openai.APIStatusError):
+        client.text([{"role": "user", "content": "问"}])
+    assert len(attempts) == 3

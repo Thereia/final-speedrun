@@ -671,3 +671,127 @@ async def test_cancel_after_write_succeeded_does_not_add_interrupted_row():
     assert len(store.write_calls) == 1
     assert store.write_calls[0].get("status", "ok") == "ok"
     assert all(run["status"] != "interrupted" for run in store.runs)
+
+class _StallingExecutor:
+    """按给定延迟逐帧产出：用来触发首字 / 分片 / 整轮超时。"""
+
+    def __init__(self, delays: list[float]) -> None:
+        self._delays = delays
+
+    async def astream(self, state, stream_mode=None):
+        for delay in self._delays:
+            await asyncio.sleep(delay)
+            yield "custom", events.token("片")
+
+
+@pytest.mark.asyncio
+async def test_first_token_timeout_is_recorded_as_failed_run():
+    """首字超过上限：抛 TimeoutError，运行记录记 failed + upstream_timeout。"""
+    store = RecordingStore()
+    runner = TurnRunner(
+        _StallingExecutor([0.2]), store, first_token_timeout=0.01, chunk_timeout=1, total_timeout=5
+    )
+
+    with pytest.raises(TimeoutError):
+        async for _frame in runner.run(
+            _prepared(), state_builder=_state, persist=_persist_spy([])
+        ):
+            pass
+    await _drain_background()
+
+    assert [run["status"] for run in store.runs] == ["failed"]
+    assert store.runs[0]["error_code"] == "upstream_timeout"
+
+
+@pytest.mark.asyncio
+async def test_total_timeout_cuts_a_slow_trickle():
+    """整轮总闸先到：即使每片都没超时，也不许无限拖下去。"""
+    store = RecordingStore()
+    runner = TurnRunner(
+        _StallingExecutor([0.02] * 6), store, first_token_timeout=1, chunk_timeout=1, total_timeout=0.05
+    )
+
+    with pytest.raises(TimeoutError):
+        async for _frame in runner.run(
+            _prepared(), state_builder=_state, persist=_persist_spy([])
+        ):
+            pass
+    await _drain_background()
+
+    assert [run["status"] for run in store.runs] == ["failed"]
+    assert store.runs[0]["error_code"] == "upstream_timeout"
+
+@pytest.mark.asyncio
+async def test_first_token_deadline_is_not_reset_by_progress_frames():
+    """首字闸从开跑算起：前面的 stage 帧不能把 60s（这里 0.05s）重新充满。"""
+    class StageThenToken:
+        async def astream(self, state, stream_mode=None):
+            await asyncio.sleep(0.03)
+            yield "custom", events.stage("retrieve", None)
+            await asyncio.sleep(0.03)
+            yield "custom", events.token("迟到的首字")
+
+    store = RecordingStore()
+    runner = TurnRunner(
+        StageThenToken(), store, first_token_timeout=0.05, chunk_timeout=5, total_timeout=5
+    )
+
+    with pytest.raises(TimeoutError):
+        async for _frame in runner.run(
+            _prepared(), state_builder=_state, persist=_persist_spy([])
+        ):
+            pass
+    await _drain_background()
+
+    assert store.runs[0]["error_code"] == "upstream_timeout"
+
+
+@pytest.mark.asyncio
+async def test_chunk_gap_timeout_after_first_token():
+    """首字到了之后，相邻分片之间也不能无限等。"""
+    class TokenThenStall:
+        async def astream(self, state, stream_mode=None):
+            yield "custom", events.token("首字")
+            await asyncio.sleep(0.05)
+            yield "custom", events.token("迟到的分片")
+
+    store = RecordingStore()
+    runner = TurnRunner(
+        TokenThenStall(), store, first_token_timeout=1, chunk_timeout=0.02, total_timeout=5
+    )
+
+    with pytest.raises(TimeoutError):
+        async for _frame in runner.run(
+            _prepared(), state_builder=_state, persist=_persist_spy([])
+        ):
+            pass
+    await _drain_background()
+
+    assert store.runs[0]["error_code"] == "upstream_timeout"
+
+
+@pytest.mark.asyncio
+async def test_timeout_writes_failed_message_with_code():
+    """超时不仅记运行记录，也要写 failed 消息行（用户能点重试）。"""
+    store = RecordingStore()
+
+    def fail(exc, outcome):
+        return {
+            "conversation_id": "conv-1",
+            "answer": "生成失败：上游响应超时，请稍后重试",
+            "status": "failed",
+            "error_code": "upstream_timeout",
+        }
+
+    runner = TurnRunner(
+        _StallingExecutor([0.2]), store, first_token_timeout=0.01, chunk_timeout=1, total_timeout=5
+    )
+    with pytest.raises(TimeoutError):
+        async for _frame in runner.run(
+            _prepared(), state_builder=_state, persist=_persist_spy([]), fail=fail
+        ):
+            pass
+    await _drain_background()
+
+    assert [call["status"] for call in store.write_calls] == ["failed"]
+    assert store.write_calls[0]["error_code"] == "upstream_timeout"
