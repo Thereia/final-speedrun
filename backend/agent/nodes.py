@@ -138,46 +138,32 @@ def _format_snippet(row: dict) -> str:
     return f"[{row.get('number')}] {row.get('doc_title') or '资料'} · {page}\n{row.get('content') or ''}"
 
 
-async def compose_response(
-    state: AgentState, writer: StreamWriter = None
-) -> AgentState:
-    """读编号原文生成回答；模型可在生成途中再调检索工具补证据。
-
-    循环最多走 MAX_EXTRA_SEARCHES + 1 轮：每轮先流式出字，若这一轮以工具调用
-    结束，就执行检索、把新片段编号后追加成 tool 消息，再进入下一轮；否则收尾。
-    检索次数用尽后，模型再要求工具也只会收到「次数用尽」，必须基于已有证据作答。
-    """
-    # 编号是写回答与引用校验的共同口径；直接赶节点（单测/同步调用）的旧状态
-    # 没有 number，这里按位置补上，口径与检索节点一致。
-    evidence: list[dict] = [
+def _normalized_evidence(state: AgentState) -> list[dict]:
+    """编号是写回答与引用校验的共同口径；旧状态没有 number 时按位置补。"""
+    return [
         row if row.get("number") else {**row, "number": index}
         for index, row in enumerate(state.get("retrieved_context", []), 1)
     ]
-    _emit(writer, events.stage("compose", f"基于 {len(evidence)} 段原文"))
 
-    def next_number() -> int:
-        return (evidence[-1]["number"] + 1) if evidence else 1
 
+def _build_messages(state: AgentState, evidence: list[dict]) -> list[dict]:
+    """历史 + 本轮指令 + 之前的工具往返。"""
     evidence_text = "\n\n".join(_format_snippet(row) for row in evidence)
     if not evidence_text:
         evidence_text = "（本轮没有检索到任何片段）"
-
     mode = {
         "A": "理解驱动：先用直觉/类比讲清楚，再给原理和适用场景",
         "B": "应试驱动：突出考点、重要程度、易错点，语言紧凑",
         "C": "日常学习：直接回答问题，需要时给例子",
     }.get(state.get("learning_path", "C"), "日常学习：直接回答问题")
-
+    last_message = state["messages"][-1].content if state["messages"] else ""
     history = [
         {"role": _OPENAI_ROLE.get(m.type, "user"), "content": m.content}
         for m in state["messages"][:-1]
     ]
-    last_message = state["messages"][-1].content if state["messages"] else ""
-
-    messages = history + [
-        {
-            "role": "user",
-            "content": f"""请只依据下面这些资料片段回答用户问题。
+    instruction = {
+        "role": "user",
+        "content": f"""请只依据下面这些资料片段回答用户问题。
 
 用户问题：{last_message}
 
@@ -191,208 +177,177 @@ async def compose_response(
 - 回答组织方式：{mode}
 - 按用户偏好格式输出：{state.get('user_preference', {}).get('output_format', '')}
 - 用中文，简洁直接""",
-        }
-    ]
+    }
+    return [*history, instruction, *state.get("tool_messages", [])]
 
-    used_searches = 0
-    exhausted_notified = False
-    pieces: list[str] = []
+
+async def compose_response(
+    state: AgentState, writer: StreamWriter = None
+) -> AgentState:
+    """生成节点：流式出一次字；模型要工具就带着 pending 调用交给条件边。
+
+    一次调用只做一轮：要工具 → 返回 pending_tool_calls，条件边进入工具节点；
+    不要工具 → 收尾（落 final_response + AIMessage）。跨轮流出的正文累积在
+    draft_text 里，保证用户看到的与最终入库的一致。
+    """
+    evidence = _normalized_evidence(state)
+    _emit(writer, events.stage("compose", f"基于 {len(evidence)} 段原文"))
+
+    messages = _build_messages(state, evidence)
+    tools = [] if state.get("force_final") else [SEARCH_TOOL_SPEC]
+    stream = _llm.stream_with_tools(
+        messages, tools, session_id=state["conversation_id"]
+    )
+    iterator = iter(stream)
+    sentinel = object()
+    round_text: list[str] = []
+    calls: list[dict] = []
     while True:
-        # SDK 的流式迭代是阻塞 I/O：每取一块都丢到线程里等，事件循环才不会被
-        # 一个正在生成的回答独占。
-        stream = _llm.stream_with_tools(
-            messages, [SEARCH_TOOL_SPEC], session_id=state["conversation_id"]
-        )
-        iterator = iter(stream)
-        sentinel = object()
-        calls: list[dict] = []
-        round_text: list[str] = []
-        while True:
-            item = await asyncio.to_thread(next, iterator, sentinel)
-            if item is sentinel:
-                break
-            kind, payload = item
-            if kind == "text":
-                round_text.append(payload)
-                _emit(writer, events.token(payload))
-            else:
-                calls = payload
-
-        # 已经推给用户的字必须进最终正文（也才能进引用校验）；不能因为这一轮
-        # 以工具调用结束就丢掉。
-        pieces.extend(round_text)
-
-        if not calls:
+        item = await asyncio.to_thread(next, iterator, sentinel)
+        if item is sentinel:
             break
+        kind, payload = item
+        if kind == "text":
+            round_text.append(payload)
+            _emit(writer, events.token(payload))
+        else:
+            calls = payload
 
-        # 额度已用完仍要工具：把「用尽」作为工具结果告诉它，再给一轮机会作答；
-        # 下一轮还调工具就直接按已有文字收尾，避免死循环。
-        if used_searches >= MAX_EXTRA_SEARCHES:
-            if exhausted_notified:
-                # 额度已用尽、它还在要工具：强制一轮不带工具的生成，保证这一轮
-                # 要么给出正文，要么由下面的空正文检查判失败——不能静默存空回答。
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": "检索次数已用尽。请直接基于已有片段回答，不要再调用工具。",
-                    }
-                )
-                forced = _llm.stream(messages, session_id=state["conversation_id"])
-                forced_iter = iter(forced)
-                forced_sentinel = object()
-                while True:
-                    piece = await asyncio.to_thread(next, forced_iter, forced_sentinel)
-                    if piece is forced_sentinel:
-                        break
-                    pieces.append(piece)
-                    _emit(writer, events.token(piece))
-                break
-            messages.append(
+    draft = state.get("draft_text", "") + "".join(round_text)
+
+    if calls and not state.get("force_final"):
+        # 让条件边进入工具节点；这一轮流出的字已经记进 draft_text
+        return {
+            **state,
+            "retrieved_context": evidence,
+            "pending_tool_calls": calls,
+            "draft_text": draft,
+        }
+
+    if not draft.strip():
+        raise RuntimeError("模型没有返回任何内容")
+
+    return {
+        **state,
+        "retrieved_context": evidence,
+        "pending_tool_calls": [],
+        "draft_text": draft,
+        "final_response": draft,
+        "messages": [*state["messages"], AIMessage(content=draft)],
+    }
+
+
+async def execute_tools_node(
+    state: AgentState, writer: StreamWriter = None
+) -> AgentState:
+    """工具节点：执行模型这一轮要求的检索，结果作为 tool 消息回到生成。
+
+    范围由服务端固定（当前笔记本）；次数上限之外的调用只回「用尽」。
+    检索失败、参数非法都降级成 tool 消息，不把整轮打成失败。
+    """
+    calls = state.get("pending_tool_calls", [])
+    if not calls:
+        return state
+
+    evidence = _normalized_evidence(state)
+    tool_messages = list(state.get("tool_messages", []))
+    tool_messages.append(
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
                 {
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [
-                        {
-                            "id": call["id"],
-                            "type": "function",
-                            "function": {
-                                "name": call["name"],
-                                "arguments": call["arguments"] or "{}",
-                            },
-                        }
-                        for call in calls
-                    ],
+                    "id": call["id"],
+                    "type": "function",
+                    "function": {
+                        "name": call["name"],
+                        "arguments": call["arguments"] or "{}",
+                    },
                 }
-            )
-            for call in calls:
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call["id"],
-                        "content": "检索次数已用尽，请基于已有片段回答。",
-                    }
-                )
-            exhausted_notified = True
-            continue
+                for call in calls
+            ],
+        }
+    )
 
-        # 这一轮以工具调用结束：已出的字不算最终答案（正常模型不会既写正文又调工具）
-        messages.append(
-            {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [
-                    {
-                        "id": call["id"],
-                        "type": "function",
-                        "function": {
-                            "name": call["name"],
-                            "arguments": call["arguments"] or "{}",
-                        },
-                    }
-                    for call in calls
-                ],
-            }
-        )
-        for call in calls:
-            if used_searches >= MAX_EXTRA_SEARCHES:
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call["id"],
-                        "content": "检索次数已用尽，请基于已有片段回答。",
-                    }
-                )
-                continue
-            # 工具参数来自模型，是不可信输入：任何形状/类型问题都降级成
-            # 「这次检索没做成」，不能把整轮回答炸掉。
-            try:
-                args = json.loads(call.get("arguments") or "{}")
-            except (json.JSONDecodeError, TypeError):
-                args = {}
-            if not isinstance(args, dict):
-                args = {}
-            query = str(args.get("query") or last_message).strip() or last_message
-            try:
-                limit = int(args.get("limit") or 3)
-            except (TypeError, ValueError):
-                limit = 3
-            limit = max(1, min(limit, 5))
-            _emit(writer, events.tool_call("search_evidence", {"query": query}))
-            try:
-                results = await _ingestion.search(
-                    query=query, notebook_id=state["notebook_id"], limit=limit
-                )
-            except Exception as exc:
-                logger.warning(
-                    "extra_retrieval_failed",
-                    conversation_id=state["conversation_id"],
-                    error=str(exc),
-                )
-                _emit(writer, events.stage("retrieve", "补充检索失败 · 改用已有片段"))
-                _emit(writer, events.tool_result("search_evidence", False, "检索失败"))
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call["id"],
-                        "content": "检索失败，请基于已有片段回答。",
-                    }
-                )
-                continue
-            added: list[dict] = []
-            # 同一片段可能被不同查询重复命中：按「文档 + 片段序号 + 正文」去重，
-            # 否则 sources 里同一段会有两个编号，模型还可能分别引用。
-            seen = {
-                (row.get("doc_title"), row.get("chunk_index"), row.get("content"))
-                for row in evidence
-            }
-            for row in results:
-                key = (row.get("doc_title"), row.get("chunk_index"), row.get("content"))
-                if key in seen:
-                    continue
-                seen.add(key)
-                added.append({**row, "number": next_number()})
-                evidence.append(added[-1])
-            used_searches += 1
-            _emit(
-                writer,
-                events.tool_result("search_evidence", True, f"新增 {len(added)} 段"),
-            )
-            if added:
-                _emit(writer, events.sources(evidence))
-            label = f"补充检索「{query[:20]}」"
-            _emit(
-                writer,
-                events.stage("retrieve", f"{label} · {len(added)} 段"),
-            )
-            messages.append(
+    count = state.get("search_count", 0)
+    for call in calls:
+        if count >= MAX_EXTRA_SEARCHES:
+            tool_messages.append(
                 {
                     "role": "tool",
                     "tool_call_id": call["id"],
-                    "content": "\n\n".join(_format_snippet(row) for row in added)
-                    or "没有检索到新的片段。",
+                    "content": "检索次数已用尽，请基于已有片段回答。",
                 }
             )
+            continue
 
-    final = "".join(pieces)
+        try:
+            args = json.loads(call.get("arguments") or "{}")
+        except (json.JSONDecodeError, TypeError):
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+        last_message = state["messages"][-1].content if state["messages"] else ""
+        query = str(args.get("query") or last_message).strip() or last_message
+        try:
+            limit = int(args.get("limit") or 3)
+        except (TypeError, ValueError):
+            limit = 3
+        limit = max(1, min(limit, 5))
 
-    # 引用校验：只认本轮登记簿里的编号；越界只记录，不改写已流出的正文
-    known = {row["number"] for row in evidence}
-    cited = {int(n) for n in re.findall(r"\[(\d+)\]", final)}
-    invalid = sorted(cited - known)
-    if invalid:
-        logger.warning(
-            "invalid_citations",
-            conversation_id=state["conversation_id"],
-            invalid=invalid,
-            known=sorted(known),
+        _emit(writer, events.tool_call("search_evidence", {"query": query}))
+        try:
+            results = await _ingestion.search(
+                query=query, notebook_id=state["notebook_id"], limit=limit
+            )
+        except Exception as exc:
+            logger.warning(
+                "extra_retrieval_failed",
+                conversation_id=state["conversation_id"],
+                error=str(exc),
+            )
+            _emit(writer, events.tool_result("search_evidence", False, "检索失败"))
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": "检索失败，请基于已有片段回答。",
+                }
+            )
+            continue
+
+        added: list[dict] = []
+        seen = {
+            (row.get("doc_title"), row.get("chunk_index"), row.get("content"))
+            for row in evidence
+        }
+        for row in results:
+            key = (row.get("doc_title"), row.get("chunk_index"), row.get("content"))
+            if key in seen:
+                continue
+            seen.add(key)
+            added.append({**row, "number": (evidence[-1]["number"] + 1) if evidence else 1})
+            evidence.append(added[-1])
+
+        count += 1
+        _emit(writer, events.tool_result("search_evidence", True, f"新增 {len(added)} 段"))
+        if added:
+            _emit(writer, events.sources(evidence))
+            _emit(writer, events.stage("retrieve", f"补充检索 · {len(added)} 段"))
+        tool_messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "content": "\n\n".join(_format_snippet(row) for row in added)
+                or "没有检索到新的片段。",
+            }
         )
 
-    if not final.strip():
-        # 空回答不能当成功存进库：交给执行器的失败路径留痕、可重试
-        raise RuntimeError("模型没有返回任何内容")
     return {
         **state,
-        "final_response": final,
         "retrieved_context": evidence,
-        "messages": [*state["messages"], AIMessage(content=final)],
+        "tool_messages": tool_messages,
+        "search_count": count,
+        "pending_tool_calls": [],
+        "force_final": count >= MAX_EXTRA_SEARCHES,
     }

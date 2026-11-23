@@ -54,3 +54,15 @@ class AgentState(TypedDict):
 
     # 循环控制：已重试次数（防止无限回溯）
     retry_count: int
+
+    # ---- 生成循环（生成 ↔ 执行工具）----
+    # 模型这一轮要求的工具调用；非空时条件边进入工具节点
+    pending_tool_calls: list[dict]
+    # 累积的 tool 消息（assistant tool_calls + tool 结果），下一轮生成要带上
+    tool_messages: list[dict]
+    # 已执行的补搜次数（不含预检索），上限见 nodes.MAX_EXTRA_SEARCHES
+    search_count: int
+    # 额度用尽后置真：下一轮生成不再给工具，强制收尾
+    force_final: bool
+    # 已经流出的正文（跨轮累积；用户看到的与最终入库的必须一致）
+    draft_text: str

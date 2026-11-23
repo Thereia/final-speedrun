@@ -919,6 +919,12 @@ def _initial_state(prepared: PreparedTurn) -> AgentState:
         "user_preference": {},
         "final_response": "",
         "retry_count": 0,
+        # 生成循环（生成 ↔ 工具）：初始无待执行调用、无工具往返、未用额度
+        "pending_tool_calls": [],
+        "tool_messages": [],
+        "search_count": 0,
+        "force_final": False,
+        "draft_text": "",
     }
 
 
