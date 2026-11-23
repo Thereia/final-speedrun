@@ -1,0 +1,59 @@
+# 一键启动开发环境：后端 uvicorn + 前端 Vite，Ctrl+C 一起停。
+#
+# 不依赖任何 IDE。前置条件（只需做一次）：
+#   cd backend;  python -m venv .venv; .venv\Scripts\python -m pip install -r requirements.txt
+#   cd frontend; pnpm install
+#
+# 用法：pwsh -File scripts/dev.ps1   （或右键「使用 PowerShell 运行」）
+
+$ErrorActionPreference = "Stop"
+
+$root = Split-Path -Parent $PSScriptRoot
+$backend = Join-Path $root "backend"
+$frontend = Join-Path $root "frontend"
+$python = Join-Path $backend ".venv\Scripts\python.exe"
+
+if (-not (Test-Path $python)) {
+    throw "找不到 $python。先在 backend 下建 venv 并安装依赖，见 README。"
+}
+if (-not (Test-Path (Join-Path $frontend "node_modules"))) {
+    throw "frontend/node_modules 不存在。先执行：cd frontend; pnpm install"
+}
+
+Write-Host "启动后端 http://127.0.0.1:8000 ..." -ForegroundColor Cyan
+$backendProc = Start-Process -FilePath $python `
+    -ArgumentList "-m", "uvicorn", "main:app", "--host", "127.0.0.1", "--port", "8000", "--reload" `
+    -WorkingDirectory $backend -NoNewWindow -PassThru
+
+Write-Host "启动前端 http://localhost:5173 ..." -ForegroundColor Cyan
+$frontendProc = Start-Process -FilePath "cmd.exe" `
+    -ArgumentList "/c", "pnpm", "dev" `
+    -WorkingDirectory $frontend -NoNewWindow -PassThru
+
+try {
+    # 等后端健康检查通过再开浏览器，避免打开一个连不上的页面
+    $healthy = $false
+    for ($i = 0; $i -lt 30; $i++) {
+        Start-Sleep -Seconds 1
+        try {
+            $resp = Invoke-WebRequest -Uri "http://127.0.0.1:8000/api/health" -TimeoutSec 2 -UseBasicParsing
+            if ($resp.StatusCode -eq 200) { $healthy = $true; break }
+        } catch { }
+    }
+    if ($healthy) {
+        Write-Host "后端就绪，打开 http://localhost:5173" -ForegroundColor Green
+        Start-Process "http://localhost:5173"
+    } else {
+        Write-Host "后端 30 秒内没起来，看上面的输出；前端已在 5173。" -ForegroundColor Yellow
+    }
+
+    Write-Host "按 Ctrl+C 停止前后端。" -ForegroundColor DarkGray
+    Wait-Process -Id $backendProc.Id, $frontendProc.Id
+} finally {
+    foreach ($proc in @($backendProc, $frontendProc)) {
+        if ($proc -and -not $proc.HasExited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Host "前后端已停止。" -ForegroundColor DarkGray
+}

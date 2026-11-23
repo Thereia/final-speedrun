@@ -98,6 +98,22 @@ pnpm dev          # http://localhost:5173，/api 代理到 8000
 
 生产构建：`pnpm build` 产物写到 `backend/frontend/dist`（已 gitignore）。后端设 `SERVE_FRONTEND=true` 时由 FastAPI 同源托管。
 
+### 一键起前后端（不用 IDE）
+
+两个服务就是两个普通进程，和 IDE 无关；IDE 只是帮你敲上面的命令。依赖装过一次之后，任选一种：
+
+```powershell
+# PowerShell（Windows 推荐）：起后端 + 前端，Ctrl+C 一起停
+pwsh -File scripts/dev.ps1
+```
+
+```bash
+# Git Bash / MSYS
+bash scripts/dev.sh
+```
+
+脚本会等后端健康检查通过再打开 http://localhost:5173；`CHAT_*` 等配置仍从 `backend/.env` 读。
+
 ## Docker
 
 ```bash
