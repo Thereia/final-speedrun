@@ -238,11 +238,9 @@ function taskRole(task: UploadTask): 'alert' | undefined {
             :title="file.title"
           >{{ file.title }}</span>
           <span class="file-panel__meta">
-            <template v-if="file.category === 'exam'">{{ file.chunk_count }} 段原文，不参与检索</template>
-            <template v-else>
-              {{ file.chunk_count }} 切片
-              <template v-if="file.is_enabled === false"> · 已停用，不参与检索</template>
-            </template>
+            <template v-if="file.category === 'exam'">试卷 · 不参与检索</template>
+            <template v-else>课件</template>
+            <template v-if="file.is_enabled === false"> · 已停用</template>
           </span>
         </span>
         <button

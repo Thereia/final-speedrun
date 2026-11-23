@@ -95,7 +95,7 @@ describe('笔记本工作区（文件 + 会话 + 对话）', () => {
     expect(wrapper.get('.workspace__title').text()).toBe('操作系统复习')
     expect(wrapper.findAll('.file-panel__item')).toHaveLength(2)
     expect(wrapper.text()).toContain('os-ch3.docx')
-    expect(wrapper.text()).toContain('3 切片')
+    expect(wrapper.text()).toContain('课件')
     expect(wrapper.find('.chat-box').exists()).toBe(true)
     // 勾选框存在，但语义是「启停」而非「选择」；类别下拉已彻底删除
     expect(wrapper.find('select').exists()).toBe(false)

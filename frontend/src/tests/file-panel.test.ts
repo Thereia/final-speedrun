@@ -208,7 +208,7 @@ describe('文件面板（上传无类别、无勾选）', () => {
     expect(filesApi.uploadNotebookFile).toHaveBeenCalledWith('nb-1', expect.any(File), 'material')
     expect(notebooksStore.files).toHaveLength(3)
     expect(wrapper.get('.file-panel__queue-item').text()).toContain('os-3.docx')
-    expect(wrapper.get('.file-panel__queue-item').text()).toContain('已上传 · 4 个切片')
+    expect(wrapper.get('.file-panel__queue-item').text()).toContain('已上传')
     expect(wrapper.findAll('.file-panel__item')).toHaveLength(3)
   })
 

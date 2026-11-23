@@ -140,8 +140,8 @@ export const useFilesStore = defineStore('files', () => {
           patchTask(index, {
             status: 'success',
             message: result.deduped
-              ? `已在笔记本中（内容已存在，复用 ${result.chunk_count} 个切片）`
-              : `已上传 · ${result.chunk_count} 个切片`,
+              ? '已在笔记本中（内容已存在）'
+              : '已上传',
           })
         } catch (error) {
           patchTask(index, {
