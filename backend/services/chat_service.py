@@ -964,17 +964,10 @@ async def stream_events(
     # 触发偏好学习（异步，不阻塞主流程）；带上会话 id 让 LLM 请求归入同一会话。
     # 重新生成不学：同一句提问已经学过一遍，再跑一次会把「换个例子」这类规则
     # 又计数一遍，用户没表达任何新偏好却改了偏好。
-    if not turn.regenerate:
-        # 偏好学习是旁路：它失败不该让一轮对话一条不写（那会绕过执行器的失败留痕，
-        # 变成「用户等完却什么都没有」）。失败只记日志，本轮照常生成。
-        try:
-            await learner.learn(
-                user_id=turn.user_id,
-                user_message=turn.message,
-                session_id=conversation_id,
-            )
-        except Exception as e:
-            logger.error("preference_learn_failed", error=str(e))
+    # 偏好学习暂停：现有的规则/抽取式 learner 与 Hermes 方案不同，继续写库会让
+    # 评测结果被「历史学到的格式」干扰。偏好仍然照常读取、注入（默认全空），
+    # 等 Hermes 接入后再恢复学习。learner 参数保留，调用方不用改。
+    _ = learner
 
     # 落库参数：执行器只产出 answer / sources / stages / final_state，「这一轮是谁」
     # 由这里补上。整轮成功才落库：会话 + 提问 + 回答在一个事务里一次写完（重新

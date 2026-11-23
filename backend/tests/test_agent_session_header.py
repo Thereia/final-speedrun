@@ -255,3 +255,22 @@ def test_compose_prompt_follows_mode_and_hides_internals(monkeypatch):
     assert "不要写背景、公式、适用场景" in prompt
     assert "不要描述检索过程" in prompt
     assert "问候" in prompt
+
+def test_compose_has_no_format_line_when_preference_is_empty(monkeypatch):
+    """偏好为空时提示词里不出现格式注入；补上偏好后才出现。"""
+    captured = _capture_client(monkeypatch)
+    state = _state("conv-fmt")
+    state["retrieved_context"] = [
+        {"number": 1, "doc_title": "讲义", "page_number": 3, "content": "原文"}
+    ]
+    state["user_preference"] = {}
+
+    asyncio.run(nodes_mod.compose_response(state))
+    prompt = captured["body"]["messages"][-1]["content"]
+    assert "用户明确表达过输出格式偏好" not in prompt
+
+    captured2 = _capture_client(monkeypatch)
+    state["user_preference"] = {"output_format": "先给结论"}
+    asyncio.run(nodes_mod.compose_response(state))
+    prompt2 = captured2["body"]["messages"][-1]["content"]
+    assert "用户明确表达过输出格式偏好：先给结论" in prompt2
