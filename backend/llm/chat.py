@@ -154,6 +154,55 @@ class ChatClient:
             if text:
                 yield text
 
+    def stream_with_tools(
+        self,
+        messages: list,
+        tools: list[dict],
+        *,
+        session_id: str | None = None,
+    ) -> Iterator[tuple[str, object]]:
+        """边流式出字、边收集工具调用。
+
+        产出两类事件：
+        - ("text", str)：正文增量，调用方照旧拼成回答
+        - ("tool_calls", list)：流结束后若有工具调用，一次性给出攒好的
+          [{id, name, arguments}]，由调用方执行后把结果作为 tool 消息追加
+
+        OpenAI 兼容协议里工具调用是分片到达的（index 对同一个调用做累加），
+        所以必须按 index 聚合参数，不能看到一块就当完整调用。
+        流式不重试：重放会让用户看到重复正文（重试策略只给 text/json）。
+        """
+        response = self._client.chat.completions.create(
+            model=self._model,
+            messages=messages,
+            stream=True,
+            tools=tools,
+            extra_headers=self._session_headers(session_id),
+        )
+        calls: dict[int, dict[str, str]] = {}
+        for chunk in response:
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            text = getattr(delta, "content", None)
+            if text:
+                yield "text", text
+            for tc in getattr(delta, "tool_calls", None) or []:
+                index = getattr(tc, "index", 0) or 0
+                acc = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                if getattr(tc, "id", None):
+                    acc["id"] = tc.id
+                fn = getattr(tc, "function", None)
+                if fn is not None:
+                    # name 是「设置」不是「追加」：个别网关每片都重发 name，
+                    # 累加会得到 search_evidencesearch_evidence
+                    if getattr(fn, "name", None):
+                        acc["name"] = fn.name
+                    if getattr(fn, "arguments", None):
+                        acc["arguments"] += fn.arguments
+        if calls:
+            yield "tool_calls", [calls[i] for i in sorted(calls)]
+
     def json(
         self, messages: list | str, *, session_id: str | None = None
     ) -> dict[str, Any]:

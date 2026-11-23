@@ -3,6 +3,8 @@
 接缝 = 发往 provider 的出网 HTTP 请求。用 httpx.MockTransport 在网络层拦截，
 断言真实发出的头，不碰 ChatClient 的内部实现。
 """
+import json
+
 import pytest
 import httpx
 
@@ -251,3 +253,123 @@ def test_retry_exhaustion_raises_original_error_type():
     with pytest.raises(openai.APIStatusError):
         client.text([{"role": "user", "content": "问"}])
     assert len(attempts) == 3
+
+def _sse_tool_call_body() -> bytes:
+    """两片工具调用参数：必须按 index 拼起来（第一片带 id/name，第二片只带参数）。"""
+    chunks = [
+        {
+            "id": "chatcmpl-tool",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "search_evidence",
+                                    "arguments": '{"query": "进程',
+                                },
+                            }
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ],
+        },
+        {
+            "id": "chatcmpl-tool",
+            "object": "chat.completion.chunk",
+            "created": 0,
+            "model": "test-model",
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {"index": 0, "function": {"arguments": '调度"}'}}
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+        },
+    ]
+    body = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks)
+    return (body + "data: [DONE]\n\n").encode()
+
+
+def test_stream_with_tools_accumulates_tool_call_arguments():
+    """工具调用是分片到达的：必须按 index 聚合，不能拿半截参数去执行。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        assert payload["tools"], "没有把工具定义发给 provider"
+        return httpx.Response(
+            200,
+            content=_sse_tool_call_body(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client = ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    events = list(
+        client.stream_with_tools(
+            [{"role": "user", "content": "进程调度"}],
+            [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "search_evidence",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+        )
+    )
+
+    kinds = [kind for kind, _ in events]
+    assert kinds == ["tool_calls"]
+    calls = events[0][1]
+    assert calls[0]["id"] == "call-1"
+    assert calls[0]["name"] == "search_evidence"
+    assert json.loads(calls[0]["arguments"]) == {"query": "进程调度"}
+
+
+def test_stream_with_tools_yields_text_incrementally():
+    """没有工具调用时，正文仍按块产出，调用方能逐字渲染。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=(
+                'data: {"choices":[{"index":0,"delta":{"content":"你"}}]}\n\n'
+                'data: {"choices":[{"index":0,"delta":{"content":"好"}}]}\n\n'
+                "data: [DONE]\n\n"
+            ).encode(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client = ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    events = list(
+        client.stream_with_tools(
+            [{"role": "user", "content": "hi"}],
+            [{"type": "function", "function": {"name": "noop", "parameters": {}}}],
+        )
+    )
+
+    assert events == [("text", "你"), ("text", "好")]

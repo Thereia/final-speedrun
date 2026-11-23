@@ -15,6 +15,8 @@
 
     {"type": "stage",   "stage": "retrieve", "label": "检索文档"}
     {"type": "sources", "sources": [{"doc_title", "chunk_index", "score", "content", "file_id", "page_number"}]}
+    {"type": "tool_call",   "name": "search_evidence", "arguments": {"query": "..."}}
+    {"type": "tool_result", "name": "search_evidence", "ok": true, "detail": "新增 2 段"}
     {"type": "token",   "text": "时间片"}
     {"type": "done",    "conversation_id": "...", "knowledge_points": [...], "selected_tools": [...]}
     {"type": "error",   "message": "...", "code": "upstream_error"}   # code 可选
@@ -98,6 +100,16 @@ def sources(retrieved_context: Iterable[dict]) -> dict[str, Any]:
             for row in retrieved_context
         ],
     }
+
+
+def tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """工具调用帧：模型决定调用某个工具（参数只放可展示的部分）。"""
+    return {"type": "tool_call", "name": name, "arguments": arguments}
+
+
+def tool_result(name: str, ok: bool, detail: str) -> dict[str, Any]:
+    """工具结果帧：前端据此显示「检索完成 / 检索失败，用了 N 段」。"""
+    return {"type": "tool_result", "name": name, "ok": ok, "detail": detail}
 
 
 def token(text: str) -> dict[str, Any]:

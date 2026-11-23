@@ -138,13 +138,12 @@ def test_second_turn_sees_previous_assistant_answer(monkeypatch):
     )
 
 
-def test_empty_answer_does_not_append_message(monkeypatch):
-    """模型返回空内容时不要塞一条空的 AIMessage 进去污染历史。"""
+def test_empty_answer_raises_instead_of_persisting_blank(monkeypatch):
+    """空回答不能当成功入库：抛错交给执行器写失败记录、允许重试。"""
     _install_streaming_llm(monkeypatch, "")
 
-    out = asyncio.run(nodes_mod.compose_response(_state([HumanMessage(content="问")])))
-
-    assert [m.type for m in out["messages"]] == ["human"], out["messages"]
+    with pytest.raises(RuntimeError, match="没有返回任何内容"):
+        asyncio.run(nodes_mod.compose_response(_state([HumanMessage(content="问")])))
 
 
 # 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
