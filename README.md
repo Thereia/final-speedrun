@@ -162,14 +162,16 @@ SSE 请求体：
 {"message": "实验三占总评多少分？", "learning_path": "A", "conversation_id": null, "regenerate": false}
 ```
 
-帧格式（每帧 `data: <json>`，中文不转义）：
+帧格式（每帧 `data: <json>`，中文不转义；`seq` 从 1 稠密递增）：
 
 ```
-{"type":"stage","stage":"retrieve","label":"检索文档","detail":"基于 3 段检索结果"}
-{"type":"sources","sources":[{"doc_title":"...","chunk_index":0,"score":0.57,"content":"..."}]}
-{"type":"token","text":"..."}
-{"type":"done","conversation_id":"uuid","knowledge_points":["..."],"selected_tools":["..."]}
-{"type":"error","message":"..."}
+{"type":"stage","stage":"retrieve","label":"检索文档","detail":"基于 5 段原文","seq":2}
+{"type":"sources","sources":[{"number":1,"doc_title":"...","page_number":3,"score":0.57,"content":"..."}],"seq":3}
+{"type":"tool_call","name":"search_evidence","arguments":{"query":"..."},"seq":4}
+{"type":"tool_result","name":"search_evidence","ok":true,"detail":"新增 2 段","seq":5}
+{"type":"token","text":"...","seq":6}
+{"type":"done","conversation_id":"uuid","knowledge_points":[],"selected_tools":[],"seq":9,"last_seq":9}
+{"type":"error","message":"生成失败：上游响应超时，请稍后重试","code":"upstream_timeout","seq":9}
 ```
 
 ## 数据模型
@@ -182,7 +184,9 @@ users ──(username)── notebooks ──< notebook_files >── files ─�
 
 - `users.id` 是 UUID，但业务表的 `user_id` 存 username（JWT 的 `sub`），无外键，归属由服务层显式校验。
 - `chunks.embedding` 是 `vector(2048)`；检索用 cosine，只 JOIN 当前笔记本且 `is_enabled` 的文件。
-- `messages` 存 `role/content/sources/stages/selected_tools`；历史按 token 预算截断（默认 6000，至少保留最近 4 条）。
+- `files` 有 `category`（material/exam）；`chunks.embedding` 对试卷为 NULL，检索只查非 NULL。
+- `messages` 存 `role/content/sources/stages/selected_tools/status/error_code`；历史按 token 预算截断（默认 6000，至少保留最近 4 条）。
+- `generation_runs` 每轮一行终态记录（completed/failed/interrupted），不预写 running。
 - 删除文件：`notebook_files` 引用归零时才删 `files` 行，`chunks` 由级联带走。
 
 ## 测试
@@ -191,9 +195,9 @@ users ──(username)── notebooks ──< notebook_files >── files ─�
 
 ```bash
 cd backend
-.venv\Scripts\python -m pytest -q                          # 默认：188 passed，约 6s，不碰外部服务
-.venv\Scripts\python -m pytest -m integration -q          # 46 passed：需要真实 PostgreSQL（部分还要 Redis）
-.venv\Scripts\python -m pytest -m "unit or integration" -q  # 全量 234
+.venv\Scripts\python -m pytest -q                          # 默认：260 passed，约 7s，不碰外部服务
+.venv\Scripts\python -m pytest -m integration -q          # 59 passed：需要真实 PostgreSQL（部分还要 Redis）
+.venv\Scripts\python -m pytest -m "unit or integration" -q  # 全量 319
 ```
 
 - `unit`：只依赖内存替身 / 纯函数
