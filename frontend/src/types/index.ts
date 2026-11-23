@@ -28,6 +28,8 @@ export interface ChatSource {
   file_id?: string | null
   /** 片段所在页码（PDF 才有，DOCX 为 null）；旧消息没有这个字段 */
   page_number?: number | null
+  /** 本轮证据编号（正文里的 [n] 与它对应）；旧消息没有 */
+  number?: number | null
 }
 
 /** 前端消息模型（仅用于聊天列表渲染，不直接提交给后端） */
@@ -129,6 +131,8 @@ export type ChatStreamEvent = (
       selected_tools: string[]
     }
   | { type: 'error'; message: string }
+  | { type: 'tool_call'; name: string; arguments: Record<string, unknown> }
+  | { type: 'tool_result'; name: string; ok: boolean; detail: string }
 ) &
   ChatStreamEventSeq
 

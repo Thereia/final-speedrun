@@ -548,6 +548,26 @@ export const useChatStore = defineStore('chat', () => {
         signal: controller.signal,
       }
 
+    const TOOL_LABELS: Record<string, string> = {
+      search_evidence: '检索',
+      knowledge_explainer: '讲解',
+      analogy_generator: '类比',
+      comparison_generator: '对比',
+      exam_point_analyzer: '考点分析',
+    }
+
+    function toolLabel(name: string): string {
+      return TOOL_LABELS[name] ?? name
+    }
+
+    function appendStage(assistantId: string, text: string): void {
+      const target = messages.value.find((m) => m.id === assistantId)
+      const done = target?.stages ?? []
+      if (!done.includes(text)) {
+        patchMessage(assistantId, { stages: [...done, text] })
+      }
+    }
+
       await streamNotebookChat(notebook, request, {
         onStage: (stage, label, detail) => {
           if (!isCurrent()) return
@@ -564,6 +584,15 @@ export const useChatStore = defineStore('chat', () => {
         onSources: (sources: ChatSource[]) => {
           if (!isCurrent()) return
           patchMessage(assistantId, { sources })
+        },
+        onToolCall: (name: string) => {
+          if (!isCurrent()) return
+          // 工具调用也进「本轮流程」：用户能看到模型在检索 / 换讲法，而不是干等
+          appendStage(assistantId, `调用 ${toolLabel(name)}`)
+        },
+        onToolResult: (name: string, ok: boolean, detail: string) => {
+          if (!isCurrent()) return
+          appendStage(assistantId, `${toolLabel(name)}${ok ? '完成' : '失败'} · ${detail}`)
         },
         onToken: (chunk) => {
           if (!isCurrent()) return

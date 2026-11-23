@@ -267,4 +267,19 @@ describe('chat store（笔记本内流式对话）', () => {
     expect(store.errorMessage).toBeNull()
     expect(store.isLoading).toBe(false)
   })
+
+  it('工具调用与结果会进「本轮流程」', async () => {
+    const store = useChatStore()
+    store.notebookId = 'nb-1'
+    const pending = store.send('为什么用 A 不用 B？')
+
+    handlers?.onToolCall?.('search_evidence', { query: 'B 的定义' })
+    handlers?.onToolResult?.('search_evidence', true, '新增 2 段')
+
+    const assistant = store.messages[1]
+    expect(assistant?.stages).toContain('调用 检索')
+    expect(assistant?.stages).toContain('检索完成 · 新增 2 段')
+
+    await pending
+  })
 })

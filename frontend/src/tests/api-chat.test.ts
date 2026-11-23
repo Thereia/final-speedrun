@@ -371,4 +371,24 @@ describe('会话与历史消息接口', () => {
     expect(onIncomplete).toHaveBeenCalledTimes(1)
   })
 
+
+  it('tool_call / tool_result 派发到对应回调', async () => {
+    fetchMock.mockResolvedValue(
+      okResponse([
+        'data: {"type":"tool_call","name":"search_evidence","arguments":{"query":"实验三"}}\n\n',
+        'data: {"type":"tool_result","name":"search_evidence","ok":true,"detail":"新增 2 段"}\n\n',
+      ]),
+    )
+
+    const calls: Array<[string, Record<string, unknown>]> = []
+    const results: Array<[string, boolean, string]> = []
+    await streamNotebookChat(NOTEBOOK_ID, REQUEST, {
+      onToolCall: (name, args) => calls.push([name, args]),
+      onToolResult: (name, ok, detail) => results.push([name, ok, detail]),
+    })
+
+    expect(calls).toEqual([['search_evidence', { query: '实验三' }]])
+    expect(results).toEqual([['search_evidence', true, '新增 2 段']])
+  })
+
 })

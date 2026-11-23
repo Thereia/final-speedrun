@@ -13,6 +13,12 @@ const EXCERPT_LENGTH = 80
  * 叫「参考来源」会让人以为答案引用了这些内容，与事实不符。
  */
 const props = defineProps<{ sources: ChatSource[] }>()
+const emit = defineEmits<{ open: [source: ChatSource] }>()
+
+/** 有证据编号就用编号（与正文 [n] 对得上），旧消息退回列表下标 */
+function displayNumber(source: ChatSource, index: number): number {
+  return source.number ?? index + 1
+}
 
 /** 相似度转百分比；后端异常值兜底成占位符而不是 NaN% */
 function scoreText(score: number): string {
@@ -46,9 +52,9 @@ function isTruncated(text: string): boolean {
       >
         <!-- 截断的片段整行都可展开看原文；短片段没有可展开的内容，就只给一行 -->
         <details v-if="isTruncated(source.content)" class="source__details">
-          <summary class="source__row">
+          <summary class="source__row" @click="emit('open', source)">
             <span class="source__index" :title="`文档内第 ${source.chunk_index + 1} 片`">
-              {{ index + 1 }}
+              {{ displayNumber(source, index) }}
             </span>
             <span class="source__title" :title="source.doc_title">
               {{ source.doc_title || '未命名文档' }}
@@ -66,9 +72,9 @@ function isTruncated(text: string): boolean {
           <p class="source__content">{{ source.content }}</p>
         </details>
 
-        <div v-else class="source__row">
+        <div v-else class="source__row" @click="emit('open', source)">
           <span class="source__index" :title="`文档内第 ${source.chunk_index + 1} 片`">
-            {{ index + 1 }}
+            {{ displayNumber(source, index) }}
           </span>
           <span class="source__title" :title="source.doc_title">
             {{ source.doc_title || '未命名文档' }}

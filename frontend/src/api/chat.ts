@@ -32,6 +32,10 @@ export interface ChatStreamHandlers {
   onError?: (message: string) => void
   /** 序号有缺口或收尾总数对不上：回答可能不完整，调用方应标记为可重试 */
   onIncomplete?: () => void
+  /** 模型决定调用某个工具（检索 / 讲解 / 类比…） */
+  onToolCall?: (name: string, args: Record<string, unknown>) => void
+  /** 工具执行完成（ok=false 表示失败降级） */
+  onToolResult?: (name: string, ok: boolean, detail: string) => void
 }
 
 function streamUrl(notebookId: string): string {
@@ -150,6 +154,12 @@ function dispatch(event: ChatStreamEvent, handlers: ChatStreamHandlers): void {
       break
     case 'error':
       handlers.onError?.(event.message ?? '对话失败')
+      break
+    case 'tool_call':
+      handlers.onToolCall?.(event.name, event.arguments ?? {})
+      break
+    case 'tool_result':
+      handlers.onToolResult?.(event.name, event.ok, event.detail)
       break
     default:
       break

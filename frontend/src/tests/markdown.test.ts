@@ -59,4 +59,17 @@ describe('markdown 渲染', () => {
     const html = renderMarkdown('这个班有 5 个学生，花了 $100')
     expect(html).toContain('$100')
   })
+
+  it('把 [1] 这样的引用编号渲染成可点链接', () => {
+    const html = renderMarkdown('结论见 [1]，另见 [12]。')
+    expect(html).toContain('class="citation"')
+    expect(html).toContain('data-citation="1"')
+    expect(html).toContain('data-citation="12"')
+  })
+
+  it('不拆 markdown 链接 [1](url)', () => {
+    const html = renderMarkdown('[1](https://example.com)')
+    expect(html).toContain('href="https://example.com"')
+    expect(html).not.toContain('data-citation')
+  })
 })

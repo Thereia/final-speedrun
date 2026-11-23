@@ -161,7 +161,35 @@ function katexPlugin(md: MarkdownIt): void {
   md.renderer.rules.math_block = (tokens, idx) => renderBlockMath(tokens[idx].content)
 }
 
-const md = new MarkdownIt({ html: false, linkify: true, breaks: true }).use(katexPlugin)
+/**
+ * 引用编号：[1] / [12] → 可点链接。
+ *
+ * 只认「[数字] 且后面不是 (」：markdown 链接 `[1](url)` 的方括号也长这样，
+ * 但它是链接文本，不能拆。代码块里的方括号不会被行内规则碰到，天然排除。
+ */
+function citationInline(state: StateInline, silent: boolean): boolean {
+  const match = /^\[(\d{1,3})\]/.exec(state.src.slice(state.pos))
+  if (!match) return false
+  if (state.src[state.pos + match[0].length] === '(') return false
+  if (!silent) {
+    const token = state.push('citation', 'a', 0)
+    token.content = match[1]
+  }
+  state.pos += match[0].length
+  return true
+}
+
+function citationPlugin(md: MarkdownIt): void {
+  md.inline.ruler.before('escape', 'citation', citationInline)
+  md.renderer.rules.citation = (tokens, idx) => {
+    const n = tokens[idx].content
+    return `<a class="citation" href="#cite-${n}" data-citation="${n}">[${n}]</a>`
+  }
+}
+
+const md = new MarkdownIt({ html: false, linkify: true, breaks: true })
+  .use(katexPlugin)
+  .use(citationPlugin)
 
 /** 把 markdown 文本渲染成 HTML（含公式）。 */
 export function renderMarkdown(content: string): string {

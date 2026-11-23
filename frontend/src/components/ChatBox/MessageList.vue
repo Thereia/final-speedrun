@@ -3,7 +3,8 @@ import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useChatStore } from '../../stores/chat'
 import { copyText } from '../../lib/clipboard'
 import { renderMarkdown } from '../../lib/markdown'
-import type { Message } from '../../types'
+import { openPdfAt } from '../../lib/open-pdf'
+import type { ChatSource, Message } from '../../types'
 import SourceList from './SourceList.vue'
 
 const chatStore = useChatStore()
@@ -15,6 +16,27 @@ const COPY_FEEDBACK_MS = 1500
 const copiedMessageId = ref<string | null>(null)
 const failedMessageId = ref<string | null>(null)
 let copyTimer: ReturnType<typeof setTimeout> | null = null
+
+/** 打开一条来源对应的原文（PDF 定位到页；DOCX 直接打开文件）。 */
+async function openSource(source: ChatSource): Promise<void> {
+  const notebookId = chatStore.notebookId
+  if (!notebookId || !source.file_id) return
+  try {
+    await openPdfAt(notebookId, source.file_id, source.page_number)
+  } catch {
+    // 取文件失败不该打断阅读；来源卡片本身仍能看到片段文字
+  }
+}
+
+/** 正文里的 [n] 点开：按编号找到本轮来源，再打开原文。 */
+async function onAnswerClick(event: MouseEvent, message: Message): Promise<void> {
+  const target = (event.target as HTMLElement | null)?.closest('a.citation')
+  if (!target) return
+  event.preventDefault()
+  const number = Number(target.getAttribute('data-citation'))
+  const source = message.sources?.find((item) => (item.number ?? 0) === number)
+  if (source) await openSource(source)
+}
 
 function clearCopyTimer(): void {
   if (copyTimer !== null) {
@@ -152,6 +174,7 @@ onMounted(scrollToBottom)
           v-if="message.role === 'assistant'"
           class="md-body"
           v-html="renderMarkdown(message.content)"
+          @click="onAnswerClick($event, message)"
         />
         <p v-else class="msg__text">{{ message.content }}</p>
         <span
@@ -164,6 +187,7 @@ onMounted(scrollToBottom)
       <SourceList
         v-if="message.role === 'assistant' && message.sources?.length"
         :sources="message.sources"
+        @open="openSource"
       />
 
       <!-- 没有任何检索片段时要说清答案的来源，否则用户会以为它是基于笔记本里的文件 -->
