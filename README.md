@@ -75,7 +75,14 @@ cp backend/.env.example backend/.env
 ### 3. 建库
 
 - **新库**：首次启动自动 `CREATE EXTENSION vector` + `create_all` 建全部表。
-- **已有库 / 升级**：`migrations/` 下的脚本按序手工执行（003 → 009），幂等，可重复跑。**必须先于新代码部署**——新代码的 SELECT/INSERT 直接引用这些列。
+- **已有库 / 升级**：`migrations/` 下的脚本按序手工执行（003 → 010），幂等，可重复跑。**必须先于新代码部署**——新代码的 SELECT/INSERT 直接引用这些列。
+
+### 上传两类文件
+
+- **课件（material）**：切块 + 向量化，参与相似度检索
+- **试卷 / 作业（exam）**：按页/整份存原文，**不向量化**，模型在问答时通过 `read_document` 工具按名读取
+
+前端文件面板上传前选「课件」或「试卷 / 作业」；接口字段为 multipart 的 `category`（默认 `material`）。
 
 ### 4. 起后端
 

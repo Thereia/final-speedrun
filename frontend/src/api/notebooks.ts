@@ -22,6 +22,8 @@ export interface NotebookFile {
   file_id: string
   title: string
   doc_type: string
+  /** material = 课件（进检索）；exam = 试卷/作业（原文，不进检索） */
+  category?: 'material' | 'exam'
   chunk_count: number
   added_at: string
   /** 是否参与本笔记本检索；停用不等于删除 */

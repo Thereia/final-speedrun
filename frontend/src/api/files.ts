@@ -9,11 +9,14 @@ import http from './index'
  */
 
 /** 上传响应：deduped=true 表示同一内容此前已入库，只补了笔记本关系 */
+export type FileCategory = 'material' | 'exam'
+
 export interface NotebookUploadResponse {
   file_id: string
   title: string
   chunk_count: number
   deduped: boolean
+  category: FileCategory
 }
 
 /**
@@ -24,10 +27,17 @@ export interface NotebookUploadResponse {
 export async function uploadNotebookFile(
   notebookId: string,
   file: File,
+  categoryOrProgress: FileCategory | ((percent: number) => void) = 'material',
   onProgress?: (percent: number) => void,
 ): Promise<NotebookUploadResponse> {
+  // 兼容旧调用：第三参传函数时视为进度回调，类别取默认值
+  const category: FileCategory =
+    typeof categoryOrProgress === 'function' ? 'material' : categoryOrProgress
+  const progress =
+    typeof categoryOrProgress === 'function' ? categoryOrProgress : onProgress
   const form = new FormData()
   form.append('file', file, file.name)
+  form.append('category', category)
 
   const { data } = await http.post<NotebookUploadResponse>(
     `/notebooks/${encodeURIComponent(notebookId)}/files`,
@@ -35,10 +45,10 @@ export async function uploadNotebookFile(
     {
       timeout: 300_000, // 解析 + embedding 入库比普通请求慢
       onUploadProgress: (event) => {
-        if (!onProgress || typeof event.total !== 'number' || event.total <= 0) {
+        if (!progress || typeof event.total !== 'number' || event.total <= 0) {
           return
         }
-        onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)))
+        progress(Math.min(100, Math.round((event.loaded / event.total) * 100)))
       },
     },
   )

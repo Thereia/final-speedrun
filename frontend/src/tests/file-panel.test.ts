@@ -113,8 +113,8 @@ describe('文件面板（上传无类别、无勾选）', () => {
     await flushPromises()
 
     expect(filesApi.uploadNotebookFile).toHaveBeenCalledTimes(2)
-    expect(filesApi.uploadNotebookFile).toHaveBeenNthCalledWith(1, 'nb-1', expect.any(File))
-    expect(filesApi.uploadNotebookFile).toHaveBeenNthCalledWith(2, 'nb-1', expect.any(File))
+    expect(filesApi.uploadNotebookFile).toHaveBeenNthCalledWith(1, 'nb-1', expect.any(File), 'material')
+    expect(filesApi.uploadNotebookFile).toHaveBeenNthCalledWith(2, 'nb-1', expect.any(File), 'material')
 
     const rows = wrapper.findAll('.file-panel__queue-item')
     expect(rows).toHaveLength(2)
@@ -205,7 +205,7 @@ describe('文件面板（上传无类别、无勾选）', () => {
     await input.trigger('change')
     await flushPromises()
 
-    expect(filesApi.uploadNotebookFile).toHaveBeenCalledWith('nb-1', expect.any(File))
+    expect(filesApi.uploadNotebookFile).toHaveBeenCalledWith('nb-1', expect.any(File), 'material')
     expect(notebooksStore.files).toHaveLength(3)
     expect(wrapper.get('.file-panel__queue-item').text()).toContain('os-3.docx')
     expect(wrapper.get('.file-panel__queue-item').text()).toContain('已上传 · 4 个切片')

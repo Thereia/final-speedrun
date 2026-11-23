@@ -68,14 +68,20 @@ class FileService:
         user_id: str,
         filename: str,
         content: bytes,
+        category: str = "material",
     ) -> dict:
         """上传文件到笔记本；同用户同内容第二次上传走去重分支。
 
+        category: material = 课件（切块 + 向量化）；exam = 试卷/作业（原文，不向量化）。
+
         Returns:
-            {"file_id", "title", "chunk_count", "deduped"}
+            {"file_id", "title", "chunk_count", "deduped", "category"}
         """
         # 归属先判：删/传别人的笔记本都要 403，不要等到落盘之后
         await self.notebook_service.require_notebook(notebook_id, user_id)
+
+        if category not in ("material", "exam"):
+            raise ValidationError("文件类型只能是 material（课件）或 exam（试卷/作业）")
 
         safe_name = Path(filename or "").name.strip()
         suffix = Path(safe_name).suffix.lower()
@@ -91,7 +97,7 @@ class FileService:
             )
 
         sha256 = hashlib.sha256(content).hexdigest()
-        existing = await self._find_file(user_id, sha256)
+        existing = await self._find_file(user_id, sha256, category)
 
         if existing is not None:
             # 命中内容寻址：不落盘、不解析、不 embedding
@@ -117,11 +123,12 @@ class FileService:
                     original_filename=safe_name,
                     sha256=sha256,
                     size=len(content),
+                    category=category,
                 )
             except IntegrityError:
                 # 并发上传同一份内容：另一个请求先写了 files 行（唯一约束挡住）
                 self._remove_stored_file(save_path)
-                existing = await self._find_file(user_id, sha256)
+                existing = await self._find_file(user_id, sha256, category)
                 if existing is None:
                     raise
                 file_id = existing["file_id"]
@@ -143,6 +150,7 @@ class FileService:
             "title": safe_name,
             "chunk_count": chunk_count,
             "deduped": deduped,
+            "category": category,
         }
 
     # ------------------------------------------------------------------
@@ -327,7 +335,9 @@ class FileService:
     # 内部
     # ------------------------------------------------------------------
 
-    async def _find_file(self, user_id: str, sha256: str) -> dict | None:
+    async def _find_file(
+        self, user_id: str, sha256: str, category: str
+    ) -> dict | None:
         async with self._session() as session:
             row = (
                 await session.execute(
@@ -336,9 +346,10 @@ class FileService:
                         "FROM files f "
                         "LEFT JOIN chunks c ON c.file_id = f.id "
                         "WHERE f.user_id = :user_id AND f.sha256 = :sha256 "
+                        "AND f.category = :category "
                         "GROUP BY f.id"
                     ),
-                    {"user_id": user_id, "sha256": sha256},
+                    {"user_id": user_id, "sha256": sha256, "category": category},
                 )
             ).mappings().first()
 

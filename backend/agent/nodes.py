@@ -98,7 +98,13 @@ async def retrieve_documents(
     # 不靠「列表下标」这种各算各的口径。
     results = [{**row, "number": index} for index, row in enumerate(results, 1)]
     _emit(writer, events.sources(results))
-    return {**state, "retrieved_context": results}
+    # 试卷/作业不参与向量检索，只把名单带进状态，供模型按需 read_document
+    try:
+        exam_files = await _ingestion.list_exam_files(state["notebook_id"])
+    except Exception as exc:
+        logger.warning("list_exam_files_failed", error=str(exc))
+        exam_files = []
+    return {**state, "retrieved_context": results, "exam_files": exam_files}
 
 
 # 生成循环里唯一允许模型调用的工具：检索当前笔记本。
@@ -188,7 +194,34 @@ PROCESSING_TOOL_SPECS = [
     },
 ]
 
-CHAT_TOOL_SPECS = [SEARCH_TOOL_SPEC, *PROCESSING_TOOL_SPECS]
+READ_DOCUMENT_TOOL_SPEC = {
+    "type": "function",
+    "function": {
+        "name": "read_document",
+        "description": (
+            "读取本笔记本里的试卷/作业原文（按页或整份）。"
+            "向量检索不包含试卷，问题涉及试卷时必须用这个工具。"
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "file_name": {
+                    "type": "string",
+                    "description": "试卷/作业的文件名（可用部分匹配）",
+                },
+                "page_start": {"type": "integer", "description": "起始页，可省略"},
+                "page_end": {"type": "integer", "description": "结束页，可省略"},
+            },
+            "required": ["file_name"],
+        },
+    },
+}
+
+CHAT_TOOL_SPECS = [
+    SEARCH_TOOL_SPEC,
+    READ_DOCUMENT_TOOL_SPEC,
+    *PROCESSING_TOOL_SPECS,
+]
 
 # 加工工具名 → 参数构造函数（证据由服务端注入，不由模型填）
 _PROCESSING_NAMES = {
@@ -253,6 +286,14 @@ def _build_messages(state: AgentState, evidence: list[dict]) -> list[dict]:
     format_line = (
         f"- 用户明确表达过输出格式偏好：{preferred_format}" if preferred_format else ""
     )
+    exam_files = state.get("exam_files", []) or []
+    exam_hint = ""
+    if exam_files:
+        names = "、".join(str(row.get("title") or "") for row in exam_files)
+        exam_hint = (
+            f"- 本笔记本还有试卷/作业：{names}。问题涉及它们时调用 read_document，"
+            "可按页或整份读取；不要凭记忆编造题目"
+        )
     history = [
         {"role": _OPENAI_ROLE.get(m.type, "user"), "content": m.content}
         for m in state["messages"][:-1]
@@ -270,6 +311,7 @@ def _build_messages(state: AgentState, evidence: list[dict]) -> list[dict]:
 - 只能使用上面的片段作为事实依据；片段里没写的，直接说「资料里没有找到相关内容」，不要用常识补
 - 引用具体内容时在句末标编号，例如 [1]；编号必须是上面出现过的
 - 如果这些片段不足以回答，可以调用 search_evidence 再检索（最多 {MAX_EXTRA_SEARCHES} 次）
+{exam_hint}
 - 需要换一种讲法时可调用讲解 / 类比 / 对比 / 考点工具；它们同样只能依据上面的片段
 - 出题、闪卡、讲解视频不在这里生成，属于独立的复习产物
 - 回答组织方式：{mode}
@@ -387,6 +429,73 @@ async def execute_tools_node(
         executed_this_round += 1
         # 每次都重算：同一轮里先补搜、后加工时，后者的依据必须包含刚加进来的片段
         evidence_text = "\n\n".join(_format_snippet(row) for row in evidence)
+        if name == "read_document":
+            try:
+                args = json.loads(call.get("arguments") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+            file_name = str(args.get("file_name") or "").strip()
+            if not file_name:
+                tool_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": "缺少文件名，无法读取试卷。",
+                    }
+                )
+                continue
+            try:
+                page_start = int(args.get("page_start")) if args.get("page_start") else None
+                page_end = int(args.get("page_end")) if args.get("page_end") else None
+            except (TypeError, ValueError):
+                page_start = page_end = None
+            _emit(
+                writer,
+                events.tool_call(
+                    "read_document",
+                    {"file_name": file_name, "page_start": page_start, "page_end": page_end},
+                ),
+            )
+            try:
+                text = await _ingestion.read_document(
+                    notebook_id=state["notebook_id"],
+                    name=file_name,
+                    page_start=page_start,
+                    page_end=page_end,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "read_document_failed",
+                    conversation_id=state["conversation_id"],
+                    error=str(exc),
+                )
+                _emit(writer, events.tool_result("read_document", False, "读取失败"))
+                tool_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": "读取试卷失败，请基于已有片段回答。",
+                    }
+                )
+                continue
+            if not text:
+                _emit(writer, events.tool_result("read_document", False, "没有找到"))
+                tool_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": "没有找到这份试卷/作业，请确认文件名。",
+                    }
+                )
+                continue
+            _emit(writer, events.tool_result("read_document", True, f"{len(text)} 字"))
+            tool_messages.append(
+                {"role": "tool", "tool_call_id": call["id"], "content": text}
+            )
+            continue
+
         if name in _PROCESSING_NAMES:
             # 即时加工：证据由服务端注入（ContextVar），模型只提供概念参数
             try:

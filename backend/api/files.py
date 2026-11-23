@@ -6,7 +6,7 @@
 上传接口刻意不接收 category：新模型里文件归属由笔记本决定，分类概念已删除。
 """
 
-from fastapi import APIRouter, Depends, File, UploadFile
+from fastapi import APIRouter, Depends, File, Form, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -27,12 +27,14 @@ class UploadFileResponse(BaseModel):
     title: str
     chunk_count: int
     deduped: bool
+    category: str
 
 
 @router.post("/{notebook_id}/files", response_model=UploadFileResponse)
 async def upload_file_to_notebook(
     notebook_id: str,
     file: UploadFile = File(...),
+    category: str = Form("material"),
     current_user: str = Depends(get_current_user),
 ):
     """上传文件到笔记本。
@@ -45,6 +47,7 @@ async def upload_file_to_notebook(
         user_id=current_user,
         filename=file.filename or "",
         content=await file.read(),
+        category=category,
     )
     return UploadFileResponse(**result)
 

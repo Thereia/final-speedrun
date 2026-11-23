@@ -83,13 +83,17 @@ class DocumentFile(Base):
     sha256 = Column(String(64), nullable=False)
     original_filename = Column(String(500), nullable=False)
     doc_type = Column(String(20), nullable=False)  # pdf / docx
+    # 用途：material = 课件（切块 + 向量化）；exam = 试卷/作业（按页存原文，不向量化）
+    category = Column(String(16), nullable=False, default="material")
     file_path = Column(String(1000), nullable=False)
     size = Column(BigInteger, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (
-        # 同一用户同一份内容只存一份；第二次上传走 deduped 分支
-        UniqueConstraint("user_id", "sha256", name="uq_files_user_sha"),
+        # 同一用户、同一用途下同一份内容只存一份；用途不同各存一份
+        UniqueConstraint(
+            "user_id", "sha256", "category", name="uq_files_user_sha_category"
+        ),
         Index("ix_files_user", "user_id"),
     )
 

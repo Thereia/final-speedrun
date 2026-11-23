@@ -15,6 +15,8 @@ const filesStore = useFilesStore()
 const notebooksStore = useNotebooksStore()
 
 const fileInputRef = ref<HTMLInputElement | null>(null)
+/** 本次上传的用途：课件进向量检索，试卷只存原文 */
+const uploadCategory = ref<'material' | 'exam'>('material')
 const isDragging = ref(false)
 /** 等待二次确认的文件；null 表示确认弹层没打开 */
 const pendingDelete = ref<NotebookFile | null>(null)
@@ -53,7 +55,7 @@ function scheduleQueueHide(): void {
 
 onUnmounted(clearQueueTimer)
 
-/** 上传不再选类别：文件直接进当前笔记本 */
+/** 文件直接进当前笔记本；用途由上方两个按钮决定 */
 function openFilePicker(): void {
   fileInputRef.value?.click()
 }
@@ -65,7 +67,7 @@ async function handleFiles(list: FileList | null | undefined): Promise<void> {
     return
   }
   clearQueueTimer()
-  await filesStore.uploadMany(props.notebookId, selected)
+  await filesStore.uploadMany(props.notebookId, selected, uploadCategory.value)
   scheduleQueueHide()
 }
 
@@ -132,6 +134,27 @@ function taskRole(task: UploadTask): 'alert' | undefined {
     </header>
 
     <div class="file-panel__upload">
+      <div class="file-panel__category" role="group" aria-label="上传类型">
+        <button
+          type="button"
+          class="file-panel__category-btn"
+          :class="{ 'file-panel__category-btn--active': uploadCategory === 'material' }"
+          :aria-pressed="uploadCategory === 'material'"
+          @click="uploadCategory = 'material'"
+        >
+          课件
+        </button>
+        <button
+          type="button"
+          class="file-panel__category-btn"
+          :class="{ 'file-panel__category-btn--active': uploadCategory === 'exam' }"
+          :aria-pressed="uploadCategory === 'exam'"
+          @click="uploadCategory = 'exam'"
+        >
+          试卷 / 作业
+        </button>
+      </div>
+
       <div
         class="file-panel__dropzone"
         :class="{ 'file-panel__dropzone--dragging': isDragging }"
@@ -159,7 +182,9 @@ function taskRole(task: UploadTask): 'alert' | undefined {
           </template>
           <template v-else>点击或拖拽上传 PDF / DOCX</template>
         </span>
-        <span class="file-panel__upload-hint">上传后直接作为本笔记本的检索来源</span>
+        <span class="file-panel__upload-hint">
+          {{ uploadCategory === 'material' ? '课件会切块并参与检索' : '试卷只存原文，提问时整份读取，不做检索' }}
+        </span>
       </div>
 
       <!--
@@ -194,7 +219,9 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 
     <ul v-else class="file-panel__list">
       <li v-for="file in files" :key="file.file_id" class="file-panel__item">
-        <span class="file-panel__type" aria-hidden="true">{{ file.doc_type.toUpperCase() }}</span>
+        <span class="file-panel__type" aria-hidden="true">
+          {{ file.category === 'exam' ? '试卷' : file.doc_type.toUpperCase() }}
+        </span>
         <label class="file-panel__toggle">
           <input
             type="checkbox"
@@ -211,8 +238,11 @@ function taskRole(task: UploadTask): 'alert' | undefined {
             :title="file.title"
           >{{ file.title }}</span>
           <span class="file-panel__meta">
-            {{ file.chunk_count }} 切片
-            <template v-if="file.is_enabled === false"> · 已停用，不参与检索</template>
+            <template v-if="file.category === 'exam'">{{ file.chunk_count }} 段原文，不参与检索</template>
+            <template v-else>
+              {{ file.chunk_count }} 切片
+              <template v-if="file.is_enabled === false"> · 已停用，不参与检索</template>
+            </template>
           </span>
         </span>
         <button
@@ -273,6 +303,29 @@ function taskRole(task: UploadTask): 'alert' | undefined {
   flex-direction: column;
   gap: 6px;
   padding: 0 12px 10px;
+}
+
+.file-panel__category {
+  display: flex;
+  gap: 6px;
+  padding: 8px 12px 0;
+}
+
+.file-panel__category-btn {
+  flex: 1;
+  padding: 5px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-aux);
+  cursor: pointer;
+}
+
+.file-panel__category-btn--active {
+  border-color: var(--color-accent);
+  color: var(--color-text);
+  background: var(--color-surface-2);
 }
 
 .file-panel__dropzone {

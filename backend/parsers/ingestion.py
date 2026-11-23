@@ -4,6 +4,7 @@ from parsers.embedding import EmbeddingService
 from parsers.base import ParsedDocument
 from storage.database import get_session
 from storage.models import DocumentFile, Chunk
+from domain import FILE_CATEGORY_EXAM, FILE_CATEGORY_MATERIAL
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -63,16 +64,24 @@ class FileIngestionService:
         original_filename: str,
         sha256: str,
         size: int,
+        category: str = FILE_CATEGORY_MATERIAL,
     ) -> FileIngestResult:
-        """解析文档、生成向量并写入新表。
+        """解析文档并写入新表。
 
+        两条路径：
+        - material（课件）：切块 + 向量化，供相似度检索
+        - exam（试卷/作业）：按页/整份存原文，不 embedding，供 read_document 读取
         文件物理落盘由调用方（FileService）负责；这里只负责解析与入库，
         让「内容寻址去重」可以在落盘/解析之前短路。
         """
         doc_type = Path(file_path).suffix.lower().lstrip(".")
         parser = self._get_parser(doc_type)
         try:
-            parsed: ParsedDocument = parser.parse(file_path)
+            parsed: ParsedDocument = (
+                parser.parse_pages(file_path)
+                if category == FILE_CATEGORY_EXAM
+                else parser.parse(file_path)
+            )
         except Exception as exc:
             # 解析器对损坏文件/改名的 zip 会抛各自的格式异常（PyMuPDF 的
             # FzErrorFormat、python-docx 的 BadZipFile 等）。它们不是 AppException
@@ -86,7 +95,12 @@ class FileIngestionService:
             ) from exc
 
         texts = [chunk.content for chunk in parsed.chunks]
-        embeddings = self.embedding_service.embed_batch(texts)
+        # 试卷不向量化：省掉一次 embed_batch（大文件可能几十段）
+        embeddings = (
+            [None] * len(texts)
+            if category == FILE_CATEGORY_EXAM
+            else self.embedding_service.embed_batch(texts)
+        )
 
         async with self._session() as session:
             session.add(
@@ -96,6 +110,7 @@ class FileIngestionService:
                     sha256=sha256,
                     original_filename=original_filename,
                     doc_type=parsed.doc_type or doc_type,
+                    category=category,
                     file_path=file_path,
                     size=size,
                 )
@@ -122,6 +137,7 @@ class FileIngestionService:
             user_id=user_id,
             original_filename=original_filename,
             chunks=parsed.total_chunks,
+            category=category,
             sha256=sha256[:12],
         )
 
@@ -158,6 +174,7 @@ class FileIngestionService:
             JOIN files f ON f.id = c.file_id
             JOIN notebook_files nf ON nf.file_id = c.file_id
             WHERE nf.notebook_id = :notebook_id AND nf.is_enabled
+              AND c.embedding IS NOT NULL
             ORDER BY c.embedding <=> CAST(:query_vec AS vector)
             LIMIT :limit
         """
@@ -174,3 +191,78 @@ class FileIngestionService:
             rows = result.mappings().all()
 
         return [dict(row) for row in rows]
+
+    async def list_exam_files(self, notebook_id: str) -> list[dict]:
+        """本笔记本里可用于 read_document 的试卷/作业列表（只列启用的）。"""
+        sql = """
+            SELECT f.id AS file_id,
+                   COALESCE(nf.display_name, f.original_filename) AS title,
+                   f.doc_type,
+                   COUNT(c.id) AS segment_count
+            FROM notebook_files nf
+            JOIN files f ON f.id = nf.file_id
+            LEFT JOIN chunks c ON c.file_id = f.id
+            WHERE nf.notebook_id = :notebook_id
+              AND nf.is_enabled
+              AND f.category = :category
+            GROUP BY f.id, nf.display_name, f.original_filename, f.doc_type
+            ORDER BY title
+        """
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(sql),
+                    {
+                        "notebook_id": uuid.UUID(str(notebook_id)),
+                        "category": FILE_CATEGORY_EXAM,
+                    },
+                )
+            ).mappings().all()
+        return [dict(row) for row in rows]
+
+    async def read_document(
+        self,
+        *,
+        notebook_id: str,
+        name: str,
+        page_start: int | None = None,
+        page_end: int | None = None,
+    ) -> str:
+        """按展示名读取试卷原文；可选页码范围。返回带页标的纯文本（有上限）。"""
+        sql = """
+            SELECT c.chunk_index, c.page_number, c.content
+            FROM chunks c
+            JOIN files f ON f.id = c.file_id
+            JOIN notebook_files nf ON nf.file_id = c.file_id
+            WHERE nf.notebook_id = :notebook_id
+              AND nf.is_enabled
+              AND f.category = :category
+              AND (
+                    COALESCE(nf.display_name, f.original_filename) ILIKE :name
+                 OR f.original_filename ILIKE :name
+              )
+        """
+        params: dict = {
+            "notebook_id": uuid.UUID(str(notebook_id)),
+            "category": FILE_CATEGORY_EXAM,
+            "name": f"%{name}%",
+        }
+        if page_start is not None:
+            sql += " AND c.page_number >= :page_start"
+            params["page_start"] = page_start
+        if page_end is not None:
+            sql += " AND c.page_number <= :page_end"
+            params["page_end"] = page_end
+        sql += " ORDER BY c.chunk_index"
+
+        async with self._session() as session:
+            rows = (await session.execute(text(sql), params)).mappings().all()
+
+        if not rows:
+            return ""
+        parts = []
+        for row in rows:
+            head = f"（第 {row['page_number']} 页）\n" if row["page_number"] else ""
+            parts.append(head + row["content"])
+        # 单次读取上限：试卷很长时也不能把整本塞进上下文
+        return "\n\n".join(parts)[:12000]

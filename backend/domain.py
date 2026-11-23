@@ -9,6 +9,10 @@ MESSAGE_STATUS_OK = "ok"
 MESSAGE_STATUS_FAILED = "failed"
 MESSAGE_STATUS_INTERRUPTED = "interrupted"
 
+# 文件用途：课件走向量检索；试卷/作业只存原文，由 read_document 工具读取
+FILE_CATEGORY_MATERIAL = "material"
+FILE_CATEGORY_EXAM = "exam"
+
 RUN_STATUS_COMPLETED = "completed"
 RUN_STATUS_FAILED = "failed"
 RUN_STATUS_INTERRUPTED = "interrupted"

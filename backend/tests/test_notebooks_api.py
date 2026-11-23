@@ -555,43 +555,24 @@ async def test_delete_notebook_cascades_relations_and_orphan_files(
 # --------------------------------------------------------------------------
 
 
-def test_category_concept_is_gone_from_new_api_and_models():
-    """新上传接口不再接收类别参数，新模型里也没有 category 列。"""
+def test_upload_api_accepts_category_and_model_has_column():
+    """上传接口接 category（material/exam）；files 表有对应列。"""
     from fastapi import FastAPI
 
     from api.files import router as files_router
-    from api.notebooks import router as notebooks_router
-    from storage.models import (
-        Chunk,
-        Conversation,
-        DocumentFile,
-        Message,
-        Notebook,
-        NotebookFile,
-    )
+    from storage.models import DocumentFile
 
     probe = FastAPI()
-    probe.include_router(notebooks_router, prefix="/api")
     probe.include_router(files_router, prefix="/api")
     spec = probe.openapi()
+    body = spec["paths"]["/api/notebooks/{notebook_id}/files"]["post"]["requestBody"]
+    schema = body["content"]["multipart/form-data"]["schema"]
+    if "$ref" in schema:
+        name = schema["$ref"].rsplit("/", 1)[-1]
+        schema = spec["components"]["schemas"][name]
+    assert "category" in schema["properties"]
 
-    upload_params = [
-        param
-        for param in spec["paths"]["/api/notebooks/{notebook_id}/files"]["post"].get(
-            "parameters", []
-        )
-    ]
-    assert all(param["name"] != "category" for param in upload_params)
-
-    for model in (
-        Notebook,
-        DocumentFile,
-        Chunk,
-        NotebookFile,
-        Conversation,
-        Message,
-    ):
-        assert "category" not in model.__table__.columns, model.__tablename__
+    assert "category" in DocumentFile.__table__.columns
 
 
 # --------------------------------------------------------------------------

@@ -923,6 +923,7 @@ def _initial_state(prepared: PreparedTurn) -> AgentState:
         "pending_tool_calls": [],
         "tool_messages": [],
         "search_count": 0,
+        "exam_files": [],
         "tool_rounds": 0,
         "force_final": False,
         "draft_text": "",

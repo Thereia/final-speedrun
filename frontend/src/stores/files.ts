@@ -97,7 +97,11 @@ export const useFilesStore = defineStore('files', () => {
    * 内容寻址去重（同用户同内容）是成功路径而不是错误：后端返回 deduped=true，
    * 这里给「已在笔记本中」这类中性说明，别让用户以为传挂了。
    */
-  async function uploadMany(notebookId: string, selected: File[]): Promise<UploadTask[]> {
+  async function uploadMany(
+    notebookId: string,
+    selected: File[],
+    category: 'material' | 'exam' = 'material',
+  ): Promise<UploadTask[]> {
     if (isUploading.value || selected.length === 0) {
       return uploadTasks.value
     }
@@ -131,7 +135,7 @@ export const useFilesStore = defineStore('files', () => {
         }
 
         try {
-          const result = await uploadNotebookFile(notebookId, file)
+          const result = await uploadNotebookFile(notebookId, file, category)
           uploadedCount += 1
           patchTask(index, {
             status: 'success',

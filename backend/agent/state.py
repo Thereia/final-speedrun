@@ -63,6 +63,9 @@ class AgentState(TypedDict):
     # 已执行的补搜次数（不含预检索），上限见 nodes.MAX_EXTRA_SEARCHES
     search_count: int
 
+    # 本笔记本里可读取的试卷/作业（read_document 用）
+    exam_files: list[dict]
+
     # 工具往返轮数（补搜 + 加工工具），上限见 nodes.MAX_TOOL_ROUNDS
     tool_rounds: int
     # 额度用尽后置真：下一轮生成不再给工具，强制收尾

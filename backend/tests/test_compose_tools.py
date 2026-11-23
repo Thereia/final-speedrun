@@ -334,6 +334,7 @@ def test_quiz_is_not_a_chat_tool():
     assert "quiz_generator" not in names
     assert names == {
         "search_evidence",
+        "read_document",
         "knowledge_explainer",
         "analogy_generator",
         "comparison_generator",

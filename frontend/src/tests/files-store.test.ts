@@ -56,7 +56,7 @@ describe('files store', () => {
     const store = useFilesStore()
     const tasks = await store.uploadMany('nb-1', [new File(['x'], 'os-ch3.docx')])
 
-    expect(filesApi.uploadNotebookFile).toHaveBeenCalledWith('nb-1', expect.any(File))
+    expect(filesApi.uploadNotebookFile).toHaveBeenCalledWith('nb-1', expect.any(File), 'material')
     expect(tasks).toHaveLength(1)
     expect(tasks[0]?.status).toBe('success')
     expect(tasks[0]?.message).toContain('已上传')
