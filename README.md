@@ -102,6 +102,8 @@ pnpm dev          # http://localhost:5173，/api 代理到 8000
 
 两个服务就是两个普通进程，和 IDE 无关；IDE 只是帮你敲上面的命令。依赖装过一次之后，任选一种：
 
+**最省事**：直接双击根目录的 `start-dev.cmd`（内部调 `scripts/dev.ps1`，结束时会停住窗口）。
+
 ```powershell
 # PowerShell（Windows 推荐）：起后端 + 前端，Ctrl+C 一起停
 pwsh -File scripts/dev.ps1
