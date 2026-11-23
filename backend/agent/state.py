@@ -62,6 +62,9 @@ class AgentState(TypedDict):
     tool_messages: list[dict]
     # 已执行的补搜次数（不含预检索），上限见 nodes.MAX_EXTRA_SEARCHES
     search_count: int
+
+    # 工具往返轮数（补搜 + 加工工具），上限见 nodes.MAX_TOOL_ROUNDS
+    tool_rounds: int
     # 额度用尽后置真：下一轮生成不再给工具，强制收尾
     force_final: bool
     # 已经流出的正文（跨轮累积；用户看到的与最终入库的必须一致）

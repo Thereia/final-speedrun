@@ -26,6 +26,7 @@ from agent import events
 from agent.state import AgentState
 from parsers.ingestion import FileIngestionService
 from preferences.manager import PreferenceManager
+from tools import learning_tools
 from config import get_chat_client
 import structlog
 
@@ -124,6 +125,86 @@ SEARCH_TOOL_SPEC = {
     },
 }
 
+# 聊天里允许的「即时加工」工具：只是把已有证据换一种讲法，不产出持久产物。
+# 出题/闪卡/视频走独立产物管线，不在这里。
+PROCESSING_TOOL_SPECS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "knowledge_explainer",
+            "description": "深入讲解一个知识点；只能依据本轮资料片段。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "concept": {"type": "string", "description": "要讲解的概念"},
+                    "depth": {
+                        "type": "string",
+                        "enum": ["brief", "detailed", "deep"],
+                        "description": "讲解深度",
+                    },
+                },
+                "required": ["concept"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "analogy_generator",
+            "description": "用日常类比解释一个概念；只能依据本轮资料片段。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "concept": {"type": "string", "description": "要类比的概念"}
+                },
+                "required": ["concept"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "comparison_generator",
+            "description": "对比两个或多个相似概念；只能依据本轮资料片段。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "concepts": {
+                        "type": "string",
+                        "description": "用逗号分隔的概念，例如「进程,线程」",
+                    }
+                },
+                "required": ["concepts"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "exam_point_analyzer",
+            "description": "分析本轮资料中的高频考点、重要程度与易混点。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+CHAT_TOOL_SPECS = [SEARCH_TOOL_SPEC, *PROCESSING_TOOL_SPECS]
+
+# 加工工具名 → 参数构造函数（证据由服务端注入，不由模型填）
+_PROCESSING_NAMES = {
+    spec["function"]["name"] for spec in PROCESSING_TOOL_SPECS
+}
+
+# 生成循环最多几轮（含补搜与加工工具），防止模型无限要工具
+MAX_TOOL_ROUNDS = 3
+
+# 单个加工工具的上限（秒）：它内部是一次完整模型调用
+TOOL_TIMEOUT_S = 60
+
+# 单轮里最多执行几个工具调用：模型一次给太多时，多出来的直接拒绝。
+# 只限轮数不限单轮调用数的话，「3 轮」实际可以执行任意多个工具。
+MAX_CALLS_PER_ROUND = 2
+
 # 每轮最多再补搜的次数（预检索不占这个额度）
 MAX_EXTRA_SEARCHES = 2
 
@@ -174,6 +255,8 @@ def _build_messages(state: AgentState, evidence: list[dict]) -> list[dict]:
 - 只能使用上面的片段作为事实依据；片段里没写的，直接说「资料未覆盖」，不要用常识补
 - 引用具体内容时在句末标编号，例如 [1]；编号必须是上面出现过的
 - 如果这些片段不足以回答，可以调用 search_evidence 再检索（最多 {MAX_EXTRA_SEARCHES} 次）
+- 需要换一种讲法时可调用讲解 / 类比 / 对比 / 考点工具；它们同样只能依据上面的片段
+- 出题、闪卡、讲解视频不在这里生成，属于独立的复习产物
 - 回答组织方式：{mode}
 - 按用户偏好格式输出：{state.get('user_preference', {}).get('output_format', '')}
 - 用中文，简洁直接""",
@@ -194,7 +277,7 @@ async def compose_response(
     _emit(writer, events.stage("compose", f"基于 {len(evidence)} 段原文"))
 
     messages = _build_messages(state, evidence)
-    tools = [] if state.get("force_final") else [SEARCH_TOOL_SPEC]
+    tools = [] if state.get("force_final") else CHAT_TOOL_SPECS
     stream = _llm.stream_with_tools(
         messages, tools, session_id=state["conversation_id"]
     )
@@ -270,7 +353,90 @@ async def execute_tools_node(
     )
 
     count = state.get("search_count", 0)
+    rounds = state.get("tool_rounds", 0) + 1
+    executed_this_round = 0
     for call in calls:
+        name = call.get("name") or ""
+        if executed_this_round >= MAX_CALLS_PER_ROUND:
+            _emit(writer, events.tool_result(name or "unknown", False, "单轮工具调用过多"))
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": "单轮工具调用过多，请基于已有片段回答。",
+                }
+            )
+            continue
+        executed_this_round += 1
+        # 每次都重算：同一轮里先补搜、后加工时，后者的依据必须包含刚加进来的片段
+        evidence_text = "\n\n".join(_format_snippet(row) for row in evidence)
+        if name in _PROCESSING_NAMES:
+            # 即时加工：证据由服务端注入（ContextVar），模型只提供概念参数
+            try:
+                args = json.loads(call.get("arguments") or "{}")
+            except (json.JSONDecodeError, TypeError):
+                args = {}
+            if not isinstance(args, dict):
+                args = {}
+            if name == "exam_point_analyzer":
+                # 证据由 _call_llm 统一前置；这里不再把整段塞进 content，
+                # 否则既重复又会被工具自己的 2000 字截断
+                invoke_args = {"content": ""}
+            else:
+                invoke_args = {
+                    key: value
+                    for key, value in args.items()
+                    if key in {"concept", "concepts", "depth", "output_format"}
+                }
+            _emit(writer, events.tool_call(name, invoke_args))
+            try:
+                fn = getattr(learning_tools, name)
+                with learning_tools.tool_session(state["conversation_id"]):
+                    with learning_tools.tool_evidence(evidence_text):
+                        # 加工工具内部是一次完整模型调用：单独限时，超时按失败降级，
+                        # 不拖到整轮超时
+                        result = await asyncio.wait_for(
+                            asyncio.to_thread(fn.invoke, invoke_args),
+                            timeout=TOOL_TIMEOUT_S,
+                        )
+            except Exception as exc:
+                logger.warning(
+                    "processing_tool_failed",
+                    tool=name,
+                    conversation_id=state["conversation_id"],
+                    error=str(exc),
+                )
+                _emit(writer, events.tool_result(name, False, "工具执行失败"))
+                tool_messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": "工具执行失败，请基于已有片段直接回答。",
+                    }
+                )
+                continue
+            _emit(writer, events.tool_result(name, True, "完成"))
+            tool_messages.append(
+                {"role": "tool", "tool_call_id": call["id"], "content": str(result)}
+            )
+            continue
+
+        if name != "search_evidence":
+            logger.warning(
+                "unknown_tool_requested",
+                tool=name,
+                conversation_id=state["conversation_id"],
+            )
+            _emit(writer, events.tool_result(name or "unknown", False, "未知工具"))
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": "未知工具，请基于已有片段回答。",
+                }
+            )
+            continue
+
         if count >= MAX_EXTRA_SEARCHES:
             tool_messages.append(
                 {
@@ -343,11 +509,15 @@ async def execute_tools_node(
             }
         )
 
+    if rounds >= MAX_TOOL_ROUNDS:
+        _emit(writer, events.stage("retrieve", "工具轮数已用尽 · 开始收尾"))
+
     return {
         **state,
         "retrieved_context": evidence,
         "tool_messages": tool_messages,
         "search_count": count,
+        "tool_rounds": rounds,
         "pending_tool_calls": [],
-        "force_final": count >= MAX_EXTRA_SEARCHES,
+        "force_final": count >= MAX_EXTRA_SEARCHES or rounds >= MAX_TOOL_ROUNDS,
     }

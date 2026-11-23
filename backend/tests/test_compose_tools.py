@@ -33,12 +33,13 @@ class _FakeLLM:
     def __init__(self, rounds):
         self._rounds = iter(rounds)
         self.seen_messages: list[list] = []
+        self.tools_seen: list[list] = []
         self.rounds = 0
 
     def stream_with_tools(self, messages, tools, *, session_id=None):
         self.seen_messages.append([dict(m) for m in messages])
+        self.tools_seen.append(list(tools))
         self.rounds += 1
-        assert tools or self.rounds > 1, "第一轮必须带工具定义"
         for item in next(self._rounds):
             yield item
 
@@ -90,6 +91,7 @@ def _state(content: str = "为什么用 A 不用 B？") -> dict:
         "pending_tool_calls": [],
         "tool_messages": [],
         "search_count": 0,
+        "tool_rounds": 0,
         "force_final": False,
         "draft_text": "",
     }
@@ -236,3 +238,225 @@ def test_tools_node_emits_call_and_result_frames(monkeypatch):
     call = next(f for f in frames if f["type"] == "tool_call")
     assert call["arguments"] == {"query": "B 的原文"}
     assert [row["number"] for row in out["retrieved_context"]] == [1, 2]
+
+class _FakeProcessingTool:
+    """假加工工具：记录收到的参数与本轮注入的证据。"""
+
+    def __init__(self, name: str, result: str = "讲解结果") -> None:
+        self.name = name
+        self._result = result
+        self.seen: list[tuple[dict, str | None]] = []
+
+    def invoke(self, args):
+        from tools.learning_tools import _evidence
+
+        self.seen.append((args, _evidence.get()))
+        return self._result
+
+
+def test_processing_tool_is_grounded_with_current_evidence(monkeypatch):
+    """讲解之类只换说法：工具必须拿到本轮证据，而不是凭概念名自由发挥。"""
+    fake_tool = _FakeProcessingTool("knowledge_explainer")
+    monkeypatch.setattr(nodes.learning_tools, "knowledge_explainer", fake_tool)
+    monkeypatch.setattr(
+        nodes,
+        "_ingestion",
+        _FakeIngestion(
+            [{"doc_title": "讲义", "page_number": 3, "content": "A 的原文"}]
+        ),
+    )
+    monkeypatch.setattr(
+        nodes,
+        "_llm",
+        _FakeLLM(
+            [
+                [
+                    (
+                        "tool_calls",
+                        [
+                            {
+                                "id": "c1",
+                                "name": "knowledge_explainer",
+                                "arguments": json.dumps({"concept": "A"}),
+                            }
+                        ],
+                    )
+                ],
+                [("text", "讲解见上 [1]。")],
+            ]
+        ),
+    )
+
+    out = _run_graph(_state())
+
+    args, evidence = fake_tool.seen[0]
+    assert args == {"concept": "A"}
+    assert evidence and "A 的原文" in evidence
+    assert any(m.get("content") == "讲解结果" for m in out["tool_messages"])
+    assert out["final_response"] == "讲解见上 [1]。"
+
+
+def test_tool_rounds_are_capped(monkeypatch):
+    """模型一直要加工工具也不能无限循环：三轮后强制收尾。"""
+    monkeypatch.setattr(
+        nodes.learning_tools,
+        "knowledge_explainer",
+        _FakeProcessingTool("knowledge_explainer"),
+    )
+    monkeypatch.setattr(nodes, "_ingestion", _FakeIngestion())
+    # 三轮工具调用之后 force_final，第四轮生成不再给工具、直接作答
+    rounds = [
+        [(
+            "tool_calls",
+            [
+                {
+                    "id": f"c{i}",
+                    "name": "knowledge_explainer",
+                    "arguments": json.dumps({"concept": "A"}),
+                }
+            ],
+        )]
+        for i in range(3)
+    ]
+    rounds.append([("text", "收尾回答 [1]。")])
+    monkeypatch.setattr(nodes, "_llm", _FakeLLM(rounds))
+
+    out = _run_graph(_state())
+
+    assert out["tool_rounds"] == 3
+    assert out["force_final"] is True
+    assert out["final_response"] == "收尾回答 [1]。"
+
+
+def test_quiz_is_not_a_chat_tool():
+    """出题属于产物管线：不能出现在聊天的工具清单里。"""
+    names = {spec["function"]["name"] for spec in nodes.CHAT_TOOL_SPECS}
+    assert "quiz_generator" not in names
+    assert names == {
+        "search_evidence",
+        "knowledge_explainer",
+        "analogy_generator",
+        "comparison_generator",
+        "exam_point_analyzer",
+    }
+
+class _BrokenProcessingTool:
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+    def invoke(self, args):
+        raise RuntimeError("工具模型调用失败")
+
+
+def test_processing_tool_failure_emits_failed_result_and_degrades(monkeypatch):
+    monkeypatch.setattr(
+        nodes.learning_tools,
+        "knowledge_explainer",
+        _BrokenProcessingTool("knowledge_explainer"),
+    )
+    monkeypatch.setattr(
+        nodes,
+        "_ingestion",
+        _FakeIngestion([{"doc_title": "讲义", "page_number": 3, "content": "A 的原文"}]),
+    )
+    monkeypatch.setattr(
+        nodes,
+        "_llm",
+        _FakeLLM(
+            [
+                [(
+                    "tool_calls",
+                    [
+                        {
+                            "id": "c1",
+                            "name": "knowledge_explainer",
+                            "arguments": json.dumps({"concept": "A"}),
+                        }
+                    ],
+                )],
+                [("text", "直接用原文回答 [1]。")],
+            ]
+        ),
+    )
+
+    state = _state()
+    state["pending_tool_calls"] = [
+        {"id": "c1", "name": "knowledge_explainer", "arguments": '{"concept": "A"}'}
+    ]
+    frames: list[dict] = []
+    out = asyncio.run(nodes.execute_tools_node(state, writer=frames.append))
+
+    results = [f for f in frames if f["type"] == "tool_result"]
+    assert results and results[-1]["ok"] is False
+    assert any("工具执行失败" in m.get("content", "") for m in out["tool_messages"])
+
+
+def test_unknown_tool_is_visible_and_degrades():
+    state = _state()
+    state["pending_tool_calls"] = [
+        {"id": "c1", "name": "quiz_generator", "arguments": "{}"}
+    ]
+    frames: list[dict] = []
+
+    out = asyncio.run(nodes.execute_tools_node(state, writer=frames.append))
+
+    results = [f for f in frames if f["type"] == "tool_result"]
+    assert results and results[-1]["ok"] is False
+    assert any("未知工具" in m.get("content", "") for m in out["tool_messages"])
+
+
+def test_single_round_call_cap_limits_parallel_tools(monkeypatch):
+    fake_tool = _FakeProcessingTool("knowledge_explainer")
+    monkeypatch.setattr(nodes.learning_tools, "knowledge_explainer", fake_tool)
+    state = _state()
+    state["pending_tool_calls"] = [
+        {"id": f"c{i}", "name": "knowledge_explainer", "arguments": '{"concept": "A"}'}
+        for i in range(4)
+    ]
+    frames: list[dict] = []
+
+    out = asyncio.run(nodes.execute_tools_node(state, writer=frames.append))
+
+    # MAX_CALLS_PER_ROUND = 2：只执行两个，其余回「单轮工具调用过多」
+    assert len(fake_tool.seen) == 2
+    assert sum(1 for m in out["tool_messages"] if "调用过多" in m.get("content", "")) == 2
+
+
+def test_force_final_round_gets_no_tools(monkeypatch):
+    monkeypatch.setattr(
+        nodes.learning_tools,
+        "knowledge_explainer",
+        _FakeProcessingTool("knowledge_explainer"),
+    )
+    fake_llm = _FakeLLM(
+        [
+            [("tool_calls", [{"id": "c1", "name": "knowledge_explainer", "arguments": '{"concept": "A"}'}])],
+            [("tool_calls", [{"id": "c2", "name": "knowledge_explainer", "arguments": '{"concept": "A"}'}])],
+            [("tool_calls", [{"id": "c3", "name": "knowledge_explainer", "arguments": '{"concept": "A"}'}])],
+            [("text", "收尾 [1]。")],
+        ]
+    )
+    monkeypatch.setattr(nodes, "_ingestion", _FakeIngestion())
+    monkeypatch.setattr(nodes, "_llm", fake_llm)
+
+    _run_graph(_state())
+
+    # 最后一轮（force_final）不再给工具
+    assert fake_llm.tools_seen[-1] == []
+
+def test_processing_tool_prompt_requires_evidence_even_when_empty(monkeypatch):
+    """零命中时加工工具也必须被要求「资料未覆盖」，不能自由发挥。"""
+    captured: dict = {}
+
+    class _FakeClient:
+        def text(self, messages, session_id=None):
+            captured["prompt"] = messages[0]["content"]
+            return "结果"
+
+    monkeypatch.setattr(nodes.learning_tools, "_llm", _FakeClient())
+
+    with nodes.learning_tools.tool_evidence(""):
+        nodes.learning_tools.knowledge_explainer.invoke({"concept": "A"})
+
+    assert "（本轮没有检索到任何片段）" in captured["prompt"]
+    assert "资料未覆盖" in captured["prompt"]

@@ -11,10 +11,25 @@ _llm = get_chat_client()
 # 为什么用 ContextVar 而不是参数：这些函数是 LangChain @tool，入参 schema 会
 # 暴露给模型，塞一个 session_id 进去等于让模型自由填写，既污染 schema 又不可靠。
 #
-# 为什么这里安全：set 与 get 发生在同一个线程内（execute_tools 是同步节点，
-# 它在自己线程里 set，然后同步调用工具）。跨 async→线程池 的边界才会丢
-# ContextVar，这里没有那个边界。
+# 为什么这里安全：工具节点在 async 代码里 set，随后用 asyncio.to_thread 执行
+# 工具；to_thread 会复制当前 context，工具里照样读得到。若把 to_thread 换成别的
+# 线程池或手工起线程，必须显式 copy_context，否则这里会静默拿到 None。
 _session_id: ContextVar[str | None] = ContextVar("tool_session_id", default=None)
+
+# 本轮证据片段：图里的工具节点在执行加工工具前 set，工具 prompt 从这里取。
+# 与 session_id 同样用 ContextVar：工具的入参 schema 会暴露给模型，把证据塞进
+# 参数等于让模型自己决定「依据什么」，既不可靠也绕过检索范围。
+_evidence: ContextVar[str | None] = ContextVar("tool_evidence", default=None)
+
+
+@contextmanager
+def tool_evidence(text: str | None):
+    """在一段同步代码内固定本轮证据，供其内部所有加工工具共享。"""
+    token = _evidence.set(text)
+    try:
+        yield
+    finally:
+        _evidence.reset(token)
 
 
 @contextmanager
@@ -28,7 +43,12 @@ def tool_session(session_id: str | None):
 
 
 def _call_llm(prompt: str) -> str:
-    """工具的 LLM 调用，自动带上当前轮的会话头。"""
+    """工具的 LLM 调用：自动带会话头；有证据时把证据前置并要求只依据它。"""
+    evidence = (_evidence.get() or "").strip() or "（本轮没有检索到任何片段）"
+    prompt = (
+        f"资料片段：\n{evidence}\n\n{prompt}\n\n"
+        "要求：只依据上面的资料片段；片段里没写的直接说「资料未覆盖」，不要用常识补。"
+    )
     return _llm.text(
         [{"role": "user", "content": prompt}], session_id=_session_id.get()
     )

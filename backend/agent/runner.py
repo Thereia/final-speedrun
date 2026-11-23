@@ -59,7 +59,7 @@ logger = structlog.get_logger()
 STREAM_MODES = ["custom", "values"]
 
 # 运行记录的状态只有终态（ADR-002 §二.6）：成功 completed、失败 failed、
-# 取消 interrupted；从不预写 running。
+# 取消 interrupted；从不预写 running。步数来自最终状态里的工具往返轮数。
 
 
 @dataclass(frozen=True)
@@ -296,6 +296,8 @@ class TurnRunner:
                 first_token_at=first_token_at,
                 finished_at=self._clock(),
                 frame_count=frame_count + 1,  # done 帧也在收尾时发出去
+                # 步数 = 工具往返轮数 + 首轮生成；工具循环落地后不再是常数 1
+                step_count=max(1, int(outcome.final_state.get("tool_rounds", 0)) + 1),
             )
 
             frame = events.done(
@@ -466,6 +468,7 @@ class TurnRunner:
             first_token_at=first_token_at,
             finished_at=finished_at,
             frame_count=frame_count,
+            step_count=max(1, int(outcome.final_state.get("tool_rounds", 0)) + 1),
         )
 
     async def _record_run(
@@ -478,6 +481,7 @@ class TurnRunner:
         first_token_at: float | None,
         finished_at: float,
         frame_count: int,
+        step_count: int = 1,
     ) -> None:
         """写一条终态运行记录（completed / failed / interrupted，从不写 running）。
 
@@ -492,7 +496,7 @@ class TurnRunner:
                 status=status,
                 error_code=error_code,
                 attempt_no=1,  # 重试会新起一行 run，attempt_no 递增留给运行内部的自动重试
-                step_count=1,  # 工具循环落地前，一轮只有一次生成
+                step_count=step_count,
                 first_token_ms=_elapsed_ms(started_at, first_token_at),
                 total_ms=_elapsed_ms(started_at, finished_at),
                 frame_count=frame_count,
