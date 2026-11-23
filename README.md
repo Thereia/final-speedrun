@@ -1,38 +1,38 @@
 # Final Speedrun
 
-上传自己的课程资料，**只根据资料**回答问题的学习助手（NotebookLM 式）。单仓应用：FastAPI + LangGraph + PostgreSQL/pgvector + Vue 3，前后端同源部署。
+上传自己的课件与试卷，**只根据材料**回答问题的学习助手。单仓应用：FastAPI + LangGraph + PostgreSQL/pgvector + Vue 3，前后端同源部署。
 
-> 状态：核心流程可用；首次真实链路基线见 [docs/e2e-baseline.md](docs/e2e-baseline.md)。已知最大缺陷是**回答的证据链**——会说出「材料未给出」，而同一屏的知识点里就摆着原文。原因和计划见 [docs/ROADMAP.md](docs/ROADMAP.md)。
+> 当前能力、测试数字与未完成项见 **[docs/STATUS.md](docs/STATUS.md)**（唯一事实源）。历史过程见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
 ## 功能
 
 | 能力 | 说明 |
 |---|---|
-| 资料入库 | PDF / DOCX 上传 → 解析 → 按字符切片 → 智谱 embedding-3（2048 维）→ pgvector |
-| 笔记本 | 资料归属笔记本；同一文件可进多个笔记本（内容寻址去重，第二次不重新解析/向量化） |
-| 笔记本内检索 | 只查当前笔记本里**已勾选**的文件；取消勾选 = 不用，文件仍在 |
-| 流式问答 | SSE 推送，帧类型 `stage` / `sources` / `token` / `done` / `error`；首帧约 0.01s |
-| 三条学习路径 | A 理解驱动 / B 应试驱动 / C 日常学习，工作区内可切换 |
-| 会话管理 | 重命名、置顶、归档（底部折叠组）、删除；历史消息与「本轮流程」从库里重建 |
-| 取消与重新生成 | 取消 = 本轮不留痕；重新生成替换末尾回答，不新增提问 |
-| 引用来源 | 回答下方列出本轮检索到的片段与相似度（**不是** compose 实际引用过的内容） |
+| 资料入库 | 课件：PDF/DOCX → 切块（800/100）→ 智谱 embedding-3（2048 维）→ pgvector；试卷/作业：PDF 按页、DOCX 整份，**不向量化** |
+| 笔记本 | 资料归属笔记本；同一内容按「用户 + 内容 + 用途」去重 |
+| 检索 | 只查当前笔记本、已勾选、有向量的片段；预检索 5 段并编号，正文引用 `[n]` 可点回原文页 |
+| 流式问答 | SSE；帧类型 `stage` / `sources` / `token` / `tool_call` / `tool_result` / `done` / `error`；每帧带 `seq` |
+| 生成循环 | 图上显式「生成 ↔ 工具」：模型可补搜（最多 2 次）或调用讲解/类比/对比/考点工具 |
+| 试卷读取 | 模型按文件名与页码调 `read_document`，单次上限 12000 字 |
+| 三条学习路径 | A 深度理解 / B 考试专注 / C 日常解释；**目前只影响回答结构** |
+| 终态 | 成功、失败、已中断都落库；失败/中断可重试，重新生成失败保留旧回答 |
+| 会话管理 | 重命名、置顶、归档、删除；历史消息与「本轮流程」从库里重建 |
 | 账号与安全 | JWT 双 token + Redis 黑名单、登录失败锁定、限流、trace_id、统一错误 envelope |
-| 账号设置 | 改密码（成功后所有旧凭据立即失效）、注销账号（硬删除并级联清理，同名可重注册） |
 
-明确没做：正文内联引用编号、点引用跳 PDF 原文页、闪卡/进度看板/标签体系（已决定不做）、用户自调偏好面板、多 worker 与 Docker 构建验证。
+明确没做：出题/闪卡/讲解视频的产物管线、Docker/CI 实跑、18 次统计、证据字符预算、job 化、本地化形态、多租户。
 
 ## 架构
 
 ```
-Vue 3 ──/api──▶ FastAPI ──▶ chat_service ──▶ LangGraph（8 节点）──SSE──▶ 前端
+Vue 3 ──/api──▶ FastAPI ──▶ 回合执行器 ──▶ LangGraph──SSE──▶ 前端
                     │              │
-                    │              └── messages 表：历史的唯一来源（不挂 checkpointer）
-                    └── pgvector：仅当前笔记本 + 已勾选文件的切片
+                    │              └── messages：历史的唯一来源（不挂 checkpointer）
+                    └── pgvector：仅当前笔记本 + 已勾选 + 有向量的片段
 ```
 
-- 8 个节点：`load_context → retrieve → extract_kp → (analyze_gaps | analyze_exam) → select_tools → execute_tools → compose`，工具全部失败时回到 `select_tools` 重试一次。
-- 为什么不挂 checkpointer：两存必错（实测重建的历史会被 `add_messages` 再追加一遍，2 条变 6 条）。完整论证见 [ADR-001](docs/adr-001-message-persistence.md)。
-- 生成绑定在请求上：客户端断开即取消，整轮问答在流末尾一个事务里写入（取消则一条不写）。
+- 图：`load_context → retrieve → compose`；`compose` 要工具时走条件边到 `tools`，执行完回 `compose`，不要工具才结束。
+- 写库由回合执行器保证：成功/失败/已中断各一次，取消由独立任务补写；不挂 checkpointer（ADR-001）。
+- 详细决策见 [ADR-002](docs/adr-002-agent-pipeline.md)。
 
 ## 技术栈
 
@@ -146,14 +146,14 @@ docker compose up -d --build
 | POST | `/notebooks` | 新建笔记本 |
 | GET | `/notebooks` / `/notebooks/{id}` | 列表 / 详情（含文件与切片数） |
 | PATCH / DELETE | `/notebooks/{id}` | 重命名 / 删除（级联） |
-| POST | `/notebooks/{id}/files` | 上传（multipart，字段名 `file`），返回 `chunk_count` 与 `deduped` |
+| POST | `/notebooks/{id}/files` | 上传（multipart：`file` + `category=material|exam`），返回 `chunk_count` 与 `deduped` |
 | PATCH / DELETE | `/notebooks/{id}/files/{fid}` | 启用/停用 / 移除关系 |
 | GET | `/notebooks/{id}/files/{fid}/raw` | 取回原文件（原文定位用；inline，归属校验，越界 404） |
 | POST | `/notebooks/{id}/chat/stream` | SSE 流式问答 |
 | POST | `/notebooks/{id}/chat` | 同一请求体的非流式版本 |
 | GET | `/notebooks/{id}/conversations` | 会话列表（置顶优先，最近消息倒序） |
 | GET / PATCH / DELETE | `/notebooks/{id}/conversations/{cid}` | 历史消息 / 重命名、置顶、归档 / 删除 |
-| GET / PATCH | `/preferences/{user_id}` | 偏好（后端可用，前端无 UI） |
+| GET / PATCH | `/preferences/{user_id}` | 偏好（后端保留；学习暂停、注入为空，等 Hermes） |
 | GET | `/health` | 健康检查 |
 
 SSE 请求体：
@@ -201,7 +201,7 @@ cd backend
 - `e2e`：保留标记，留给真进程 + 真 LLM 的用例
 
 ```bash
-cd frontend && pnpm test     # 33 个文件 / 219 条
+cd frontend && pnpm test     # 34 个文件 / 238 条
 cd frontend && pnpm build    # 构建即校验（vue-tsc 类型 + 产物）
 ```
 
@@ -210,39 +210,42 @@ cd frontend && pnpm build    # 构建即校验（vue-tsc 类型 + 产物）
 ```
 backend/
 ├── main.py              # 应用入口、中间件、健康检查、静态托管
-├── config.py            # pydantic-settings + 问答客户端装配
-├── agent/               # LangGraph：graph.py 拓扑、nodes.py 8 节点、events.py 帧、state.py
+├── config.py            # pydantic-settings + 问答客户端装配 + 超时
+├── domain.py            # 状态/文件类别词表（存储、执行器、接口共用）
+├── agent/               # graph.py 拓扑、nodes.py 生成/工具节点、runner.py 执行器、events.py 帧、failures.py 分类
 ├── api/                 # auth / notebooks / files / chat / preferences
-├── services/            # chat_service（流式、落库、取消语义）、notebook/file/document
+├── services/            # chat_service（准备/落库参数）、notebook/file
 ├── storage/             # models.py、database.py、redis_client.py
-├── parsers/             # pdf_parser、docx_parser、embedding、ingestion
-├── tools/               # learning_tools：5 个 @tool
-├── preferences/         # 规则匹配 + LLM 提取（LLM 分支当前未接通）
+├── parsers/             # pdf_parser、docx_parser、embedding、ingestion（课件切块 / 试卷按页）
+├── tools/               # learning_tools：5 个 @tool（聊天只用 4 个加工 + 检索/读取）
+├── preferences/         # 保留，学习暂停（等 Hermes）
 ├── middleware/          # trace_id、限流、统一异常
 ├── auth/                # JWT、密码哈希、黑名单
-├── migrations/          # 001–006，手工执行、幂等
-└── tests/               # pytest
+├── migrations/          # 001–010，手工执行、幂等
+└── tests/               # pytest（默认 unit，-m integration 真库）
 frontend/src/            # Vue 3：views / components / stores / api / lib
-docs/                    # ROADMAP、ADR、验收记录、基线
+docs/                    # STATUS、ROADMAP、ADR、审计与交接
 ```
 
 ## 已知限制
 
-1. **回答的证据链**：compose 只读工具输出，读不到检索原文。实测两次「材料里有却说没有」，见 [e2e-baseline](docs/e2e-baseline.md)。
-2. **首 token 33–75 秒**：首字前有 3–4 段串行 LLM 调用（A/B 路径更慢），且长 prompt 会显著抬高网关 TTFT。
-3. **检索粒度**：按字符切块，短文档整篇只有 1 个 chunk，「命中 1 段」约等于整篇。
-4. **原文定位只有地基**：sources 已带 `file_id`/`page_number`，`openPdfAt` 与取文件接口可用，但**界面上还没有入口**——等 agent 引用语义定稿后接角标。
-4. **偏好学习**：LLM 提取分支要求 `recent_history`，但调用方从未传，实际只有关键词规则在工作。
-5. **生成绑定请求**：无 job 队列，关页面即取消；后台生成与完成通知未做。
-6. **未验证**：Docker 构建、大文件 PDF 解析质量。
-7. **升级会让旧会话失效**：账号级失效依赖 token 里的 `iat`；升级前签发的 token 没有它，无法证明晚于改密时刻，一律按失效处理，需要重新登录一次。
+1. **产物管线未做**：出题/闪卡/讲解视频只有概念；当前「出题」仍由聊天内联生成，属过渡行为。
+2. **试卷 DOCX 无页码**：只能整份读取；PDF 才能按页。
+3. **模式差异有限**：A/B/C 目前只改回答结构，检索与工具相同。
+4. **偏好暂停**：不学习、注入为空，等 Hermes 方案。
+5. **统计未固化**：首字与通过率只来自一次 6 用例复跑，尚未跑 18 次 P50/P90。
+6. **未验证**：Docker 构建、CI、大文件 PDF 解析质量。
+7. **升级会让旧会话失效**：账号级失效依赖 token 里的 `iat`，升级前的 token 需要重新登录。
 
 ## 文档
 
-- [docs/ROADMAP.md](docs/ROADMAP.md) —— 唯一待办台账（已完成 / 押后理由 / 已知债务 / 决策记录）
+- [docs/STATUS.md](docs/STATUS.md) —— **当前事实**（能力、数字、未完成）
+- [docs/ROADMAP.md](docs/ROADMAP.md) —— 待办台账 + 决策记录（含历史）
+- [docs/adr-002-agent-pipeline.md](docs/adr-002-agent-pipeline.md) —— 当前 agent 架构决策
 - [docs/adr-001-message-persistence.md](docs/adr-001-message-persistence.md) —— 为什么不用 checkpointer
-- [docs/e2e-baseline.md](docs/e2e-baseline.md) —— 首次真实链路基线（2026-11-19）
-- [docs/verification-notebooks.md](docs/verification-notebooks.md) / [docs/verification-streaming.md](docs/verification-streaming.md) —— 历史验收记录
+- [docs/agent-audit-rerun.md](docs/agent-audit-rerun.md) —— 改造后 6 用例复跑
+- [docs/agent-audit.md](docs/agent-audit.md) / [docs/e2e-baseline.md](docs/e2e-baseline.md) —— 改造前基线（历史）
+- [docs/handoff-2026-11-23.md](docs/handoff-2026-11-23.md) —— 上一次会话交接
 
 ## License
 
