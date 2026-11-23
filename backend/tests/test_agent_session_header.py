@@ -223,7 +223,7 @@ def test_compose_feeds_numbered_evidence_not_tool_outputs(monkeypatch):
     prompt = captured["body"]["messages"][-1]["content"]
     assert "[1] 讲义 · 第 3 页" in prompt
     assert "[2] 讲义 · 页码未知" in prompt
-    assert "资料未覆盖" in prompt
+    assert "资料里没有找到相关内容" in prompt
     assert "工具复述的内容" not in prompt
 
 
@@ -237,4 +237,21 @@ def test_compose_with_no_evidence_says_so(monkeypatch):
 
     prompt = captured["body"]["messages"][-1]["content"]
     assert "（本轮没有检索到任何片段）" in prompt
-    assert "资料未覆盖" in prompt
+    assert "资料里没有找到相关内容" in prompt
+
+def test_compose_prompt_follows_mode_and_hides_internals(monkeypatch):
+    """考试专注必须压成考点结构；提示词不得让模型讲切片/检索过程，也要放过问候。"""
+    captured = _capture_client(monkeypatch)
+    state = _state("conv-mode")
+    state["learning_path"] = "B"
+    state["retrieved_context"] = [
+        {"number": 1, "doc_title": "讲义", "page_number": 3, "content": "原文A"}
+    ]
+
+    asyncio.run(nodes_mod.compose_response(state))
+
+    prompt = captured["body"]["messages"][-1]["content"]
+    assert "考试专注" in prompt
+    assert "不要写背景、公式、适用场景" in prompt
+    assert "不要描述检索过程" in prompt
+    assert "问候" in prompt

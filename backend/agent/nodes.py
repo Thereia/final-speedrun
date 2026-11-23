@@ -233,11 +233,26 @@ def _build_messages(state: AgentState, evidence: list[dict]) -> list[dict]:
     if not evidence_text:
         evidence_text = "（本轮没有检索到任何片段）"
     mode = {
-        "A": "理解驱动：先用直觉/类比讲清楚，再给原理和适用场景",
-        "B": "应试驱动：突出考点、重要程度、易错点，语言紧凑",
-        "C": "日常学习：直接回答问题，需要时给例子",
-    }.get(state.get("learning_path", "C"), "日常学习：直接回答问题")
+        "A": (
+            "深度理解：先用直觉或类比讲清楚，再给原理与推导，最后说适用条件；"
+            "需要时举例。不要套「背景 / 公式 / 适用场景」这类固定小标题"
+        ),
+        "B": (
+            "考试专注：先给可以直接作答的结论或答案要点（分点），再列易错点或记忆点；"
+            "不要写背景、公式、适用场景等模板小标题；计算题给步骤和结果"
+        ),
+        "C": (
+            "日常解释：直接回答问题，一两段话说清；必要时举例；"
+            "不要固定小标题，也不要套模板"
+        ),
+    }.get(state.get("learning_path", "C"), "日常解释：直接回答问题")
     last_message = state["messages"][-1].content if state["messages"] else ""
+    preferred_format = (
+        (state.get("user_preference", {}) or {}).get("output_format") or ""
+    ).strip()
+    format_line = (
+        f"- 用户明确表达过输出格式偏好：{preferred_format}" if preferred_format else ""
+    )
     history = [
         {"role": _OPENAI_ROLE.get(m.type, "user"), "content": m.content}
         for m in state["messages"][:-1]
@@ -252,14 +267,16 @@ def _build_messages(state: AgentState, evidence: list[dict]) -> list[dict]:
 {evidence_text}
 
 要求：
-- 只能使用上面的片段作为事实依据；片段里没写的，直接说「资料未覆盖」，不要用常识补
+- 只能使用上面的片段作为事实依据；片段里没写的，直接说「资料里没有找到相关内容」，不要用常识补
 - 引用具体内容时在句末标编号，例如 [1]；编号必须是上面出现过的
 - 如果这些片段不足以回答，可以调用 search_evidence 再检索（最多 {MAX_EXTRA_SEARCHES} 次）
 - 需要换一种讲法时可调用讲解 / 类比 / 对比 / 考点工具；它们同样只能依据上面的片段
 - 出题、闪卡、讲解视频不在这里生成，属于独立的复习产物
 - 回答组织方式：{mode}
-- 按用户偏好格式输出：{state.get('user_preference', {}).get('output_format', '')}
-- 用中文，简洁直接""",
+{format_line}
+- 用中文，简洁直接
+- 不要描述检索过程、片段编号或某一段是否缺失；资料不足时就用上面那句简单说明
+- 如果用户只是问候、感谢或闲聊，直接简短回应（例如「你好，有什么想学的？」），不要引用资料、不要套用回答结构""",
     }
     return [*history, instruction, *state.get("tool_messages", [])]
 

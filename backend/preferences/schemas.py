@@ -12,7 +12,8 @@ class UserPreference(BaseModel):
     user_id: str
 
     # 输出格式（用户说一次就记住）
-    output_format: str = "一两行背景引入+公式+适用场景"
+    # 默认空 = 不覆盖学习模式的结构；只有用户明确表达过格式偏好才注入提示词
+    output_format: str = ""
 
     # 讲解深度
     depth: Literal["brief", "detailed", "deep"] = "detailed"

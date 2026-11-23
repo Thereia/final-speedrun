@@ -119,11 +119,10 @@ describe('回答的来源性质要标清楚', () => {
     localStorage.clear()
   })
 
-  it('没有检索片段时明确告知「未使用任何文件」', () => {
+  it('不再额外提示「未使用任何文件」（这类内部口径不展示给用户）', () => {
     seedMessage({ sources: [] })
     const wrapper = mount(MessageList)
-    expect(wrapper.find('.msg__no-source').exists()).toBe(true)
-    expect(wrapper.text()).toContain('未使用任何文件')
+    expect(wrapper.find('.msg__no-source').exists()).toBe(false)
   })
 
   it('有检索片段时不显示这句（避免自相矛盾）', () => {

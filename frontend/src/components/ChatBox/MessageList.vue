@@ -5,7 +5,6 @@ import { copyText } from '../../lib/clipboard'
 import { renderMarkdown } from '../../lib/markdown'
 import { openPdfAt } from '../../lib/open-pdf'
 import type { ChatSource, Message } from '../../types'
-import SourceList from './SourceList.vue'
 
 const chatStore = useChatStore()
 const listRef = ref<HTMLElement | null>(null)
@@ -153,6 +152,7 @@ onMounted(scrollToBottom)
       <details
         v-if="message.role === 'assistant' && hasTrace(message)"
         class="msg__trace"
+        :open="message.streaming || undefined"
       >
         <summary class="msg__trace-summary">
           本轮流程
@@ -169,6 +169,12 @@ onMounted(scrollToBottom)
         </div>
       </details>
 
+      <!-- 流式期间显示「正在做什么」，而不是只留一个静止的气泡让用户以为卡住 -->
+      <p v-if="message.role === 'assistant' && message.streaming" class="msg__live">
+        {{ chatStore.stageLabel ? `正在${chatStore.stageLabel}…` : '正在生成…' }}
+        <span v-if="chatStore.elapsedSeconds > 0">· 已等待 {{ chatStore.elapsedSeconds }} 秒</span>
+      </p>
+
       <div class="msg__bubble">
         <div
           v-if="message.role === 'assistant'"
@@ -184,19 +190,6 @@ onMounted(scrollToBottom)
         />
       </div>
 
-      <SourceList
-        v-if="message.role === 'assistant' && message.sources?.length"
-        :sources="message.sources"
-        @open="openSource"
-      />
-
-      <!-- 没有任何检索片段时要说清答案的来源，否则用户会以为它是基于笔记本里的文件 -->
-      <p
-        v-if="message.role === 'assistant' && !message.streaming && !message.sources?.length"
-        class="msg__no-source"
-      >
-        本次回答未使用任何文件，基于模型通用知识
-      </p>
 
       <!-- 加标签：这些灰块原先没有任何说明，陌生用户会当成「参考来源」的延续 -->
       <div v-if="message.role === 'assistant' && message.knowledge_points?.length" class="msg__chips">
@@ -459,6 +452,12 @@ onMounted(scrollToBottom)
   color: var(--color-text-muted);
   text-align: right;
   font-variant-numeric: tabular-nums;
+}
+
+.msg__live {
+  margin: 0 0 4px;
+  font-size: var(--font-size-aux);
+  color: var(--color-text-muted);
 }
 
 .msg__trace {

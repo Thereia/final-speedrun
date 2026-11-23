@@ -96,16 +96,18 @@ describe('检索到的相关片段渲染', () => {
     expect(summary).not.toContain('参考来源')
   })
 
-  it('assistant 消息带 sources 时，消息列表里出现「检索到的相关片段」', () => {
+  it('assistant 消息不再展开「检索到的相关片段」面板（引用以正文编号为准）', () => {
     const { wrapper } = mountWithStore(MessageList, (store) => {
       store.messages = [
         makeMessage({ role: 'user', content: '矩阵的秩怎么求？' }),
-        makeMessage({ content: '先做行变换。', sources: SOURCES }),
+        makeMessage({ content: '先做行变换 [1]。', sources: SOURCES }),
       ]
     })
 
-    expect(wrapper.get('.sources__summary').text()).toBe('检索到的相关片段（2）')
-    expect(wrapper.text()).toContain('线性代数.pdf')
+    expect(wrapper.find('.sources').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('检索到的相关片段')
+    // 正文里的编号仍在，点击可定位原文
+    expect(wrapper.find('a.citation').exists()).toBe(true)
   })
 })
 
