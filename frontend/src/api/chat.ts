@@ -28,6 +28,7 @@ export interface ChatStreamHandlers {
     conversation_id: string
     knowledge_points: string[]
     selected_tools: string[]
+    invalid_citations?: number[]
   }) => void
   onError?: (message: string) => void
   /** 序号有缺口或收尾总数对不上：回答可能不完整，调用方应标记为可重试 */
@@ -150,6 +151,7 @@ function dispatch(event: ChatStreamEvent, handlers: ChatStreamHandlers): void {
         conversation_id: event.conversation_id,
         knowledge_points: event.knowledge_points ?? [],
         selected_tools: event.selected_tools ?? [],
+        invalid_citations: event.invalid_citations ?? [],
       })
       break
     case 'error':

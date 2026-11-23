@@ -461,3 +461,19 @@ def test_processing_tool_prompt_requires_evidence_even_when_empty(monkeypatch):
 
     assert "（本轮没有检索到任何片段）" in captured["prompt"]
     assert "资料未覆盖" in captured["prompt"]
+
+def test_invalid_citations_are_marked_not_rewritten(monkeypatch):
+    """正文里的越界编号只记录、不改写；合法编号不受影响。"""
+    monkeypatch.setattr(
+        nodes, "_llm", _FakeLLM([[("text", "结论见 [1]，另一处 [9]。")]])
+    )
+    monkeypatch.setattr(
+        nodes,
+        "_ingestion",
+        _FakeIngestion([{"doc_title": "讲义", "page_number": 1, "content": "原文"}]),
+    )
+
+    out = _run_graph(_state())
+
+    assert out["final_response"] == "结论见 [1]，另一处 [9]。"
+    assert out["invalid_citations"] == [9]

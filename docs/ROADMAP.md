@@ -23,7 +23,7 @@
 
 | # | 事项 | 为什么 / 边界 | 代价 |
 |---|---|---|---|
-| 1 | **Docker build + CI** | 本机没有 Docker。CI 四件事：`pytest`（260/7s）、`pytest -m integration`（59，带 PG service）、`pnpm test`（238）、`pnpm build` | 1 天 |
+| 1 | **Docker build + CI** | 本机没有 Docker。CI 四件事：`pytest`（261/7s）、`pytest -m integration`（59，带 PG service）、`pnpm test`（239）、`pnpm build` | 1 天 |
 | 2 | **乙轨：ADR-002 已实现**（证据直达、图上生成↔工具、失败/取消留痕、超时重试、序号、两类上传；Phase 0 复跑 6/6、首字 2.9–7.7s）。剩余：模式差异、证据预算、18 次统计；详见 [STATUS.md](STATUS.md) | 现在：主链路可用；接口与测试口径见 STATUS | 模式/硬化按需排期 |
 | 3 | 生成 job 化 | **必须等 ADR-002**：取消 / 补发 / 完成三点由新帧契约决定（`chat_service.py:845`、`events.py:80`） | 3–4 天 + 乙落地时适配 1 天 |
 | 4 | 长会话压缩 | 现在按 token 预算截断够用；要额外 LLM 调用与摘要失效处理 | 2 天 |

@@ -122,18 +122,24 @@ def done(
     conversation_id: str,
     knowledge_points: Iterable[str] = (),
     selected_tools: Iterable[str] = (),
+    invalid_citations: Iterable[int] = (),
 ) -> dict[str, Any]:
     """收尾帧：告诉前端这轮用哪个会话续聊、抽到了哪些知识点、跑了哪些工具。
 
     字段名是 conversation_id（不是早期的 session_id）：会话现在有实体、有主键，
     前端拿它去拉历史消息。
     """
-    return {
+    frame: dict[str, Any] = {
         "type": "done",
         "conversation_id": conversation_id,
         "knowledge_points": list(knowledge_points),
         "selected_tools": list(selected_tools),
     }
+    # 越界引用只标记、不改写正文；没有就不带这个键，保持旧契约干净
+    invalid = list(invalid_citations)
+    if invalid:
+        frame["invalid_citations"] = invalid
+    return frame
 
 
 def error(message: str, code: str | None = None) -> dict[str, Any]:

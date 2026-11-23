@@ -369,12 +369,26 @@ async def compose_response(
     if not draft.strip():
         raise RuntimeError("模型没有返回任何内容")
 
+    # 引用校验：只认本轮登记簿里的编号。越界只标记（进 done 帧 + 前端样式），
+    # 不改写已经流出的正文。
+    known = {int(row["number"]) for row in evidence if row.get("number")}
+    cited = {int(n) for n in re.findall(r"\[(\d+)\]", draft)}
+    invalid = sorted(cited - known)
+    if invalid:
+        logger.warning(
+            "invalid_citations",
+            conversation_id=state["conversation_id"],
+            invalid=invalid,
+            known=sorted(known),
+        )
+
     return {
         **state,
         "retrieved_context": evidence,
         "pending_tool_calls": [],
         "draft_text": draft,
         "final_response": draft,
+        "invalid_citations": invalid,
         "messages": [*state["messages"], AIMessage(content=draft)],
     }
 

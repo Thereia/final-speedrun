@@ -72,4 +72,12 @@ describe('markdown 渲染', () => {
     expect(html).toContain('href="https://example.com"')
     expect(html).not.toContain('data-citation')
   })
+
+  it('越界引用只加 data-invalid，不改正文', () => {
+    const html = renderMarkdown('结论 [1]，另一处 [9]。', [9])
+    expect(html).toContain('data-citation="1"')
+    expect(html).toContain('data-citation="9" data-invalid="true"')
+    // 正文文字没有被改写，只是角标多了标记
+    expect(html).toContain('>[9]</a>')
+  })
 })

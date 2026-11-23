@@ -10,7 +10,7 @@
 |---|---|
 | 资料入库 | 课件：PDF/DOCX → 切块（800/100）→ 智谱 embedding-3（2048 维）→ pgvector；试卷/作业：PDF 按页、DOCX 整份，**不向量化** |
 | 笔记本 | 资料归属笔记本；同一内容按「用户 + 内容 + 用途」去重 |
-| 检索 | 只查当前笔记本、已勾选、有向量的片段；预检索 5 段并编号，正文引用 `[n]` 可点回原文页 |
+| 检索 | 只查当前笔记本、已勾选、有向量的片段；预检索 5 段并编号，正文引用 `[n]` 可点回原文页；越界编号标红且不跳转 |
 | 流式问答 | SSE；帧类型 `stage` / `sources` / `token` / `tool_call` / `tool_result` / `done` / `error`；每帧带 `seq` |
 | 生成循环 | 图上显式「生成 ↔ 工具」：模型可补搜（最多 2 次）或调用讲解/类比/对比/考点工具 |
 | 试卷读取 | 模型按文件名与页码调 `read_document`，单次上限 12000 字 |
@@ -195,9 +195,9 @@ users ──(username)── notebooks ──< notebook_files >── files ─�
 
 ```bash
 cd backend
-.venv\Scripts\python -m pytest -q                          # 默认：260 passed，约 7s，不碰外部服务
+.venv\Scripts\python -m pytest -q                          # 默认：261 passed，约 7s，不碰外部服务
 .venv\Scripts\python -m pytest -m integration -q          # 59 passed：需要真实 PostgreSQL（部分还要 Redis）
-.venv\Scripts\python -m pytest -m "unit or integration" -q  # 全量 319
+.venv\Scripts\python -m pytest -m "unit or integration" -q  # 全量 320
 ```
 
 - `unit`：只依赖内存替身 / 纯函数
@@ -205,7 +205,7 @@ cd backend
 - `e2e`：保留标记，留给真进程 + 真 LLM 的用例
 
 ```bash
-cd frontend && pnpm test     # 34 个文件 / 238 条
+cd frontend && pnpm test     # 34 个文件 / 239 条
 cd frontend && pnpm build    # 构建即校验（vue-tsc 类型 + 产物）
 ```
 

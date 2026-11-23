@@ -126,6 +126,7 @@ describe('streamNotebookChat（fetch + ReadableStream）', () => {
       conversation_id: 'conv-9',
       knowledge_points: ['矩阵的秩'],
       selected_tools: ['web_search'],
+      invalid_citations: [],
     })
   })
 

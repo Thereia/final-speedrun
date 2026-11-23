@@ -32,6 +32,8 @@ async function onAnswerClick(event: MouseEvent, message: Message): Promise<void>
   const target = (event.target as HTMLElement | null)?.closest('a.citation')
   if (!target) return
   event.preventDefault()
+  // 越界引用不跳转：它本来就不在本轮证据里
+  if (target.hasAttribute('data-invalid')) return
   const number = Number(target.getAttribute('data-citation'))
   const source = message.sources?.find((item) => (item.number ?? 0) === number)
   if (source) await openSource(source)
@@ -179,7 +181,7 @@ onMounted(scrollToBottom)
         <div
           v-if="message.role === 'assistant'"
           class="md-body"
-          v-html="renderMarkdown(message.content)"
+          v-html="renderMarkdown(message.content, message.invalidCitations)"
           @click="onAnswerClick($event, message)"
         />
         <p v-else class="msg__text">{{ message.content }}</p>
@@ -335,6 +337,20 @@ onMounted(scrollToBottom)
 
 /* AI 回复的 Markdown 样式（v-html 内容需要 :deep 穿透 scoped） */
 /* 标题用 em 跟随正文，正文调字号时不用再逐个改标题 */
+/* 引用角标：有效可点，越界只标记不跳转 */
+.md-body :deep(a.citation) {
+  color: var(--color-accent);
+  text-decoration: none;
+  font-size: 0.85em;
+  vertical-align: super;
+}
+
+.md-body :deep(a.citation[data-invalid]) {
+  color: var(--color-danger);
+  text-decoration: line-through;
+  cursor: not-allowed;
+}
+
 .md-body :deep(h1),
 .md-body :deep(h2),
 .md-body :deep(h3),

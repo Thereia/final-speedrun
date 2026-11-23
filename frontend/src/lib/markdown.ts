@@ -191,7 +191,21 @@ const md = new MarkdownIt({ html: false, linkify: true, breaks: true })
   .use(katexPlugin)
   .use(citationPlugin)
 
-/** 把 markdown 文本渲染成 HTML（含公式）。 */
-export function renderMarkdown(content: string): string {
-  return md.render(content)
+/**
+ * 把 markdown 文本渲染成 HTML（含公式）。
+ *
+ * invalidCitations 是生成后校验出的越界编号：只给这些角标加 data-invalid，
+ * 不改正文（正文已经逐字推给用户了）。
+ */
+export function renderMarkdown(
+  content: string,
+  invalidCitations: number[] = [],
+): string {
+  let html = md.render(content)
+  for (const n of invalidCitations) {
+    html = html
+      .split(`data-citation="${n}"`)
+      .join(`data-citation="${n}" data-invalid="true"`)
+  }
+  return html
 }

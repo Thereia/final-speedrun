@@ -927,6 +927,7 @@ def _initial_state(prepared: PreparedTurn) -> AgentState:
         "tool_rounds": 0,
         "force_final": False,
         "draft_text": "",
+        "invalid_citations": [],
     }
 
 

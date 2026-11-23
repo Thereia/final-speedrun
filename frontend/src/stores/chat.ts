@@ -606,6 +606,7 @@ export const useChatStore = defineStore('chat', () => {
           patchMessage(assistantId, {
             knowledge_points: payload.knowledge_points,
             selected_tools: payload.selected_tools,
+            invalidCitations: payload.invalid_citations ?? [],
           })
           // 新会话第一次 done 后刷新列表，标题/条数才能出现；
           // 重新生成也会走到这里，last_message_at 变了顺序可能跟着变

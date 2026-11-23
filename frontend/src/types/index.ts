@@ -47,6 +47,8 @@ export interface Message {
   /** 本轮实际经过的处理阶段（中文文案，按到达顺序），用于展示「本轮流程」 */
   stages?: string[]
   timestamp: string
+  /** 本轮校验出的越界引用编号（只标记，不改正文） */
+  invalidCitations?: number[]
 }
 
 /** 学习路径：A 深度理解 / B 考试专注 / C 日常解释 */
@@ -129,6 +131,7 @@ export type ChatStreamEvent = (
       conversation_id: string
       knowledge_points: string[]
       selected_tools: string[]
+      invalid_citations?: number[]
     }
   | { type: 'error'; message: string }
   | { type: 'tool_call'; name: string; arguments: Record<string, unknown> }

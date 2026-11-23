@@ -72,3 +72,6 @@ class AgentState(TypedDict):
     force_final: bool
     # 已经流出的正文（跨轮累积；用户看到的与最终入库的必须一致）
     draft_text: str
+
+    # 正文里出现、但不在本轮证据登记簿里的编号（生成后校验，只标记不改写）
+    invalid_citations: list[int]

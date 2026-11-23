@@ -304,6 +304,7 @@ class TurnRunner:
                 conversation_id=state["conversation_id"],
                 knowledge_points=final_state.get("knowledge_points", []),
                 selected_tools=final_state.get("selected_tools", []),
+                invalid_citations=final_state.get("invalid_citations", []),
             )
             self._notify(on_event, frame)
             yield frame
