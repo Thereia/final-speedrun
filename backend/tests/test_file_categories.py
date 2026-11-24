@@ -64,6 +64,14 @@ async def test_exam_upload_skips_embeddings_and_material_upload_does_not(monkeyp
                 by_cat = {r["category"]: r["no_vec"] for r in rows}
                 assert by_cat == {"exam": True, "material": False}
 
+                # 详情接口必须把 category 带出来：前端靠它把课件/试卷分组，
+                # 出站模型漏字段时 pydantic 会静默丢弃，列表就会全落到课件组。
+                detail = await client.get(f"/api/notebooks/{notebook_id}", headers=headers)
+                assert detail.status_code == 200, detail.text
+                items = detail.json()["files"]
+                assert len(items) == 2
+                assert {item["category"] for item in items} == {"material", "exam"}
+
                 # 试卷名单与按名读取
                 ingestion = _fs.ingestion_service
                 exams = await ingestion.list_exam_files(notebook_id, user)
