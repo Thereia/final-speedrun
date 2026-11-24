@@ -40,9 +40,6 @@ function exportConversation(): void {
           导出 .md
         </button>
       </div>
-      <!-- 三条学习路径是产品的核心承诺，但重构工作区时这个切换器被漏掉了，
-           导致 learning_path 永远发默认值 C，A/B 两条分支在界面上完全不可达 -->
-      <LearningPathToggle />
     </header>
 
     <p v-if="chatStore.isLoading" class="chat-box__waiting" role="status">
@@ -69,11 +66,29 @@ function exportConversation(): void {
     </p>
 
     <MessageList />
+    <div class="chat-box__mode-bar">
+      <span class="chat-box__mode-label">回答模式</span>
+      <LearningPathToggle />
+    </div>
     <InputBar />
   </section>
 </template>
 
 <style scoped>
+.chat-box__mode-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px 0;
+  background-color: var(--color-bg);
+}
+
+.chat-box__mode-label {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-aux);
+}
+
 .chat-box__waiting {
   display: flex;
   flex-wrap: wrap;

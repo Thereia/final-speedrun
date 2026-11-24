@@ -53,7 +53,11 @@ describe('登录后的顶栏', () => {
     expect(auth.isLoggedIn).toBe(true)
     expect(wrapper.find('.login').exists()).toBe(false)
 
-    const logoutButton = wrapper.findAll('button').find((button) => button.text() === '退出')
+    const avatar = wrapper.find('.account__trigger')
+    expect(avatar.exists()).toBe(true)
+    await avatar.trigger('click')
+
+    const logoutButton = wrapper.findAll('.account__item').find((button) => button.text() === '退出登录')
     expect(logoutButton).toBeTruthy()
 
     await logoutButton?.trigger('click')
