@@ -32,9 +32,10 @@ class FileIngestionService:
     去重判断不在这里做——调用方（services/file_service.py）先按 (user_id, sha256)
     查过，命中就不会走到 ingest，因此 ingest 永远只在「新文件」路径上被调用一次。
 
-    检索的范围单位是**笔记本**而不是用户：同一份文件可以被多个笔记本引用，
-    每个笔记本都是独立的检索域（ADR-001）。SQL 里 JOIN notebook_files 就同时
-    完成了「归属过滤」与「范围过滤」，不需要再拼 user_id。
+    检索的范围单位是**笔记本**：同一份文件可以被同一用户的多个笔记本引用，
+    每个笔记本都是独立的检索域（ADR-001）。SQL 同时 JOIN notebook_files 与
+    notebooks，把「范围」和「归属（user_id）」都放进查询本身——不再依赖调用前
+    的人工校验，漏一次就是串本。
     """
 
     def __init__(
@@ -152,6 +153,7 @@ class FileIngestionService:
         *,
         query: str,
         notebook_id: str,
+        user_id: str,
         limit: int = 5,
     ) -> list[dict]:
         """在指定笔记本内做向量检索。
@@ -173,7 +175,9 @@ class FileIngestionService:
             FROM chunks c
             JOIN files f ON f.id = c.file_id
             JOIN notebook_files nf ON nf.file_id = c.file_id
+            JOIN notebooks n ON n.id = nf.notebook_id AND n.user_id = :user_id
             WHERE nf.notebook_id = :notebook_id AND nf.is_enabled
+              AND f.user_id = :user_id
               AND c.embedding IS NOT NULL
             ORDER BY c.embedding <=> CAST(:query_vec AS vector)
             LIMIT :limit
@@ -185,6 +189,7 @@ class FileIngestionService:
                 {
                     "query_vec": str(query_vector),
                     "notebook_id": uuid.UUID(str(notebook_id)),
+                    "user_id": user_id,
                     "limit": limit,
                 },
             )
@@ -192,7 +197,7 @@ class FileIngestionService:
 
         return [dict(row) for row in rows]
 
-    async def list_exam_files(self, notebook_id: str) -> list[dict]:
+    async def list_exam_files(self, notebook_id: str, user_id: str) -> list[dict]:
         """本笔记本里可用于 read_document 的试卷/作业列表（只列启用的）。"""
         sql = """
             SELECT f.id AS file_id,
@@ -200,10 +205,12 @@ class FileIngestionService:
                    f.doc_type,
                    COUNT(c.id) AS segment_count
             FROM notebook_files nf
+            JOIN notebooks n ON n.id = nf.notebook_id AND n.user_id = :user_id
             JOIN files f ON f.id = nf.file_id
             LEFT JOIN chunks c ON c.file_id = f.id
             WHERE nf.notebook_id = :notebook_id
               AND nf.is_enabled
+              AND f.user_id = :user_id
               AND f.category = :category
             GROUP BY f.id, nf.display_name, f.original_filename, f.doc_type
             ORDER BY title
@@ -214,6 +221,7 @@ class FileIngestionService:
                     text(sql),
                     {
                         "notebook_id": uuid.UUID(str(notebook_id)),
+                        "user_id": user_id,
                         "category": FILE_CATEGORY_EXAM,
                     },
                 )
@@ -224,6 +232,7 @@ class FileIngestionService:
         self,
         *,
         notebook_id: str,
+        user_id: str,
         name: str,
         page_start: int | None = None,
         page_end: int | None = None,
@@ -234,8 +243,10 @@ class FileIngestionService:
             FROM chunks c
             JOIN files f ON f.id = c.file_id
             JOIN notebook_files nf ON nf.file_id = c.file_id
+            JOIN notebooks n ON n.id = nf.notebook_id AND n.user_id = :user_id
             WHERE nf.notebook_id = :notebook_id
               AND nf.is_enabled
+              AND f.user_id = :user_id
               AND f.category = :category
               AND (
                     COALESCE(nf.display_name, f.original_filename) ILIKE :name
@@ -244,6 +255,7 @@ class FileIngestionService:
         """
         params: dict = {
             "notebook_id": uuid.UUID(str(notebook_id)),
+            "user_id": user_id,
             "category": FILE_CATEGORY_EXAM,
             "name": f"%{name}%",
         }

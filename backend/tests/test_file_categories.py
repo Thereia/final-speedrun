@@ -66,9 +66,9 @@ async def test_exam_upload_skips_embeddings_and_material_upload_does_not(monkeyp
 
                 # 试卷名单与按名读取
                 ingestion = _fs.ingestion_service
-                exams = await ingestion.list_exam_files(notebook_id)
+                exams = await ingestion.list_exam_files(notebook_id, user)
                 assert [e["title"] for e in exams] == ["试卷.docx"]
-                text = await ingestion.read_document(notebook_id=notebook_id, name="试卷")
+                text = await ingestion.read_document(notebook_id=notebook_id, user_id=user, name="试卷")
                 assert "进程调度" in text
         finally:
             await cleanup_user(db, user)

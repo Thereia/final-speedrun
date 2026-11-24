@@ -213,8 +213,12 @@ class FakeIngestion:
     def seed(self, notebook_id: str, rows: list[dict]) -> None:
         self.rows.setdefault(notebook_id, []).extend(rows)
 
-    async def search(self, *, query: str, notebook_id: str, limit: int = 5) -> list[dict]:
-        self.calls.append({"query": query, "notebook_id": notebook_id, "limit": limit})
+    async def search(
+        self, *, query: str, notebook_id: str, user_id: str, limit: int = 5
+    ) -> list[dict]:
+        self.calls.append(
+            {"query": query, "notebook_id": notebook_id, "user_id": user_id, "limit": limit}
+        )
         return list(self.rows.get(notebook_id, []))
 
 

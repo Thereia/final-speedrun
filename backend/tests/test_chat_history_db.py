@@ -35,6 +35,7 @@ from notebook_test_utils import (
     cleanup_user,
     make_db,
     requires_db,
+    unique_user,
 )
 
 # 真实库用例：默认被 `-m 'not integration'` 排掉
@@ -433,8 +434,8 @@ async def test_retrieval_only_hits_current_notebook(monkeypatch, db, user):
         search = FileIngestionService(
             embedding_service=StubEmbedding(), session_factory=db
         )
-        rows_a = await search.search(query="时间片", notebook_id=notebook_a["notebook_id"])
-        rows_b = await search.search(query="死锁", notebook_id=notebook_b["notebook_id"])
+        rows_a = await search.search(query="时间片", notebook_id=notebook_a["notebook_id"], user_id=user)
+        rows_b = await search.search(query="死锁", notebook_id=notebook_b["notebook_id"], user_id=user)
 
         assert [row["content"] for row in rows_a] == ["A 独有的内容：时间片轮转"]
         assert [row["content"] for row in rows_b] == ["B 独有的内容：死锁避免"]
@@ -445,6 +446,82 @@ async def test_retrieval_only_hits_current_notebook(monkeypatch, db, user):
         assert [row["page_number"] for row in rows_a] == [1]
     finally:
         await cleanup_user(db, user)
+
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_retrieval_rejects_foreign_file_even_if_attached(db, user):
+    """数据被写坏时也不串本：A 的文件被手工挂进 B 的笔记本，B 检索不到。"""
+    from parsers.ingestion import FileIngestionService
+    from services.notebook_service import NotebookService
+    from storage.models import Chunk, DocumentFile, NotebookFile
+
+    notebooks = NotebookService(session_factory=db)
+    other = unique_user()
+    notebook_a = await notebooks.create(user_id=user, title="A 的笔记本")
+    notebook_b = await notebooks.create(user_id=other, title="B 的笔记本")
+
+    file_a = uuid.uuid4()
+    try:
+        async with db() as session:
+            session.add(
+                DocumentFile(
+                    id=file_a,
+                    user_id=user,
+                    sha256=(file_a.hex * 2)[:64],
+                    original_filename="A 的讲义.pdf",
+                    doc_type="pdf",
+                    file_path=f"/tmp/{file_a}.pdf",
+                    size=1,
+                )
+            )
+            await session.flush()
+            session.add(
+                Chunk(
+                    id=uuid.uuid4(),
+                    file_id=file_a,
+                    chunk_index=0,
+                    content="A 独有的内容：时间片轮转",
+                    embedding=[0.01] * 2048,
+                    page_number=1,
+                )
+            )
+            for notebook_id, owner in (
+                (notebook_a["notebook_id"], user),
+                (notebook_b["notebook_id"], other),
+            ):
+                session.add(
+                    NotebookFile(
+                        id=uuid.uuid4(),
+                        notebook_id=uuid.UUID(notebook_id),
+                        file_id=file_a,
+                        display_name="A 的讲义",
+                        added_at=datetime.utcnow(),
+                    )
+                )
+
+        service = FileIngestionService(
+            embedding_service=StubEmbedding(), session_factory=db
+        )
+        # 正常归属：A 自己能搜到
+        assert await service.search(
+            query="时间片",
+            notebook_id=notebook_a["notebook_id"],
+            user_id=user,
+        )
+        # 数据被写坏：B 的笔记本里挂了 A 的文件，B 搜不到
+        assert (
+            await service.search(
+                query="时间片",
+                notebook_id=notebook_b["notebook_id"],
+                user_id=other,
+            )
+            == []
+        )
+    finally:
+        await cleanup_user(db, user)
+        await cleanup_user(db, other)
 
 
 @requires_db

@@ -383,7 +383,7 @@ async def test_disabled_file_drops_out_of_retrieval(monkeypatch, tmp_path):
                 # 检索确实不再命中（走真实的 search 实现，不是断言 SQL 文本）
                 ingestion = FileIngestionService(embedding_service=stub)
                 disabled_hits = await ingestion.search(
-                    query="测试", notebook_id=notebook_id
+                    query="测试", notebook_id=notebook_id, user_id=user
                 )
                 assert disabled_hits == [], f"停用后仍检索到内容：{disabled_hits}"
 
@@ -395,7 +395,7 @@ async def test_disabled_file_drops_out_of_retrieval(monkeypatch, tmp_path):
                 )
                 assert resp.status_code == 204
                 enabled_hits = await ingestion.search(
-                    query="测试", notebook_id=notebook_id
+                    query="测试", notebook_id=notebook_id, user_id=user
                 )
                 assert enabled_hits, "重新启用后应当能检索到内容"
                 # 检索结果要能定位回原文：file_id 指向这条命中的文件；

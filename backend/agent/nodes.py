@@ -83,15 +83,15 @@ async def retrieve_documents(
 ) -> AgentState:
     """节点2：在**当前笔记本**内做向量检索（chunks JOIN notebook_files）。
 
-    检索范围不再是「本轮勾选了哪几个文档」，而是「这个笔记本里的全部文件」：
-    同一份文件可以被多个笔记本引用，各自是独立检索域，所以这里只按
-    notebook_id 过滤，不拼 user_id。
+    检索范围是「这个笔记本里的全部文件」，并且**在 SQL 里同时限定 user_id**：
+    范围即归属，不能只靠调用前的人工校验。
     """
     _emit(writer, events.stage("retrieve"))
     last_message = state["messages"][-1].content if state["messages"] else ""
     results = await _ingestion.search(
         query=last_message,
         notebook_id=state["notebook_id"],
+        user_id=state["user_id"],
         limit=5,
     )
     # 编号在进入状态前就分配好：写回答、引用校验、前端角标用的是同一套编号，
@@ -100,7 +100,9 @@ async def retrieve_documents(
     _emit(writer, events.sources(results))
     # 试卷/作业不参与向量检索，只把名单带进状态，供模型按需 read_document
     try:
-        exam_files = await _ingestion.list_exam_files(state["notebook_id"])
+        exam_files = await _ingestion.list_exam_files(
+            state["notebook_id"], state["user_id"]
+        )
     except Exception as exc:
         logger.warning("list_exam_files_failed", error=str(exc))
         exam_files = []
@@ -540,6 +542,7 @@ async def execute_tools_node(
             try:
                 text = await _ingestion.read_document(
                     notebook_id=state["notebook_id"],
+                    user_id=state["user_id"],
                     name=file_name,
                     page_start=page_start,
                     page_end=page_end,
@@ -669,7 +672,10 @@ async def execute_tools_node(
         _emit(writer, events.tool_call("search_evidence", {"query": query}))
         try:
             results = await _ingestion.search(
-                query=query, notebook_id=state["notebook_id"], limit=limit
+                query=query,
+                notebook_id=state["notebook_id"],
+                user_id=state["user_id"],
+                limit=limit,
             )
         except Exception as exc:
             logger.warning(

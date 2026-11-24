@@ -51,7 +51,7 @@ class _FakeIngestion:
         self._batches = [list(b) for b in batches] or [[]]
         self.queries: list[str] = []
 
-    async def search(self, query, notebook_id, limit):
+    async def search(self, query, notebook_id, user_id, limit):
         self.queries.append(query)
         index = min(len(self.queries) - 1, len(self._batches) - 1)
         return list(self._batches[index])
@@ -63,7 +63,7 @@ class _BrokenIngestion:
     def __init__(self):
         self.calls = 0
 
-    async def search(self, query, notebook_id, limit):
+    async def search(self, query, notebook_id, user_id, limit):
         self.calls += 1
         if self.calls == 1:
             return [{"doc_title": "讲义", "page_number": 3, "content": "A 的原文"}]
