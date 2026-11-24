@@ -1,8 +1,10 @@
-"""笔记本用例编排：创建 / 列表 / 详情 / 改名 / 删除。
+"""笔记本用例编排：创建 / 列表 / 详情 / 改名 / 置顶 / 归档 / 删除。
 
+「会话」这一层已经合并进笔记本：一个笔记本就是一段对话，置顶、归档、重命名、
+删除都落在 notebooks 上，列表排序也由本模块统一口径（见 LIST_ORDER）。
 网页层只做参数与身份注入，归属校验、文件计数、引用计数清理都在这里。
-只服务新模型（notebooks / files / notebook_files / chunks）——旧 documents 链路
-已在 T3 删除，`migrations/002_drop_legacy_tables.py` 负责清理对应的旧表。
+只服务新模型（notebooks / files / notebook_files / chunks / messages）——旧
+documents 链路已在 T3 删除，`migrations/002_drop_legacy_tables.py` 负责清理旧表。
 """
 
 from __future__ import annotations
@@ -14,12 +16,17 @@ from pathlib import Path
 import structlog
 from sqlalchemy import text
 
-from exceptions import NotFoundException, PermissionException, ValidationError
+from exceptions import NotFoundException, ValidationError
 from storage.database import get_session
 
 logger = structlog.get_logger()
 
 TITLE_MAX_LENGTH = 200
+
+# 列表排序口径（唯一一处）：置顶优先，其次「最近消息时间」，没聊过的回落到
+# updated_at（上传/改名会把 updated_at 顶起来，所以新建的空笔记本也排得上去）。
+# 聊天只写 last_message_at，不写 updated_at；两者别混。
+LIST_ORDER = "n.is_pinned DESC, COALESCE(n.last_message_at, n.updated_at) DESC"
 
 # 新模型的文件落盘目录（相对 backend 工作目录）。
 # 与旧链路的 ./uploads/ 分开：双轨期两套数据各自删除自己的文件，互不牵连。
@@ -59,37 +66,60 @@ class NotebookService:
     def _iso(value: datetime | None) -> str | None:
         return value.isoformat() if value is not None else None
 
+    @staticmethod
+    def _summary(row) -> dict:
+        """一行 notebooks（带 file_count / message_count）→ 对外摘要。
+
+        两个计数由 SQL 的相关子查询给出，所以这里只做字段搬运与布尔化。
+        """
+        return {
+            "notebook_id": str(row["id"]),
+            "title": row["title"],
+            "created_at": NotebookService._iso(row["created_at"]),
+            "updated_at": NotebookService._iso(row["updated_at"]),
+            "last_message_at": NotebookService._iso(row["last_message_at"]),
+            "file_count": row["file_count"],
+            "message_count": row["message_count"],
+            "is_pinned": bool(row["is_pinned"]),
+            # 归档只暴露成布尔：时间戳是内部实现，前端只需要「在不在归档分组」
+            "is_archived": row["archived_at"] is not None,
+        }
+
     # ------------------------------------------------------------------
     # 归属
     # ------------------------------------------------------------------
 
     async def require_notebook(self, notebook_id: str, user_id: str) -> dict:
-        """取笔记本并校验归属：不存在 404、他人所有 403。
+        """取笔记本并校验归属：不存在与他人所有，一律 404。
 
-        FileService 复用这个入口，保证「文件接口的 403/404」与笔记本接口同口径。
+        刻意不区分 403：只要「不是我的」和「根本不存在」长得不一样，notebook_id
+        就成了一条跨用户探测信道。FileService 与对话链路都复用这个入口，所以所有
+        入口的归属口径只有这一处定义。
         """
         nid = self._parse_uuid(notebook_id)
         async with self._session() as session:
             row = (
                 await session.execute(
                     text(
-                        "SELECT id, user_id, title, created_at, updated_at "
-                        "FROM notebooks WHERE id = :notebook_id"
+                        "SELECT id, user_id, title, created_at, updated_at, "
+                        "       is_pinned, archived_at, last_message_at "
+                        "FROM notebooks WHERE id = :notebook_id AND user_id = :user_id"
                     ),
-                    {"notebook_id": nid},
+                    {"notebook_id": nid, "user_id": user_id},
                 )
             ).mappings().first()
 
         if row is None:
             raise NotFoundException("笔记本不存在")
-        if row["user_id"] != user_id:
-            raise PermissionException("无权访问该笔记本")
         return {
             "notebook_id": str(row["id"]),
             "user_id": row["user_id"],
             "title": row["title"],
             "created_at": self._iso(row["created_at"]),
             "updated_at": self._iso(row["updated_at"]),
+            "last_message_at": self._iso(row["last_message_at"]),
+            "is_pinned": bool(row["is_pinned"]),
+            "is_archived": row["archived_at"] is not None,
         }
 
     # ------------------------------------------------------------------
@@ -104,8 +134,9 @@ class NotebookService:
         async with self._session() as session:
             await session.execute(
                 text(
-                    "INSERT INTO notebooks (id, user_id, title, created_at, updated_at) "
-                    "VALUES (:id, :user_id, :title, :now, :now)"
+                    "INSERT INTO notebooks "
+                    "(id, user_id, title, created_at, updated_at, is_pinned) "
+                    "VALUES (:id, :user_id, :title, :now, :now, false)"
                 ),
                 {"id": notebook_id, "user_id": user_id, "title": title, "now": now},
             )
@@ -117,41 +148,56 @@ class NotebookService:
             "notebook_id": str(notebook_id),
             "title": title,
             "created_at": self._iso(now),
+            "updated_at": self._iso(now),
+            "last_message_at": None,
             "file_count": 0,
+            "message_count": 0,
+            "is_pinned": False,
+            "is_archived": False,
         }
 
     async def list_for_user(self, user_id: str) -> list[dict]:
+        """当前用户的笔记本列表：排序口径见 LIST_ORDER。
+
+        已归档的笔记本**照样返回**（is_archived=True）：前端自己分组，服务端不帮它
+        过滤，排序口径也不因归档而变。
+        """
         async with self._session() as session:
             rows = (
                 await session.execute(
                     text(
                         "SELECT n.id, n.title, n.created_at, n.updated_at, "
-                        "       COUNT(nf.id) AS file_count "
+                        "       n.last_message_at, n.is_pinned, n.archived_at, "
+                        "       (SELECT COUNT(*) FROM notebook_files nf "
+                        "        WHERE nf.notebook_id = n.id) AS file_count, "
+                        "       (SELECT COUNT(*) FROM messages m "
+                        "        WHERE m.notebook_id = n.id) AS message_count "
                         "FROM notebooks n "
-                        "LEFT JOIN notebook_files nf ON nf.notebook_id = n.id "
                         "WHERE n.user_id = :user_id "
-                        "GROUP BY n.id "
-                        "ORDER BY n.updated_at DESC, n.created_at DESC"
+                        f"ORDER BY {LIST_ORDER}"
                     ),
                     {"user_id": user_id},
                 )
             ).mappings().all()
 
-        return [
-            {
-                "notebook_id": str(row["id"]),
-                "title": row["title"],
-                "created_at": self._iso(row["created_at"]),
-                "updated_at": self._iso(row["updated_at"]),
-                "file_count": row["file_count"],
-            }
-            for row in rows
-        ]
+        return [self._summary(row) for row in rows]
 
     async def get(self, notebook_id: str, user_id: str) -> dict:
         notebook = await self.require_notebook(notebook_id, user_id)
 
         async with self._session() as session:
+            counts = (
+                await session.execute(
+                    text(
+                        "SELECT (SELECT COUNT(*) FROM notebook_files nf "
+                        "        WHERE nf.notebook_id = :notebook_id) AS file_count, "
+                        "       (SELECT COUNT(*) FROM messages m "
+                        "        WHERE m.notebook_id = :notebook_id) AS message_count"
+                    ),
+                    {"notebook_id": uuid.UUID(notebook["notebook_id"])},
+                )
+            ).mappings().one()
+
             rows = (
                 await session.execute(
                     text(
@@ -176,6 +222,11 @@ class NotebookService:
             "title": notebook["title"],
             "created_at": notebook["created_at"],
             "updated_at": notebook["updated_at"],
+            "last_message_at": notebook["last_message_at"],
+            "file_count": counts["file_count"],
+            "message_count": counts["message_count"],
+            "is_pinned": notebook["is_pinned"],
+            "is_archived": notebook["is_archived"],
             "files": [
                 {
                     "file_id": str(row["file_id"]),
@@ -190,40 +241,78 @@ class NotebookService:
             ],
         }
 
-    async def rename(self, notebook_id: str, user_id: str, title: str) -> dict:
+    async def update(
+        self,
+        notebook_id: str,
+        user_id: str,
+        *,
+        title: str | None = None,
+        is_pinned: bool | None = None,
+        is_archived: bool | None = None,
+    ) -> dict:
+        """改标题 / 置顶 / 归档状态（只改传入的字段），返回更新后的摘要。
+
+        title 与 is_pinned 走 COALESCE：「没传」= NULL = 保持原值，false 是有效值。
+        archived_at 不能这么写——取消归档要把列写回 NULL，而 COALESCE 的 NULL
+        语义正好是「保持原值」。所以用 CASE 区分三态：没传保持、true 写当前时间、
+        false 写 NULL。CAST 不能省：asyncpg 无法推断 NULL 参数的类型。
+
+        时间用 now() AT TIME ZONE 'UTC' 而不是裸 now()：now() 是 timestamptz，直接
+        存进 timestamp 列会按服务器 TimeZone 换算（本机是 +08），与 created_at
+        （Python utcnow）差一个时区。这里固定成 UTC 的 naive 时间，同表同一把尺子。
+
+        改标题同时把 updated_at 顶到当前时间（重命名是一次主动编辑）；置顶 / 归档
+        不算编辑，不动 updated_at，否则一次「归档」会把排序口径里的回落时间改掉。
+        """
         notebook = await self.require_notebook(notebook_id, user_id)
-        title = self._normalize_title(title)
-        notebook_id_uuid = uuid.UUID(notebook["notebook_id"])
-        now = datetime.utcnow()
+        nid = uuid.UUID(notebook["notebook_id"])
+        normalized_title = self._normalize_title(title) if title is not None else None
 
         async with self._session() as session:
-            await session.execute(
-                text(
-                    "UPDATE notebooks SET title = :title, updated_at = :now "
-                    "WHERE id = :notebook_id"
-                ),
-                {"title": title, "now": now, "notebook_id": notebook_id_uuid},
-            )
-            file_count = (
+            row = (
                 await session.execute(
                     text(
-                        "SELECT COUNT(*) FROM notebook_files "
-                        "WHERE notebook_id = :notebook_id"
+                        "UPDATE notebooks "
+                        "SET title = COALESCE(CAST(:title AS varchar), title), "
+                        "    updated_at = CASE WHEN CAST(:title AS varchar) IS NULL "
+                        "        THEN updated_at "
+                        "        ELSE now() AT TIME ZONE 'UTC' END, "
+                        "    is_pinned = COALESCE(CAST(:is_pinned AS boolean), is_pinned), "
+                        "    archived_at = CASE CAST(:is_archived AS boolean) "
+                        "        WHEN true THEN now() AT TIME ZONE 'UTC' "
+                        "        WHEN false THEN NULL "
+                        "        ELSE archived_at "
+                        "    END "
+                        "WHERE id = :nid AND user_id = :user_id "
+                        "RETURNING id, title, created_at, updated_at, "
+                        "  last_message_at, is_pinned, archived_at, "
+                        "  (SELECT COUNT(*) FROM notebook_files nf "
+                        "   WHERE nf.notebook_id = notebooks.id) AS file_count, "
+                        "  (SELECT COUNT(*) FROM messages m "
+                        "   WHERE m.notebook_id = notebooks.id) AS message_count"
                     ),
-                    {"notebook_id": notebook_id_uuid},
+                    {
+                        "title": normalized_title,
+                        "is_pinned": is_pinned,
+                        "is_archived": is_archived,
+                        "nid": nid,
+                        "user_id": user_id,
+                    },
                 )
-            ).scalar_one()
+            ).mappings().first()
+
+        # 归属判定之后行被并发删掉：结果与「本来就没有」一致
+        if row is None:
+            raise NotFoundException("笔记本不存在")
 
         logger.info(
-            "notebook_renamed", notebook_id=str(notebook_id_uuid), user_id=user_id
+            "notebook_updated",
+            notebook_id=str(nid),
+            title_changed=normalized_title is not None,
+            is_pinned=is_pinned,
+            is_archived=is_archived,
         )
-        return {
-            "notebook_id": str(notebook_id_uuid),
-            "title": title,
-            "created_at": notebook["created_at"],
-            "updated_at": self._iso(now),
-            "file_count": file_count,
-        }
+        return self._summary(row)
 
     async def delete(self, notebook_id: str, user_id: str) -> None:
         """删笔记本，并回收因此「引用归零」的文件。
@@ -231,6 +320,10 @@ class NotebookService:
         引用计数语义与 DELETE /notebooks/{nid}/files/{fid} 一致：只要还有别的
         笔记本引用某个 file，就只删本笔记本的关系；归零的 file 才连同 chunks
         与落盘文件一起清掉，避免留下没人引用的孤儿文件。
+
+        messages / generation_runs / notebook_files 由外键 ON DELETE CASCADE 带走
+        （generation_runs 的外键由 migrations/011 补上），所以删完之后本笔记本的
+        messages 与 generation_runs 行数都是 0。
         """
         notebook = await self.require_notebook(notebook_id, user_id)
         nid = uuid.UUID(notebook["notebook_id"])
@@ -250,7 +343,7 @@ class NotebookService:
                 ).all()
             ]
 
-            # conversations / messages / notebook_files 由外键 ON DELETE CASCADE 带走
+            # messages / generation_runs / notebook_files 由外键 ON DELETE CASCADE 带走
             await session.execute(
                 text("DELETE FROM notebooks WHERE id = :notebook_id"),
                 {"notebook_id": nid},

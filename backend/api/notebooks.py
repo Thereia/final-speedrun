@@ -1,11 +1,12 @@
 """笔记本路由：只做 HTTP 适配。
 
-归属校验、文件计数、删除时的引用计数清理都在 services/notebook_service.py；
-与文件相关的两个端点（上传 / 移除）在 api/files.py。
+笔记本同时是「对话主体」：标题、置顶、归档都在 PATCH 里，消息历史与对话在
+api/chat.py（同一 /notebooks 前缀）。归属校验、计数、删除时的引用计数清理都在
+services/notebook_service.py；与文件相关的两个端点（上传 / 移除）在 api/files.py。
 """
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from auth.dependencies import get_current_user
 from services.notebook_service import notebook_service
@@ -18,7 +19,17 @@ class NotebookCreateRequest(BaseModel):
 
 
 class NotebookUpdateRequest(BaseModel):
-    title: str
+    """PATCH 请求体：三个字段至少给一个，否则 422（空 PATCH 是客户端 bug）。"""
+
+    title: str | None = None
+    is_pinned: bool | None = None
+    is_archived: bool | None = None
+
+    @model_validator(mode="after")
+    def _require_at_least_one_field(self):
+        if self.title is None and self.is_pinned is None and self.is_archived is None:
+            raise ValueError("至少提供 title、is_pinned 或 is_archived 之一")
+        return self
 
 
 class NotebookFileItem(BaseModel):
@@ -36,7 +47,14 @@ class NotebookSummary(BaseModel):
     title: str
     created_at: str | None = None
     updated_at: str | None = None
+    # 最后一次对话时间：列表排序用它，没聊过时是 None（前端显示「还没有对话」）
+    last_message_at: str | None = None
     file_count: int = 0
+    message_count: int = 0
+    # 置顶笔记本排最前；前端据此渲染图钉状态
+    is_pinned: bool = False
+    # 已归档笔记本仍在列表里（前端自己分组），排序口径不受归档影响
+    is_archived: bool = False
 
 
 class NotebookDetail(BaseModel):
@@ -44,6 +62,11 @@ class NotebookDetail(BaseModel):
     title: str
     created_at: str | None = None
     updated_at: str | None = None
+    last_message_at: str | None = None
+    file_count: int = 0
+    message_count: int = 0
+    is_pinned: bool = False
+    is_archived: bool = False
     files: list[NotebookFileItem]
 
 
@@ -63,7 +86,11 @@ async def create_notebook(
 
 @router.get("", response_model=NotebookListResponse)
 async def list_notebooks(current_user: str = Depends(get_current_user)):
-    """当前用户的笔记本列表（按最近更新倒序，含文件数）。"""
+    """当前用户的笔记本列表。
+
+    排序口径固定：is_pinned DESC, COALESCE(last_message_at, updated_at) DESC。
+    已归档的照样返回（is_archived=True），排序不因归档而变。
+    """
     notebooks = await notebook_service.list_for_user(current_user)
     return NotebookListResponse(
         notebooks=[NotebookSummary(**item) for item in notebooks]
@@ -82,19 +109,33 @@ async def get_notebook(
         title=data["title"],
         created_at=data["created_at"],
         updated_at=data["updated_at"],
+        last_message_at=data["last_message_at"],
+        file_count=data["file_count"],
+        message_count=data["message_count"],
+        is_pinned=data["is_pinned"],
+        is_archived=data["is_archived"],
         files=[NotebookFileItem(**item) for item in data["files"]],
     )
 
 
 @router.patch("/{notebook_id}", response_model=NotebookSummary)
-async def rename_notebook(
+async def update_notebook(
     notebook_id: str,
     req: NotebookUpdateRequest,
     current_user: str = Depends(get_current_user),
 ):
-    """重命名笔记本。"""
-    data = await notebook_service.rename(
-        notebook_id=notebook_id, user_id=current_user, title=req.title
+    """重命名 / 置顶 / 归档；三个字段至少给一个。
+
+    别的用户的笔记本 id 一律 404（不存在与不是我的同形），不给跨账号探测留信道。
+    标题为空或超过 200 字按 422 拒绝（不静默截断）。归档只改 archived_at，
+    不删消息、也不把笔记本从列表里摘掉。
+    """
+    data = await notebook_service.update(
+        notebook_id=notebook_id,
+        user_id=current_user,
+        title=req.title,
+        is_pinned=req.is_pinned,
+        is_archived=req.is_archived,
     )
     return NotebookSummary(**data)
 
@@ -104,5 +145,5 @@ async def delete_notebook(
     notebook_id: str,
     current_user: str = Depends(get_current_user),
 ):
-    """删除笔记本；仅在文件引用归零时连带删掉文件与切片。"""
+    """删除笔记本；消息与生成记录由外键级联删除，文件在引用归零时一并回收。"""
     await notebook_service.delete(notebook_id=notebook_id, user_id=current_user)

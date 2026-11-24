@@ -75,10 +75,9 @@ async def cleanup_user(session_factory, user_id: str) -> None:
     from sqlalchemy import text
 
     statements = [
-        "DELETE FROM messages WHERE conversation_id IN "
-        "(SELECT id FROM conversations WHERE notebook_id IN "
-        "(SELECT id FROM notebooks WHERE user_id = :uid))",
-        "DELETE FROM conversations WHERE notebook_id IN "
+        "DELETE FROM messages WHERE notebook_id IN "
+        "(SELECT id FROM notebooks WHERE user_id = :uid)",
+        "DELETE FROM generation_runs WHERE notebook_id IN "
         "(SELECT id FROM notebooks WHERE user_id = :uid)",
         "DELETE FROM notebook_files WHERE notebook_id IN "
         "(SELECT id FROM notebooks WHERE user_id = :uid)",
@@ -104,11 +103,18 @@ async def cleanup_user(session_factory, user_id: str) -> None:
 
 @asynccontextmanager
 async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
-    """构造注入测试 session/存储的 API 客户端，并替换路由里的服务单例。"""
+    """构造注入测试 session/存储的 API 客户端，并替换路由里的服务单例。
+
+    三个模块的单例都要换：notebooks（笔记本 CRUD）、files（上传/原文）、chat
+    （对话与历史）。只换前两个的话，打对话接口会用到全局引擎——那条连接绑在
+    别的 event loop 上，换用例就 "Event loop is closed"。
+    """
     from parsers.ingestion import FileIngestionService
+    from services.chat_service import ChatRepository
     from services.file_service import FileService
     from services.notebook_service import NotebookService
 
+    from api import chat as chat_module
     from api import files as files_module
     from api import notebooks as notebooks_module
     from main import app
@@ -130,6 +136,11 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
 
     monkeypatch.setattr(notebooks_module, "notebook_service", notebook_service)
     monkeypatch.setattr(files_module, "file_service", file_service)
+    # 对话：归属校验与消息读写在同一个测试库上；图保持默认（越权用例在开流前就 404）
+    monkeypatch.setattr(chat_module, "notebooks", notebook_service)
+    monkeypatch.setattr(
+        chat_module, "repository", ChatRepository(session_factory=session_factory)
+    )
 
     # 鉴权（黑名单查询）与限流都要 Redis；测试里用内存替身
     from storage import redis_client as redis_module

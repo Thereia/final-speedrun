@@ -395,7 +395,7 @@ async def compose_response(
     messages = _build_messages(state, evidence)
     tools = [] if state.get("force_final") else CHAT_TOOL_SPECS
     stream = _llm.stream_with_tools(
-        messages, tools, session_id=state["conversation_id"]
+        messages, tools, session_id=state["notebook_id"]
     )
     iterator = iter(stream)
     sentinel = object()
@@ -444,7 +444,7 @@ async def compose_response(
     if citation_filter.removed:
         logger.warning(
             "invalid_citations",
-            conversation_id=state["conversation_id"],
+            notebook_id=state["notebook_id"],
             removed=sorted(set(citation_filter.removed)),
             known=sorted(known),
         )
@@ -550,7 +550,7 @@ async def execute_tools_node(
             except Exception as exc:
                 logger.warning(
                     "read_document_failed",
-                    conversation_id=state["conversation_id"],
+                    notebook_id=state["notebook_id"],
                     error=str(exc),
                 )
                 _emit(writer, events.tool_result("read_document", False, "读取失败"))
@@ -599,7 +599,7 @@ async def execute_tools_node(
             _emit(writer, events.tool_call(name, invoke_args))
             try:
                 fn = getattr(learning_tools, name)
-                with learning_tools.tool_session(state["conversation_id"]):
+                with learning_tools.tool_session(state["notebook_id"]):
                     with learning_tools.tool_evidence(evidence_text):
                         # 加工工具内部是一次完整模型调用：单独限时，超时按失败降级，
                         # 不拖到整轮超时
@@ -611,7 +611,7 @@ async def execute_tools_node(
                 logger.warning(
                     "processing_tool_failed",
                     tool=name,
-                    conversation_id=state["conversation_id"],
+                    notebook_id=state["notebook_id"],
                     error=str(exc),
                 )
                 _emit(writer, events.tool_result(name, False, "工具执行失败"))
@@ -633,7 +633,7 @@ async def execute_tools_node(
             logger.warning(
                 "unknown_tool_requested",
                 tool=name,
-                conversation_id=state["conversation_id"],
+                notebook_id=state["notebook_id"],
             )
             _emit(writer, events.tool_result(name or "unknown", False, "未知工具"))
             tool_messages.append(
@@ -680,7 +680,7 @@ async def execute_tools_node(
         except Exception as exc:
             logger.warning(
                 "extra_retrieval_failed",
-                conversation_id=state["conversation_id"],
+                notebook_id=state["notebook_id"],
                 error=str(exc),
             )
             _emit(writer, events.tool_result("search_evidence", False, "检索失败"))

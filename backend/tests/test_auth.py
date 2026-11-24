@@ -569,8 +569,8 @@ def test_router_wiring():
 def test_user_table_registered_with_unique_username():
     """users 表进了 Base.metadata，username 唯一。
 
-    旧 sessions 表已随 ADR-001 删除（会话改由 notebooks → conversations 承载），
-    所以这里不再断言它存在。
+    旧 sessions 表已随 ADR-001 删除（对话历史改由 messages 承载，会话层
+    也已并进 notebooks），所以这里不再断言它存在。
     """
     from storage.models import Base
 

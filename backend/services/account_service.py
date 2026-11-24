@@ -1,9 +1,11 @@
 """账号设置的数据侧：注销账号时的显式清理。
 
-删除按依赖顺序一条条执行，不依赖外键级联——与
-services/chat_service.py 的 delete_conversation 同一理由：ON DELETE CASCADE
-取决于建表时的 DDL，历史库或手写迁移未必带着它；显式删除即使碰上已有的
-级联，也只是在已空的集合上再走一遍，代价可以忽略。
+删除按依赖顺序一条条执行，不依赖外键级联：ON DELETE CASCADE 取决于建表时的
+DDL，历史库或手写迁移未必带着它；显式删除即使碰上已有的级联，也只是在已空的
+集合上再走一遍，代价可以忽略。
+
+会话层合并进笔记本之后，级联链短了一节：messages / generation_runs 直接挂在
+notebooks 下（同一条 SQL 用子查询取本用户的 notebook id），不再经过 conversations。
 
 所有语句只按 username 过滤。方法不接受任何「归属 id」，调用方也没有机会
 把别人的数据带进来。
@@ -31,9 +33,12 @@ class AccountService:
     async def delete_account(self, *, username: str) -> list[str]:
         """删除该用户的全部数据，返回待从磁盘删除的 file_path 列表。
 
-        顺序：messages → conversations → notebook_files → chunks → files
+        顺序：messages → generation_runs → notebook_files → chunks → files
         → notebooks → user_preferences → users。
         先收集 files 的路径再删行：files 删掉之后就没有地方能查到它们了。
+
+        删完 notebooks 之后 messages / generation_runs / notebook_files 必须是 0
+        （显式删 + 外键双保险）；user_preferences 与 users 同样归零。
         """
         async with self._session() as session:
             file_rows = (
@@ -48,20 +53,18 @@ class AccountService:
 
             params = {"username": username}
 
-            # 消息挂在会话下，会话挂在笔记本下：从叶子往上删
+            # 消息与生成记录直接挂在笔记本下：从叶子往上删
             await session.execute(
                 text(
-                    "DELETE FROM messages WHERE conversation_id IN ("
-                    "  SELECT id FROM conversations WHERE notebook_id IN ("
-                    "    SELECT id FROM notebooks WHERE user_id = :username"
-                    "  )"
+                    "DELETE FROM messages WHERE notebook_id IN ("
+                    "  SELECT id FROM notebooks WHERE user_id = :username"
                     ")"
                 ),
                 params,
             )
             await session.execute(
                 text(
-                    "DELETE FROM conversations WHERE notebook_id IN ("
+                    "DELETE FROM generation_runs WHERE notebook_id IN ("
                     "  SELECT id FROM notebooks WHERE user_id = :username"
                     ")"
                 ),

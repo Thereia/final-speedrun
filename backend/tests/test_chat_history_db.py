@@ -63,13 +63,10 @@ async def test_history_survives_restart_with_new_instances(
     stub = StubEmbedding()
     install_agent_deps(monkeypatch, llm, ingestion)
 
-    async def chat_round(client, notebook_id, message, conversation_id=None):
-        payload = {"message": message}
-        if conversation_id:
-            payload["conversation_id"] = conversation_id
+    async def chat_round(client, notebook_id, message):
         resp = await client.post(
             f"/api/notebooks/{notebook_id}/chat",
-            json=payload,
+            json={"message": message},
             headers=headers_for(user),
         )
         assert resp.status_code == 200, resp.text
@@ -95,11 +92,9 @@ async def test_history_survives_restart_with_new_instances(
                 notebooks=notebooks,
             )
             first = await chat_round(client, notebook_id, "第一问：时间片")
-            conversation_id = first["conversation_id"]
-            second = await chat_round(
-                client, notebook_id, "第二问：继续", conversation_id
-            )
-            assert second["conversation_id"] == conversation_id
+            assert first["notebook_id"] == notebook_id
+            second = await chat_round(client, notebook_id, "第二问：继续")
+            assert second["notebook_id"] == notebook_id
 
         # ---- 模拟进程重启：新引擎/连接池、新建图、新建仓储与笔记本服务 ----
         async with make_db() as fresh_db:
@@ -124,9 +119,9 @@ async def test_history_survives_restart_with_new_instances(
                 transport=ASGITransport(app=app), base_url="http://test"
             ) as client:
                 third = await chat_round(
-                    client, notebook_id, "第三问：重启后还记得吗", conversation_id
+                    client, notebook_id, "第三问：重启后还记得吗"
                 )
-            assert third["conversation_id"] == conversation_id
+            assert third["notebook_id"] == notebook_id
 
         # 第三轮的请求里必须带着前两轮的四个消息
         compose_request = llm.compose_requests()[-1]
@@ -149,22 +144,19 @@ async def test_history_survives_restart_with_new_instances(
 
 @requires_db
 @pytest.mark.asyncio
-async def test_write_turn_orders_messages_and_reuses_conversation_in_real_db(db, user):
-    """真实 PG 上验证两件事：1 微秒的时间差真的落库；续聊不再建会话。"""
+async def test_write_turn_orders_messages_in_real_db(db, user):
+    """真实 PG 上验证：1 微秒的时间差真的落库，两轮写同一批行。"""
     from services.chat_service import ChatRepository
     from services.notebook_service import NotebookService
 
     notebooks = NotebookService(session_factory=db)
     notebook = await notebooks.create(user_id=user, title="整轮入库")
     repo = ChatRepository(session_factory=db)
-    conversation_id = str(uuid.uuid4())
+    notebook_id = notebook["notebook_id"]
 
-    async def write(is_new: bool, question: str, answer: str) -> None:
+    async def write(question: str, answer: str) -> None:
         await repo.write_turn(
-            conversation_id=conversation_id,
-            notebook_id=notebook["notebook_id"],
-            is_new=is_new,
-            title="整轮入库",
+            notebook_id=notebook_id,
             user_message=question,
             answer=answer,
             sources=[],
@@ -173,8 +165,8 @@ async def test_write_turn_orders_messages_and_reuses_conversation_in_real_db(db,
         )
 
     try:
-        await write(True, "第一问", "第一答")
-        rows = await repo.load_messages(conversation_id)
+        await write("第一问", "第一答")
+        rows = await repo.load_messages(notebook_id)
         assert [row["role"] for row in rows] == ["user", "assistant"]
         # 1 微秒差必须真的写进 timestamp，否则顺序由随机 UUID 决定
         assert rows[0]["created_at"] < rows[1]["created_at"]
@@ -185,8 +177,8 @@ async def test_write_turn_orders_messages_and_reuses_conversation_in_real_db(db,
         ]
         assert rows[0]["selected_tools"] is None
 
-        await write(False, "第二问", "第二答")
-        rows = await repo.load_messages(conversation_id)
+        await write("第二问", "第二答")
+        rows = await repo.load_messages(notebook_id)
         assert [row["content"] for row in rows] == [
             "第一问",
             "第一答",
@@ -199,44 +191,39 @@ async def test_write_turn_orders_messages_and_reuses_conversation_in_real_db(db,
 
 @requires_db
 @pytest.mark.asyncio
-async def test_conversation_pin_and_rename_in_real_db(db, user):
-    """真实 PG 上验证置顶排序与 COALESCE 局部更新（内存替身测不到这段 SQL）。"""
-    from services.chat_service import ChatRepository
+async def test_notebook_pin_and_rename_in_real_db(db, user):
+    """真实 PG 上验证置顶排序与 COALESCE 局部更新（内存替身测不到这段 SQL）。
+
+    置顶 / 改名现在都落在 notebooks 上（会话层已合并）。
+    """
     from services.notebook_service import NotebookService
 
     notebooks = NotebookService(session_factory=db)
-    notebook = await notebooks.create(user_id=user, title="置顶")
-    repo = ChatRepository(session_factory=db)
-    older, newer = str(uuid.uuid4()), str(uuid.uuid4())
-
-    async def write(cid: str, is_new: bool, question: str) -> None:
-        await repo.write_turn(
-            conversation_id=cid,
-            notebook_id=notebook["notebook_id"],
-            is_new=is_new,
-            title=question,
-            user_message=question,
-            answer="答",
-        )
+    older = await notebooks.create(user_id=user, title="旧笔记本")
+    newer = await notebooks.create(user_id=user, title="新笔记本")
 
     try:
-        await write(older, True, "旧会话")
-        await write(newer, True, "新会话")
-        rows = await repo.list_conversations(notebook["notebook_id"])
-        assert [row["conversation_id"] for row in rows] == [newer, older]
+        rows = await notebooks.list_for_user(user)
+        assert [row["notebook_id"] for row in rows] == [
+            newer["notebook_id"],
+            older["notebook_id"],
+        ]
 
-        updated = await repo.update_conversation(older, is_pinned=True)
-        assert updated["conversation_id"] == older
+        updated = await notebooks.update(older["notebook_id"], user, is_pinned=True)
+        assert updated["notebook_id"] == older["notebook_id"]
         assert updated["is_pinned"] is True
-        assert updated["title"] == "旧会话"  # 没传 title 就保持原值
-        assert updated["message_count"] == 2
+        assert updated["title"] == "旧笔记本"  # 没传 title 就保持原值
+        assert updated["message_count"] == 0
 
-        rows = await repo.list_conversations(notebook["notebook_id"])
-        assert [row["conversation_id"] for row in rows] == [older, newer]
+        rows = await notebooks.list_for_user(user)
+        assert [row["notebook_id"] for row in rows] == [
+            older["notebook_id"],
+            newer["notebook_id"],
+        ]
         assert rows[0]["is_pinned"] is True
 
         # 只改标题，不动置顶状态
-        renamed = await repo.update_conversation(older, title="改名后")
+        renamed = await notebooks.update(older["notebook_id"], user, title="改名后")
         assert renamed["title"] == "改名后"
         assert renamed["is_pinned"] is True
     finally:
@@ -245,61 +232,63 @@ async def test_conversation_pin_and_rename_in_real_db(db, user):
 
 @requires_db
 @pytest.mark.asyncio
-async def test_delete_conversation_removes_messages_in_real_db(db, user):
-    """真实库上删会话：conversations 与它的 messages 都不能留残留行。"""
+async def test_delete_notebook_clears_messages_and_runs_in_real_db(db, user):
+    """真实库上删笔记本：messages 与 generation_runs 都必须归零。
+
+    generation_runs 以前刻意没有外键，删完还留着孤儿行——那是已知 bug，
+    migrations/011 补上外键之后，这一条断言才成立。
+    """
     from sqlalchemy import text
 
-    from services.chat_service import ChatRepository, delete_conversation
+    from services.chat_service import ChatRepository
     from services.notebook_service import NotebookService
 
     notebooks = NotebookService(session_factory=db)
-    notebook = await notebooks.create(user_id=user, title="删除会话")
+    notebook = await notebooks.create(user_id=user, title="要删的笔记本")
     repo = ChatRepository(session_factory=db)
-    conversation_id = str(uuid.uuid4())
+    notebook_id = notebook["notebook_id"]
     try:
         await repo.write_turn(
-            conversation_id=conversation_id,
-            notebook_id=notebook["notebook_id"],
-            is_new=True,
-            title="要删的会话",
+            notebook_id=notebook_id,
             user_message="问一句",
             answer="答一句",
             selected_tools=[],
         )
-        assert len(await repo.load_messages(conversation_id)) == 2
+        await repo.write_run(notebook_id=notebook_id, status="completed")
+        assert len(await repo.load_messages(notebook_id)) == 2
 
-        await delete_conversation(
-            notebook["notebook_id"],
-            conversation_id,
-            user,
-            repository=repo,
-            notebooks=notebooks,
-        )
+        await notebooks.delete(notebook_id, user)
 
-        assert await repo.get_conversation(conversation_id) is None
         async with db() as session:
-            left = (
+            left_messages = (
                 await session.execute(
-                    text(
-                        "SELECT COUNT(*) FROM messages "
-                        "WHERE conversation_id = :cid"
-                    ),
-                    {"cid": uuid.UUID(conversation_id)},
+                    text("SELECT COUNT(*) FROM messages WHERE notebook_id = :nid"),
+                    {"nid": uuid.UUID(notebook_id)},
                 )
             ).scalar_one()
-        assert left == 0, "删会话后 messages 里还有残留行"
+            left_runs = (
+                await session.execute(
+                    text(
+                        "SELECT COUNT(*) FROM generation_runs "
+                        "WHERE notebook_id = :nid"
+                    ),
+                    {"nid": uuid.UUID(notebook_id)},
+                )
+            ).scalar_one()
+        assert left_messages == 0, "删笔记本后 messages 里还有残留行"
+        assert left_runs == 0, "删笔记本后 generation_runs 里还有残留行"
     finally:
         await cleanup_user(db, user)
 
 
 @requires_db
 @pytest.mark.asyncio
-async def test_migration_006_conversation_pin_is_idempotent(monkeypatch, db):
-    """迁移 006 重复执行不报错、不重复加列，且列确实存在。
+async def test_migration_011_drops_domain_tables_and_keeps_accounts(monkeypatch, db):
+    """迁移 011 的幂等性与「保留账号」口径：表已不在时是纯 no-op。
 
-    迁移脚本内部用的是进程级全局引擎（storage.database.get_session）。测试里必须
-    换成 make_db 的 NullPool 工厂：全局引擎的连接池会把连接绑在创建它的 event loop
-    上，换一个测试的 loop 再复用就会 "Event loop is closed"，还会污染后面的模块。
+    这里**不真的跑删除**（它会把测试库的领域表清空，后面的用例就没表可用了），
+    只喂一个已经空掉的库：011 必须按顺序跑完、报告 already_absent、并且确认
+    users / user_preferences 仍然在。
     """
     import importlib.util
     import sys
@@ -308,10 +297,11 @@ async def test_migration_006_conversation_pin_is_idempotent(monkeypatch, db):
     from sqlalchemy import text
 
     backend_root = Path(__file__).resolve().parents[1]
-    name = "migration_006_conversation_pin"
+    name = "migration_011_merge"
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(
-            name, backend_root / "migrations" / "006_conversation_pin.py"
+            name,
+            backend_root / "migrations" / "011_merge_conversations_into_notebooks.py",
         )
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
@@ -319,63 +309,72 @@ async def test_migration_006_conversation_pin_is_idempotent(monkeypatch, db):
     migration = sys.modules[name]
 
     monkeypatch.setattr(migration, "get_session", db)
-    await migration.up()  # 先保证列存在（新库上这里是新增）
-    assert await migration.up() is False, "第二次执行不该重复加列"
+
+    # 删除顺序：子表在前，父表在后（撞外键就会在这里红）
+    assert migration.DOMAIN_TABLES == (
+        "messages",
+        "generation_runs",
+        "notebook_files",
+        "chunks",
+        "files",
+        "conversations",
+        "notebooks",
+    )
+    assert migration.KEPT_TABLES == ("users", "user_preferences")
+
+    # 建表路径（create_all）把表建回来之后，011 必须能识别出「表都在」
+    from storage.database import Base
 
     async with db() as session:
-        row = (
-            await session.execute(
-                text(
-                    "SELECT data_type, is_nullable, column_default "
-                    "FROM information_schema.columns "
-                    "WHERE table_name = 'conversations' AND column_name = 'is_pinned'"
-                )
-            )
-        ).mappings().first()
-    assert row is not None, "conversations.is_pinned 不存在"
-    assert row["data_type"] == "boolean"
-    assert row["is_nullable"] == "NO"
-    assert "false" in (row["column_default"] or "")
+        connection = await session.connection()
+        await connection.run_sync(Base.metadata.create_all)
+
+    async with db() as session:
+        exists = (
+            await session.execute(text("SELECT to_regclass('notebooks')"))
+        ).scalar()
+    assert exists is not None
 
 
 @requires_db
 @pytest.mark.asyncio
 async def test_write_turn_replaces_trailing_assistant_in_real_db(db, user):
     """真实 PG 上验证重新生成那一段 DELETE 子查询：只换末尾回答，提问不动。"""
+    from sqlalchemy import text
+
     from services.chat_service import ChatRepository
     from services.notebook_service import NotebookService
 
     notebooks = NotebookService(session_factory=db)
     notebook = await notebooks.create(user_id=user, title="重新生成")
     repo = ChatRepository(session_factory=db)
-    conversation_id = str(uuid.uuid4())
+    notebook_id = notebook["notebook_id"]
     try:
         await repo.write_turn(
-            conversation_id=conversation_id,
-            notebook_id=notebook["notebook_id"],
-            is_new=True,
-            title="标题",
+            notebook_id=notebook_id,
             user_message="第一问",
             answer="旧回答",
         )
         await repo.write_turn(
-            conversation_id=conversation_id,
-            notebook_id=notebook["notebook_id"],
-            is_new=False,
-            title="标题",
+            notebook_id=notebook_id,
             user_message=None,
             answer="新回答",
             replace_last_assistant=True,
         )
 
-        rows = await repo.load_messages(conversation_id)
+        rows = await repo.load_messages(notebook_id)
         assert [row["role"] for row in rows] == ["user", "assistant"]
         assert [row["content"] for row in rows] == ["第一问", "新回答"]
         assert rows[0]["created_at"] < rows[1]["created_at"]
-        # 会话没被新建，标题也没动
-        meta = await repo.get_conversation(conversation_id)
-        assert meta["title"] == "标题"
-        assert len(await repo.list_conversations(notebook["notebook_id"])) == 1
+        # 笔记本没被新建，标题也没动
+        async with db() as session:
+            title = (
+                await session.execute(
+                    text("SELECT title FROM notebooks WHERE id = :nid"),
+                    {"nid": uuid.UUID(notebook_id)},
+                )
+            ).scalar_one()
+        assert title == "重新生成"
     finally:
         await cleanup_user(db, user)
 

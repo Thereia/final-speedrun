@@ -7,8 +7,8 @@
 外部依赖全部用真实环境（.env 里的 PostgreSQL / Redis / LLM）：
 - 第 1 轮：告诉模型「学号后四位是 7391」；
 - 杀进程 → 起新进程；
-- 第 2 轮：带同一个 conversation_id 追问「学号后四位」，回答里必须有 7391；
-- 再用 GET /conversations 与 GET /conversations/{id}/messages 确认历史在库里。
+- 第 2 轮：在同一个 notebook 里追问「学号后四位」，回答里必须有 7391；
+- 再用 GET /notebooks 与 GET /notebooks/{id}/messages 确认历史在库里。
 
 不会自动收集（文件名不是 test_*.py），手动跑：
     cd backend
@@ -95,11 +95,9 @@ def stop_server(process: subprocess.Popen) -> None:
         process.wait(timeout=10)
 
 
-def sse_round(token: str, notebook_id: str, message: str, conversation_id: str | None) -> dict:
-    """打一轮流式对话，返回 {conversation_id, answer, stages, sources}。"""
+def sse_round(token: str, notebook_id: str, message: str) -> dict:
+    """打一轮流式对话，返回 {notebook_id, answer, stages, sources}。"""
     payload: dict = {"message": message}
-    if conversation_id:
-        payload["conversation_id"] = conversation_id
 
     answer_parts: list[str] = []
     stages: list[str] = []
@@ -132,7 +130,7 @@ def sse_round(token: str, notebook_id: str, message: str, conversation_id: str |
                     raise RuntimeError(f"SSE error 帧：{frame['message']}")
 
     return {
-        "conversation_id": done.get("conversation_id"),
+        "notebook_id": done.get("notebook_id"),
         "answer": "".join(answer_parts),
         "stages": stages,
         "sources": sources,
@@ -144,7 +142,6 @@ def main() -> int:
     password = "Smoke#2026pass"
     token: str = ""
     notebook_id: str = ""
-    conversation_id: str = ""
 
     print(f"[1/6] 起第一个 uvicorn 进程（{BASE_URL}）")
     server = start_server()
@@ -169,10 +166,9 @@ def main() -> int:
 
         print("[3/6] 第 1 轮：把一个事实告诉模型")
         first = sse_round(
-            token, notebook_id, "请记住这个事实：我的学号后四位是 7391。回答『记住了』即可。", None
+            token, notebook_id, "请记住这个事实：我的学号后四位是 7391。回答『记住了』即可。"
         )
-        conversation_id = first["conversation_id"]
-        check("第 1 轮返回 conversation_id", bool(conversation_id), str(first))
+        check("第 1 轮 done 帧回 notebook_id", first["notebook_id"] == notebook_id, str(first))
         check("第 1 轮阶段帧齐全", first["stages"][:2] == ["load_context", "retrieve"], str(first["stages"]))
         print(f"      第 1 轮回答：{first['answer'][:80]}")
     finally:
@@ -182,32 +178,31 @@ def main() -> int:
     print("[5/6] 起第二个 uvicorn 进程（全新进程，内存状态清零）")
     server = start_server()
     try:
-        print("[6/6] 第 2 轮：带同一个 conversation_id 追问刚才的事实")
+        print("[6/6] 第 2 轮：在同一个 notebook 里追问刚才的事实")
         second = sse_round(
             token,
             notebook_id,
             "我刚才告诉你的学号后四位是多少？只回答四位数字。",
-            conversation_id,
         )
         print(f"      第 2 轮回答：{second['answer'][:120]}")
-        check("第 2 轮沿用同一个会话", second["conversation_id"] == conversation_id, str(second))
+        check("第 2 轮 done 帧仍是同一个 notebook", second["notebook_id"] == notebook_id, str(second))
         check("重启后仍记得上一轮的事实（答案含 7391）", "7391" in second["answer"], second["answer"])
 
         with make_client(60.0) as client:
             headers = {"Authorization": f"Bearer {token}"}
-            resp = client.get(f"{BASE_URL}/api/notebooks/{notebook_id}/conversations", headers=headers)
-            conversations = resp.json()["conversations"] if resp.status_code == 200 else []
+            resp = client.get(f"{BASE_URL}/api/notebooks", headers=headers)
+            notebooks = resp.json()["notebooks"] if resp.status_code == 200 else []
             check(
-                "会话列表里能看到这个会话（2 条消息起）",
+                "笔记本列表里能看到这个笔记本（2 条消息起）",
                 any(
-                    row["conversation_id"] == conversation_id and row["message_count"] >= 2
-                    for row in conversations
+                    row["notebook_id"] == notebook_id and row["message_count"] >= 2
+                    for row in notebooks
                 ),
-                json.dumps(conversations, ensure_ascii=False)[:300],
+                json.dumps(notebooks, ensure_ascii=False)[:300],
             )
 
             resp = client.get(
-                f"{BASE_URL}/api/notebooks/{notebook_id}/conversations/{conversation_id}/messages",
+                f"{BASE_URL}/api/notebooks/{notebook_id}/messages",
                 headers=headers,
             )
             messages = resp.json()["messages"] if resp.status_code == 200 else []

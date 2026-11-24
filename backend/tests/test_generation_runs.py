@@ -37,7 +37,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import text
 
-from chat_history_fixtures import deps, new_conversation  # noqa: F401  (deps 是夹具)
+from chat_history_fixtures import chat_once, deps  # noqa: F401  (deps 是夹具)
 from chat_test_utils import FIXED_ANSWER, headers_for
 from notebook_test_utils import (
     cleanup_user,
@@ -128,12 +128,12 @@ def test_failed_answer_does_not_eat_the_token_budget():
 
 
 def test_failed_answer_is_not_fed_back_through_http(api_client, deps):
-    """端到端（内存替身，不碰真库）：会话里多一条 failed 行，下一轮 prompt 里没有它。"""
+    """端到端（内存替身，不碰真库）：本笔记本多一条 failed 行，下一轮 prompt 里没有它。"""
     notebook_id = deps.notebook()
-    conversation_id = new_conversation(api_client, notebook_id, "第一问：时间片")
+    chat_once(api_client, notebook_id, "第一问：时间片")
 
     # 下一个切片才会有的写路径：直接往内存仓储里塞一条 failed 的半截回答
-    deps.repository.messages[conversation_id].append(
+    deps.repository.rows(notebook_id).append(
         {
             "role": "assistant",
             "content": FAILED_TEXT,
@@ -148,7 +148,7 @@ def test_failed_answer_is_not_fed_back_through_http(api_client, deps):
 
     second = api_client.post(
         f"/api/notebooks/{notebook_id}/chat",
-        json={"message": "第二问：那优先级呢", "conversation_id": conversation_id},
+        json={"message": "第二问：那优先级呢"},
         headers=headers_for("alice"),
     )
     assert second.status_code == 200, second.text
@@ -185,7 +185,7 @@ def test_generation_run_model_matches_migration_columns():
     assert table.name == "generation_runs"
     assert set(table.columns.keys()) == {
         "id",
-        "conversation_id",
+        "notebook_id",
         "message_id",
         "status",
         "error_code",
@@ -196,7 +196,7 @@ def test_generation_run_model_matches_migration_columns():
         "frame_count",
         "created_at",
     }
-    assert table.columns["conversation_id"].nullable is False
+    assert table.columns["notebook_id"].nullable is False
     assert table.columns["status"].nullable is False
     # message_id 可空但唯一：重新生成失败只写 run，没有对应的消息行
     assert table.columns["message_id"].nullable is True
@@ -229,10 +229,10 @@ def test_message_item_defaults_to_ok():
 def test_history_endpoint_returns_status_with_memory_double(api_client, deps):
     """内存替身这条路也要带 status：缺值兜成 ok，不能是 null（null 会让前端崩）。"""
     notebook_id = deps.notebook()
-    conversation_id = new_conversation(api_client, notebook_id, "问一句")
+    chat_once(api_client, notebook_id, "问一句")
 
     hist = api_client.get(
-        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}/messages",
+        f"/api/notebooks/{notebook_id}/messages",
         headers=headers_for("alice"),
     )
     assert hist.status_code == 200, hist.text
@@ -305,7 +305,7 @@ async def test_migration_008_is_idempotent(monkeypatch, db):
     }
     assert set(runs) == {
         "id",
-        "conversation_id",
+        "notebook_id",
         "message_id",
         "status",
         "error_code",
@@ -318,7 +318,7 @@ async def test_migration_008_is_idempotent(monkeypatch, db):
     }
     assert runs["id"]["data_type"] == "uuid"
     assert runs["id"]["is_nullable"] == "NO"
-    assert runs["conversation_id"]["is_nullable"] == "NO"
+    assert runs["notebook_id"]["is_nullable"] == "NO"
     assert runs["message_id"]["is_nullable"] == "YES"
     assert runs["status"]["is_nullable"] == "NO"
     assert runs["attempt_no"]["is_nullable"] == "NO"
@@ -350,19 +350,16 @@ async def test_load_messages_returns_status_from_real_db(db, user):
     notebooks = NotebookService(session_factory=db)
     repo = ChatRepository(session_factory=db)
     notebook = await notebooks.create(user_id=user, title="终态列")
-    conversation_id = str(uuid.uuid4())
+    notebook_id = notebook["notebook_id"]
 
     try:
         await repo.write_turn(
-            conversation_id=conversation_id,
-            notebook_id=notebook["notebook_id"],
-            is_new=True,
-            title="终态列",
+            notebook_id=notebook_id,
             user_message="问一句",
             answer="答一句",
         )
 
-        rows = await repo.load_messages(conversation_id)
+        rows = await repo.load_messages(notebook_id)
 
         assert [row["role"] for row in rows] == ["user", "assistant"]
         assert [row["status"] for row in rows] == ["ok", "ok"]
@@ -385,22 +382,19 @@ async def test_write_turn_persists_failed_status_and_error_code(db, user):
     notebooks = NotebookService(session_factory=db)
     repo = ChatRepository(session_factory=db)
     notebook = await notebooks.create(user_id=user, title="失败行")
-    conversation_id = str(uuid.uuid4())
+    notebook_id = notebook["notebook_id"]
     failure = "生成失败：上游服务返回错误，请稍后重试"
 
     try:
         await repo.write_turn(
-            conversation_id=conversation_id,
-            notebook_id=notebook["notebook_id"],
-            is_new=True,
-            title="失败行",
+            notebook_id=notebook_id,
             user_message="问一句",
             answer=failure,
             status="failed",
             error_code="upstream_error",
         )
 
-        rows = await repo.load_messages(conversation_id)
+        rows = await repo.load_messages(notebook_id)
 
         assert [row["role"] for row in rows] == ["user", "assistant"]
         # 提问行永远是 ok：失败的是回答，不是提问
@@ -426,19 +420,16 @@ async def test_write_run_inserts_one_completed_row(db, user):
     notebooks = NotebookService(session_factory=db)
     repo = ChatRepository(session_factory=db)
     notebook = await notebooks.create(user_id=user, title="运行记录")
-    conversation_id = str(uuid.uuid4())
+    notebook_id = notebook["notebook_id"]
 
     try:
         await repo.write_turn(
-            conversation_id=conversation_id,
-            notebook_id=notebook["notebook_id"],
-            is_new=True,
-            title="运行记录",
+            notebook_id=notebook_id,
             user_message="问一句",
             answer="答一句",
         )
         await repo.write_run(
-            conversation_id=conversation_id,
+            notebook_id=notebook_id,
             status="completed",
             first_token_ms=1200,
             total_ms=3400,
@@ -449,8 +440,8 @@ async def test_write_run_inserts_one_completed_row(db, user):
             db,
             "SELECT status, attempt_no, step_count, message_id, error_code, "
             "first_token_ms, total_ms, frame_count FROM generation_runs "
-            "WHERE conversation_id = :cid",
-            {"cid": uuid.UUID(conversation_id)},
+            "WHERE notebook_id = :nid",
+            {"nid": uuid.UUID(notebook_id)},
         )
 
         assert len(rows) == 1
@@ -466,12 +457,7 @@ async def test_write_run_inserts_one_completed_row(db, user):
             17,
         )
     finally:
-        # generation_runs 刻意没有外键（见 models.py 的说明），cleanup_user 清不掉它
-        await execute(
-            db,
-            "DELETE FROM generation_runs WHERE conversation_id = :cid",
-            {"cid": uuid.UUID(conversation_id)},
-        )
+        # generation_runs 现在有外键（migrations/011 补的），cleanup_user 一条龙清掉
         await cleanup_user(db, user)
 
 
@@ -505,14 +491,11 @@ async def test_history_endpoint_exposes_status_from_real_db(monkeypatch, db):
         notebooks=notebooks,
     )
     notebook = await notebooks.create(user_id=user, title="历史接口终态")
-    conversation_id = str(uuid.uuid4())
+    notebook_id = notebook["notebook_id"]
 
     try:
         await repo.write_turn(
-            conversation_id=conversation_id,
-            notebook_id=notebook["notebook_id"],
-            is_new=True,
-            title="问一句",
+            notebook_id=notebook_id,
             user_message="问一句",
             answer="答一句",
         )
@@ -520,13 +503,13 @@ async def test_history_endpoint_exposes_status_from_real_db(monkeypatch, db):
             await session.execute(
                 text(
                     "INSERT INTO messages "
-                    "(id, conversation_id, role, content, status, error_code, created_at) "
-                    "VALUES (:id, :cid, 'assistant', :content, 'failed', "
+                    "(id, notebook_id, role, content, status, error_code, created_at) "
+                    "VALUES (:id, :nid, 'assistant', :content, 'failed', "
                     "'upstream_5xx', :now)"
                 ),
                 {
                     "id": uuid.uuid4(),
-                    "cid": uuid.UUID(conversation_id),
+                    "nid": uuid.UUID(notebook_id),
                     "content": FAILED_TEXT,
                     # 比提问与回答都晚，顺序才确定（真实仓储就是靠 created_at 排序）
                     "now": datetime.utcnow() + timedelta(seconds=1),
@@ -537,8 +520,7 @@ async def test_history_endpoint_exposes_status_from_real_db(monkeypatch, db):
             transport=ASGITransport(app=app), base_url="http://test"
         ) as client:
             resp = await client.get(
-                f"/api/notebooks/{notebook['notebook_id']}/conversations/"
-                f"{conversation_id}/messages",
+                f"/api/notebooks/{notebook_id}/messages",
                 headers=headers_for(user),
             )
 
@@ -574,7 +556,7 @@ async def test_regenerate_history_also_skips_failed_rows():
     from services.chat_service import _regenerate_context
 
     class Repo:
-        async def load_messages(self, conversation_id):
+        async def load_messages(self, notebook_id):
             return [
                 {"role": "user", "content": "q1", "status": "ok"},
                 {"role": "assistant", "content": "【失败】", "status": "failed"},
@@ -582,7 +564,7 @@ async def test_regenerate_history_also_skips_failed_rows():
                 {"role": "assistant", "content": "a2", "status": "ok"},
             ]
 
-    history, replace_last, question = await _regenerate_context(Repo(), "cid")
+    history, replace_last, question = await _regenerate_context(Repo(), "nid")
 
     assert [row["content"] for row in history] == ["q1"]
     assert replace_last is True

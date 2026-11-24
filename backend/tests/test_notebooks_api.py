@@ -87,7 +87,6 @@ async def test_create_all_is_idempotent_and_creates_six_tables():
     from storage.database import Base
     from storage.models import (
         Chunk,
-        Conversation,
         DocumentFile,
         GenerationRun,
         Message,
@@ -114,10 +113,11 @@ async def test_create_all_is_idempotent_and_creates_six_tables():
             DocumentFile.__tablename__,
             Chunk.__tablename__,
             NotebookFile.__tablename__,
-            Conversation.__tablename__,
             Message.__tablename__,
             GenerationRun.__tablename__,
         } <= tables
+        # 会话层已合并：conversations 表不许再出现（兼容期也不行）
+        assert "conversations" not in tables
 
 
 # --------------------------------------------------------------------------
@@ -184,8 +184,12 @@ async def test_notebook_crud(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_notebook_ownership_403_and_missing_404(monkeypatch, tmp_path):
-    """验收 5：越权 403、不存在 404，都走统一 envelope。"""
+async def test_notebook_ownership_and_missing_are_both_404(monkeypatch, tmp_path):
+    """归属只有一个口径：不是我的 = 不存在。越权与缺失都走 404 的同一 envelope。
+
+    不区分 403/404 是刻意的：一旦两者不同形，任意 notebook_id 就成了一条
+    「这个 id 存不存在」的探测信道。
+    """
     owner, intruder = unique_user("t_nb_owner"), unique_user("t_nb_intruder")
     async with make_db() as db:
         try:
@@ -207,17 +211,17 @@ async def test_notebook_ownership_403_and_missing_404(monkeypatch, tmp_path):
                     resp = await getattr(client, method)(
                         path, headers=intruder_headers, **kwargs
                     )
-                    assert resp.status_code == 403, (method, resp.text)
+                    assert resp.status_code == 404, (method, resp.text)
                     envelope = resp.json()
-                    assert envelope["code"] == 403
+                    assert envelope["code"] == 404
                     assert envelope["message"]
                     assert envelope["trace_id"] == resp.headers["X-Trace-Id"]
 
-                # 文件接口同样口径：别人的笔记本一律 403
+                # 文件接口同样口径：别人的笔记本一律 404
                 blocked_upload = await _upload(
                     client, notebook_id, intruder_headers
                 )
-                assert blocked_upload.status_code == 403
+                assert blocked_upload.status_code == 404
 
                 random_id = str(uuid.uuid4())
                 missing = await client.get(
@@ -288,6 +292,118 @@ async def test_notebooks_are_scoped_to_user(monkeypatch, tmp_path):
                 assert [n["notebook_id"] for n in alice_list.json()["notebooks"]] == [
                     alice_notebook
                 ]
+        finally:
+            await cleanup_user(db, alice)
+            await cleanup_user(db, bob)
+
+
+@pytest.mark.asyncio
+async def test_single_id_cross_user_matrix_is_all_404(monkeypatch, tmp_path):
+    """越权矩阵：B 拿 A 的 notebook id 打每一个入口，全部 404（不是 403）。
+
+    会话层合并之后只剩一个 id，所以「双 id 组合越权」这类用例整片消失；剩下的
+    唯一问题就是这一条：同一个 id 在别人手里能不能问出点什么。答案必须一致——
+    chat / PATCH / DELETE / 上传 / 原文 五条路都是 404，措辞也一样。
+    """
+    alice, bob = unique_user("t_nb_own"), unique_user("t_nb_other")
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, tmp_path / "store") as (
+                client,
+                _nb,
+                _fs,
+                _stub,
+            ):
+                alice_headers = headers_for(alice)
+                bob_headers = headers_for(bob)
+                notebook_id = await _create_notebook(client, alice_headers)
+                file_id = (await _upload(client, notebook_id, alice_headers)).json()[
+                    "file_id"
+                ]
+
+                cases = [
+                    (
+                        "chat",
+                        await client.post(
+                            f"/api/notebooks/{notebook_id}/chat",
+                            json={"message": "hi"},
+                            headers=bob_headers,
+                        ),
+                    ),
+                    (
+                        "chat/stream",
+                        await client.post(
+                            f"/api/notebooks/{notebook_id}/chat/stream",
+                            json={"message": "hi"},
+                            headers=bob_headers,
+                        ),
+                    ),
+                    (
+                        "messages",
+                        await client.get(
+                            f"/api/notebooks/{notebook_id}/messages",
+                            headers=bob_headers,
+                        ),
+                    ),
+                    (
+                        "detail",
+                        await client.get(
+                            f"/api/notebooks/{notebook_id}", headers=bob_headers
+                        ),
+                    ),
+                    (
+                        "patch",
+                        await client.patch(
+                            f"/api/notebooks/{notebook_id}",
+                            json={"title": "hijack"},
+                            headers=bob_headers,
+                        ),
+                    ),
+                    (
+                        "delete",
+                        await client.delete(
+                            f"/api/notebooks/{notebook_id}", headers=bob_headers
+                        ),
+                    ),
+                    (
+                        "upload",
+                        await _upload(client, notebook_id, bob_headers),
+                    ),
+                    (
+                        "raw",
+                        await client.get(
+                            f"/api/notebooks/{notebook_id}/files/{file_id}/raw",
+                            headers=bob_headers,
+                        ),
+                    ),
+                    (
+                        "file_patch",
+                        await client.patch(
+                            f"/api/notebooks/{notebook_id}/files/{file_id}",
+                            json={"enabled": False},
+                            headers=bob_headers,
+                        ),
+                    ),
+                    (
+                        "file_delete",
+                        await client.delete(
+                            f"/api/notebooks/{notebook_id}/files/{file_id}",
+                            headers=bob_headers,
+                        ),
+                    ),
+                ]
+
+                for name, resp in cases:
+                    assert resp.status_code == 404, (name, resp.status_code, resp.text)
+                    assert resp.json()["code"] == 404, name
+
+                # A 的笔记本与文件都没被 B 动过
+                detail = await client.get(
+                    f"/api/notebooks/{notebook_id}", headers=alice_headers
+                )
+                assert detail.status_code == 200
+                assert detail.json()["title"] == "操作系统复习"
+                assert [f["file_id"] for f in detail.json()["files"]] == [file_id]
         finally:
             await cleanup_user(db, alice)
             await cleanup_user(db, bob)
@@ -481,20 +597,20 @@ async def test_delete_notebook_cascades_relations_and_orphan_files(
                 reuploaded = await _upload(client, second, headers)
                 assert reuploaded.json()["deduped"] is True
 
-                # 会话 / 消息挂在第一个笔记本下：删笔记本必须级联带走
-                conversation_id = uuid.uuid4()
-                await execute(
-                    db,
-                    "INSERT INTO conversations (id, notebook_id, title, created_at) "
-                    "VALUES (:id, :nid, '测试会话', now())",
-                    {"id": conversation_id, "nid": uuid.UUID(first)},
-                )
+                # 消息与运行记录挂在第一个笔记本下：删笔记本必须由外键级联带走
                 await execute(
                     db,
                     "INSERT INTO messages "
-                    "(id, conversation_id, role, content, sources, created_at) "
-                    "VALUES (:id, :cid, 'user', '你好', NULL, now())",
-                    {"id": uuid.uuid4(), "cid": conversation_id},
+                    "(id, notebook_id, role, content, sources, created_at) "
+                    "VALUES (:id, :nid, 'user', '你好', NULL, now())",
+                    {"id": uuid.uuid4(), "nid": uuid.UUID(first)},
+                )
+                await execute(
+                    db,
+                    "INSERT INTO generation_runs "
+                    "(id, notebook_id, status, created_at) "
+                    "VALUES (:id, :nid, 'completed', now())",
+                    {"id": uuid.uuid4(), "nid": uuid.UUID(first)},
                 )
 
                 deleted = await client.delete(
@@ -504,16 +620,18 @@ async def test_delete_notebook_cascades_relations_and_orphan_files(
                 assert (
                     await fetch_scalar(
                         db,
-                        "SELECT COUNT(*) FROM conversations WHERE notebook_id = :nid",
+                        "SELECT COUNT(*) FROM messages WHERE notebook_id = :nid",
                         {"nid": uuid.UUID(first)},
                     )
                     == 0
                 )
+                # generation_runs 以前没有外键，删完还留着孤儿行（已知 bug）；
+                # migrations/011 补上外键之后必须归零
                 assert (
                     await fetch_scalar(
                         db,
-                        "SELECT COUNT(*) FROM messages WHERE conversation_id = :cid",
-                        {"cid": conversation_id},
+                        "SELECT COUNT(*) FROM generation_runs WHERE notebook_id = :nid",
+                        {"nid": uuid.UUID(first)},
                     )
                     == 0
                 )

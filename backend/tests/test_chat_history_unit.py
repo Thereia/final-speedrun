@@ -18,7 +18,6 @@ tests/test_chat_history_db.py，由 `pytest -m integration` 单独跑；两边�
 """
 
 import asyncio
-import uuid
 from datetime import datetime
 
 import pytest
@@ -27,9 +26,8 @@ from agent.graph import build_graph, graph as default_graph
 from chat_history_fixtures import (
     ExplodingGraph,
     RecordingGraph,
+    chat_once,
     deps,
-    list_ids,
-    new_conversation,
 )
 from chat_test_utils import FIXED_ANSWER, headers_for, parse_sse
 from services import chat_service
@@ -52,7 +50,7 @@ pytestmark = pytest.mark.unit
 
 
 def test_second_round_sees_previous_user_and_assistant(api_client, deps):
-    """同一 conversation_id 追问：给模型的 messages 里要有上一轮两个角色各一条。"""
+    """同一笔记本追问：给模型的 messages 里要有上一轮两个角色各一条。"""
     notebook_id = deps.notebook()
     first_question = "第一问：时间片轮转是什么？"
     second_question = "第二问：那它和优先级调度怎么选？"
@@ -63,15 +61,16 @@ def test_second_round_sees_previous_user_and_assistant(api_client, deps):
         headers=headers_for("alice"),
     )
     assert first.status_code == 200, first.text
-    conversation_id = first.json()["conversation_id"]
+    # 会话层已合并：响应 / done 帧里的 id 就是笔记本 id，没有第二个 id
+    assert first.json()["notebook_id"] == notebook_id
 
     second = api_client.post(
         f"/api/notebooks/{notebook_id}/chat",
-        json={"message": second_question, "conversation_id": conversation_id},
+        json={"message": second_question},
         headers=headers_for("alice"),
     )
     assert second.status_code == 200, second.text
-    assert second.json()["conversation_id"] == conversation_id
+    assert second.json()["notebook_id"] == notebook_id
 
     # 断言的是假 LLM 在第二轮真的收到了什么
     compose_request = deps.llm.compose_requests()[-1]
@@ -85,7 +84,7 @@ def test_second_round_sees_previous_user_and_assistant(api_client, deps):
 
 
 def test_messages_are_persisted_with_role_and_sources(api_client, deps):
-    """一轮对话两行 messages；assistant 行带 sources。"""
+    """一轮对话两行 messages；assistant 行带 sources；last_message_at 跟着推进。"""
     notebook_id = deps.notebook()
     deps.ingestion.seed(
         notebook_id,
@@ -107,9 +106,8 @@ def test_messages_are_persisted_with_role_and_sources(api_client, deps):
         json={"message": "时间片"},
         headers=headers_for("alice"),
     )
-
-    conversation_id = resp.json()["conversation_id"]
-    rows = deps.repository.messages[conversation_id]
+    assert resp.status_code == 200, resp.text
+    rows = deps.repository.rows(notebook_id)
 
     assert [(row["role"], row["content"]) for row in rows] == [
         ("user", "时间片"),
@@ -128,37 +126,8 @@ def test_messages_are_persisted_with_role_and_sources(api_client, deps):
         }
     ]
     assert rows[0]["sources"] is None
-    # 会话的最后消息时间跟着推进
-    assert deps.repository.conversations[conversation_id]["last_message_at"] >= rows[1]["created_at"]
-
-
-def test_conversation_title_comes_from_first_question(api_client, deps):
-    """标题取首条用户消息前 20 字，不额外调 LLM（第二次提问也不改标题）。"""
-    notebook_id = deps.notebook()
-    long_question = "这是一个非常长的问题" + "很长" * 20
-
-    first = api_client.post(
-        f"/api/notebooks/{notebook_id}/chat",
-        json={"message": long_question},
-        headers=headers_for("alice"),
-    )
-    conversation_id = first.json()["conversation_id"]
-
-    assert (
-        deps.repository.conversations[conversation_id]["title"]
-        == long_question[: chat_service.TITLE_MAX_CHARS]
-    )
-
-    api_client.post(
-        f"/api/notebooks/{notebook_id}/chat",
-        json={"message": "换个话题", "conversation_id": conversation_id},
-        headers=headers_for("alice"),
-    )
-
-    assert (
-        deps.repository.conversations[conversation_id]["title"]
-        == long_question[: chat_service.TITLE_MAX_CHARS]
-    )
+    # 聊天只推进 last_message_at（不建会话行、不动 updated_at）
+    assert deps.repository.last_message_at[notebook_id] >= rows[1]["created_at"]
 
 
 # --------------------------------------------------------------------------
@@ -206,15 +175,9 @@ def test_request_uses_truncated_history(api_client, deps, monkeypatch):
     recorder = RecordingGraph()
     import api.chat as chat_module
 
-    # 先建会话并铺 10 条长历史
-    conversation_id = api_client.post(
-        f"/api/notebooks/{notebook_id}/chat",
-        json={"message": "开场"},
-        headers=headers_for("alice"),
-    ).json()["conversation_id"]
-    deps.repository.messages[conversation_id] = []
+    # 铺 10 条长历史（直接写仓储，省掉 10 轮跑图的成本）
     deps.repository.seed_history(
-        conversation_id,
+        notebook_id,
         [
             ("user" if index % 2 == 0 else "assistant", f"第{index}条" * 900)
             for index in range(10)
@@ -224,7 +187,7 @@ def test_request_uses_truncated_history(api_client, deps, monkeypatch):
     monkeypatch.setattr(chat_module, "graph", recorder)
     resp = api_client.post(
         f"/api/notebooks/{notebook_id}/chat",
-        json={"message": "最新一问", "conversation_id": conversation_id},
+        json={"message": "最新一问"},
         headers=headers_for("alice"),
     )
 
@@ -248,31 +211,8 @@ def test_estimate_tokens_counts_cjk_and_ascii_differently():
 # --------------------------------------------------------------------------
 
 
-def test_conversation_list_is_scoped_and_counted(api_client, deps):
-    notebook_id = deps.notebook()
-    other = deps.notebook()
-    headers = headers_for("alice")
-
-    first = api_client.post(
-        f"/api/notebooks/{notebook_id}/chat", json={"message": "第一问"}, headers=headers
-    ).json()["conversation_id"]
-    second = api_client.post(
-        f"/api/notebooks/{notebook_id}/chat", json={"message": "另一问"}, headers=headers
-    ).json()["conversation_id"]
-    # 别的笔记本里的会话不能出现在这个笔记本的列表里
-    api_client.post(f"/api/notebooks/{other}/chat", json={"message": "别的"}, headers=headers)
-
-    resp = api_client.get(f"/api/notebooks/{notebook_id}/conversations", headers=headers)
-
-    assert resp.status_code == 200, resp.text
-    conversations = resp.json()["conversations"]
-    assert [row["conversation_id"] for row in conversations] == [second, first]
-    assert all(row["message_count"] == 2 for row in conversations)
-    assert conversations[0]["title"] == "另一问"
-    assert conversations[0]["last_message_at"] >= conversations[0]["created_at"]
-
-
-def test_conversation_messages_include_sources(api_client, deps):
+def test_notebook_messages_include_sources(api_client, deps):
+    """GET /notebooks/{id}/messages：assistant 行带回 sources（原文定位要靠它）。"""
     notebook_id = deps.notebook()
     deps.ingestion.seed(
         notebook_id,
@@ -280,12 +220,12 @@ def test_conversation_messages_include_sources(api_client, deps):
     )
     headers = headers_for("alice")
 
-    conversation_id = api_client.post(
+    api_client.post(
         f"/api/notebooks/{notebook_id}/chat", json={"message": "时间片"}, headers=headers
-    ).json()["conversation_id"]
+    )
 
     resp = api_client.get(
-        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}/messages",
+        f"/api/notebooks/{notebook_id}/messages",
         headers=headers,
     )
 
@@ -298,16 +238,12 @@ def test_conversation_messages_include_sources(api_client, deps):
     assert messages[1]["sources"][0]["doc_title"] == "操作系统"
 
 
-def test_messages_of_foreign_conversation_are_404(api_client, deps):
-    mine = deps.notebook()
-    other = deps.notebook()
-    headers = headers_for("alice")
-    foreign = api_client.post(
-        f"/api/notebooks/{other}/chat", json={"message": "别人的"}, headers=headers
-    ).json()["conversation_id"]
+def test_messages_of_foreign_notebook_are_404(api_client, deps):
+    """别人的笔记本：读历史与别人的笔记本同形——都是 404，不给 403 分叉。"""
+    other = deps.notebook("bob")
 
     resp = api_client.get(
-        f"/api/notebooks/{mine}/conversations/{foreign}/messages", headers=headers
+        f"/api/notebooks/{other}/messages", headers=headers_for("alice")
     )
 
     assert resp.status_code == 404
@@ -319,8 +255,8 @@ def test_messages_of_foreign_conversation_are_404(api_client, deps):
 # --------------------------------------------------------------------------
 
 
-def test_new_conversation_is_written_only_after_stream_ends(api_client, deps):
-    """新会话：流跑完才有 conversations 1 行 + messages 2 行，且 user 在前。"""
+def test_turn_is_written_only_after_stream_ends(api_client, deps):
+    """流跑完才有 messages 2 行，且 user 在前；done 帧只回 notebook_id。"""
     notebook_id = deps.notebook()
 
     resp = api_client.post(
@@ -332,44 +268,27 @@ def test_new_conversation_is_written_only_after_stream_ends(api_client, deps):
 
     done = [frame for frame in parse_sse(resp.text) if frame["type"] == "done"]
     assert len(done) == 1
-    conversation_id = done[0]["conversation_id"]
+    # 契约：done 帧只带 notebook_id，conversation_id 不许再出现
+    assert done[0]["notebook_id"] == notebook_id
+    assert "conversation_id" not in done[0]
 
-    # done 帧里的 id 与库里那行会话是同一个
-    assert list(deps.repository.conversations) == [conversation_id]
-    rows = deps.repository.messages[conversation_id]
+    rows = deps.repository.rows(notebook_id)
     assert [row["role"] for row in rows] == ["user", "assistant"]
     assert rows[0]["content"] == "第一问"
     assert rows[1]["content"] == FIXED_ANSWER
     # 提问必须排在回答前面：同一时间戳下顺序由随机 UUID 决定
     assert rows[0]["created_at"] < rows[1]["created_at"]
-    assert [call["is_new"] for call in deps.repository.write_calls] == [True]
+    # write_turn 不再建任何「会话行」：参数里既没有 is_new 也没有 title
+    assert "is_new" not in deps.repository.write_calls[0]
+    assert "title" not in deps.repository.write_calls[0]
 
 
 @pytest.mark.asyncio
-async def test_prepare_generates_new_conversation_without_writing(deps):
-    """prepare 的新会话分支只生成 id：库里查不到它，历史直接视为空。"""
+async def test_prepare_loads_history_from_the_notebook(deps):
+    """prepare 只做两件事：判归属 + 读本笔记本历史（没有第二层 id 要定位）。"""
     notebook_id = deps.notebook()
-
-    prepared = await chat_service.prepare(
-        chat_service.ChatTurn(user_id="alice", notebook_id=notebook_id, message="第一问"),
-        repository=deps.repository,
-        notebooks=deps.notebooks,
-    )
-
-    assert prepared.is_new is True
-    assert prepared.history == []
-    uuid.UUID(prepared.conversation_id)  # 是合法 UUID
-    assert deps.repository.conversations == {}
-    assert deps.repository.messages == {}
-
-
-@pytest.mark.asyncio
-async def test_prepare_existing_conversation_is_not_new(deps):
-    """续聊分支：is_new=False，历史照常从库里读。"""
-    notebook_id = deps.notebook()
-    conversation_id = await deps.repository.create_conversation(notebook_id, "旧会话")
     deps.repository.seed_history(
-        conversation_id, [("user", "上一问"), ("assistant", "上一答")]
+        notebook_id, [("user", "上一问"), ("assistant", "上一答")]
     )
 
     prepared = await chat_service.prepare(
@@ -377,14 +296,12 @@ async def test_prepare_existing_conversation_is_not_new(deps):
             user_id="alice",
             notebook_id=notebook_id,
             message="追问",
-            conversation_id=conversation_id,
         ),
         repository=deps.repository,
         notebooks=deps.notebooks,
     )
 
-    assert prepared.is_new is False
-    assert prepared.conversation_id == conversation_id
+    assert prepared.notebook_id == notebook_id
     assert [row["content"] for row in prepared.history] == ["上一问", "上一答"]
 
 
@@ -413,10 +330,9 @@ def test_graph_failure_writes_a_failed_turn_instead_of_nothing(api_client, deps,
     # 失败写库恰好一次（执行器是唯一调用点）
     assert len(deps.repository.write_calls) == 1
     call = deps.repository.write_calls[0]
-    assert call["is_new"] is True
+    assert call["notebook_id"] == notebook_id
     assert call["status"] == "failed"
-    conversation_id = call["conversation_id"]
-    rows = deps.repository.messages[conversation_id]
+    rows = deps.repository.rows(notebook_id)
     assert [row["role"] for row in rows] == ["user", "assistant"]
     assert rows[1]["status"] == "failed"
     assert rows[1]["content"].startswith("生成失败：")
@@ -445,9 +361,7 @@ async def test_closing_stream_early_writes_interrupted(deps):
     await agen.aclose()
     await _drain_background()
 
-    conversation_id = prepared.conversation_id
-    assert conversation_id in deps.repository.conversations
-    rows = deps.repository.messages[conversation_id]
+    rows = deps.repository.rows(prepared.notebook_id)
     assert [row["role"] for row in rows] == ["user", "assistant"]
     assert rows[1]["status"] == "interrupted"
     assert rows[1]["error_code"] == "cancelled"
@@ -476,181 +390,41 @@ async def test_breaking_out_of_stream_writes_interrupted(deps):
         await agen.aclose()
     await _drain_background()
 
-    rows = deps.repository.messages[prepared.conversation_id]
+    rows = deps.repository.rows(prepared.notebook_id)
     assert rows[1]["status"] == "interrupted"
     assert rows[1]["content"] == "".join(seen)
     assert [run["status"] for run in deps.repository.runs] == ["interrupted"]
 
 
-def test_second_round_reuses_conversation_and_appends_two_messages(api_client, deps):
-    """已有会话的第二轮：不新建 conversation，只多 2 条 message，is_new=False。"""
+def test_second_round_appends_two_messages_in_place(api_client, deps):
+    """同一笔记本的第二轮：行数 +2，不新建任何容器（笔记本本来就只有一个）。"""
     notebook_id = deps.notebook()
     headers = headers_for("alice")
 
-    conversation_id = api_client.post(
+    api_client.post(
         f"/api/notebooks/{notebook_id}/chat",
         json={"message": "第一问"},
         headers=headers,
-    ).json()["conversation_id"]
-
+    )
     second = api_client.post(
         f"/api/notebooks/{notebook_id}/chat",
-        json={"message": "第二问", "conversation_id": conversation_id},
+        json={"message": "第二问"},
         headers=headers,
     )
     assert second.status_code == 200, second.text
 
-    assert list(deps.repository.conversations) == [conversation_id]
-    rows = deps.repository.messages[conversation_id]
+    rows = deps.repository.rows(notebook_id)
     assert [row["role"] for row in rows] == ["user", "assistant", "user", "assistant"]
-    assert [call["is_new"] for call in deps.repository.write_calls] == [True, False]
+    # 两次都写同一个 notebook_id（没有第二个 id 可以出现）
+    assert [call["notebook_id"] for call in deps.repository.write_calls] == [
+        notebook_id,
+        notebook_id,
+    ]
 
 
 # --------------------------------------------------------------------------
 # 会话管理：重命名 / 置顶 / 删除（B3）
 # --------------------------------------------------------------------------
-
-
-def test_conversation_can_be_renamed(api_client, deps):
-    """改名后返回更新后的摘要，列表也立刻反映新标题。"""
-    notebook_id = deps.notebook()
-    headers = headers_for("alice")
-    conversation_id = new_conversation(api_client, notebook_id, "原问题")
-
-    resp = api_client.patch(
-        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}",
-        json={"title": "  新标题  "},
-        headers=headers,
-    )
-
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["conversation_id"] == conversation_id
-    assert body["title"] == "新标题"  # 前后空白被 strip
-    assert body["is_pinned"] is False
-    assert body["message_count"] == 2
-    assert body["created_at"] and body["last_message_at"]
-
-    listing = api_client.get(
-        f"/api/notebooks/{notebook_id}/conversations", headers=headers
-    ).json()["conversations"]
-    assert listing[0]["title"] == "新标题"
-    assert listing[0]["is_pinned"] is False
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {},  # 两个字段都没给：空 PATCH 是客户端 bug
-        {"title": "   "},  # strip 后为空
-        {"title": "长" * 101},  # 超过 100 字（不静默截断）
-    ],
-)
-def test_conversation_patch_rejects_bad_payload(api_client, deps, payload):
-    notebook_id = deps.notebook()
-    headers = headers_for("alice")
-    conversation_id = new_conversation(api_client, notebook_id, "问一句")
-
-    resp = api_client.patch(
-        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}",
-        json=payload,
-        headers=headers,
-    )
-
-    assert resp.status_code == 422, resp.text
-    assert resp.json()["code"] == 422
-
-
-def test_pinned_conversation_sorts_first_and_unpin_restores(api_client, deps):
-    """置顶排最前；取消置顶后回到按最近消息的排序。"""
-    notebook_id = deps.notebook()
-    headers = headers_for("alice")
-
-    first = new_conversation(api_client, notebook_id, "第一问")
-    second = new_conversation(api_client, notebook_id, "第二问")
-    third = new_conversation(api_client, notebook_id, "第三问")
-    assert list_ids(api_client, notebook_id) == [third, second, first]
-
-    pinned = api_client.patch(
-        f"/api/notebooks/{notebook_id}/conversations/{first}",
-        json={"is_pinned": True},
-        headers=headers,
-    )
-    assert pinned.status_code == 200, pinned.text
-    assert pinned.json()["is_pinned"] is True
-    assert list_ids(api_client, notebook_id) == [first, third, second]
-
-    unpinned = api_client.patch(
-        f"/api/notebooks/{notebook_id}/conversations/{first}",
-        json={"is_pinned": False},
-        headers=headers,
-    )
-    assert unpinned.status_code == 200, unpinned.text
-    assert unpinned.json()["is_pinned"] is False
-    assert list_ids(api_client, notebook_id) == [third, second, first]
-
-
-def test_conversation_patch_and_delete_require_ownership(api_client, deps):
-    """跨账号 403；同一用户拿别的笔记本的会话 id 则 404（不区分 403）。"""
-    alice = headers_for("alice")
-
-    bob_notebook = deps.notebook("bob")
-    bob_conversation = new_conversation(api_client, bob_notebook, "bob 的提问", user="bob")
-
-    for method, kwargs in (("patch", {"json": {"title": "改"}}), ("delete", {})):
-        resp = getattr(api_client, method)(
-            f"/api/notebooks/{bob_notebook}/conversations/{bob_conversation}",
-            headers=alice,
-            **kwargs,
-        )
-        assert resp.status_code == 403, resp.text
-        assert resp.json()["code"] == 403
-    # bob 的会话没被 alice 动过
-    assert bob_conversation in deps.repository.conversations
-
-    mine = deps.notebook()
-    other = deps.notebook()
-    conversation_id = new_conversation(api_client, mine, "我的提问")
-
-    patched = api_client.patch(
-        f"/api/notebooks/{other}/conversations/{conversation_id}",
-        json={"title": "改"},
-        headers=alice,
-    )
-    assert patched.status_code == 404
-    deleted = api_client.delete(
-        f"/api/notebooks/{other}/conversations/{conversation_id}", headers=alice
-    )
-    assert deleted.status_code == 404
-
-
-def test_delete_conversation_removes_it_and_second_delete_is_404(api_client, deps):
-    notebook_id = deps.notebook()
-    headers = headers_for("alice")
-    conversation_id = new_conversation(api_client, notebook_id, "要删的会话")
-    assert len(deps.repository.messages[conversation_id]) == 2
-
-    resp = api_client.delete(
-        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}", headers=headers
-    )
-
-    assert resp.status_code == 204, resp.text
-    assert resp.content == b""
-    assert conversation_id not in deps.repository.conversations
-    assert conversation_id not in deps.repository.messages
-    assert list_ids(api_client, notebook_id) == []
-
-    # 第二次删除按 404（不是幂等 204）
-    again = api_client.delete(
-        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}", headers=headers
-    )
-    assert again.status_code == 404
-    # 历史消息也取不到了
-    messages = api_client.get(
-        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}/messages",
-        headers=headers,
-    )
-    assert messages.status_code == 404
 
 
 # --------------------------------------------------------------------------
@@ -659,17 +433,16 @@ def test_delete_conversation_removes_it_and_second_delete_is_404(api_client, dep
 
 
 def test_regenerate_replaces_last_answer_without_duplicating_question(api_client, deps):
-    """单轮会话重新生成：user 行还是 1 条，assistant 还是 1 条，内容换新。"""
+    """单轮对话重新生成：user 行还是 1 条，assistant 还是 1 条，内容换新。"""
     notebook_id = deps.notebook()
     headers = headers_for("alice")
-    conversation_id = new_conversation(api_client, notebook_id, "第一问")
+    chat_once(api_client, notebook_id, "第一问")
 
     deps.llm.answer_pieces = ["重新生成的回答。"]
     resp = api_client.post(
         f"/api/notebooks/{notebook_id}/chat/stream",
         json={
             "message": "请求体里的这句必须被忽略",
-            "conversation_id": conversation_id,
             "regenerate": True,
         },
         headers=headers,
@@ -679,29 +452,27 @@ def test_regenerate_replaces_last_answer_without_duplicating_question(api_client
     frames = parse_sse(resp.text)
     done = [frame for frame in frames if frame["type"] == "done"]
     assert len(done) == 1
-    assert done[0]["conversation_id"] == conversation_id
+    assert done[0]["notebook_id"] == notebook_id
+    assert "conversation_id" not in done[0]
 
-    rows = deps.repository.messages[conversation_id]
+    rows = deps.repository.rows(notebook_id)
     # 提问没有重复、回答被原地替换（不是又追加一条）
     assert [row["role"] for row in rows] == ["user", "assistant"]
     assert [row["content"] for row in rows] == ["第一问", "重新生成的回答。"]
     assert deps.repository.write_calls[-1]["replace_last_assistant"] is True
     assert deps.repository.write_calls[-1]["user_message"] is None
-    # 列表里仍然只有这一个会话，标题也没被重新生成改掉
-    assert list(deps.repository.conversations) == [conversation_id]
-    assert deps.repository.conversations[conversation_id]["title"] == "第一问"
 
 
 def test_regenerate_prompt_excludes_previous_answer(api_client, deps):
-    """两轮会话重新生成：prompt 里不能出现上一版回答，提问只能出现一次。"""
+    """两轮对话重新生成：prompt 里不能出现上一版回答，提问只能出现一次。"""
     notebook_id = deps.notebook()
     headers = headers_for("alice")
-    conversation_id = new_conversation(api_client, notebook_id, "第一问")
+    chat_once(api_client, notebook_id, "第一问")
 
     deps.llm.answer_pieces = ["第二轮的旧回答。"]
     api_client.post(
         f"/api/notebooks/{notebook_id}/chat",
-        json={"message": "第二问", "conversation_id": conversation_id},
+        json={"message": "第二问"},
         headers=headers,
     )
 
@@ -710,7 +481,6 @@ def test_regenerate_prompt_excludes_previous_answer(api_client, deps):
         f"/api/notebooks/{notebook_id}/chat/stream",
         json={
             "message": "忽略我",
-            "conversation_id": conversation_id,
             "regenerate": True,
         },
         headers=headers,
@@ -727,7 +497,7 @@ def test_regenerate_prompt_excludes_previous_answer(api_client, deps):
     assert sum("第二问" in message["content"] for message in messages) == 1
 
     # 库里：上一轮回答保留，末尾旧回答被换成新的
-    rows = deps.repository.messages[conversation_id]
+    rows = deps.repository.rows(notebook_id)
     assert [row["role"] for row in rows] == ["user", "assistant", "user", "assistant"]
     assert [row["content"] for row in rows] == [
         "第一问",
@@ -737,39 +507,13 @@ def test_regenerate_prompt_excludes_previous_answer(api_client, deps):
     ]
 
 
-def test_regenerate_requires_conversation_id(api_client, deps):
-    """缺 conversation_id 在开流前就 422，不是一个 error 帧。"""
-    notebook_id = deps.notebook()
-
-    resp = api_client.post(
-        f"/api/notebooks/{notebook_id}/chat/stream",
-        json={"message": "重跑", "regenerate": True},
-        headers=headers_for("alice"),
-    )
-
-    assert resp.status_code == 422, resp.text
-    assert resp.json()["code"] == 422
-    # 没开流，也没建任何会话
-    assert deps.repository.conversations == {}
-
-
 def test_regenerate_without_question_is_422(api_client, deps):
-    """会话里一条 user 消息都没有：没有可重新生成的提问。"""
+    """空笔记本（一条 user 消息都没有）：没有可重新生成的提问，开流前 422。"""
     notebook_id = deps.notebook()
-    conversation_id = str(uuid.uuid4())
-    deps.repository.conversations[conversation_id] = {
-        "conversation_id": conversation_id,
-        "notebook_id": notebook_id,
-        "title": "空会话",
-        "is_pinned": False,
-        "created_at": datetime.utcnow(),
-        "last_message_at": None,
-    }
-    deps.repository.messages[conversation_id] = []
 
     resp = api_client.post(
         f"/api/notebooks/{notebook_id}/chat/stream",
-        json={"message": "随便", "conversation_id": conversation_id, "regenerate": True},
+        json={"message": "随便", "regenerate": True},
         headers=headers_for("alice"),
     )
 
@@ -778,47 +522,28 @@ def test_regenerate_without_question_is_422(api_client, deps):
 
 
 def test_regenerate_requires_ownership(api_client, deps):
-    """跨账号 403；跨笔记本的会话 id 404（与普通对话同一套口径）。"""
+    """别人的笔记本：重新生成同样是 404（与 chat / 读历史 / 改删同一口径）。"""
     alice = headers_for("alice")
 
     bob_notebook = deps.notebook("bob")
-    bob_conversation = new_conversation(api_client, bob_notebook, "bob 的提问", user="bob")
+    chat_once(api_client, bob_notebook, "bob 的提问", user="bob")
     cross_account = api_client.post(
         f"/api/notebooks/{bob_notebook}/chat/stream",
-        json={
-            "message": "重跑",
-            "conversation_id": bob_conversation,
-            "regenerate": True,
-        },
+        json={"message": "重跑", "regenerate": True},
         headers=alice,
     )
-    assert cross_account.status_code == 403
-    assert cross_account.json()["code"] == 403
-
-    mine = deps.notebook()
-    other = deps.notebook()
-    conversation_id = new_conversation(api_client, mine, "我的提问")
-    cross_notebook = api_client.post(
-        f"/api/notebooks/{other}/chat/stream",
-        json={
-            "message": "重跑",
-            "conversation_id": conversation_id,
-            "regenerate": True,
-        },
-        headers=alice,
-    )
-    assert cross_notebook.status_code == 404
-    assert cross_notebook.json()["code"] == 404
+    assert cross_account.status_code == 404
+    assert cross_account.json()["code"] == 404
 
 
 def test_regenerate_without_trailing_answer_appends_one(api_client, deps):
     """历史遗留「有提问没回答」：只补写回答，绝不能删上一轮的回答。"""
     notebook_id = deps.notebook()
     headers = headers_for("alice")
-    conversation_id = new_conversation(api_client, notebook_id, "第一问")
+    chat_once(api_client, notebook_id, "第一问")
 
     # 造一条没有回答的提问（正常链路不会出现；取消语义是不留痕，这里模拟旧数据）
-    deps.repository.messages[conversation_id].append(
+    deps.repository.rows(notebook_id).append(
         {
             "role": "user",
             "content": "第二问",
@@ -832,12 +557,12 @@ def test_regenerate_without_trailing_answer_appends_one(api_client, deps):
     deps.llm.answer_pieces = ["补写的回答。"]
     resp = api_client.post(
         f"/api/notebooks/{notebook_id}/chat/stream",
-        json={"message": "重跑", "conversation_id": conversation_id, "regenerate": True},
+        json={"message": "重跑", "regenerate": True},
         headers=headers,
     )
 
     assert resp.status_code == 200, resp.text
-    rows = deps.repository.messages[conversation_id]
+    rows = deps.repository.rows(notebook_id)
     assert [row["role"] for row in rows] == ["user", "assistant", "user", "assistant"]
     assert rows[1]["content"] == FIXED_ANSWER  # 上一轮回答没被误删
     assert rows[-1]["content"] == "补写的回答。"
@@ -856,9 +581,9 @@ def test_failed_regenerate_keeps_the_old_answer_and_only_writes_run(
     import api.chat as chat_module
 
     notebook_id = deps.notebook()
-    conversation_id = new_conversation(api_client, notebook_id, "第一问")
+    chat_once(api_client, notebook_id, "第一问")
 
-    rows_before = [dict(row) for row in deps.repository.messages[conversation_id]]
+    rows_before = [dict(row) for row in deps.repository.rows(notebook_id)]
     calls_before = list(deps.repository.write_calls)
     runs_before = len(deps.repository.runs)
     assert [row["status"] for row in rows_before] == ["ok", "ok"]
@@ -868,7 +593,6 @@ def test_failed_regenerate_keeps_the_old_answer_and_only_writes_run(
         f"/api/notebooks/{notebook_id}/chat/stream",
         json={
             "message": "请求体里的这句必须被忽略",
-            "conversation_id": conversation_id,
             "regenerate": True,
         },
         headers=headers_for("alice"),
@@ -880,13 +604,13 @@ def test_failed_regenerate_keeps_the_old_answer_and_only_writes_run(
     assert frames[0]["code"] == "internal"
 
     # 消息行数与内容全不变：旧回答还在，没有被失败文案替换
-    assert deps.repository.messages[conversation_id] == rows_before
+    assert deps.repository.rows(notebook_id) == rows_before
     # 没有任何消息写入（失败写库的唯一调用点在执行器，而回调这里返回了 None）
     assert deps.repository.write_calls == calls_before
-    # 只多一条 failed 运行记录，仍挂在同一个会话上
+    # 只多一条 failed 运行记录，仍挂在同一个笔记本上
     assert len(deps.repository.runs) == runs_before + 1
     run = deps.repository.runs[-1]
-    assert run["conversation_id"] == conversation_id
+    assert run["notebook_id"] == notebook_id
     assert run["status"] == "failed"
     assert run["error_code"] == "internal"
     assert run["attempt_no"] == 1
@@ -914,8 +638,7 @@ def test_retry_after_failure_replaces_the_failed_answer_in_place(
         headers=headers_for("alice"),
     )
     assert failed.status_code == 200
-    conversation_id = deps.repository.write_calls[-1]["conversation_id"]
-    assert [row["status"] for row in deps.repository.messages[conversation_id]] == [
+    assert [row["status"] for row in deps.repository.rows(notebook_id)] == [
         "ok",
         "failed",
     ]
@@ -926,7 +649,6 @@ def test_retry_after_failure_replaces_the_failed_answer_in_place(
         f"/api/notebooks/{notebook_id}/chat/stream",
         json={
             "message": "请求体里的这句必须被忽略",
-            "conversation_id": conversation_id,
             "regenerate": True,
         },
         headers=headers_for("alice"),
@@ -934,7 +656,7 @@ def test_retry_after_failure_replaces_the_failed_answer_in_place(
     assert retry.status_code == 200
     assert [frame["type"] for frame in parse_sse(retry.text)][-1] == "done"
 
-    rows = deps.repository.messages[conversation_id]
+    rows = deps.repository.rows(notebook_id)
     assert [row["role"] for row in rows] == ["user", "assistant"], "重试新增了提问行"
     assert rows[0]["content"] == "第一问"
     assert rows[1]["status"] == "ok"
@@ -947,12 +669,8 @@ def test_retry_after_failure_replaces_the_failed_answer_in_place(
 async def test_cancelled_regenerate_keeps_old_answer(deps):
     """重新生成跑到一半断开：库里的旧回答原样保留，也不多写新回答。"""
     notebook_id = deps.notebook()
-    conversation_id = await deps.repository.create_conversation(notebook_id, "会话")
     await deps.repository.write_turn(
-        conversation_id=conversation_id,
         notebook_id=notebook_id,
-        is_new=False,
-        title="会话",
         user_message="第一问",
         answer="旧回答",
         sources=[],
@@ -966,7 +684,6 @@ async def test_cancelled_regenerate_keeps_old_answer(deps):
             user_id="alice",
             notebook_id=notebook_id,
             message="请求体里的这句必须被忽略",
-            conversation_id=conversation_id,
             regenerate=True,
         ),
         repository=deps.repository,
@@ -985,7 +702,7 @@ async def test_cancelled_regenerate_keeps_old_answer(deps):
     await agen.aclose()
     await _drain_background()
 
-    rows = deps.repository.messages[conversation_id]
+    rows = deps.repository.rows(notebook_id)
     assert [row["content"] for row in rows] == ["第一问", "旧回答"]
     assert deps.repository.write_calls == calls_before
 
@@ -1028,8 +745,8 @@ def test_assistant_message_persists_stages(api_client, deps):
     )
     assert resp.status_code == 200, resp.text
 
-    conversation_id = resp.json()["conversation_id"]
-    assistant = deps.repository.messages[conversation_id][1]
+
+    assistant = deps.repository.rows(notebook_id)[1]
 
     assert assistant["role"] == "assistant"
     stages = assistant.get("stages")
@@ -1048,7 +765,7 @@ def test_user_message_has_no_stages(api_client, deps):
         json={"message": "随便问问"},
         headers=headers_for("alice"),
     )
-    rows = deps.repository.messages[resp.json()["conversation_id"]]
+    rows = deps.repository.rows(notebook_id)
 
     assert rows[0]["role"] == "user"
     assert not rows[0].get("stages"), f"用户消息不该有 stages：{rows[0]}"
@@ -1069,8 +786,8 @@ def test_assistant_message_persists_selected_tools(api_client, deps):
     )
     assert resp.status_code == 200, resp.text
 
-    conversation_id = resp.json()["conversation_id"]
-    rows = deps.repository.messages[conversation_id]
+
+    rows = deps.repository.rows(notebook_id)
     assert rows[0]["selected_tools"] is None, "用户提问不该带工具列表"
     assert rows[1]["selected_tools"] == []
 
@@ -1085,10 +802,10 @@ def test_history_endpoint_returns_selected_tools(api_client, deps):
         json={"message": "问一句"},
         headers=headers_for("alice"),
     )
-    conversation_id = resp.json()["conversation_id"]
+    
 
     hist = api_client.get(
-        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}/messages",
+        f"/api/notebooks/{notebook_id}/messages",
         headers=headers_for("alice"),
     )
     assert hist.status_code == 200, hist.text
@@ -1116,10 +833,10 @@ def test_history_endpoint_returns_stages(api_client, deps):
         json={"message": "问一句"},
         headers=headers_for("alice"),
     )
-    conversation_id = resp.json()["conversation_id"]
+    
 
     hist = api_client.get(
-        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}/messages",
+        f"/api/notebooks/{notebook_id}/messages",
         headers=headers_for("alice"),
     )
     assert hist.status_code == 200, hist.text
@@ -1147,7 +864,7 @@ def test_stage_records_carry_real_data(api_client, deps):
         json={"message": "时间片"},
         headers=headers_for("alice"),
     )
-    rows = deps.repository.messages[resp.json()["conversation_id"]]
+    rows = deps.repository.rows(notebook_id)
     stages = rows[1]["stages"]
 
     joined = " | ".join(stages)

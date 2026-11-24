@@ -45,8 +45,8 @@ from services.account_service import AccountService
 from services.notebook_service import FILE_STORE_DIR
 from storage.models import (
     Chunk,
-    Conversation,
     DocumentFile,
+    GenerationRun,
     Message,
     Notebook,
     NotebookFile,
@@ -197,11 +197,10 @@ async def delete_account(
 
 
 async def seed_user_data(env: Env, username: str) -> None:
-    """给用户铺齐 notebook / file / chunk / conversation / message / preference。"""
+    """给用户铺齐 notebook / file / chunk / message / generation_run / preference。"""
     now = datetime.utcnow()
     notebook_id = uuid.uuid4()
     file_id = uuid.uuid4()
-    conversation_id = uuid.uuid4()
 
     async with env.db() as session:
         session.add(
@@ -247,23 +246,21 @@ async def seed_user_data(env: Env, username: str) -> None:
                 added_at=now,
             )
         )
-        session.add(
-            Conversation(
-                id=conversation_id,
-                notebook_id=notebook_id,
-                title="测试会话",
-                is_pinned=False,
-                created_at=now,
-                last_message_at=now,
-            )
-        )
-        await session.flush()
+        # 会话层已合并：消息与运行记录直接挂 notebook_id
         session.add(
             Message(
                 id=uuid.uuid4(),
-                conversation_id=conversation_id,
+                notebook_id=notebook_id,
                 role="user",
                 content="问一句",
+                created_at=now,
+            )
+        )
+        session.add(
+            GenerationRun(
+                id=uuid.uuid4(),
+                notebook_id=notebook_id,
+                status="completed",
                 created_at=now,
             )
         )
@@ -278,11 +275,10 @@ async def counts_for(env: Env, username: str) -> dict[str, int]:
         " (SELECT COUNT(*) FROM files WHERE user_id = :uid) AS files, "
         " (SELECT COUNT(*) FROM chunks WHERE file_id IN "
         "   (SELECT id FROM files WHERE user_id = :uid)) AS chunks, "
-        " (SELECT COUNT(*) FROM conversations WHERE notebook_id IN "
-        "   (SELECT id FROM notebooks WHERE user_id = :uid)) AS conversations, "
-        " (SELECT COUNT(*) FROM messages WHERE conversation_id IN "
-        "   (SELECT id FROM conversations WHERE notebook_id IN "
-        "     (SELECT id FROM notebooks WHERE user_id = :uid))) AS messages, "
+        " (SELECT COUNT(*) FROM messages WHERE notebook_id IN "
+        "   (SELECT id FROM notebooks WHERE user_id = :uid)) AS messages, "
+        " (SELECT COUNT(*) FROM generation_runs WHERE notebook_id IN "
+        "   (SELECT id FROM notebooks WHERE user_id = :uid)) AS generation_runs, "
         " (SELECT COUNT(*) FROM notebook_files WHERE notebook_id IN "
         "   (SELECT id FROM notebooks WHERE user_id = :uid)) AS notebook_files, "
         " (SELECT COUNT(*) FROM user_preferences WHERE user_id = :uid) AS user_preferences"
@@ -463,7 +459,13 @@ async def test_delete_account_removes_all_user_data(monkeypatch):
         before = await counts_for(env, username)
         assert all(
             before[key] > 0
-            for key in ("notebooks", "files", "chunks", "conversations", "messages")
+            for key in (
+                "notebooks",
+                "files",
+                "chunks",
+                "messages",
+                "generation_runs",
+            )
         ), before
         # 偏好缓存与登录失败计数也该随账号一起清掉
         await env.redis.set(PREFS_KEY.format(user_id=username), "cached")
@@ -477,8 +479,8 @@ async def test_delete_account_removes_all_user_data(monkeypatch):
             "notebooks": 0,
             "files": 0,
             "chunks": 0,
-            "conversations": 0,
             "messages": 0,
+            "generation_runs": 0,
             "notebook_files": 0,
             "user_preferences": 0,
         }, after

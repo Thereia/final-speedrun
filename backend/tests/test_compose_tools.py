@@ -74,7 +74,6 @@ def _state(content: str = "为什么用 A 不用 B？") -> dict:
     return {
         "user_id": "alice",
         "notebook_id": "nb-1",
-        "conversation_id": "conv-1",
         "learning_path": "C",
         "messages": [HumanMessage(content=content)],
         "retrieved_context": [

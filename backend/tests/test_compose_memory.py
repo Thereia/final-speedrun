@@ -91,7 +91,6 @@ def _state(messages):
     return {
         "user_id": "alice",
         "notebook_id": "nb-mem",
-        "conversation_id": "conv-mem",
         "learning_path": "C",
         "messages": messages,
         "retrieved_context": [],

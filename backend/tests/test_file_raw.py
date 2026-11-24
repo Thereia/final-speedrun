@@ -4,7 +4,7 @@
 page_number 翻页。这一组钉住五件事：
 
 1. 未登录 401；
-2. 别人的笔记本 403（与其它文件接口同口径，来自 require_notebook）；
+2. 别人的笔记本 404（与其它文件接口同口径，来自 require_notebook）；
 3. 文件不在这个笔记本里 404——不能因为 file 存在就 403，否则这个接口
    就成了跨笔记本的存在性探测信道；
 4. 正常下载 200，字节与上传一致，PDF 的 media_type 是 application/pdf；
@@ -13,7 +13,7 @@ page_number 翻页。这一组钉住五件事：
 另有一条钉路径安全：files.file_path 被写成存储目录之外的路径时按 404 处理，
 不能让脏数据把这个接口变成任意文件读取器。
 
-风格照 tests/test_conversation_archive.py：真实库 + 真实路由 + 函数级装配，
+风格照 tests/test_notebook_archive.py：真实库 + 真实路由 + 函数级装配，
 收尾 cleanup_user()。真实库不可达时整组 skip。
 """
 
@@ -96,12 +96,12 @@ async def test_raw_download_requires_login(monkeypatch, tmp_path):
 
 
 # --------------------------------------------------------------------------
-# 2. 别人的笔记本：403（与其它文件接口同口径）
+# 2. 别人的笔记本：404（与其它文件接口同口径）
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_raw_download_of_foreign_notebook_is_403(monkeypatch, tmp_path):
+async def test_raw_download_of_foreign_notebook_is_404(monkeypatch, tmp_path):
     alice, bob = unique_user("t_raw_a"), unique_user("t_raw_b")
     async with make_db() as db:
         try:
@@ -123,8 +123,8 @@ async def test_raw_download_of_foreign_notebook_is_403(monkeypatch, tmp_path):
                     headers=headers_for(alice),
                 )
 
-                assert resp.status_code == 403, resp.text
-                assert resp.json()["code"] == 403
+                assert resp.status_code == 404, resp.text
+                assert resp.json()["code"] == 404
         finally:
             await cleanup_user(db, alice)
             await cleanup_user(db, bob)

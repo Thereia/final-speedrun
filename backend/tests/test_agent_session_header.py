@@ -1,4 +1,4 @@
-"""Agent 节点把 state["conversation_id"] 传到出网请求的会话头。
+"""Agent 节点把 state["notebook_id"] 传到出网请求的会话头。
 
 接缝同样在网络层：把节点内部的 ChatClient 换成真实实例 + MockTransport，
 断言节点执行后 provider 实际收到的头。不 mock 节点逻辑本身。
@@ -96,16 +96,15 @@ class _Msg:
         self.content = content
 
 
-def _state(conversation_id: str) -> dict:
+def _state(notebook_id: str) -> dict:
     """节点直调用时的最小状态。
 
-    会话标识在节点里叫 conversation_id（ADR-001：会话有实体了），它同时是
-    provider 侧按对话区分的请求头取值，角色与改造前的 session_id 相同。
+    会话层已合并进笔记本：notebook_id 同时是 provider 侧按对话区分的请求头
+    取值，角色与改造前的 session_id / conversation_id 相同。
     """
     return {
         "user_id": "alice",
-        "notebook_id": "nb-test",
-        "conversation_id": conversation_id,
+        "notebook_id": notebook_id,
         "learning_path": "C",
         "messages": [_Msg("进程调度是什么")],
         "retrieved_context": [{"content": "进程调度是操作系统的核心功能。"}],
@@ -120,8 +119,8 @@ def _state(conversation_id: str) -> dict:
     }
 
 
-def test_compose_forwards_conversation_id(monkeypatch):
-    """生成节点拿到的 state['conversation_id'] 必须真的出现在发给 provider 的头上。"""
+def test_compose_forwards_notebook_id(monkeypatch):
+    """生成节点拿到的 state['notebook_id'] 必须真的出现在发给 provider 的头上。"""
     seen = _install_client(monkeypatch)
     state = _state("sess-NODE-1")
     state["retrieved_context"] = [
@@ -133,11 +132,11 @@ def test_compose_forwards_conversation_id(monkeypatch):
     assert seen == ["sess-NODE-1"]
 
 
-def test_two_conversations_never_share_a_header(monkeypatch):
-    """同一份代码跑两个会话，出网头必须跟着 state 走，不能粘住上一个会话。"""
+def test_two_notebooks_never_share_a_header(monkeypatch):
+    """同一份代码跑两个笔记本，出网头必须跟着 state 走，不能粘住上一个。"""
     seen = _install_client(monkeypatch)
-    for conversation_id in ("sess-NODE-1", "sess-NODE-2"):
-        state = _state(conversation_id)
+    for notebook_id in ("sess-NODE-1", "sess-NODE-2"):
+        state = _state(notebook_id)
         state["retrieved_context"] = [
             {"number": 1, "doc_title": "讲义", "page_number": 3, "content": "原文"}
         ]

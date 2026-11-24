@@ -53,10 +53,7 @@ class TurnStore(Protocol):
     async def write_turn(
         self,
         *,
-        conversation_id: str,
         notebook_id: str,
-        is_new: bool,
-        title: str,
         answer: str,
         user_message: str | None = None,
         sources: list[dict] | None = None,
@@ -76,7 +73,7 @@ class TurnStore(Protocol):
     async def write_run(
         self,
         *,
-        conversation_id: str,
+        notebook_id: str,
         status: str,
         attempt_no: int = 1,
         step_count: int = 1,
@@ -89,6 +86,6 @@ class TurnStore(Protocol):
         """写一条生成终态记录：只写 completed / failed，从不写 running。
 
         参数形状与 ChatRepository.write_run 逐字一致。执行器在成功轮里只用
-        conversation_id + status + 三个数字（首字耗时、整轮耗时、帧数）。
+        notebook_id + status + 三个数字（首字耗时、整轮耗时、帧数）。
         """
         ...

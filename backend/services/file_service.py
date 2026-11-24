@@ -77,7 +77,7 @@ class FileService:
         Returns:
             {"file_id", "title", "chunk_count", "deduped", "category"}
         """
-        # 归属先判：删/传别人的笔记本都要 403，不要等到落盘之后
+        # 归属先判：删/传别人的笔记本一律 404（与其它入口同一口径），不要等到落盘之后
         await self.notebook_service.require_notebook(notebook_id, user_id)
 
         if category not in ("material", "exam"):
@@ -278,9 +278,9 @@ class FileService:
 
         三道校验缺一不可，失败一律 404「文件不存在」：
 
-        1. 笔记本归属复用 require_notebook：不存在 404、他人所有 403（与其它
-           文件接口同口径）；
-        2. 文件必须在这个笔记本里。如果 file 存在但不在该笔记本就返回 403，
+        1. 笔记本归属复用 require_notebook：不存在与他人所有都是 404（与其它
+           入口同一口径，不留 403/404 的分叉）；
+        2. 文件必须在这个笔记本里。如果 file 存在但不在该笔记本同样返回 404，
            接口就成了跨笔记本的存在性探测信道；
         3. file_path 来自数据库，解析后必须仍在 file_store_dir 内。脏数据不能
            把这个接口变成任意文件读取器。

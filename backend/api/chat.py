@@ -1,20 +1,21 @@
-"""对话 HTTP 适配层（笔记本内对话 + 历史会话）。
+"""对话 HTTP 适配层（笔记本内对话 + 历史消息）。
 
-路径按 ADR-001 的契约挂在笔记本下：
+路径按 ADR-001 的契约挂在笔记本下，而「会话」这一层已经合并进笔记本：
 
     POST /api/notebooks/{notebook_id}/chat                       一次性 JSON
     POST /api/notebooks/{notebook_id}/chat/stream                SSE 逐帧
-    GET  /api/notebooks/{notebook_id}/conversations              历史会话列表
-    GET  /api/notebooks/{notebook_id}/conversations/{id}/messages 某个会话的消息
-    PATCH  .../conversations/{id}                                重命名 / 置顶 / 归档
-    DELETE .../conversations/{id}                                删除会话及其消息
+    GET  /api/notebooks/{notebook_id}/messages                   本笔记本的全部消息
+
+笔记本自己的列表 / 详情 / 改名 / 置顶 / 归档 / 删除在 api/notebooks.py；
+三个 /conversations 端点已随 conversations 表一起删除。
 
 这里只做三件事：参数校验、身份注入、把服务层的结果编码成 JSON 或 SSE。
-归属校验、会话定位、历史加载、消息落库都在 services/chat_service.py——两个对话
-端点共用同一条执行路径，新增端点不会复制业务逻辑。
+归属校验、历史加载、消息落库都在 services/chat_service.py——两个对话端点共用
+同一条执行路径，新增端点不会复制业务逻辑。
 
 请求体里没有 document_ids：检索范围就是所在笔记本的全部文件；也没有 user_id：
-身份一律取 JWT；会话标识叫 conversation_id（早期的 session_id 已废弃）。
+身份一律取 JWT；也**没有 conversation_id**：本笔记本就是这段对话，双 id 传参
+已随会话层一起删掉。
 """
 
 import json
@@ -23,7 +24,7 @@ from typing import AsyncIterator, Literal
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 
 from agent import events
 from agent.failures import error_code_for, failure_message
@@ -33,13 +34,10 @@ from services.chat_service import (
     default_graph as graph,  # 模块级持有，测试可整体替换
     default_learner as learner,
     default_repository as repository,
-    delete_conversation,
-    list_conversations,
-    load_conversation_messages,
+    load_history,
     prepare,
     run,
     stream_events,
-    update_conversation,
 )
 from services.notebook_service import notebook_service as notebooks
 
@@ -52,10 +50,8 @@ class ChatRequest(BaseModel):
     # 上游返回 400 后再以 error 帧透出给用户（实测 5 万字符会触发）。
     message: str = Field(min_length=1, max_length=4000)
     learning_path: Literal["A", "B", "C"] = "C"
-    # 空/缺省 = 在本笔记本内新开会话；给定则续聊（不属于本笔记本时按 404 处理）
-    conversation_id: str | None = None
-    # 重新生成上一条回答：必须带 conversation_id（缺失在开流前 422），message 被
-    # 忽略——本轮提问取库里最后一条 user 消息，旧回答被新回答原地替换。
+    # 重新生成上一条回答：message 被忽略——本轮提问取库里最后一条 user 消息，
+    # 旧回答被新回答原地替换。空笔记本（没有 user 消息）在开流前 422。
     regenerate: bool = False
 
 
@@ -77,46 +73,12 @@ class ChatSource(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    conversation_id: str
+    notebook_id: str
     response: str
     knowledge_points: list[str] = []
     selected_tools: list[str] = []
     # 本轮答案引用的检索片段（只含当前笔记本内命中的 chunk）
     sources: list[ChatSource] = []
-
-
-class ConversationItem(BaseModel):
-    conversation_id: str
-    title: str | None = None
-    created_at: str | None = None
-    last_message_at: str | None = None
-    message_count: int = 0
-    # 置顶会话在列表里排最前；前端据此渲染图钉状态
-    is_pinned: bool = False
-    # 已归档会话仍在列表里（前端自己分组），排序口径不受归档影响
-    is_archived: bool = False
-
-
-class ConversationUpdate(BaseModel):
-    """PATCH 请求体：三个字段至少给一个，否则 422（空 PATCH 是客户端 bug）。"""
-
-    title: str | None = None
-    is_pinned: bool | None = None
-    is_archived: bool | None = None
-
-    @model_validator(mode="after")
-    def _require_at_least_one_field(self):
-        if (
-            self.title is None
-            and self.is_pinned is None
-            and self.is_archived is None
-        ):
-            raise ValueError("至少提供 title、is_pinned 或 is_archived 之一")
-        return self
-
-
-class ConversationListResponse(BaseModel):
-    conversations: list[ConversationItem]
 
 
 class MessageItem(BaseModel):
@@ -145,7 +107,6 @@ def _turn(notebook_id: str, req: ChatRequest, current_user: str) -> ChatTurn:
         notebook_id=notebook_id,
         message=req.message,
         learning_path=req.learning_path,
-        conversation_id=req.conversation_id or "",
         regenerate=req.regenerate,
     )
 
@@ -163,8 +124,8 @@ async def chat(
     - 路径 B：应试驱动（考点冲刺）
     - 路径 C：日常学习（讲解+练习）
 
-    归属人取自 JWT；笔记本不属于当前用户返回 403，不存在返回 404。会话只能在
-    自己的笔记本内续聊，跨笔记本的 conversation_id 一律 404。
+    归属人取自 JWT；查不到或不是当前用户的笔记本都返回 404（不区分 403，
+    探测面更小）。
     """
     try:
         result = await run(
@@ -183,7 +144,7 @@ async def chat(
         raise HTTPException(status_code=500, detail=failure_message(e))
 
     return ChatResponse(
-        conversation_id=result.conversation_id,
+        notebook_id=result.notebook_id,
         response=result.response,
         knowledge_points=result.knowledge_points,
         selected_tools=result.selected_tools,
@@ -228,90 +189,23 @@ async def chat_stream(
     )
 
 
-@router.get("/{notebook_id}/conversations", response_model=ConversationListResponse)
-async def get_conversations(
+@router.get("/{notebook_id}/messages", response_model=MessageListResponse)
+async def get_messages(
     notebook_id: str,
     current_user: str = Depends(get_current_user),
 ):
-    """笔记本内的历史会话（左侧栏）：按最近消息倒序，含消息条数。
+    """本笔记本的全部消息（打开笔记本 / 刷新页面后回填界面）：assistant 行带 sources。
 
-    已归档的会话也返回（is_archived=True），前端自己分成「已归档」分组；
-    排序口径是 is_pinned DESC, last_message_at DESC NULLS LAST, created_at DESC。
+    取代了原来的 /conversations/{cid}/messages：笔记本就是这段对话，没有第二层 id。
+    归属判定与对话、文件、改删接口同一口径：不是自己的笔记本一律 404。
     """
-    items = await list_conversations(
+    items = await load_history(
         notebook_id,
-        current_user,
-        repository=repository,
-        notebooks=notebooks,
-    )
-    return ConversationListResponse(
-        conversations=[ConversationItem(**item) for item in items]
-    )
-
-
-@router.get(
-    "/{notebook_id}/conversations/{conversation_id}/messages",
-    response_model=MessageListResponse,
-)
-async def get_conversation_messages(
-    notebook_id: str,
-    conversation_id: str,
-    current_user: str = Depends(get_current_user),
-):
-    """某个历史会话的全部消息（切换会话后回填界面）：assistant 行带 sources。"""
-    items = await load_conversation_messages(
-        notebook_id,
-        conversation_id,
         current_user,
         repository=repository,
         notebooks=notebooks,
     )
     return MessageListResponse(messages=[MessageItem(**item) for item in items])
-
-
-@router.patch(
-    "/{notebook_id}/conversations/{conversation_id}",
-    response_model=ConversationItem,
-)
-async def patch_conversation(
-    notebook_id: str,
-    conversation_id: str,
-    req: ConversationUpdate,
-    current_user: str = Depends(get_current_user),
-):
-    """重命名 / 置顶 / 归档会话；三个字段至少给一个。
-
-    归属口径与读历史一致：别的笔记本的会话 id 一律 404，不给跨笔记本探测留信道。
-    标题为空或超过 100 字按 422 拒绝（不静默截断）。归档只改 archived_at，
-    不删消息、也不把会话从列表里摘掉。
-    """
-    data = await update_conversation(
-        notebook_id,
-        conversation_id,
-        current_user,
-        title=req.title,
-        is_pinned=req.is_pinned,
-        is_archived=req.is_archived,
-        repository=repository,
-        notebooks=notebooks,
-    )
-    return ConversationItem(**data)
-
-
-@router.delete("/{notebook_id}/conversations/{conversation_id}", status_code=204)
-async def remove_conversation(
-    notebook_id: str,
-    conversation_id: str,
-    current_user: str = Depends(get_current_user),
-):
-    """删除会话，连带它的全部消息。第二次删除（或别人的会话）返回 404。"""
-    await delete_conversation(
-        notebook_id,
-        conversation_id,
-        current_user,
-        repository=repository,
-        notebooks=notebooks,
-    )
 
 
 def _frame(event: dict) -> str:
@@ -353,7 +247,7 @@ async def _sse_frames(prepared) -> AsyncIterator[str]:
         logger.error(
             "chat_stream_failed",
             error=str(e),
-            conversation_id=getattr(prepared, "conversation_id", ""),
+            notebook_id=getattr(prepared, "notebook_id", ""),
         )
         # 分类与「失败行写什么 error_code」是同一个函数（agent/failures.py）：
         # 前端看到的 code 与库里的 error_code 因此不会各说各话。

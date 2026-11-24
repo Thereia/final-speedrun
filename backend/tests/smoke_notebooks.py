@@ -6,7 +6,7 @@
 - 同一内容挂到第二个笔记本，各自显示上传名
 - 删除文件：第一个笔记本只删关系，最后一个引用才删 files/chunks
 - 删笔记本级联清理
-- 越权 403 / 不存在 404（统一 envelope）
+- 越权 404 / 不存在 404（统一 envelope，不区分 403）
 
 用法：
     cd backend
@@ -190,10 +190,10 @@ def main() -> int:
 
     print("\n[5] 越权 / 不存在（统一 envelope）")
     r = c.get(f"/notebooks/{second_notebook}", headers=bob_headers)
-    check("访问他人笔记本 403", r.status_code == 403, f"{r.status_code} {r.text[:200]}")
+    check("访问他人笔记本 404", r.status_code == 404, f"{r.status_code} {r.text[:200]}")
     env = r.json()
-    check("403 envelope 含 code/message/trace_id",
-          env.get("code") == 403 and bool(env.get("message")) and bool(env.get("trace_id")))
+    check("404 envelope 含 code/message/trace_id",
+          env.get("code") == 404 and bool(env.get("message")) and bool(env.get("trace_id")))
     r = c.get(f"/notebooks/{uuid.uuid4()}", headers=alice_headers)
     check("不存在 404", r.status_code == 404 and r.json().get("code") == 404)
     r = c.get("/notebooks/not-a-uuid", headers=alice_headers)

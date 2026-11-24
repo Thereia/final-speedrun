@@ -60,9 +60,9 @@ async def get_file_raw(
 ):
     """按 id 取回原文件（前端原文定位：sources 里的 file_id + page_number）。
 
-    登录与笔记本归属都在服务层校验；文件不在这个笔记本里按 404 处理，不区分
-    403——否则 file_id 又会变成一条跨笔记本探测信道。inline 是为了让浏览器
-    直接预览 PDF，而不是每次弹「另存为」。
+    登录与笔记本归属都在服务层校验；文件不在这个笔记本里按 404 处理，也不区分
+    「别人的笔记本」——否则 file_id 又会变成一条跨笔记本探测信道。inline 是为了
+    让浏览器直接预览 PDF，而不是每次弹「另存为」。
     """
     raw = await file_service.open_for_download(
         notebook_id=notebook_id, user_id=current_user, file_id=file_id

@@ -158,8 +158,8 @@ def test_stream_endpoint_returns_event_stream_frames(client, redis, deps):
             assert frame["label"], f"阶段缺 label：{frame}"
 
 
-def test_done_frame_carries_conversation_id(client, redis, deps):
-    """done 帧用 conversation_id（旧字段 session_id 已按 ADR-001 改名）。"""
+def test_done_frame_carries_notebook_id(client, redis, deps):
+    """done 帧只带 notebook_id：session_id / conversation_id 都不许再出现。"""
     notebook_id = deps.notebook()
 
     resp = client.post(
@@ -171,9 +171,13 @@ def test_done_frame_carries_conversation_id(client, redis, deps):
     done = [f for f in parse_sse(resp.text) if f["type"] == "done"]
     assert len(done) == 1
     assert "session_id" not in done[0]
-    conversation_id = done[0]["conversation_id"]
-    # 会话确实落库了，且属于这个笔记本
-    assert deps.repository.conversations[conversation_id]["notebook_id"] == notebook_id
+    assert "conversation_id" not in done[0]
+    assert done[0]["notebook_id"] == notebook_id
+    # 消息确实落库了，且挂在这个笔记本下
+    assert [row["role"] for row in deps.repository.rows(notebook_id)] == [
+        "user",
+        "assistant",
+    ]
     # 证据直达后，图里不再有「提炼知识点 / 选工具」两步；两个字段保留为空列表
     assert done[0]["knowledge_points"] == []
     assert done[0]["selected_tools"] == []
@@ -222,7 +226,7 @@ def test_streaming_success_records_one_completed_run(client, redis, deps):
     runs = deps.repository.runs
     assert len(runs) == 1, f"成功一轮应当只写一条 run：{runs}"
     run = runs[0]
-    assert run["conversation_id"] == done["conversation_id"]
+    assert run["notebook_id"] == done["notebook_id"]
     assert run["status"] == "completed"
     assert run["attempt_no"] == 1
     assert run["message_id"] is None
@@ -265,7 +269,7 @@ def test_stream_and_json_endpoints_produce_the_same_answer(client, redis, deps):
     assert json_resp.json()["response"] == streamed_text
 
 
-def test_json_endpoint_returns_conversation_id_and_sources(client, redis, deps):
+def test_json_endpoint_returns_notebook_id_and_sources(client, redis, deps):
     notebook_id = deps.notebook()
     _seed_sources(deps, notebook_id)
 
@@ -277,7 +281,8 @@ def test_json_endpoint_returns_conversation_id_and_sources(client, redis, deps):
 
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body["conversation_id"]
+    assert body["notebook_id"]
+    assert "conversation_id" not in body
     assert body["response"] == FIXED_ANSWER
     assert [row["doc_title"] for row in body["sources"]] == ["操作系统", "操作系统"]
     # 契约字段逐个对上，前端不多不少刚够渲染（后两个是原文定位要的）
@@ -304,7 +309,9 @@ def test_chat_request_contract_has_no_user_id_or_document_ids():
     assert "user_id" not in fields
     assert "document_ids" not in fields
     assert "session_id" not in fields
-    assert {"message", "learning_path", "conversation_id"} <= set(fields)
+    # 双 id 传参已随会话层删除：请求体里没有 conversation_id
+    assert "conversation_id" not in fields
+    assert {"message", "learning_path"} <= set(fields)
 
 
 # --------------------------------------------------------------------------
@@ -399,10 +406,9 @@ def test_failed_new_question_leaves_a_retryable_failed_answer(
     call = deps.repository.write_calls[0]
     assert call["status"] == "failed"
     assert call["error_code"] == "internal"
-    assert call["is_new"] is True
+    assert call["notebook_id"] == notebook_id
 
-    conversation_id = call["conversation_id"]
-    rows = deps.repository.messages[conversation_id]
+    rows = deps.repository.rows(notebook_id)
     assert [row["role"] for row in rows] == ["user", "assistant"]
     assert rows[0]["content"] == "第一问"
     answer = rows[1]
@@ -416,7 +422,7 @@ def test_failed_new_question_leaves_a_retryable_failed_answer(
     # 运行记录：一条 failed，error_code 与消息行同一口径
     assert len(deps.repository.runs) == 1
     run = deps.repository.runs[0]
-    assert run["conversation_id"] == conversation_id
+    assert run["notebook_id"] == notebook_id
     assert run["status"] == "failed"
     assert run["error_code"] == answer["error_code"]
     assert run["attempt_no"] == 1
@@ -429,7 +435,7 @@ def test_failed_new_question_leaves_a_retryable_failed_answer(
 
     # 历史接口把 failed 行原样透出：前端据此渲染失败气泡 + 重试按钮
     hist = client.get(
-        f"/api/notebooks/{notebook_id}/conversations/{conversation_id}/messages",
+        f"/api/notebooks/{notebook_id}/messages",
         headers=headers_for("alice"),
     )
     assert hist.status_code == 200, hist.text
@@ -458,8 +464,7 @@ def test_failed_answer_text_hides_the_upstream_payload(client, redis, deps, monk
     frames = parse_sse(resp.text)
     assert frames[-1]["code"] == "upstream_error"
 
-    conversation_id = deps.repository.write_calls[0]["conversation_id"]
-    answer = deps.repository.messages[conversation_id][1]
+    answer = deps.repository.rows(notebook_id)[1]
     assert answer["status"] == "failed"
     assert answer["error_code"] == "upstream_error"
     assert len(answer["content"]) <= 200
@@ -581,7 +586,10 @@ def test_stream_requires_token(client, redis, deps):
 
 
 def test_stream_rejects_foreign_notebook_before_opening(client, redis, deps):
-    """别人的笔记本：流没打开就该拿到 403 envelope，而不是一个 error 帧。"""
+    """别人的笔记本：流没打开就该拿到 404 envelope，而不是一个 error 帧。
+
+    归属口径只有一条：不是我的 = 不存在（404），不再有 403 分叉。
+    """
     notebook_id = deps.notebook("bob")
 
     resp = client.post(
@@ -590,9 +598,9 @@ def test_stream_rejects_foreign_notebook_before_opening(client, redis, deps):
         headers=headers_for("alice"),
     )
 
-    assert resp.status_code == 403
+    assert resp.status_code == 404
     assert resp.content.decode().startswith('{"code"')  # 是 envelope，不是 SSE
-    assert resp.json()["code"] == 403
+    assert resp.json()["code"] == 404
 
 
 def test_stream_rejects_missing_notebook(client, redis, deps):
@@ -606,22 +614,17 @@ def test_stream_rejects_missing_notebook(client, redis, deps):
     assert resp.json()["code"] == 404
 
 
-def test_conversation_from_another_notebook_is_404(client, redis, deps):
-    """用别的笔记本的 conversation_id 续聊：按不存在处理，避免跨笔记本探测。"""
-    mine = deps.notebook()
-    other = deps.notebook()
-    foreign_conversation = asyncio.run(
-        deps.repository.create_conversation(other, "别人的会话")
-    )
+def test_foreign_notebook_chat_is_404_not_403(client, redis, deps):
+    """别人的笔记本在 JSON 端点与流式端点同形：都是 404，探测面只有一条。"""
+    other = deps.notebook("bob")
 
-    resp = client.post(
-        f"/api/notebooks/{mine}/chat/stream",
-        json={"message": "hi", "conversation_id": foreign_conversation},
-        headers=headers_for("alice"),
-    )
-
-    assert resp.status_code == 404
-    assert resp.json()["code"] == 404
+    for path in (
+        f"/api/notebooks/{other}/chat",
+        f"/api/notebooks/{other}/chat/stream",
+    ):
+        resp = client.post(path, json={"message": "hi"}, headers=headers_for("alice"))
+        assert resp.status_code == 404, (path, resp.text)
+        assert resp.json()["code"] == 404
 
 
 # --------------------------------------------------------------------------

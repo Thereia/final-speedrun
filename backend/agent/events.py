@@ -18,7 +18,7 @@
     {"type": "tool_call",   "name": "search_evidence", "arguments": {"query": "..."}}
     {"type": "tool_result", "name": "search_evidence", "ok": true, "detail": "新增 2 段"}
     {"type": "token",   "text": "时间片"}
-    {"type": "done",    "conversation_id": "...", "knowledge_points": [...], "selected_tools": [...]}
+    {"type": "done",    "notebook_id": "...", "knowledge_points": [...], "selected_tools": [...]}
     {"type": "error",   "message": "...", "code": "upstream_error"}   # code 可选
 """
 
@@ -119,19 +119,19 @@ def token(text: str) -> dict[str, Any]:
 
 def done(
     *,
-    conversation_id: str,
+    notebook_id: str,
     knowledge_points: Iterable[str] = (),
     selected_tools: Iterable[str] = (),
     invalid_citations: Iterable[int] = (),
 ) -> dict[str, Any]:
-    """收尾帧：告诉前端这轮用哪个会话续聊、抽到了哪些知识点、跑了哪些工具。
+    """收尾帧：告诉前端这轮更新了哪个笔记本、抽到了哪些知识点、跑了哪些工具。
 
-    字段名是 conversation_id（不是早期的 session_id）：会话现在有实体、有主键，
-    前端拿它去拉历史消息。
+    字段名是 notebook_id（不是早期的 session_id / conversation_id）：会话层已合并
+    进笔记本，前端拿它去拉本笔记本的历史消息。
     """
     frame: dict[str, Any] = {
         "type": "done",
-        "conversation_id": conversation_id,
+        "notebook_id": notebook_id,
         "knowledge_points": list(knowledge_points),
         "selected_tools": list(selected_tools),
     }

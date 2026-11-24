@@ -77,8 +77,8 @@ class RecordingStore:
 
 
 def _state(prepared) -> dict:
-    """本轮状态的最小版本：执行器只读其中的 conversation_id（收尾帧用）。"""
-    return {"conversation_id": prepared.conversation_id, "final_response": ""}
+    """本轮状态的最小版本：执行器只读其中的 notebook_id（收尾帧用）。"""
+    return {"notebook_id": prepared.notebook_id, "final_response": ""}
 
 
 def _persist_spy(persisted: list[TurnOutcome]):
@@ -87,10 +87,7 @@ def _persist_spy(persisted: list[TurnOutcome]):
     def persist(outcome: TurnOutcome) -> dict:
         persisted.append(outcome)
         return {
-            "conversation_id": "conv-1",
             "notebook_id": "nb-1",
-            "is_new": True,
-            "title": "第一问",
             "user_message": "第一问",
             "answer": outcome.answer,
             "sources": outcome.sources,
@@ -101,9 +98,9 @@ def _persist_spy(persisted: list[TurnOutcome]):
     return persist
 
 
-def _prepared(conversation_id: str = "conv-1"):
+def _prepared(notebook_id: str = "nb-1"):
     """本轮上下文：执行器不解释它的字段，只有 state_builder 读它。"""
-    return SimpleNamespace(conversation_id=conversation_id)
+    return SimpleNamespace(notebook_id=notebook_id)
 
 
 # --------------------------------------------------------------------------
@@ -127,7 +124,7 @@ async def test_forwards_frames_in_order_and_persists_exactly_once():
         ]
     )
     final_state = {
-        "conversation_id": "conv-1",
+        "notebook_id": "nb-1",
         "knowledge_points": ["时间片轮转"],
         "selected_tools": ["knowledge_explainer"],
     }
@@ -184,7 +181,7 @@ async def test_forwards_frames_in_order_and_persists_exactly_once():
 
     # 5) done 在最后，取的是本轮状态里的会话 id
     assert frames[-1] == events.done(
-        conversation_id="conv-1",
+        notebook_id="nb-1",
         knowledge_points=["时间片轮转"],
         selected_tools=["knowledge_explainer"],
     )
@@ -303,7 +300,7 @@ async def test_successful_turn_records_completed_run_with_positive_timings():
 
     assert len(store.runs) == 1, f"成功一轮应当只写一条 run：{store.runs}"
     run = store.runs[0]
-    assert run["conversation_id"] == "conv-1"
+    assert run["notebook_id"] == "nb-1"
     assert run["status"] == "completed"
     # 三个数字都测到了；首字不可能晚于整轮结束
     assert run["first_token_ms"] > 0
@@ -371,7 +368,7 @@ async def test_closing_early_persists_interrupted():
 
     def interrupt(outcome: TurnOutcome) -> dict:
         return {
-            "conversation_id": "conv-1",
+            "notebook_id": "nb-1",
             "answer": outcome.answer or "生成已中断",
             "status": "interrupted",
             "error_code": "cancelled",
@@ -444,7 +441,7 @@ async def test_failure_writes_the_turn_then_records_failed_run_and_rethrows():
     """
     store = RecordingStore()
     turn_args = {
-        "conversation_id": "conv-1",
+        "notebook_id": "nb-1",
         "notebook_id": "nb-1",
         "is_new": True,
         "title": "第一问",
@@ -602,7 +599,7 @@ async def test_success_write_failure_is_recorded_as_failure_not_interrupt():
     store = _ExplodingWriteStore()
 
     def fail(exc, outcome):
-        return {"conversation_id": "conv-1", "answer": "失败说明", "status": "failed"}
+        return {"notebook_id": "nb-1", "answer": "失败说明", "status": "failed"}
 
     with pytest.raises(RuntimeError, match="db down"):
         async for _frame in TurnRunner(executor, store).run(
@@ -777,7 +774,7 @@ async def test_timeout_writes_failed_message_with_code():
 
     def fail(exc, outcome):
         return {
-            "conversation_id": "conv-1",
+            "notebook_id": "nb-1",
             "answer": "生成失败：上游响应超时，请稍后重试",
             "status": "failed",
             "error_code": "upstream_timeout",

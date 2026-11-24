@@ -175,7 +175,11 @@ class FakePreferenceManager:
 
 
 class FakeNotebookService:
-    """内存版笔记本归属校验：行为与 NotebookService.require_notebook 一致。"""
+    """内存版笔记本归属校验：行为与 NotebookService.require_notebook 一致。
+
+    归属口径是「不是我的 = 不存在」：查不到与他人所有都抛 NotFoundException（404），
+    不再有 403 分叉。
+    """
 
     def __init__(self) -> None:
         self.owned: dict[str, str] = {}  # notebook_id -> user_id
@@ -189,13 +193,11 @@ class FakeNotebookService:
         return self.add(str(uuid.uuid4()), user_id)
 
     async def require_notebook(self, notebook_id: str, user_id: str) -> dict:
-        from exceptions import NotFoundException, PermissionException
+        from exceptions import NotFoundException
 
         self.calls.append({"notebook_id": notebook_id, "user_id": user_id})
-        if notebook_id not in self.owned:
+        if self.owned.get(notebook_id) != user_id:
             raise NotFoundException("笔记本不存在")
-        if self.owned[notebook_id] != user_id:
-            raise PermissionException("无权访问该笔记本")
         return {
             "notebook_id": notebook_id,
             "user_id": self.owned[notebook_id],
@@ -230,116 +232,37 @@ class FakeIngestion:
 class InMemoryChatRepository:
     """ChatRepository 的内存替身：同一套方法签名，语义按 created_at 升序。
 
+    会话层已合并进笔记本：消息直接按 notebook_id 分组，没有 conversations 表，
+    也没有「懒建会话行」这一步（笔记本由 POST /notebooks 显式创建）。
+
     真实仓储见 services/chat_service.py：这是唯一一处「测试替身换掉真实实现也不
     改变业务语义」的接缝，所以两条路径都测：内存替身跑契约，真实 PG 跑持久化。
     """
 
     def __init__(self) -> None:
-        self.conversations: dict[str, dict] = {}
         self.messages: dict[str, list[dict]] = {}
+        # 每个笔记本最后一次落消息的时间（真实仓储写 notebooks.last_message_at）
+        self.last_message_at: dict[str, datetime] = {}
         self.write_calls: list[dict] = []
         # 每次成功轮一条终态运行记录（与真实仓储 generation_runs 同形）
         self.runs: list[dict] = []
-        self.deleted: list[str] = []
         self._clock = datetime(2026, 1, 1, 12, 0, 0)
 
     def _tick(self) -> datetime:
         self._clock += timedelta(milliseconds=10)
         return self._clock
 
-    async def create_conversation(self, notebook_id: str, title: str) -> str:
-        conversation_id = str(uuid.uuid4())
-        now = self._tick()
-        self.conversations[conversation_id] = {
-            "conversation_id": conversation_id,
-            "notebook_id": notebook_id,
-            "title": title,
-            "is_pinned": False,
-            # 与真实表对齐：NULL 表示未归档
-            "is_archived": False,
-            "created_at": now,
-            "last_message_at": now,
-        }
-        self.messages[conversation_id] = []
-        return conversation_id
+    def rows(self, notebook_id: str) -> list[dict]:
+        """某个笔记本的消息行（不存在时是空列表，不是 KeyError）。"""
+        return self.messages.setdefault(notebook_id, [])
 
-    async def get_conversation(self, conversation_id: str) -> dict | None:
-        return self.conversations.get(conversation_id)
-
-    async def load_messages(self, conversation_id: str) -> list[dict]:
-        return list(self.messages.get(conversation_id, []))
-
-    async def list_conversations(self, notebook_id: str) -> list[dict]:
-        rows = [
-            meta
-            for meta in self.conversations.values()
-            if meta["notebook_id"] == notebook_id
-        ]
-        # 与真实仓储同一套排序：置顶优先，再按最近消息倒序
-        rows.sort(
-            key=lambda meta: (
-                not meta["is_pinned"],
-                -(meta["last_message_at"] or meta["created_at"]).timestamp(),
-            )
-        )
-        return [
-            {
-                "conversation_id": meta["conversation_id"],
-                "title": meta["title"],
-                "created_at": meta["created_at"].isoformat(),
-                "last_message_at": (
-                    meta["last_message_at"].isoformat() if meta["last_message_at"] else None
-                ),
-                "message_count": len(self.messages[meta["conversation_id"]]),
-                "is_pinned": meta["is_pinned"],
-                "is_archived": meta.get("is_archived", False),
-            }
-            for meta in rows
-        ]
-
-    async def update_conversation(
-        self,
-        conversation_id: str,
-        *,
-        title: str | None = None,
-        is_pinned: bool | None = None,
-        is_archived: bool | None = None,
-    ) -> dict | None:
-        meta = self.conversations.get(conversation_id)
-        if meta is None:
-            return None
-        if title is not None:
-            meta["title"] = title
-        if is_pinned is not None:
-            meta["is_pinned"] = is_pinned
-        if is_archived is not None:
-            meta["is_archived"] = is_archived
-        return {
-            "conversation_id": meta["conversation_id"],
-            "title": meta["title"],
-            "created_at": meta["created_at"].isoformat(),
-            "last_message_at": (
-                meta["last_message_at"].isoformat()
-                if meta["last_message_at"]
-                else None
-            ),
-            "message_count": len(self.messages[conversation_id]),
-            "is_pinned": meta["is_pinned"],
-            "is_archived": meta.get("is_archived", False),
-        }
-
-    async def delete_conversation(self, conversation_id: str) -> None:
-        self.conversations.pop(conversation_id, None)
-        self.messages.pop(conversation_id, None)
-        self.deleted.append(conversation_id)
+    async def load_messages(self, notebook_id: str) -> list[dict]:
+        return list(self.messages.get(notebook_id, []))
 
     async def write_turn(
         self,
         *,
-        conversation_id,
         notebook_id,
-        is_new,
-        title,
         answer,
         user_message=None,
         sources=None,
@@ -349,36 +272,25 @@ class InMemoryChatRepository:
         status=MESSAGE_STATUS_OK,
         error_code=None,
     ) -> None:
-        """与真实仓储同语义：整轮一次写；is_new 时连 conversations 行也一起建。
+        """与真实仓储同语义：整轮一次写，并推进 last_message_at。
 
         user_message=None = 本轮不新增提问；replace_last_assistant=True = 先删掉
         末尾那条 assistant 再写新的（重新生成）。status / error_code 是回答行的
         终态：失败轮同样走这一个方法（正文是失败说明，不是半截回答）。
         """
         now = self._tick()
-        if is_new:
-            self.conversations[conversation_id] = {
-                "conversation_id": conversation_id,
-                "notebook_id": notebook_id,
-                "title": title,
-                "is_pinned": False,
-                "created_at": now,
-                "last_message_at": now,
-            }
-            self.messages[conversation_id] = []
-        elif conversation_id not in self.messages:
-            raise AssertionError(f"向不存在的会话写消息：{conversation_id}")
+        self.rows(notebook_id)
 
         # 助手消息比提问晚 1 微秒，顺序才不会因为时间戳相同而随机（同真实仓储）
         assistant_at = now + timedelta(microseconds=1)
         if replace_last_assistant:
-            rows = self.messages[conversation_id]
+            rows = self.messages[notebook_id]
             for index in range(len(rows) - 1, -1, -1):
                 if rows[index]["role"] == "assistant":
                     del rows[index]
                     break
         if user_message is not None:
-            self.messages[conversation_id].append(
+            self.messages[notebook_id].append(
                 {
                     "role": "user",
                     "content": user_message,
@@ -391,7 +303,7 @@ class InMemoryChatRepository:
                     "error_code": None,
                 }
             )
-        self.messages[conversation_id].append(
+        self.messages[notebook_id].append(
             {
                 "role": "assistant",
                 "content": answer,
@@ -403,11 +315,10 @@ class InMemoryChatRepository:
                 "error_code": error_code,
             }
         )
-        self.conversations[conversation_id]["last_message_at"] = assistant_at
+        self.last_message_at[notebook_id] = assistant_at
         self.write_calls.append(
             {
-                "conversation_id": conversation_id,
-                "is_new": is_new,
+                "notebook_id": notebook_id,
                 "user_message": user_message,
                 "answer": answer,
                 "replace_last_assistant": replace_last_assistant,
@@ -419,7 +330,7 @@ class InMemoryChatRepository:
     async def write_run(
         self,
         *,
-        conversation_id,
+        notebook_id,
         status,
         attempt_no=1,
         step_count=1,
@@ -432,7 +343,7 @@ class InMemoryChatRepository:
         """与真实仓储同形：成功轮一条终态记录；不预写 running。"""
         self.runs.append(
             {
-                "conversation_id": conversation_id,
+                "notebook_id": notebook_id,
                 "status": status,
                 "attempt_no": attempt_no,
                 "step_count": step_count,
@@ -446,16 +357,16 @@ class InMemoryChatRepository:
         )
 
     # -- 断言辅助 --------------------------------------------------------
-    def contents(self, conversation_id: str) -> list[tuple[str, str]]:
+    def contents(self, notebook_id: str) -> list[tuple[str, str]]:
         return [
             (row["role"], row["content"])
-            for row in self.messages.get(conversation_id, [])
+            for row in self.messages.get(notebook_id, [])
         ]
 
-    def seed_history(self, conversation_id: str, rows: list[tuple[str, str]]) -> None:
+    def seed_history(self, notebook_id: str, rows: list[tuple[str, str]]) -> None:
         """直接铺历史（省掉跑图的成本），按传入顺序标时间。"""
         for role, content in rows:
-            self.messages[conversation_id].append(
+            self.rows(notebook_id).append(
                 {"role": role, "content": content, "created_at": self._tick()}
             )
 

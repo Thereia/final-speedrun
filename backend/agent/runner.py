@@ -173,7 +173,7 @@ class TurnRunner:
         """跑一轮，逐帧产出事件，最后落库并产出 done 帧；失败则留痕后重新抛出。
 
         ``prepared`` 是不透明的「本轮上下文」：只有 state_builder 读它，执行器
-        不解释它的字段。收尾帧的会话 id 取自状态（``state["conversation_id"]``，
+        不解释它的字段。收尾帧的笔记本 id 取自状态（``state["notebook_id"]``，
         由 _initial_state 填入），所以 done 帧与落库用的是同一个 id。
 
         异常只包住 ``async for`` 这一圈：成功落库、写运行记录、发 done 帧抛出的
@@ -247,7 +247,7 @@ class TurnRunner:
                 # 没有那条提问（重新生成则会把上一题再跑一遍）。
                 terminal_claimed = True
                 await self._write_failure(
-                    state["conversation_id"],
+                    state["notebook_id"],
                     exc,
                     self._outcome(answer_parts, sources, stage_labels, final_state),
                     fail=fail,
@@ -276,7 +276,7 @@ class TurnRunner:
             except Exception as write_exc:
                 # 写库失败属于「这一轮失败」，不是取消：走失败留痕，再原样上抛。
                 await self._write_failure(
-                    state["conversation_id"],
+                    state["notebook_id"],
                     write_exc,
                     outcome,
                     fail=fail,
@@ -290,7 +290,7 @@ class TurnRunner:
             # 消息写完再记一条终态运行记录：它是度量（首字 / 整轮 / 帧数），不是回答的
             # 一部分。整轮耗时到这里为止，不把写记录自己的耗时算进去。
             await self._record_run(
-                state["conversation_id"],
+                state["notebook_id"],
                 status=RUN_STATUS_COMPLETED,
                 started_at=started_at,
                 first_token_at=first_token_at,
@@ -301,7 +301,7 @@ class TurnRunner:
             )
 
             frame = events.done(
-                conversation_id=state["conversation_id"],
+                notebook_id=state["notebook_id"],
                 knowledge_points=final_state.get("knowledge_points", []),
                 selected_tools=final_state.get("selected_tools", []),
                 invalid_citations=final_state.get("invalid_citations", []),
@@ -315,7 +315,7 @@ class TurnRunner:
             # 任务；进程退出前由 drain_background_writes 等它跑完。
             if not terminal_claimed:
                 self._schedule_interrupt(
-                    state["conversation_id"],
+                    state["notebook_id"],
                     self._outcome(answer_parts, sources, stage_labels, final_state),
                     interrupt=interrupt,
                     started_at=started_at,
@@ -326,7 +326,7 @@ class TurnRunner:
 
     def _schedule_interrupt(
         self,
-        conversation_id: str,
+        notebook_id: str,
         outcome: TurnOutcome,
         *,
         interrupt: InterruptArgs | None,
@@ -338,7 +338,7 @@ class TurnRunner:
         """把「已中断」写库甩给独立任务（取消上下文里不能 await）。"""
         task = asyncio.create_task(
             self._write_interrupted(
-                conversation_id,
+                notebook_id,
                 outcome,
                 interrupt=interrupt,
                 started_at=started_at,
@@ -352,7 +352,7 @@ class TurnRunner:
 
     async def _write_interrupted(
         self,
-        conversation_id: str,
+        notebook_id: str,
         outcome: TurnOutcome,
         *,
         interrupt: InterruptArgs | None,
@@ -374,7 +374,7 @@ class TurnRunner:
                 except Exception as e:
                     logger.error(
                         "interrupt_args_failed",
-                        conversation_id=conversation_id,
+                        notebook_id=notebook_id,
                         error=str(e),
                     )
                     args = None
@@ -384,11 +384,11 @@ class TurnRunner:
                     except Exception as e:
                         logger.error(
                             "interrupted_turn_write_failed",
-                            conversation_id=conversation_id,
+                            notebook_id=notebook_id,
                             error=str(e),
                         )
             await self._record_run(
-                conversation_id,
+                notebook_id,
                 status=RUN_STATUS_INTERRUPTED,
                 error_code=ERROR_CODE_CANCELLED,
                 started_at=started_at,
@@ -399,7 +399,7 @@ class TurnRunner:
         except Exception as e:  # 回调本身抛错也不能让任务炸掉
             logger.error(
                 "interrupted_turn_failed",
-                conversation_id=conversation_id,
+                notebook_id=notebook_id,
                 error=str(e),
             )
 
@@ -420,7 +420,7 @@ class TurnRunner:
 
     async def _write_failure(
         self,
-        conversation_id: str,
+        notebook_id: str,
         exc: Exception,
         outcome: TurnOutcome,
         *,
@@ -446,7 +446,7 @@ class TurnRunner:
             except Exception as e:
                 logger.error(
                     "failure_args_failed",
-                    conversation_id=conversation_id,
+                    notebook_id=notebook_id,
                     error_code=code,
                     error=str(e),
                 )
@@ -457,12 +457,12 @@ class TurnRunner:
                 except Exception as e:
                     logger.error(
                         "failed_turn_write_failed",
-                        conversation_id=conversation_id,
+                        notebook_id=notebook_id,
                         error_code=code,
                         error=str(e),
                     )
         await self._record_run(
-            conversation_id,
+            notebook_id,
             status=RUN_STATUS_FAILED,
             error_code=code,
             started_at=started_at,
@@ -474,7 +474,7 @@ class TurnRunner:
 
     async def _record_run(
         self,
-        conversation_id: str,
+        notebook_id: str,
         *,
         status: str,
         error_code: str | None = None,
@@ -493,7 +493,7 @@ class TurnRunner:
         """
         try:
             await self._store.write_run(
-                conversation_id=conversation_id,
+                notebook_id=notebook_id,
                 status=status,
                 error_code=error_code,
                 attempt_no=1,  # 重试会新起一行 run，attempt_no 递增留给运行内部的自动重试
@@ -505,7 +505,7 @@ class TurnRunner:
         except Exception as e:
             logger.error(
                 "generation_run_write_failed",
-                conversation_id=conversation_id,
+                notebook_id=notebook_id,
                 status=status,
                 error=str(e),
             )

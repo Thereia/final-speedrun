@@ -222,10 +222,13 @@ def test_chat_uses_jwt_identity_and_notebook(client, redis, chat_deps):
     state = graph.calls[0]["state"]
     assert state["user_id"] == "alice"
     assert state["notebook_id"] == notebook_id
-    assert state["conversation_id"] == resp.json()["conversation_id"]
+    # 会话层已合并：state 里只有一个 notebook_id，响应也只有 notebook_id
+    assert "conversation_id" not in state
+    assert resp.json()["notebook_id"] == notebook_id
 
 
 def test_chat_rejects_notebook_owned_by_another_user(client, redis, chat_deps):
+    """别人的笔记本：404（不是 403）。归属口径只剩「是不是我的」一条。"""
     _learner, _graph, _repository, notebooks = chat_deps
     notebook_id = notebooks.new("bob")
 
@@ -235,8 +238,8 @@ def test_chat_rejects_notebook_owned_by_another_user(client, redis, chat_deps):
         headers=_headers("alice"),
     )
 
-    assert resp.status_code == 403
-    assert resp.json()["code"] == 403
+    assert resp.status_code == 404
+    assert resp.json()["code"] == 404
     assert resp.json()["message"]
 
 
@@ -251,7 +254,8 @@ def test_chat_returns_404_for_missing_notebook(client, redis, chat_deps):
     assert resp.json()["code"] == 404
 
 
-def test_chat_reuses_own_conversation(client, redis, chat_deps):
+def test_chat_reuses_own_notebook(client, redis, chat_deps):
+    """同一个笔记本的第二轮：历史从库里读，进入图的消息带着第一轮的问答。"""
     _learner, graph, repository, notebooks = chat_deps
     notebook_id = notebooks.new("alice")
 
@@ -260,23 +264,28 @@ def test_chat_reuses_own_conversation(client, redis, chat_deps):
         json={"message": "第一问"},
         headers=_headers("alice"),
     )
-    conversation_id = first.json()["conversation_id"]
+    assert first.status_code == 200, first.text
+    assert first.json()["notebook_id"] == notebook_id
 
     second = client.post(
         f"/api/notebooks/{notebook_id}/chat",
-        json={"message": "继续", "conversation_id": conversation_id},
+        json={"message": "继续"},
         headers=_headers("alice"),
     )
 
     assert second.status_code == 200
-    assert second.json()["conversation_id"] == conversation_id
     # 第二轮进入图的消息里带着第一轮的问答
     assert len(graph.calls[1]["state"]["messages"]) == 3
-    assert repository.conversations[conversation_id]["notebook_id"] == notebook_id
+    assert [row["role"] for row in repository.rows(notebook_id)] == [
+        "user",
+        "assistant",
+        "user",
+        "assistant",
+    ]
 
 
 def test_chat_does_not_touch_session_owner_cache(client, redis, chat_deps):
-    """会话归属现在由 conversations → notebook → user 的外键链保证，不再有 Redis 缓存。"""
+    """归属由 notebooks.user_id 保证（会话层已合并），不再有 Redis 会话缓存。"""
     _learner, _graph, _repository, notebooks = chat_deps
     notebook_id = notebooks.new("alice")
 

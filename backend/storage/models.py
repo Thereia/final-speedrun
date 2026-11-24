@@ -49,23 +49,38 @@ class User(Base):
 # 数据模型（ADR-001）：文档归属从「用户」改为「笔记本」，对话消息入库
 #
 # 旧的 documents / document_chunks / sessions / conversation_checkpoints
-# 四张表与对应模型已删除（迁移见 migrations/002_drop_legacy_tables.py）：
-# 对话历史改由 conversations + messages 承载，不再用 LangGraph checkpointer
-# 存图状态——每轮从 messages 表重建上下文，见 services/chat_service.py。
+# 四张表与对应模型已删除（迁移见 migrations/002_drop_legacy_tables.py）。
+# 对话历史直接用 messages 表，不用 LangGraph checkpointer 存图状态——每轮从
+# messages 表重建上下文，见 services/chat_service.py。
+#
+# 「会话」这一层已经不存在（migrations/011_merge_conversations_into_notebooks.py）：
+# 一个笔记本就是一段对话，notebook 同时承担归属容器与对话主体的角色。列表排序、
+# 置顶、归档都落在 notebooks 上，messages / generation_runs 直接挂 notebook_id。
 # ==========================================================================
 
 
 class Notebook(Base):
-    """笔记本：文档、会话的归属容器"""
+    """笔记本：文档与会话的归属容器，也是对话本身（两者已合并）"""
     __tablename__ = "notebooks"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id = Column(String(255), nullable=False)  # JWT 里的 username
     title = Column(String(200), nullable=False)
+    # 是否置顶。列表排序口径见 services/notebook_service.py：
+    # is_pinned DESC, COALESCE(last_message_at, updated_at) DESC
+    is_pinned = Column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    # 归档时间：NULL = 未归档，非空 = 已归档。归档只影响前端分组，不删数据，
+    # 笔记本也不会从列表里消失（排序口径与不归档时一致）。
+    archived_at = Column(DateTime)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    # 上传 / 重命名会动它；聊天不动它（聊天只写 last_message_at）
     updated_at = Column(
         DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False
     )
+    # 最后一次对话的时间；从没聊过的笔记本是 NULL（排序时回落到 updated_at）
+    last_message_at = Column(DateTime)
 
     __table_args__ = (Index("ix_notebooks_user", "user_id"),)
 
@@ -84,7 +99,12 @@ class DocumentFile(Base):
     original_filename = Column(String(500), nullable=False)
     doc_type = Column(String(20), nullable=False)  # pdf / docx
     # 用途：material = 课件（切块 + 向量化）；exam = 试卷/作业（按页存原文，不向量化）
-    category = Column(String(16), nullable=False, default="material")
+    # server_default 不能省：migrations/010 加列时带了 DEFAULT 'material'，走迁移的
+    # 老库有库级默认值，走 create_all 的新库没有。少了它，任何裸 SQL 插 files
+    # （例如 migrations/001 的回填）在新建库上都会撞 NOT NULL。
+    category = Column(
+        String(16), nullable=False, default="material", server_default="material"
+    )
     file_path = Column(String(1000), nullable=False)
     size = Column(BigInteger, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
@@ -163,33 +183,6 @@ class NotebookFile(Base):
     )
 
 
-class Conversation(Base):
-    """笔记本内的对话（消息持久化的元信息）"""
-    __tablename__ = "conversations"
-
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    notebook_id = Column(
-        UUID(as_uuid=True),
-        ForeignKey("notebooks.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    title = Column(String(200))
-    # 是否置顶。置顶会话在列表里排最前（排序见 services/chat_service.py）。
-    is_pinned = Column(
-        Boolean, nullable=False, default=False, server_default=text("false")
-    )
-    # 归档时间：NULL = 未归档，非空 = 已归档。归档只影响前端分组，不删数据，
-    # 会话也不会从列表里消失（排序口径与不归档时一致）。
-    archived_at = Column(DateTime)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-    last_message_at = Column(DateTime)
-
-    __table_args__ = (
-        # 会话列表按最近消息排序；PG 可反向扫描普通 B-tree，无需显式 DESC
-        Index("ix_conv_notebook", "notebook_id", "last_message_at"),
-    )
-
-
 # 终态词表在 domain.py（存储、执行器、接口三处共用，谁都不能独占语义）。
 # 这里 re-export，避免已有 `from storage.models import MESSAGE_STATUS_OK` 全部改导入。
 from domain import (  # noqa: E402  (放在模型定义附近便于就近阅读)
@@ -212,9 +205,9 @@ class Message(Base):
     __tablename__ = "messages"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    conversation_id = Column(
+    notebook_id = Column(
         UUID(as_uuid=True),
-        ForeignKey("conversations.id", ondelete="CASCADE"),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
         nullable=False,
     )
     role = Column(String(20), nullable=False)
@@ -238,7 +231,7 @@ class Message(Base):
     error_code = Column(String(32))
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
-    __table_args__ = (Index("ix_messages_conv", "conversation_id", "created_at"),)
+    __table_args__ = (Index("ix_messages_notebook", "notebook_id", "created_at"),)
 
 
 class GenerationRun(Base):
@@ -251,13 +244,18 @@ class GenerationRun(Base):
     message_id 可空且唯一：一轮失败但库里没有对应消息行时（重新生成失败只写
     run，不动 messages），这一列就是 NULL；PG 的唯一约束不限制多行 NULL。
 
-    刻意不建外键：本切片按 agent-plan-v1 §1.2 的列定义建表，删会话后残留的
-    run 行与它的清理策略留给后续切片（已在交付说明里记为不一致项）。
+    notebook_id 带外键（ON DELETE CASCADE）：删笔记本时运行记录跟着走。旧表刻意
+    没有外键，删会话后残留的 run 行清不掉，删除后 generation_runs 不归零——那是
+    已知 bug，migrations/011 补上了这个约束。
     """
     __tablename__ = "generation_runs"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    conversation_id = Column(UUID(as_uuid=True), nullable=False)
+    notebook_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
     message_id = Column(UUID(as_uuid=True), unique=True)
     status = Column(String(16), nullable=False)  # completed / failed
     error_code = Column(String(32))

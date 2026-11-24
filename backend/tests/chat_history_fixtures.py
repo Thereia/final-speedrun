@@ -69,28 +69,35 @@ class RecordingGraph:
 
 
 class ExplodingGraph:
-    """图一开始就炸：这一轮不该留下任何会话或消息。"""
+    """图一开始就炸：这一轮不该留下任何消息或运行记录。"""
 
     async def astream(self, *args, **kwargs):
         raise RuntimeError("图挂了")
         yield  # pragma: no cover - 让它成为异步生成器
 
 
-def new_conversation(client, notebook_id: str, message: str, user: str = "alice") -> str:
-    """跑一轮对话拿一个真实会话 id（新会话走流结束落库那条路）。"""
+def chat_once(client, notebook_id: str, message: str, user: str = "alice") -> dict:
+    """跑一轮对话，返回响应体（含 notebook_id）。"""
     resp = client.post(
         f"/api/notebooks/{notebook_id}/chat",
         json={"message": message},
         headers=headers_for(user),
     )
     assert resp.status_code == 200, resp.text
-    return resp.json()["conversation_id"]
+    return resp.json()
 
 
-def list_ids(client, notebook_id: str, user: str = "alice") -> list[str]:
-    """左侧栏列表里的会话 id（按接口返回顺序，用来断言排序）。"""
+def history_of(client, notebook_id: str, user: str = "alice") -> list[dict]:
+    """本笔记本的消息历史（GET /api/notebooks/{id}/messages）。"""
     resp = client.get(
-        f"/api/notebooks/{notebook_id}/conversations", headers=headers_for(user)
+        f"/api/notebooks/{notebook_id}/messages", headers=headers_for(user)
     )
     assert resp.status_code == 200, resp.text
-    return [row["conversation_id"] for row in resp.json()["conversations"]]
+    return resp.json()["messages"]
+
+
+def list_ids(client, user: str = "alice") -> list[str]:
+    """笔记本列表里的 id（按接口返回顺序，用来断言排序口径）。"""
+    resp = client.get("/api/notebooks", headers=headers_for(user))
+    assert resp.status_code == 200, resp.text
+    return [row["notebook_id"] for row in resp.json()["notebooks"]]

@@ -428,7 +428,7 @@ async def test_toggle_others_file_is_rejected(monkeypatch, tmp_path):
                     json={"enabled": False},
                     headers=headers_for(bob),
                 )
-                assert resp.status_code in (403, 404), resp.text
+                assert resp.status_code == 404, resp.text
         finally:
             await cleanup_user(db, alice)
             await cleanup_user(db, bob)

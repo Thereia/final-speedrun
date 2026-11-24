@@ -9,17 +9,16 @@ class AgentState(TypedDict):
 
     - `notebook_id` 取代了 `document_ids`：检索范围由「本轮勾选了哪些文档」
       变成「当前笔记本内的全部文件」，不再由前端传 ID 列表。
-    - `conversation_id` 取代了 `session_id`：它同时是会话表主键、provider 侧
-      按对话区分的请求头取值，以及（改造前）LangGraph 的 thread_id。现在图没有
-      checkpointer，thread_id 不再存在，这里只作为「同一会话的稳定标识」使用。
+    - `conversation_id` 已删除（会话层合并进笔记本）：notebook_id 同时是对话的
+      稳定标识、provider 侧按对话区分的请求头取值，以及消息持久化的归属。
+      图没有 checkpointer，thread_id 不存在。
     """
 
     # 用户信息
     user_id: str
 
-    # 本轮对话所属的笔记本（检索范围）与会话（消息持久化的归属）
+    # 本轮对话所属的笔记本（检索范围 + 消息持久化的归属，两者现在是同一个 id）
     notebook_id: str
-    conversation_id: str
 
     # 学习路径：A 理解驱动 / B 应试驱动 / C 日常学习
     learning_path: Literal["A", "B", "C"]
