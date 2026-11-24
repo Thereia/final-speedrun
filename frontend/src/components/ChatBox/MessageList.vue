@@ -3,7 +3,7 @@ import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useChatStore } from '../../stores/chat'
 import { copyText } from '../../lib/clipboard'
 import { renderMarkdown } from '../../lib/markdown'
-import { openPdfAt } from '../../lib/open-pdf'
+import { usePreviewStore } from '../../stores/preview'
 import type { ChatSource, Message } from '../../types'
 
 const chatStore = useChatStore()
@@ -17,14 +17,17 @@ const failedMessageId = ref<string | null>(null)
 let copyTimer: ReturnType<typeof setTimeout> | null = null
 
 /** 打开一条来源对应的原文（PDF 定位到页；DOCX 直接打开文件）。 */
+const preview = usePreviewStore()
+
 async function openSource(source: ChatSource): Promise<void> {
   const notebookId = chatStore.notebookId
   if (!notebookId || !source.file_id) return
-  try {
-    await openPdfAt(notebookId, source.file_id, source.page_number)
-  } catch {
-    // 取文件失败不该打断阅读；来源卡片本身仍能看到片段文字
-  }
+  preview.open({
+    notebookId,
+    fileId: source.file_id,
+    title: source.doc_title,
+    page: source.page_number ?? null,
+  })
 }
 
 /** 正文里的 [n] 点开：按编号找到本轮来源，再打开原文。 */

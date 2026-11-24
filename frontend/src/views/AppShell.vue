@@ -3,12 +3,14 @@ import { computed, onMounted, ref, watch } from 'vue'
 import ChatBox from '../components/ChatBox/index.vue'
 import ConversationList from '../components/ChatBox/ConversationList.vue'
 import FilePanel from '../components/FilePanel/index.vue'
+import SourceViewer from '../components/SourceViewer/index.vue'
 import AccountDialog from '../components/ui/AccountDialog.vue'
 import ConfirmDialog from '../components/ui/ConfirmDialog.vue'
 import TextInputDialog from '../components/ui/TextInputDialog.vue'
 import { useAuthStore } from '../stores/auth'
 import { useChatStore } from '../stores/chat'
 import { useNotebooksStore } from '../stores/notebooks'
+import { usePreviewStore } from '../stores/preview'
 import type { NotebookSummary } from '../api/notebooks'
 
 /** 当前打开的笔记本：刷新页面后回到同一本，而不是回到空壳 */
@@ -18,6 +20,7 @@ const DEFAULT_NOTEBOOK_TITLE = '我的笔记本'
 const auth = useAuthStore()
 const notebooksStore = useNotebooksStore()
 const chatStore = useChatStore()
+const previewStore = usePreviewStore()
 
 const activeNotebookId = ref<string | null>(
   typeof localStorage === 'undefined' ? null : localStorage.getItem(ACTIVE_NOTEBOOK_KEY),
@@ -176,6 +179,7 @@ watch(
   activeNotebookId,
   (notebookId) => {
     persistActiveNotebook(notebookId)
+    previewStore.close()
     if (notebookId) {
       void notebooksStore.fetchNotebook(notebookId)
       void chatStore.loadForNotebook(notebookId)
@@ -286,8 +290,14 @@ watch(
         <ChatBox v-if="activeNotebookId" />
       </main>
 
-      <aside v-if="activeNotebookId" class="shell__side" aria-label="资料">
+      <aside
+        v-if="activeNotebookId"
+        class="shell__side"
+        :class="{ 'shell__side--preview': previewStore.isOpen }"
+        aria-label="资料与原文"
+      >
         <FilePanel :notebook-id="activeNotebookId" />
+        <SourceViewer v-if="previewStore.isOpen" />
       </aside>
     </div>
   </div>
@@ -549,6 +559,16 @@ watch(
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+}
+
+.shell__side :deep(.file-panel) {
+  flex: 1;
+  max-height: none;
+}
+
+.shell__side--preview :deep(.file-panel) {
+  flex: 0 1 45%;
+  max-height: 45%;
 }
 
 .shell__side {
