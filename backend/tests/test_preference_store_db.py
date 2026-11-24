@@ -402,13 +402,21 @@ async def test_migration_012_is_idempotent_and_drops_legacy_table(db):
         spec.loader.exec_module(module)
     migration = sys.modules[name]
 
+    # 造一张旧表：迁移必须真的把它删掉（不是「碰巧本来就没有」）
+    async with db() as session:
+        await session.execute(
+            text("CREATE TABLE IF NOT EXISTS user_preferences (user_id varchar PRIMARY KEY)")
+        )
+
     # 显式传 session 工厂：apply 的默认参数在函数定义时就绑定了全局引擎，
-    # 那个池可能属于另一个事件循环（跨用例复用时 "Event loop is closed"）。
+    # 那个池可能属于另一个事件循环（跨用例复用时 \"Event loop is closed\"）。
     first = await migration.apply(session_factory=db)
     second = await migration.apply(session_factory=db)
 
     assert first.executed is True
+    assert "user_preferences" in first.dropped
     assert second.executed is True  # 全部 IF EXISTS / IF NOT EXISTS，重跑仍是 no-op
+    assert second.dropped == [], "第二次不该再发现旧表"
     async with db() as session:
         for table in ("preference_docs", "preference_review_state"):
             exists = (
