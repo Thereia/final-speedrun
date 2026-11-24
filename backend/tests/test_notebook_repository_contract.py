@@ -19,6 +19,53 @@ def _now() -> datetime:
     return datetime.utcnow()
 
 
+async def _insert_file(
+    session,
+    *,
+    user_id: str,
+    file_id: uuid.UUID,
+    filename: str,
+    created_at: datetime,
+) -> None:
+    await session.execute(
+        text(
+            "INSERT INTO files "
+            "(id, user_id, sha256, original_filename, doc_type, category, "
+            " file_path, size, created_at) "
+            "VALUES (:id, :user_id, :sha256, :filename, 'docx', 'material', "
+            "        '/tmp/contract.docx', 1, :created_at)"
+        ),
+        {
+            "id": file_id,
+            "user_id": user_id,
+            "sha256": uuid.uuid4().hex + uuid.uuid4().hex,
+            "filename": filename,
+            "created_at": created_at,
+        },
+    )
+
+
+async def _attach_file(
+    session,
+    *,
+    notebook_id: uuid.UUID,
+    file_id: uuid.UUID,
+    added_at: datetime,
+) -> None:
+    await session.execute(
+        text(
+            "INSERT INTO notebook_files (id, notebook_id, file_id, added_at) "
+            "VALUES (:id, :notebook_id, :file_id, :added_at)"
+        ),
+        {
+            "id": uuid.uuid4(),
+            "notebook_id": notebook_id,
+            "file_id": file_id,
+            "added_at": added_at,
+        },
+    )
+
+
 @pytest.mark.asyncio
 async def test_list_for_user_sorts_pinned_then_recent_activity(db):
     user = unique_user("t_nbrepo_sort")
@@ -40,7 +87,15 @@ async def test_list_for_user_sorts_pinned_then_recent_activity(db):
                 is_pinned=True,
                 is_archived=None,
             )
-            # 最近活动只看 last_message_at；没聊过才回落 updated_at
+            # 最近活动只看 last_message_at；没聊过才回落 updated_at。
+            # 置顶那条刻意设成活动最旧：去掉 is_pinned DESC 后它必然掉到最后，
+            # 排序用例不会因为「置顶恰好也是最新」而假绿。
+            await session.execute(
+                text(
+                    "UPDATE notebooks SET last_message_at = :t WHERE id = :id"
+                ),
+                {"t": base - timedelta(hours=10), "id": pinned},
+            )
             await session.execute(
                 text(
                     "UPDATE notebooks SET last_message_at = :t WHERE id = :id"
@@ -88,3 +143,48 @@ async def test_get_returns_none_for_missing_or_foreign_notebook(db):
     finally:
         await cleanup_user(db, owner)
         await cleanup_user(db, other)
+
+
+@pytest.mark.asyncio
+async def test_list_files_sorts_by_added_at_not_insert_order(db):
+    """倒序挂两个文件，详情里的文件列表仍按 added_at 正序返回。"""
+    user = unique_user("t_nbrepo_files")
+    notebook_id = uuid.uuid4()
+    late_file, early_file = uuid.uuid4(), uuid.uuid4()
+    repo = NotebookRepository()
+    try:
+        async with db() as session:
+            base = _now()
+            await repo.create(
+                session, notebook_id=notebook_id, user_id=user, title="文件排序", now=base
+            )
+            await _insert_file(
+                session,
+                user_id=user,
+                file_id=late_file,
+                filename="late.docx",
+                created_at=base,
+            )
+            await _insert_file(
+                session,
+                user_id=user,
+                file_id=early_file,
+                filename="early.docx",
+                created_at=base,
+            )
+            # 先挂晚的、再挂早的：去掉 ORDER BY nf.added_at 会按插入顺序返回 late, early
+            await _attach_file(
+                session, notebook_id=notebook_id, file_id=late_file, added_at=base
+            )
+            await _attach_file(
+                session,
+                notebook_id=notebook_id,
+                file_id=early_file,
+                added_at=base - timedelta(hours=1),
+            )
+
+            rows = await repo.list_files(session, notebook_id)
+
+        assert [row["title"] for row in rows] == ["early.docx", "late.docx"]
+    finally:
+        await cleanup_user(db, user)

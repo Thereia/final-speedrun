@@ -1,8 +1,11 @@
 """缓存端口：让偏好缓存不绑死 Redis。
 
 生产默认仍然是 ``RedisCache``；``InMemoryCache`` 只给测试与本地单机用。
-两者都只实现偏好缓存实际需要的最小子集（get/set/delete/incr/expire/ping），
-不做 JSON 编解码——序列化由调用方（preferences/manager.py）负责。
+两者都只实现偏好缓存实际需要的最小子集（get/set/delete），不做 JSON 编解码
+——序列化由调用方（preferences/manager.py）负责。
+
+刻意不收 incr/expire/ping：auth 黑名单与限流是 fail-closed 语义，不能共用
+这个 fail-open 端口。
 """
 
 from __future__ import annotations
@@ -21,16 +24,6 @@ class Cache(Protocol):
         ...
 
     async def delete(self, key: str) -> None:
-        ...
-
-    async def incr(self, key: str) -> int:
-        ...
-
-    async def expire(self, key: str, ttl: int) -> None:
-        ...
-
-    async def ping(self) -> bool:
-        """健康检查：进程能连上缓存后端时为 True。"""
         ...
 
 
@@ -60,15 +53,6 @@ class RedisCache:
 
     async def delete(self, key: str) -> None:
         await (await self._client()).delete(key)
-
-    async def incr(self, key: str) -> int:
-        return await (await self._client()).incr(key)
-
-    async def expire(self, key: str, ttl: int) -> None:
-        await (await self._client()).expire(key, ttl)
-
-    async def ping(self) -> bool:
-        return bool(await (await self._client()).ping())
 
 
 class InMemoryCache:
@@ -102,16 +86,3 @@ class InMemoryCache:
     async def delete(self, key: str) -> None:
         self._values.pop(key, None)
         self._expires.pop(key, None)
-
-    async def incr(self, key: str) -> int:
-        self._purge(key)
-        value = int(self._values.get(key, 0)) + 1
-        self._values[key] = str(value)
-        return value
-
-    async def expire(self, key: str, ttl: int) -> None:
-        if key in self._values:
-            self._expires[key] = self._clock() + ttl
-
-    async def ping(self) -> bool:
-        return True

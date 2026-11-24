@@ -27,12 +27,9 @@ from services.file_store import (
     delete_orphaned_file,
     remove_stored_file,
 )
-from services.notebook_service import (
-    TOUCH_NOTEBOOK_SQL,
-    NotebookService,
-    notebook_service,
-)
+from services.notebook_service import NotebookService, notebook_service
 from storage.database import get_session
+from storage.notebook_repository import TOUCH_NOTEBOOK_SQL
 from storage.queries import chunk_count_sql
 
 logger = structlog.get_logger()

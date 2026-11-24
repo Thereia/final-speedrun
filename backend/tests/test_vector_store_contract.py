@@ -295,10 +295,12 @@ async def test_read_document_by_display_name_with_page_range(db):
             filename="exam.pdf",
             category="exam",
             display_name="期中试卷.pdf",
+            # 倒序插入：若 read_document 去掉 ORDER BY chunk_index，这里会按插入
+            # 顺序返回 3→2→1，下面的正序断言立即变红。
             chunks=[
-                (0, "第一页：选择题", None, 1),
-                (1, "第二页：大题", None, 2),
                 (2, "第三页：附加题", None, 3),
+                (1, "第二页：大题", None, 2),
+                (0, "第一页：选择题", None, 1),
             ],
         )
 
@@ -332,3 +334,40 @@ async def test_read_document_by_display_name_with_page_range(db):
     finally:
         await cleanup_user(db, user)
         await cleanup_user(db, other)
+
+
+@pytest.mark.asyncio
+async def test_list_exam_files_sorts_by_title_not_insert_order(db):
+    """倒序插入两份试卷，列表仍按 title 正序返回。"""
+    user = unique_user("t_vec_title")
+    notebook_id = uuid.uuid4()
+    b_file, a_file = uuid.uuid4(), uuid.uuid4()
+    try:
+        await _insert_notebook(db, notebook_id=notebook_id, user_id=user, title="排序")
+        # 先插 b 再插 a：去掉 ORDER BY title 后按插入顺序返回 b, a
+        await _seed_file(
+            db,
+            user_id=user,
+            file_id=b_file,
+            notebook_id=notebook_id,
+            filename="b-exam.docx",
+            category="exam",
+            chunks=[(0, "b 卷内容", None, 1)],
+        )
+        await _seed_file(
+            db,
+            user_id=user,
+            file_id=a_file,
+            notebook_id=notebook_id,
+            filename="a-exam.docx",
+            category="exam",
+            chunks=[(0, "a 卷内容", None, 1)],
+        )
+
+        exams = await PgVectorStore(session_factory=db).list_exam_files(
+            str(notebook_id), user
+        )
+
+        assert [row["title"] for row in exams] == ["a-exam.docx", "b-exam.docx"]
+    finally:
+        await cleanup_user(db, user)

@@ -19,7 +19,6 @@ from exceptions import NotFoundException, ValidationError
 from services.file_store import FILE_STORE_DIR, delete_orphaned_file, remove_stored_file
 from storage.database import get_session
 from storage.notebook_repository import NotebookRepository
-from storage.notebook_repository import TOUCH_NOTEBOOK_SQL  # noqa: F401  (兼容旧导入)
 
 logger = structlog.get_logger()
 
