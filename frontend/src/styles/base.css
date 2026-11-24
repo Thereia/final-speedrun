@@ -1,6 +1,12 @@
+/*
+ * 主题变量：冷白（默认）/ 墨夜 / 纸墨。
+ * 取值来自 docs/prototype/harness-v1.html：组件只引用变量，换主题时
+ * 文字、边框、强调色一起变，不是只换背景色。
+ */
 :root {
   color-scheme: light;
 
+  /* 冷白：接近纯白的中性灰 + 黑按钮，蓝色只留给引用 */
   --color-bg: #fafafa;
   --color-surface: #ffffff;
   --color-surface-2: #f5f5f5;
@@ -19,11 +25,19 @@
   --color-link: #2f6690;
 
   --color-danger: #c2413a;
+  --color-danger-soft: rgba(194, 65, 58, 0.1);
+  --color-danger-soft-strong: rgba(194, 65, 58, 0.22);
+  --color-danger-border: rgba(194, 65, 58, 0.4);
   --color-success: #2f7d5e;
-  --color-warning: #8a5a00;
+  --color-success-soft: rgba(47, 125, 94, 0.1);
+  --color-success-border: rgba(47, 125, 94, 0.4);
+  --color-warning: #9a6b1f;
+  --color-warning-soft: rgba(154, 107, 31, 0.08);
 
   --color-overlay: rgba(20, 24, 30, 0.35);
   --color-scroll: #dcdcdc;
+  --shadow-pop: 0 18px 40px rgba(20, 24, 30, 0.16);
+  --shadow-overlay: 0 18px 48px rgba(20, 24, 30, 0.18);
 
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -32,7 +46,7 @@
    * 字号统一成四档，组件里只引用变量，不要再各自硬编码同一个数字：
    * - body  长文正文（回答、输入框）：学习产品要长时间读，15px + 1.7 行高
    * - ui    界面文字（按钮、列表项、状态行）：13px
-   * - title 区块标题（对话 / 文件 / 会话）：14px
+   * - title 区块标题（对话 / 资料 / 笔记本）：14px
    * - aux   辅助信息（时间、条数、标签、来源摘要）：12px
    */
   --font-size-body: 15px;
@@ -48,6 +62,76 @@
     'PingFang SC',
     'Microsoft YaHei',
     sans-serif;
+}
+
+/* 墨夜：暖黑 + 琥珀 */
+:root[data-theme='ink'] {
+  color-scheme: dark;
+
+  --color-bg: #15130f;
+  --color-surface: #1b1814;
+  --color-surface-2: #221e19;
+  --color-surface-3: #2b251d;
+  --color-border: #302b23;
+  --color-text: #e9e3d6;
+  --color-text-muted: #a79d8c;
+  --color-text-faint: #6f6658;
+
+  --color-accent: #d9a441;
+  --color-accent-hover: #e8bd85;
+  --color-on-accent: #1a1408;
+  --color-accent-soft: rgba(217, 164, 65, 0.14);
+  --color-link: #e8bd85;
+
+  --color-danger: #e06c5c;
+  --color-danger-soft: rgba(224, 108, 92, 0.16);
+  --color-danger-soft-strong: rgba(224, 108, 92, 0.26);
+  --color-danger-border: rgba(224, 108, 92, 0.45);
+  --color-success: #6fbf9a;
+  --color-success-soft: rgba(111, 191, 154, 0.14);
+  --color-success-border: rgba(111, 191, 154, 0.45);
+  --color-warning: #d9a441;
+  --color-warning-soft: rgba(217, 164, 65, 0.14);
+
+  --color-overlay: rgba(0, 0, 0, 0.55);
+  --color-scroll: #3a342a;
+  --shadow-pop: 0 18px 40px rgba(0, 0, 0, 0.5);
+  --shadow-overlay: 0 18px 48px rgba(0, 0, 0, 0.55);
+}
+
+/* 纸墨：暖白纸 + 靛青 */
+:root[data-theme='paper'] {
+  color-scheme: light;
+
+  --color-bg: #f6f3ea;
+  --color-surface: #fbf9f3;
+  --color-surface-2: #f0ece1;
+  --color-surface-3: #e6dfcd;
+  --color-border: #ddd6c3;
+  --color-text: #23261f;
+  --color-text-muted: #6a6d60;
+  --color-text-faint: #96998c;
+
+  --color-accent: #2f6a86;
+  --color-accent-hover: #24536a;
+  --color-on-accent: #ffffff;
+  --color-accent-soft: rgba(47, 106, 134, 0.1);
+  --color-link: #2f6a86;
+
+  --color-danger: #b4473a;
+  --color-danger-soft: rgba(180, 71, 58, 0.1);
+  --color-danger-soft-strong: rgba(180, 71, 58, 0.2);
+  --color-danger-border: rgba(180, 71, 58, 0.4);
+  --color-success: #2f7d5e;
+  --color-success-soft: rgba(47, 125, 94, 0.1);
+  --color-success-border: rgba(47, 125, 94, 0.4);
+  --color-warning: #9a6b1f;
+  --color-warning-soft: rgba(154, 107, 31, 0.1);
+
+  --color-overlay: rgba(50, 42, 25, 0.35);
+  --color-scroll: #d8d0bd;
+  --shadow-pop: 0 14px 34px rgba(50, 42, 25, 0.12);
+  --shadow-overlay: 0 14px 34px rgba(50, 42, 25, 0.14);
 }
 
 * {
@@ -67,6 +151,9 @@ body {
   font-size: 14px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
+  transition:
+    background-color 0.15s,
+    color 0.15s;
 }
 
 button {

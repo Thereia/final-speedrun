@@ -104,7 +104,7 @@ describe('对话的等待体验', () => {
 
     expect(store.messages).toHaveLength(2)
     expect(localStorage.getItem(ACTIVE_NOTEBOOK_KEY)).toBe('nb-1')
-    // 没有第二层会话键
+    // 没有第二层对话键
     expect(Object.keys(localStorage).filter((key) => key.startsWith('chat_'))).toEqual([])
   })
 

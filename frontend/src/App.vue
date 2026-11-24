@@ -9,7 +9,7 @@ const auth = useAuthStore()
 
 /**
  * 登出时清掉工作区相关的本地状态。
- * 会话已合并进笔记本，所以只有 `notebook_active_id` 一个键；
+ * 工作区只有 `notebook_active_id` 一个键；
  * 上一个用户点开的是哪一本，不能留给下一个用户继续用。
  */
 function clearWorkspaceState(): void {

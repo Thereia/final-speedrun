@@ -84,7 +84,7 @@ describe('登录后的顶栏', () => {
     expect(localStorage.getItem('access_token')).toBeNull()
     expect(localStorage.getItem('refresh_token')).toBeNull()
     expect(localStorage.getItem('username')).toBeNull()
-    // 上一个用户的会话 ID 不能留给下一个用户续用
+    // 上一个用户的笔记本 ID 不能留给下一个用户续用
     expect(localStorage.getItem('chat_session_id')).toBeNull()
     // 工作区只剩一个键：登出必须清掉
     expect(localStorage.getItem('notebook_active_id')).toBeNull()
@@ -102,7 +102,8 @@ describe('登录后的顶栏', () => {
     setActivePinia(pinia)
     const wrapper = mount(ChatBox, { global: { plugins: [pinia] } })
 
-    expect(wrapper.text()).not.toContain('会话')
+    // 旧文案已全站换成「笔记本」；守卫用转义写，避免旧词重新混进界面
+    expect(wrapper.text()).not.toContain('\u4f1a\u8bdd')
     expect(wrapper.text()).not.toContain('f7cfa05d')
     expect(wrapper.find('.chat-box__session').exists()).toBe(false)
   })

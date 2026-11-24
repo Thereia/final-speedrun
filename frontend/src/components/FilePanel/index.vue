@@ -173,15 +173,15 @@ function taskRole(task: UploadTask): 'alert' | undefined {
       <p v-if="notebooksStore.isLoadingDetail && files.length === 0" class="file-panel__status">
         加载中…
       </p>
-      <p v-else-if="files.length === 0" class="file-panel__status">
-        这个笔记本还没有文件，点右上角「上传」放课件或试卷。
-      </p>
 
       <template v-else>
-        <div v-if="materialFiles.length" class="file-panel__group">
+        <div class="file-panel__group">
           <span>课件</span>
           <span class="file-panel__badge file-panel__badge--v">向量检索</span>
         </div>
+        <p v-if="materialFiles.length === 0" class="file-panel__empty">
+          还没有课件，点右上角「上传」放课件。
+        </p>
         <div
           v-for="file in materialFiles"
           :key="file.file_id"
@@ -209,10 +209,13 @@ function taskRole(task: UploadTask): 'alert' | undefined {
           </button>
         </div>
 
-        <div v-if="examFiles.length" class="file-panel__group file-panel__group--gap">
+        <div class="file-panel__group file-panel__group--gap">
           <span>试卷 / 作业</span>
           <span class="file-panel__badge file-panel__badge--p">按页读取</span>
         </div>
+        <p v-if="examFiles.length === 0" class="file-panel__empty">
+          还没有试卷 / 作业，点右上角「上传」放试卷。
+        </p>
         <div v-for="file in examFiles" :key="file.file_id" class="file-panel__row">
           <span class="file-panel__no-check" />
           <span class="file-panel__name" :title="file.title">{{ file.title }}</span>
@@ -303,7 +306,7 @@ function taskRole(task: UploadTask): 'alert' | undefined {
   border: 1px solid var(--color-border);
   border-radius: 10px;
   background-color: var(--color-surface);
-  box-shadow: 0 18px 40px rgba(20, 24, 30, 0.18);
+  box-shadow: var(--shadow-pop);
 }
 
 .file-panel__menu-item {
@@ -404,6 +407,15 @@ function taskRole(task: UploadTask): 'alert' | undefined {
   margin-top: 2px;
 }
 
+/* 空分组也留标题，只把内容换成一句空态：两组各自知道自己缺什么 */
+.file-panel__empty {
+  margin: 0;
+  padding: 3px 8px 8px;
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
 .file-panel__badge {
   padding: 0 5px;
   border: 1px solid var(--color-border);
@@ -419,9 +431,9 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 }
 
 .file-panel__badge--p {
-  border-color: rgba(154, 107, 31, 0.08);
-  background-color: rgba(154, 107, 31, 0.08);
-  color: #9a6b1f;
+  border-color: var(--color-warning-soft);
+  background-color: var(--color-warning-soft);
+  color: var(--color-warning);
 }
 
 .file-panel__row {

@@ -13,8 +13,12 @@ import MessageList from './MessageList.vue'
 const notebooksStore = useNotebooksStore()
 
 const chatTitle = computed(() => notebooksStore.currentNotebook?.title ?? '新对话')
-const fileCount = computed(() =>
-  notebooksStore.files.filter((file) => file.is_enabled !== false).length,
+/** 顶部资料统计按类别拆开：课件 / 试卷各自计数，不合并成「N 份资料」 */
+const materialCount = computed(
+  () => notebooksStore.files.filter((file) => file.category !== 'exam').length,
+)
+const examCount = computed(
+  () => notebooksStore.files.filter((file) => file.category === 'exam').length,
 )
 
 /** 一条消息都没有时没有可导出的内容 */
@@ -22,7 +26,7 @@ const canExport = computed<boolean>(() =>
   notebooksStore.messages.some((message) => message.content.trim().length > 0),
 )
 
-/** 当前会话导出为 Markdown：标题 + 每条消息的角色 / 时间 / 正文 */
+/** 当前对话导出为 Markdown：标题 + 每条消息的角色 / 时间 / 正文 */
 function exportConversation(): void {
   const title = conversationTitle(notebooksStore.currentNotebook?.title, notebooksStore.messages)
   downloadMarkdown(
@@ -36,12 +40,14 @@ function exportConversation(): void {
   <section class="chat-box" :data-stage="notebooksStore.currentStage?.id ?? undefined" aria-label="对话">
     <header class="chat-box__header">
       <h2 class="chat-box__title">{{ chatTitle }}</h2>
-      <span class="chat-box__chip">{{ fileCount }} 份资料</span>
+      <span class="chat-box__chip"
+        >{{ materialCount }} 份课件 · {{ examCount }} 份试卷</span
+      >
       <button
         type="button"
         class="chat-box__export"
         :disabled="!canExport"
-        title="导出当前会话为 Markdown"
+        title="导出当前对话为 Markdown"
         @click="exportConversation"
       >
         导出 .md
@@ -110,8 +116,8 @@ function exportConversation(): void {
   margin: 0;
   padding: 8px 16px;
   border-bottom: 1px solid var(--color-border);
-  background-color: #fdf3d7;
-  color: #8a5a00;
+  background-color: var(--color-warning-soft);
+  color: var(--color-warning);
   font-size: var(--font-size-aux);
 }
 
@@ -179,7 +185,7 @@ function exportConversation(): void {
   margin: 0;
   padding: 8px 16px;
   border-bottom: 1px solid var(--color-border);
-  background-color: rgba(248, 113, 113, 0.12);
+  background-color: var(--color-danger-soft);
   color: var(--color-danger);
   font-size: var(--font-size-aux);
 }

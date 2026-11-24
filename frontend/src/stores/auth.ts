@@ -86,7 +86,7 @@ export const useAuthStore = defineStore('auth', () => {
     localStorage.removeItem('access_token')
     localStorage.removeItem('refresh_token')
     localStorage.removeItem('username')
-    // 会话 ID 属于上一个登录用户，留到下次登录会让新用户续进别人的会话
+    // 工作区指针属于上一个登录用户，留到下次登录会让新用户续进别人的工作区
     localStorage.removeItem('chat_session_id')
   }
 

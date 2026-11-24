@@ -120,12 +120,26 @@ describe('资料面板', () => {
     expect(wrapper.get('.file-panel__badge--p').text()).toBe('按页读取')
   })
 
-  it('空分组不渲染：只有课件时没有试卷分组', async () => {
+  it('空分组保留标题并给空态：只有课件时，试卷组显示空态', async () => {
     notebooksApi.getNotebook.mockResolvedValue(detail([file('f-1', 'os-0.docx')]))
     const { wrapper } = await mountPanel()
 
     expect(wrapper.findAll('.file-panel__row')).toHaveLength(1)
-    expect(wrapper.text()).not.toContain('试卷 / 作业')
+    expect(wrapper.text()).toContain('试卷 / 作业')
+    const empties = wrapper.findAll('.file-panel__empty')
+    expect(empties).toHaveLength(1)
+    expect(empties[0].text()).toContain('还没有试卷 / 作业')
+  })
+
+  it('一个文件都没有时，课件与试卷两组各自给空态', async () => {
+    notebooksApi.getNotebook.mockResolvedValue(detail([]))
+    const { wrapper } = await mountPanel()
+
+    expect(wrapper.findAll('.file-panel__row')).toHaveLength(0)
+    const empties = wrapper.findAll('.file-panel__empty')
+    expect(empties).toHaveLength(2)
+    expect(empties[0].text()).toContain('还没有课件')
+    expect(empties[1].text()).toContain('还没有试卷 / 作业')
   })
 
   it('试卷行只写「按页」，不编造页数', async () => {

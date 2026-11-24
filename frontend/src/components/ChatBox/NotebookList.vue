@@ -3,11 +3,11 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import type { NotebookSummary } from '../../api/notebooks'
 
 /**
- * 左栏会话列表。
+ * 左栏笔记本列表。
  *
- * 会话层合并进笔记本之后，「会话」就是笔记本：数据来自 notebooks store，
- * 一行显示标题、文件数、消息数、时间与置顶标记；行内菜单做重命名 / 置顶 /
- * 归档 / 删除（删除要二次确认）。「新会话」由上层新建一个空笔记本。
+ * 一本笔记本就是一段对话：数据来自 notebooks store，一行显示标题、文件数、
+ * 消息数、时间与置顶标记；行内菜单做重命名 / 置顶 / 归档 / 删除（删除要二次
+ * 确认）。「新建笔记本」由上层新建一个空本并直接进入。
  */
 const props = defineProps<{
   notebooks: NotebookSummary[]
@@ -35,7 +35,7 @@ const confirmCancelRef = ref<HTMLButtonElement[]>([])
 /** 已归档分组默认折叠：归档是低频操作，不喧宾夺主 */
 const archivedOpen = ref(false)
 
-/** 列表条目：普通会话行，或列表底部的「已归档（N）」分组标题 */
+/** 列表条目：普通笔记本行，或列表底部的「已归档（N）」分组标题 */
 type ListEntry =
   | { kind: 'notebook'; notebook: NotebookSummary }
   | { kind: 'archived-header'; count: number }
@@ -45,7 +45,7 @@ const archivedNotebooks = computed<NotebookSummary[]>(() =>
 )
 
 /**
- * 把两组会话摊平成一个列表：未归档照旧在前，归档分组标题在底部。
+ * 把两组笔记本摊平成一个列表：未归档照旧在前，归档分组标题在底部。
  * 行内状态机（rowMode）按笔记本 id 判断，两组共用同一套重命名 / 确认逻辑。
  */
 const entries = computed<ListEntry[]>(() => {
@@ -67,7 +67,7 @@ const entries = computed<ListEntry[]>(() => {
 function entryKey(entry: ListEntry): string {
   return entry.kind === 'notebook'
     ? entry.notebook.notebook_id
-    : 'session-list-archived'
+    : 'notebook-list-archived'
 }
 
 /** 标题为空（老数据 / 新建本还没起名）时给个可读兜底 */
@@ -130,7 +130,7 @@ function toggleArchived(): void {
   archivedOpen.value = !archivedOpen.value
 }
 
-/** 归档 / 取消归档：行会换到另一组，当前打开的会话不跟着切 */
+/** 归档 / 取消归档：行会换到另一组，当前打开的笔记本不跟着切 */
 function toggleArchive(notebook: NotebookSummary): void {
   closeRow()
   emit('archive', notebook.notebook_id, !notebook.is_archived)
@@ -193,7 +193,7 @@ function onDocumentPointerDown(event: PointerEvent): void {
     return
   }
   const target = event.target as HTMLElement | null
-  if (target?.closest('.session-list__row')) {
+  if (target?.closest('.notebook-list__row')) {
     return
   }
   closeRow()
@@ -209,53 +209,53 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="session-list" aria-label="会话列表">
-    <header class="session-list__header">
-      <h2 class="session-list__title">会话</h2>
-      <button type="button" class="session-list__create" @click="emit('create')">
-        新会话
+  <section class="notebook-list" aria-label="笔记本列表">
+    <header class="notebook-list__header">
+      <h2 class="notebook-list__title">笔记本</h2>
+      <button type="button" class="notebook-list__create" @click="emit('create')">
+        新建笔记本
       </button>
     </header>
 
-    <p v-if="props.loading && props.notebooks.length === 0" class="session-list__status">
+    <p v-if="props.loading && props.notebooks.length === 0" class="notebook-list__status">
       加载中…
     </p>
 
-    <p v-else-if="props.notebooks.length === 0" class="session-list__status">
-      还没有会话，点「新会话」开始。
+    <p v-else-if="props.notebooks.length === 0" class="notebook-list__status">
+      还没有笔记本，点「新建笔记本」开始。
     </p>
 
-    <ul v-else class="session-list__items">
+    <ul v-else class="notebook-list__items">
       <li
         v-for="entry in entries"
         :key="entryKey(entry)"
-        class="session-list__row"
-        :class="{ 'session-list__row--group': entry.kind === 'archived-header' }"
+        class="notebook-list__row"
+        :class="{ 'notebook-list__row--group': entry.kind === 'archived-header' }"
         @keydown.esc.stop="closeRow"
       >
         <!-- 已归档分组标题：默认折叠，点整行展开 / 收起 -->
         <button
           v-if="entry.kind === 'archived-header'"
           type="button"
-          class="session-list__group-toggle"
+          class="notebook-list__group-toggle"
           :aria-expanded="archivedOpen"
           @click="toggleArchived"
         >
-          <span class="session-list__group-title">已归档（{{ entry.count }}）</span>
-          <span class="session-list__group-caret" aria-hidden="true">{{
+          <span class="notebook-list__group-title">已归档（{{ entry.count }}）</span>
+          <span class="notebook-list__group-caret" aria-hidden="true">{{
             archivedOpen ? '▾' : '▸'
           }}</span>
         </button>
 
         <template v-else>
           <!-- 重命名：行内 input，Enter 提交 / Esc 取消 / 失焦提交 -->
-          <div v-if="isRow(entry.notebook, 'rename')" class="session-list__rename-row">
+          <div v-if="isRow(entry.notebook, 'rename')" class="notebook-list__rename-row">
             <input
               ref="renameInputRef"
               v-model="draftTitle"
-              class="session-list__rename"
+              class="notebook-list__rename"
               maxlength="60"
-              aria-label="会话标题"
+              aria-label="笔记本标题"
               @keydown.enter.prevent="commitRename(entry.notebook)"
               @keydown.esc.prevent.stop="cancelRename"
               @blur="commitRename(entry.notebook)"
@@ -265,22 +265,22 @@ onUnmounted(() => {
           <!-- 删除确认：自绘，不用系统 confirm -->
           <div
             v-else-if="isRow(entry.notebook, 'confirm')"
-            class="session-list__confirm"
+            class="notebook-list__confirm"
             role="group"
-            aria-label="确认删除会话"
+            aria-label="确认删除笔记本"
           >
-            <span class="session-list__confirm-text">确认删除？</span>
+            <span class="notebook-list__confirm-text">确认删除？</span>
             <button
               ref="confirmCancelRef"
               type="button"
-              class="session-list__confirm-cancel"
+              class="notebook-list__confirm-cancel"
               @click="cancelDelete"
             >
               取消
             </button>
             <button
               type="button"
-              class="session-list__confirm-delete"
+              class="notebook-list__confirm-delete"
               @click="confirmDelete(entry.notebook)"
             >
               删除
@@ -289,12 +289,12 @@ onUnmounted(() => {
 
           <template v-else>
             <!-- 触发器相对「这一行标题」定位：菜单展开后行变高，⋯ 不能跟着跑到菜单那一行 -->
-            <div class="session-list__head">
+            <div class="notebook-list__head">
               <button
                 type="button"
-                class="session-list__item"
+                class="notebook-list__item"
                 :class="{
-                  'session-list__item--active':
+                  'notebook-list__item--active':
                     entry.notebook.notebook_id === props.activeNotebookId,
                 }"
                 :aria-current="
@@ -302,12 +302,12 @@ onUnmounted(() => {
                 "
                 @click="onSelect(entry.notebook)"
               >
-                <span class="session-list__item-title">{{ titleOf(entry.notebook) }}</span>
-                <span class="session-list__item-meta">
+                <span class="notebook-list__item-title">{{ titleOf(entry.notebook) }}</span>
+                <span class="notebook-list__item-meta">
                   <!-- 归档组不显示置顶标记：置顶是「工作集」里的排序手段，归档后没有意义 -->
                   <span
                     v-if="entry.notebook.is_pinned && !entry.notebook.is_archived"
-                    class="session-list__pin"
+                    class="notebook-list__pin"
                     >已置顶</span
                   >
                   {{ entry.notebook.file_count }} 个文件 · {{ entry.notebook.message_count }} 条
@@ -319,13 +319,13 @@ onUnmounted(() => {
 
               <button
                 type="button"
-                class="session-list__trigger"
+                class="notebook-list__trigger"
                 :class="{
-                  'session-list__trigger--open': isRow(entry.notebook, 'menu'),
+                  'notebook-list__trigger--open': isRow(entry.notebook, 'menu'),
                 }"
                 aria-haspopup="menu"
                 :aria-expanded="isRow(entry.notebook, 'menu')"
-                :aria-label="`会话操作：${titleOf(entry.notebook)}`"
+                :aria-label="`笔记本操作：${titleOf(entry.notebook)}`"
                 @click="toggleMenu(entry.notebook)"
               >
                 ⋯
@@ -335,7 +335,7 @@ onUnmounted(() => {
             <!-- 菜单就地展开，不做浮层：侧栏可滚动，浮层容易被裁掉一半 -->
             <div
               v-if="isRow(entry.notebook, 'menu')"
-              class="session-list__actions"
+              class="notebook-list__actions"
               role="menu"
             >
               <!-- 已归档行只保留「取消归档 / 删除」：重命名与置顶在归档分组里没有意义 -->
@@ -343,7 +343,7 @@ onUnmounted(() => {
                 <button
                   type="button"
                   role="menuitem"
-                  class="session-list__action"
+                  class="notebook-list__action"
                   @click="startRename(entry.notebook)"
                 >
                   重命名
@@ -351,7 +351,7 @@ onUnmounted(() => {
                 <button
                   type="button"
                   role="menuitem"
-                  class="session-list__action"
+                  class="notebook-list__action"
                   @click="togglePin(entry.notebook)"
                 >
                   {{ entry.notebook.is_pinned ? '取消置顶' : '置顶' }}
@@ -359,7 +359,7 @@ onUnmounted(() => {
                 <button
                   type="button"
                   role="menuitem"
-                  class="session-list__action"
+                  class="notebook-list__action"
                   @click="toggleArchive(entry.notebook)"
                 >
                   归档
@@ -369,7 +369,7 @@ onUnmounted(() => {
                 <button
                   type="button"
                   role="menuitem"
-                  class="session-list__action"
+                  class="notebook-list__action"
                   @click="toggleArchive(entry.notebook)"
                 >
                   取消归档
@@ -378,7 +378,7 @@ onUnmounted(() => {
               <button
                 type="button"
                 role="menuitem"
-                class="session-list__action session-list__action--danger"
+                class="notebook-list__action notebook-list__action--danger"
                 @click="askDelete(entry.notebook)"
               >
                 删除
@@ -392,14 +392,14 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.session-list {
+.notebook-list {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
   min-height: 0;
 }
 
-.session-list__header {
+.notebook-list__header {
   display: flex;
   flex: none;
   align-items: center;
@@ -408,7 +408,7 @@ onUnmounted(() => {
   padding: 13px 14px 7px;
 }
 
-.session-list__title {
+.notebook-list__title {
   margin: 0;
   color: var(--color-text-muted);
   font-size: 11.5px;
@@ -417,7 +417,7 @@ onUnmounted(() => {
   text-transform: uppercase;
 }
 
-.session-list__create {
+.notebook-list__create {
   padding: 5px 9px;
   border: 1px solid var(--color-accent-soft);
   border-radius: 8px;
@@ -426,12 +426,12 @@ onUnmounted(() => {
   font-size: 12.5px;
 }
 
-.session-list__create:hover {
+.notebook-list__create:hover {
   border-color: var(--color-accent);
   color: var(--color-accent);
 }
 
-.session-list__status {
+.notebook-list__status {
   margin: 0;
   padding: 12px 14px;
   color: var(--color-text-muted);
@@ -439,7 +439,7 @@ onUnmounted(() => {
   line-height: 1.6;
 }
 
-.session-list__items {
+.notebook-list__items {
   flex: 1;
   margin: 0;
   padding: 0 8px 4px;
@@ -447,17 +447,17 @@ onUnmounted(() => {
   list-style: none;
 }
 
-.session-list__row {
+.notebook-list__row {
   position: relative;
 }
 
-/* 已归档分组：用一条分隔线与上面的未归档会话分开 */
-.session-list__row--group {
+/* 已归档分组：用一条分隔线与上面的未归档笔记本分开 */
+.notebook-list__row--group {
   margin-top: 4px;
   border-top: 1px solid var(--color-border);
 }
 
-.session-list__group-toggle {
+.notebook-list__group-toggle {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -472,28 +472,28 @@ onUnmounted(() => {
   text-align: left;
 }
 
-.session-list__group-toggle:hover {
+.notebook-list__group-toggle:hover {
   background-color: var(--color-surface-3);
   color: var(--color-text);
 }
 
-.session-list__group-title {
+.notebook-list__group-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.session-list__group-caret {
+.notebook-list__group-caret {
   flex: none;
   font-size: 10px;
 }
 
 /* 标题 + 触发器是一个定位整体；菜单展开只加在这之下 */
-.session-list__head {
+.notebook-list__head {
   position: relative;
 }
 
-.session-list__item {
+.notebook-list__item {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -506,16 +506,16 @@ onUnmounted(() => {
   text-align: left;
 }
 
-.session-list__item:hover {
+.notebook-list__item:hover {
   background-color: var(--color-surface-3);
 }
 
-.session-list__item--active {
+.notebook-list__item--active {
   background-color: var(--color-accent-soft);
   box-shadow: inset 2px 0 0 var(--color-accent);
 }
 
-.session-list__item-title {
+.notebook-list__item-title {
   overflow: hidden;
   color: var(--color-text);
   font-size: 13px;
@@ -523,11 +523,11 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-.session-list__item--active .session-list__item-title {
+.notebook-list__item--active .notebook-list__item-title {
   color: var(--color-accent);
 }
 
-.session-list__item-meta {
+.notebook-list__item-meta {
   overflow: hidden;
   color: var(--color-text-muted);
   font-size: 11.5px;
@@ -535,12 +535,12 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
-.session-list__pin {
+.notebook-list__pin {
   margin-right: 4px;
   color: var(--color-accent);
 }
 
-.session-list__trigger {
+.notebook-list__trigger {
   position: absolute;
   top: 50%;
   right: 4px;
@@ -559,20 +559,20 @@ onUnmounted(() => {
   line-height: 1;
 }
 
-.session-list__trigger:hover,
-.session-list__trigger--open {
+.notebook-list__trigger:hover,
+.notebook-list__trigger--open {
   background-color: var(--color-surface-3);
   color: var(--color-text);
 }
 
 /* 菜单就地展开：不覆盖内容、不会被侧栏的滚动容器裁掉 */
-.session-list__actions {
+.notebook-list__actions {
   display: flex;
   gap: 6px;
   padding: 0 12px 8px;
 }
 
-.session-list__action {
+.notebook-list__action {
   flex: 1;
   padding: 3px 8px;
   border: 1px solid var(--color-border);
@@ -582,25 +582,25 @@ onUnmounted(() => {
   font-size: var(--font-size-aux);
 }
 
-.session-list__action:hover {
+.notebook-list__action:hover {
   border-color: var(--color-accent);
   color: var(--color-accent);
 }
 
-.session-list__action--danger {
+.notebook-list__action--danger {
   color: var(--color-danger);
 }
 
-.session-list__action--danger:hover {
-  border-color: rgba(248, 113, 113, 0.5);
+.notebook-list__action--danger:hover {
+  border-color: var(--color-danger-border);
   color: var(--color-danger);
 }
 
-.session-list__rename-row {
+.notebook-list__rename-row {
   padding: 6px 12px;
 }
 
-.session-list__rename {
+.notebook-list__rename {
   width: 100%;
   padding: 5px 8px;
   border: 1px solid var(--color-accent);
@@ -611,21 +611,21 @@ onUnmounted(() => {
   outline: none;
 }
 
-.session-list__confirm {
+.notebook-list__confirm {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
 }
 
-.session-list__confirm-text {
+.notebook-list__confirm-text {
   flex: 1;
   color: var(--color-danger);
   font-size: var(--font-size-ui);
 }
 
-.session-list__confirm-cancel,
-.session-list__confirm-delete {
+.notebook-list__confirm-cancel,
+.notebook-list__confirm-delete {
   flex: none;
   padding: 3px 10px;
   border: 1px solid var(--color-border);
@@ -634,57 +634,57 @@ onUnmounted(() => {
   font-size: var(--font-size-aux);
 }
 
-.session-list__confirm-cancel {
+.notebook-list__confirm-cancel {
   color: var(--color-text-muted);
 }
 
-.session-list__confirm-cancel:hover {
+.notebook-list__confirm-cancel:hover {
   border-color: var(--color-accent);
   color: var(--color-accent);
 }
 
-.session-list__confirm-delete {
-  border-color: rgba(248, 113, 113, 0.5);
+.notebook-list__confirm-delete {
+  border-color: var(--color-danger-border);
   color: var(--color-danger);
 }
 
-.session-list__confirm-delete:hover {
-  background-color: rgba(248, 113, 113, 0.12);
+.notebook-list__confirm-delete:hover {
+  background-color: var(--color-danger-soft);
 }
 
 /* 触屏才放大：桌面保持紧凑 */
 @media (pointer: coarse) {
-  .session-list__create {
+  .notebook-list__create {
     min-width: 44px;
     min-height: 44px;
     padding: 0 12px;
   }
 
   /* 列表项本身是整行按钮，已接近 44px；显式兜底，防止字号变化后掉到线下 */
-  .session-list__item {
+  .notebook-list__item {
     min-height: 44px;
   }
 
   /* 分组标题同样是整行可点的折叠开关 */
-  .session-list__group-toggle {
+  .notebook-list__group-toggle {
     min-height: 44px;
   }
 
   /* 「⋯」用伪元素把命中区扩到 44，视觉尺寸不变 */
-  .session-list__trigger::before {
+  .notebook-list__trigger::before {
     content: '';
     position: absolute;
     inset: -9px -9px;
   }
 
-  .session-list__action,
-  .session-list__confirm-cancel,
-  .session-list__confirm-delete {
+  .notebook-list__action,
+  .notebook-list__confirm-cancel,
+  .notebook-list__confirm-delete {
     min-height: 44px;
     padding: 0 10px;
   }
 
-  .session-list__rename {
+  .notebook-list__rename {
     min-height: 44px;
   }
 }

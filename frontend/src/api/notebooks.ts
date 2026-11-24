@@ -5,7 +5,7 @@ import http from './index'
  *
  * 契约来源：docs/adr-001-message-persistence.md 第六节。
  * 归属人由后端从 JWT 取，前端不传 user_id。
- * 笔记本就是会话：标题、置顶、归档都在 PATCH /notebooks/{id} 上，
+ * 一本笔记本就是一段对话：标题、置顶、归档都在 PATCH /notebooks/{id} 上，
  * 没有第二层 conversation id。
  */
 

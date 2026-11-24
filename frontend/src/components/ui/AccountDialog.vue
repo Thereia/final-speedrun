@@ -307,7 +307,7 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   padding: 20px;
-  background-color: rgba(20, 24, 30, 0.35);
+  background-color: var(--color-overlay);
 }
 
 .account-dialog__panel {
@@ -318,7 +318,7 @@ onMounted(() => {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background-color: var(--color-surface);
-  box-shadow: 0 18px 48px rgba(20, 24, 30, 0.18);
+  box-shadow: var(--shadow-overlay);
 }
 
 .account-dialog__header {
@@ -358,14 +358,14 @@ onMounted(() => {
 }
 
 .account-dialog__error {
-  border: 1px solid rgba(248, 113, 113, 0.4);
-  background-color: rgba(248, 113, 113, 0.1);
+  border: 1px solid var(--color-danger-border);
+  background-color: var(--color-danger-soft);
   color: var(--color-danger);
 }
 
 .account-dialog__status {
-  border: 1px solid rgba(74, 222, 128, 0.4);
-  background-color: rgba(74, 222, 128, 0.1);
+  border: 1px solid var(--color-success-border);
+  background-color: var(--color-success-soft);
   color: var(--color-success);
 }
 
@@ -449,17 +449,17 @@ onMounted(() => {
 }
 
 .account-dialog__section--danger {
-  border-top-color: rgba(248, 113, 113, 0.35);
+  border-top-color: var(--color-danger-border);
 }
 
 .account-dialog__button--danger {
-  border-color: rgba(248, 113, 113, 0.45);
-  background-color: rgba(248, 113, 113, 0.14);
+  border-color: var(--color-danger-border);
+  background-color: var(--color-danger-soft);
   color: var(--color-danger);
 }
 
 .account-dialog__button--danger:hover:not(:disabled) {
-  background-color: rgba(248, 113, 113, 0.22);
+  background-color: var(--color-danger-soft-strong);
 }
 
 /* 触屏弹层按钮、输入框也按 44px 命中区走，桌面保持紧凑 */

@@ -31,7 +31,7 @@ const MESSAGES: Message[] = [
   },
 ]
 
-describe('会话导出 markdown', () => {
+describe('笔记本导出 markdown', () => {
   it('包含标题与每条消息的角色 / 时间 / 正文', () => {
     const markdown = buildConversationMarkdown('矩阵的秩', MESSAGES)
 
@@ -56,17 +56,17 @@ describe('会话导出 markdown', () => {
   })
 
   it('没有正文的占位消息不占一行', () => {
-    const markdown = buildConversationMarkdown('空会话', [
+    const markdown = buildConversationMarkdown('空笔记本', [
       { id: 'm3', role: 'assistant', content: '   ', timestamp: '2026-11-18T09:00:00Z' },
     ])
 
-    expect(markdown.trim()).toBe('# 空会话')
+    expect(markdown.trim()).toBe('# 空笔记本')
   })
 
-  it('标题优先用会话标题，没有就用第一句提问', () => {
+  it('标题优先用笔记本标题，没有就用第一句提问', () => {
     expect(conversationTitle('期末复习', MESSAGES)).toBe('期末复习')
     expect(conversationTitle(null, MESSAGES)).toBe('2PL 能避免死锁吗？')
-    expect(conversationTitle('   ', [])).toBe('未命名会话')
+    expect(conversationTitle('   ', [])).toBe('未命名笔记本')
   })
 
   it('时间解析失败时不写 Invalid Date', () => {
@@ -75,7 +75,7 @@ describe('会话导出 markdown', () => {
 })
 
 describe('导出文件名', () => {
-  it('是「会话标题-YYYYMMDD.md」', () => {
+  it('是「笔记本标题-YYYYMMDD.md」', () => {
     expect(exportFileName('矩阵的秩', new Date(2026, 10, 18))).toBe('矩阵的秩-20261118.md')
   })
 
@@ -87,6 +87,6 @@ describe('导出文件名', () => {
   })
 
   it('标题为空时用兜底名', () => {
-    expect(exportFileName('   ', new Date(2026, 0, 2))).toBe('未命名会话-20260102.md')
+    expect(exportFileName('   ', new Date(2026, 0, 2))).toBe('未命名笔记本-20260102.md')
   })
 })

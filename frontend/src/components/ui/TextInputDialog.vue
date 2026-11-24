@@ -140,7 +140,7 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   padding: 20px;
-  background-color: rgba(20, 24, 30, 0.35);
+  background-color: var(--color-overlay);
 }
 
 .text-input-dialog__panel {
@@ -149,7 +149,7 @@ onMounted(() => {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background-color: var(--color-surface);
-  box-shadow: 0 18px 48px rgba(20, 24, 30, 0.18);
+  box-shadow: var(--shadow-overlay);
 }
 
 .text-input-dialog__title {

@@ -122,7 +122,7 @@ function toggle(): void {
   border: 1px solid var(--color-border);
   border-radius: 10px;
   background-color: var(--color-surface);
-  box-shadow: 0 18px 40px rgba(20, 24, 30, 0.16);
+  box-shadow: var(--shadow-pop);
 }
 
 .mode-picker__title {

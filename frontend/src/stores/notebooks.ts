@@ -125,7 +125,7 @@ function sortNotebooks(list: NotebookSummary[]): NotebookSummary[] {
 /**
  * 笔记本 Store：列表 + 当前打开的笔记本 + 本笔记本的消息与流式状态。
  *
- * 会话层已经合并进笔记本，所以只有一个 id：`currentNotebookId`。
+ * 一本笔记本就是一段对话，所以只有一个 id：`currentNotebookId`。
  * 打开一本就是打开一段对话：
  * - `openNotebook(id)` 一次完成「切当前 + 拉详情 + 拉消息」
  * - 一轮问答走 POST /notebooks/{id}/chat/stream（请求体没有 conversation_id）
@@ -135,7 +135,7 @@ function sortNotebooks(list: NotebookSummary[]): NotebookSummary[] {
  * `notebook_active_id`（AppShell 进入工作区时据此打开）。
  */
 export const useNotebooksStore = defineStore('notebooks', () => {
-  /** 当前用户的笔记本卡片数据（左栏的会话列表） */
+  /** 当前用户的笔记本卡片数据（左栏的笔记本列表） */
   const notebooks = ref<NotebookSummary[]>([])
   /** 列表加载中 */
   const isLoadingList = ref(false)
@@ -292,7 +292,7 @@ export const useNotebooksStore = defineStore('notebooks', () => {
 
   /**
    * 新建笔记本；成功后插到列表最前面。
-   * 「新会话」就是新建一个空笔记本：调用方拿到 id 直接 openNotebook 进入。
+   * 「新建笔记本」就是建一个空本：调用方拿到 id 直接 openNotebook 进入。
    */
   async function createNotebook(title: string): Promise<NotebookSummary | null> {
     const trimmed = title.trim()

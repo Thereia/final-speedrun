@@ -95,7 +95,7 @@ describe('auth store', () => {
     expect(localStorage.getItem('access_token')).toBeNull()
     expect(localStorage.getItem('refresh_token')).toBeNull()
     expect(localStorage.getItem('username')).toBeNull()
-    // 上一个用户的会话 ID 也不能留下来
+    // 上一个用户的笔记本 ID 也不能留下来
     expect(localStorage.getItem('chat_session_id')).toBeNull()
   })
 

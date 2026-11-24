@@ -135,7 +135,7 @@ async function handleSubmit(): Promise<void> {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background-color: var(--color-surface);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-overlay);
 }
 
 .login__brand {
@@ -212,7 +212,7 @@ async function handleSubmit(): Promise<void> {
 }
 
 .login__field input::placeholder {
-  color: #9a9a9a;
+  color: var(--color-text-faint);
 }
 
 .login__field input:focus {

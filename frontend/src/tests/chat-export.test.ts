@@ -22,7 +22,7 @@ const MESSAGES: Message[] = [
   },
 ]
 
-describe('会话导出入口', () => {
+describe('笔记本导出入口', () => {
   let created: Blob | null
   let downloadedName: string | null
 
@@ -54,7 +54,7 @@ describe('会话导出入口', () => {
     vi.restoreAllMocks()
   })
 
-  it('导出当前会话：内容含全部消息，不含知识点与检索片段', async () => {
+  it('导出当前笔记本：内容含全部消息，不含知识点与检索片段', async () => {
     const store = useNotebooksStore()
     store.currentNotebookId = 'nb-1'
     store.currentNotebook = {

@@ -19,14 +19,14 @@ const chatApi = vi.hoisted(() => ({
 vi.mock('../api/notebooks', () => api)
 vi.mock('../api/chat', () => chatApi)
 
-import SessionList from '../components/ChatBox/SessionList.vue'
+import NotebookList from '../components/ChatBox/NotebookList.vue'
 import { ApiRequestError } from '../api/index'
 import { useNotebooksStore } from '../stores/notebooks'
 import type { NotebookDetail, NotebookSummary } from '../api/notebooks'
 
 function notebook(patch: Partial<NotebookSummary> & { notebook_id: string }): NotebookSummary {
   return {
-    title: '会话',
+    title: '笔记本',
     created_at: '2026-11-17T08:00:00Z',
     updated_at: '2026-11-17T08:05:00Z',
     last_message_at: '2026-11-17T08:05:00Z',
@@ -41,7 +41,7 @@ function notebook(patch: Partial<NotebookSummary> & { notebook_id: string }): No
 function detail(notebookId: string): NotebookDetail {
   return {
     notebook_id: notebookId,
-    title: '会话',
+    title: '笔记本',
     created_at: '2026-11-17T08:00:00Z',
     files: [],
   }
@@ -52,12 +52,12 @@ const Harness = defineComponent({
   setup() {
     const store = useNotebooksStore()
     return () =>
-      h(SessionList, {
+      h(NotebookList, {
         notebooks: store.notebooks,
         activeNotebookId: store.currentNotebookId,
         loading: store.isLoadingList,
         onSelect: (id: string) => void store.openNotebook(id),
-        onCreate: () => void store.createNotebook('新的会话'),
+        onCreate: () => void store.createNotebook('新的笔记本'),
         onRename: (id: string, title: string) => void store.renameNotebook(id, title),
         onPin: (id: string, pinned: boolean) => void store.setPinned(id, pinned),
         onArchive: (id: string, archived: boolean) => void store.setArchived(id, archived),
@@ -76,10 +76,10 @@ function mountList() {
 
 /** 打开某一行的「⋯」菜单 */
 async function openMenu(wrapper: ReturnType<typeof mountList>['wrapper'], index = 0) {
-  await wrapper.findAll('.session-list__trigger')[index]?.trigger('click')
+  await wrapper.findAll('.notebook-list__trigger')[index]?.trigger('click')
 }
 
-describe('会话归档（笔记本即会话）', () => {
+describe('笔记本归档（一本就是一段对话）', () => {
   beforeEach(() => {
     localStorage.clear()
     api.listNotebooks.mockReset().mockResolvedValue([])
@@ -104,7 +104,7 @@ describe('会话归档（笔记本即会话）', () => {
     api.updateNotebook.mockResolvedValue(
       notebook({ notebook_id: 'nb-1', title: '线性代数', is_archived: true }),
     )
-    expect(wrapper.findAll('.session-list__item')).toHaveLength(2)
+    expect(wrapper.findAll('.notebook-list__item')).toHaveLength(2)
 
     await openMenu(wrapper, 0)
     const actions = wrapper.findAll('[role="menuitem"]')
@@ -114,14 +114,14 @@ describe('会话归档（笔记本即会话）', () => {
 
     expect(api.updateNotebook).toHaveBeenCalledWith('nb-1', { is_archived: true })
     expect(store.notebooks.find((item) => item.notebook_id === 'nb-1')?.is_archived).toBe(true)
-    // 不强制切换当前打开的会话
+    // 不强制切换当前打开的笔记本
     expect(store.currentNotebookId).toBe('nb-1')
     // 未归档组只剩 nb-2；已归档组默认折叠，nb-1 暂时不可见
-    expect(wrapper.findAll('.session-list__item')).toHaveLength(1)
+    expect(wrapper.findAll('.notebook-list__item')).toHaveLength(1)
     expect(wrapper.text()).toContain('概率论')
     expect(wrapper.text()).not.toContain('线性代数')
-    expect(wrapper.get('.session-list__group-toggle').text()).toContain('已归档（1）')
-    expect(wrapper.get('.session-list__group-toggle').attributes('aria-expanded')).toBe('false')
+    expect(wrapper.get('.notebook-list__group-toggle').text()).toContain('已归档（1）')
+    expect(wrapper.get('.notebook-list__group-toggle').attributes('aria-expanded')).toBe('false')
   })
 
   it('已归档分组默认折叠，点标题展开后可见', async () => {
@@ -133,17 +133,17 @@ describe('会话归档（笔记本即会话）', () => {
     await flushPromises()
 
     expect(wrapper.text()).not.toContain('线性代数')
-    expect(wrapper.findAll('.session-list__item')).toHaveLength(1)
+    expect(wrapper.findAll('.notebook-list__item')).toHaveLength(1)
 
-    await wrapper.get('.session-list__group-toggle').trigger('click')
+    await wrapper.get('.notebook-list__group-toggle').trigger('click')
 
-    expect(wrapper.get('.session-list__group-toggle').attributes('aria-expanded')).toBe('true')
-    expect(wrapper.findAll('.session-list__item')).toHaveLength(2)
+    expect(wrapper.get('.notebook-list__group-toggle').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.findAll('.notebook-list__item')).toHaveLength(2)
     expect(wrapper.text()).toContain('线性代数')
 
     // 再点一次收起
-    await wrapper.get('.session-list__group-toggle').trigger('click')
-    expect(wrapper.findAll('.session-list__item')).toHaveLength(1)
+    await wrapper.get('.notebook-list__group-toggle').trigger('click')
+    expect(wrapper.findAll('.notebook-list__item')).toHaveLength(1)
     expect(wrapper.text()).not.toContain('线性代数')
     expect(store.currentNotebookId).toBeNull()
   })
@@ -156,7 +156,7 @@ describe('会话归档（笔记本即会话）', () => {
     )
     await flushPromises()
 
-    await wrapper.get('.session-list__group-toggle').trigger('click')
+    await wrapper.get('.notebook-list__group-toggle').trigger('click')
     await openMenu(wrapper, 0)
 
     const actions = wrapper.findAll('[role="menuitem"]')
@@ -166,8 +166,8 @@ describe('会话归档（笔记本即会话）', () => {
 
     expect(api.updateNotebook).toHaveBeenCalledWith('nb-1', { is_archived: false })
     // 归档组空了，分组标题整体消失，行回到未归档组直接可见
-    expect(wrapper.find('.session-list__group-toggle').exists()).toBe(false)
-    expect(wrapper.findAll('.session-list__item')).toHaveLength(1)
+    expect(wrapper.find('.notebook-list__group-toggle').exists()).toBe(false)
+    expect(wrapper.findAll('.notebook-list__item')).toHaveLength(1)
     expect(wrapper.text()).toContain('线性代数')
     expect(store.notebooks[0]?.is_archived).toBe(false)
   })
@@ -184,8 +184,8 @@ describe('会话归档（笔记本即会话）', () => {
 
     expect(store.errorMessage).toBe('笔记本已不存在')
     expect(store.notebooks).toEqual([])
-    expect(wrapper.findAll('.session-list__item')).toHaveLength(0)
-    expect(wrapper.find('.session-list__group-toggle').exists()).toBe(false)
-    expect(wrapper.text()).toContain('还没有会话')
+    expect(wrapper.findAll('.notebook-list__item')).toHaveLength(0)
+    expect(wrapper.find('.notebook-list__group-toggle').exists()).toBe(false)
+    expect(wrapper.text()).toContain('还没有笔记本')
   })
 })

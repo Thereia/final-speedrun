@@ -1,14 +1,14 @@
 import type { Message } from '../types'
 
 /**
- * 会话导出：只导出消息的 markdown 正文。
+ * 对话导出：只导出消息的 markdown 正文。
  *
  * 刻意不碰界面 DOM，也不带 knowledge_points / sources / selected_tools：
  * 导出的是「可以贴进笔记里继续用」的对话，标签与检索片段的元信息属于界面，
  * 混进来只是噪音。
  */
 
-export const FALLBACK_TITLE = '未命名会话'
+export const FALLBACK_TITLE = '未命名笔记本'
 
 /** 文件名最长字符数（留出时间戳与后缀的余量） */
 const MAX_TITLE_CHARS = 60
@@ -18,8 +18,8 @@ function pad(value: number): string {
 }
 
 /**
- * 会话标题：优先用会话列表里的标题，没有就用第一句提问截断。
- * 新会话（刚发出第一问、列表还没回来）也能导出一个像样的名字。
+ * 导出标题：优先用笔记本标题，没有就用第一句提问截断。
+ * 刚发出第一问、列表还没回来时也能导出一个像样的名字。
  */
 export function conversationTitle(
   title: string | null | undefined,
@@ -69,7 +69,7 @@ export function buildConversationMarkdown(title: string, messages: Message[]): s
   return `${blocks.join('\n\n')}\n`
 }
 
-/** 文件名：`会话标题-YYYYMMDD.md`；标题里的路径分隔符等会破坏文件名的字符换成下划线 */
+/** 文件名：`标题-YYYYMMDD.md`；标题里的路径分隔符等会破坏文件名的字符换成下划线 */
 export function exportFileName(title: string, date: Date = new Date()): string {
   const safeTitle =
     title

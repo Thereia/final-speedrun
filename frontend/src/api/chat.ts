@@ -11,7 +11,7 @@ import type {
  * 对话 API：笔记本内的流式问答 + 本笔记本的历史消息。
  *
  * 契约来源：docs/adr-001-message-persistence.md 第六节。
- * 会话层已合并进笔记本：没有 conversations 端点，一个笔记本就是一段对话。
+ * 没有第二层对话端点：一个笔记本就是一段对话。
  *
  * 流式部分不用 axios：axios 要等响应结束才交出 body，拿不到「边收边渲染」；
  * 这里用 fetch 的 ReadableStream 自己按空行切帧（帧契约见 backend/agent/events.py）。

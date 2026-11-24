@@ -1,4 +1,4 @@
-// 合并单 id 后的工作区验收：左栏会话（=笔记本）、切本、新建会话、流式 done 回填。
+// 合并单 id 后的工作区验收：左栏笔记本、切本、新建笔记本、流式 done 回填。
 //
 // 和 verify-right-column.mjs 同一套做法：真浏览器 + 拦 /api/** 造一份假后端，
 // 量的是「用户点得到、看得到」的行为；控制台一报错就算失败。
@@ -237,22 +237,22 @@ try {
   await page.goto(BASE, { waitUntil: 'networkidle' })
   await page.waitForTimeout(600)
 
-  /* 1. 打开就是一本：左栏会话、中栏本本消息、右栏资料 */
+  /* 1. 打开就是一本：左栏笔记本、中栏当前对话、右栏资料 */
   const opened = await page.evaluate(() => ({
-    rows: [...document.querySelectorAll('.session-list__item-title')].map((el) => el.textContent?.trim()),
-    active: document.querySelector('.session-list__item--active .session-list__item-title')?.textContent?.trim(),
-    archived: document.querySelector('.session-list__group-toggle')?.textContent?.replace(/\s+/g, ''),
+    rows: [...document.querySelectorAll('.notebook-list__item-title')].map((el) => el.textContent?.trim()),
+    active: document.querySelector('.notebook-list__item--active .notebook-list__item-title')?.textContent?.trim(),
+    archived: document.querySelector('.notebook-list__group-toggle')?.textContent?.replace(/\s+/g, ''),
     dropdown: !!document.querySelector('.nb-trigger'),
     title: document.querySelector('.chat-box__title')?.textContent?.trim(),
     messages: [...document.querySelectorAll('.msg')].map((el) => el.textContent ?? ''),
     workspaceKeys: Object.keys(localStorage).filter((key) => key === 'notebook_active_id' || key.startsWith('chat_conversation_id:')),
   }))
   check('顶栏笔记本下拉已移除', !opened.dropdown, opened.dropdown)
-  check('左栏只列会话（3 条未归档 + 归档分组）', opened.rows.length === 3 && opened.archived?.includes('已归档（1）'), [opened.rows, opened.archived])
-  check('当前会话高亮为数据库系统原理', opened.active === '数据库系统原理', opened.active)
+  check('左栏只列笔记本（3 条未归档 + 归档分组）', opened.rows.length === 3 && opened.archived?.includes('已归档（1）'), [opened.rows, opened.archived])
+  check('当前笔记本高亮为数据库系统原理', opened.active === '数据库系统原理', opened.active)
   check('打开即拉本本消息', opened.messages.length === 2 && opened.messages[1]?.includes('实验三'), opened.messages.map((text) => text.slice(0, 12)))
   check('localStorage 只有 notebook_active_id 一个工作区键', JSON.stringify(opened.workspaceKeys) === '["notebook_active_id"]', opened.workspaceKeys)
-  check('请求数：列表 + 详情 + 消息（没有第二层会话请求）', requests.filter((item) => item.includes('/conversations')).length === 0 && requests.includes('GET /api/notebooks/nb-1') && requests.includes('GET /api/notebooks/nb-1/messages'), requests)
+  check('请求数：列表 + 详情 + 消息（没有第二层对话请求）', requests.filter((item) => item.includes('/conversations')).length === 0 && requests.includes('GET /api/notebooks/nb-1') && requests.includes('GET /api/notebooks/nb-1/messages'), requests)
 
   // 点正文角标：右栏资料 + 原文，与 9acc50c 的样子一致
   await page.click('a.citation')
@@ -266,7 +266,7 @@ try {
 
   /* 2. 切本：标题、消息都换成新的一本，旧消息不残留 */
   // 左栏第 3 行是「操作系统 · 进程调度」
-  const rows = await page.$$('.session-list__item')
+  const rows = await page.$$('.notebook-list__item')
   await rows[2].click()
   await page.waitForTimeout(600)
   const switched = await page.evaluate(() => ({
@@ -281,17 +281,17 @@ try {
   check('刷新会回到新的一本', switched.stored === 'nb-2', switched.stored)
   await page.screenshot({ path: path.join(SHOTS, 'merged-switch.png') })
 
-  /* 3. 新会话 = 新建空笔记本并直接进入 */
-  await page.click('.session-list__create')
+  /* 3. 新建笔记本 = 新建空本并直接进入 */
+  await page.click('.notebook-list__create')
   await page.waitForTimeout(700)
   const created = await page.evaluate(() => ({
     title: document.querySelector('.chat-box__title')?.textContent?.trim(),
     empty: !!document.querySelector('.message-list__empty'),
     stored: localStorage.getItem('notebook_active_id'),
-    rows: document.querySelectorAll('.session-list__item').length,
+    rows: document.querySelectorAll('.notebook-list__item').length,
   }))
-  check('新会话新建空本并进入', created.title === '新的会话' && created.empty && created.stored === 'nb-new-1', created)
-  check('新会话立刻出现在左栏', created.rows === 4, created.rows)
+  check('新建笔记本并进入', created.title === '新的笔记本' && created.empty && created.stored === 'nb-new-1', created)
+  check('新笔记本立刻出现在左栏', created.rows === 4, created.rows)
   await page.screenshot({ path: path.join(SHOTS, 'merged-new-session.png') })
 
   /* 4. 流式 done 帧回填 notebook_id：消息落进这本，列表计数跟着刷新 */
@@ -305,7 +305,7 @@ try {
   const streamed = await page.evaluate(() => ({
     text: document.querySelector('.message-list')?.textContent ?? '',
     stored: localStorage.getItem('notebook_active_id'),
-    activeRow: document.querySelector('.session-list__item--active')?.textContent ?? '',
+    activeRow: document.querySelector('.notebook-list__item--active')?.textContent ?? '',
     keys: Object.keys(localStorage).filter((key) => key.startsWith('notebook') || key.startsWith('chat_conversation_id:')),
   }))
   check('流式回答渲染进当前这本', streamed.text.includes('新本里问一句') && streamed.text.includes('这是 mock 回答。'), streamed.text.slice(0, 40))

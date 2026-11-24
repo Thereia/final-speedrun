@@ -54,8 +54,10 @@ const modeHint = computed<string>(() => {
 
 const scopeText = computed<string>(() => {
   const title = notebooksStore.currentNotebook?.title ?? '当前笔记本'
-  const enabled = notebooksStore.files.filter((file) => file.is_enabled !== false).length
-  return `范围：${title} · ${enabled} 份资料`
+  // 与顶部统计同口径：按类别数，不把课件和试卷混成一个总数
+  const materials = notebooksStore.files.filter((file) => file.category !== 'exam').length
+  const exams = notebooksStore.files.filter((file) => file.category === 'exam').length
+  return `范围：${title} · ${materials} 份课件 · ${exams} 份试卷`
 })
 
 async function submit(): Promise<void> {

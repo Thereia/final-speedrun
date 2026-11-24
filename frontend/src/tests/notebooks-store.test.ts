@@ -213,7 +213,7 @@ describe('notebooks store：列表与单本', () => {
     expect(store.notebooks.map((item) => item.notebook_id)).toEqual(['nb-2', 'nb-1'])
   })
 
-  it('归档只换这一项，不切当前打开的会话', async () => {
+  it('归档只换这一项，不切当前打开的笔记本', async () => {
     api.updateNotebook.mockResolvedValue(summary({ notebook_id: 'nb-1', is_archived: true }))
 
     const store = useNotebooksStore()

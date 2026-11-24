@@ -2,7 +2,7 @@
  * 前端类型定义：与后端接口契约一一对应。
  *
  * 数据模型见 docs/adr-001-message-persistence.md：
- * - 笔记本类型定义在 `api/notebooks.ts`（笔记本就是会话，没有第二层 id）
+ * - 笔记本类型定义在 `api/notebooks.ts`（一本笔记本就是一段对话，没有第二层 id）
  * - 对话与历史消息类型在这里，契约来源：
  *   - `ChatStreamEvent`：`backend/agent/events.py`（SSE 帧的唯一定义处）
  *   - `ChatHistoryMessage`：`backend/api/chat.py` 的 MessageItem

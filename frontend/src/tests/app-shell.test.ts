@@ -73,7 +73,7 @@ beforeEach(() => {
   localStorage.setItem('username', 'alice')
   vi.clearAllMocks()
   api.listNotebooks.mockResolvedValue([summary()])
-  api.createNotebook.mockResolvedValue(summary({ notebook_id: 'nb-2', title: '新的会话' }))
+  api.createNotebook.mockResolvedValue(summary({ notebook_id: 'nb-2', title: '新的笔记本' }))
   api.getNotebook.mockImplementation((id: string) =>
     Promise.resolve(detail({ notebook_id: id, title: id === 'nb-2' ? '数据结构' : '操作系统复习' })),
   )
@@ -86,6 +86,7 @@ beforeEach(() => {
 
 afterEach(() => {
   document.body.innerHTML = ''
+  delete document.documentElement.dataset.theme
 })
 
 describe('单页壳：空态、进入、切换', () => {
@@ -142,7 +143,7 @@ describe('单页壳：空态、进入、切换', () => {
     const wrapper = mountShell()
     await flushPromises()
 
-    const rows = wrapper.findAll('.session-list__item')
+    const rows = wrapper.findAll('.notebook-list__item')
     expect(rows).toHaveLength(2)
     await rows[1]?.trigger('click')
     await flushPromises()
@@ -198,24 +199,24 @@ describe('单页壳：空态、进入、切换', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('上一本的答案')
 
-    await wrapper.findAll('.session-list__item')[1]?.trigger('click')
+    await wrapper.findAll('.notebook-list__item')[1]?.trigger('click')
     await flushPromises()
 
     expect(wrapper.text()).not.toContain('上一本的答案')
   })
 })
 
-describe('单页壳：会话（笔记本）增删改', () => {
-  it('新建会话后直接进入新笔记本', async () => {
+describe('单页壳：笔记本增删改', () => {
+  it('新建笔记本后直接进入新笔记本', async () => {
     api.listNotebooks.mockResolvedValue([])
 
     const wrapper = mountShell()
     await flushPromises()
 
-    await wrapper.get('.session-list__create').trigger('click')
+    await wrapper.get('.notebook-list__create').trigger('click')
     await flushPromises()
 
-    expect(api.createNotebook).toHaveBeenCalledWith('新的会话')
+    expect(api.createNotebook).toHaveBeenCalledWith('新的笔记本')
     expect(localStorage.getItem('notebook_active_id')).toBe('nb-2')
     expect(api.getNotebook).toHaveBeenCalledWith('nb-2')
   })
@@ -224,12 +225,12 @@ describe('单页壳：会话（笔记本）增删改', () => {
     const wrapper = mountShell()
     await flushPromises()
 
-    await wrapper.get('.session-list__trigger').trigger('click')
+    await wrapper.get('.notebook-list__trigger').trigger('click')
     const rename = wrapper.findAll('[role="menuitem"]')[0]
     expect(rename?.text()).toBe('重命名')
     await rename?.trigger('click')
 
-    const input = wrapper.get('.session-list__rename')
+    const input = wrapper.get('.notebook-list__rename')
     expect((input.element as HTMLInputElement).value).toBe('操作系统复习')
     await input.setValue('OS 复习')
     await input.trigger('keydown', { key: 'Enter' })
@@ -243,11 +244,11 @@ describe('单页壳：会话（笔记本）增删改', () => {
     const wrapper = mountShell()
     await flushPromises()
 
-    await wrapper.get('.session-list__trigger').trigger('click')
+    await wrapper.get('.notebook-list__trigger').trigger('click')
     const remove = wrapper.findAll('[role="menuitem"]')[3]
     expect(remove?.text()).toBe('删除')
     await remove?.trigger('click')
-    await wrapper.get('.session-list__confirm-delete').trigger('click')
+    await wrapper.get('.notebook-list__confirm-delete').trigger('click')
     await flushPromises()
 
     expect(api.deleteNotebook).toHaveBeenCalledWith('nb-1')
@@ -256,7 +257,7 @@ describe('单页壳：会话（笔记本）增删改', () => {
     expect(wrapper.text()).toContain('还没有可用的笔记本')
   })
 
-  it('工作区只留一个本地键（没有第二层会话键）', async () => {
+  it('工作区只留一个本地键（没有第二层对话键）', async () => {
     mountShell()
     await flushPromises()
 
@@ -334,5 +335,81 @@ describe('登录态', () => {
     expect(wrapper.find('.login').exists()).toBe(true)
     expect(localStorage.getItem('access_token')).toBeNull()
     expect(localStorage.getItem('notebook_active_id')).toBeNull()
+  })
+})
+
+describe('单页壳：原型对齐（产物 / 资料统计 / 主题）', () => {
+  const shellFiles = [
+    {
+      file_id: 'f-1',
+      title: '第10章 事务与并发控制.pdf',
+      doc_type: 'pdf',
+      chunk_count: 48,
+      added_at: '2026-11-20T08:00:00Z',
+      category: 'material' as const,
+      is_enabled: true,
+    },
+    {
+      file_id: 'f-2',
+      title: '实验指导书.pdf',
+      doc_type: 'pdf',
+      chunk_count: 0,
+      added_at: '2026-11-20T08:01:00Z',
+      category: 'exam' as const,
+    },
+  ]
+
+  it('左栏「产物」区有 3 条注明占位的不可点击项', async () => {
+    const wrapper = mountShell()
+    await flushPromises()
+
+    const items = wrapper.findAll('.artifact-rail__item')
+    expect(items).toHaveLength(3)
+    expect(items.every((item) => item.text().includes('占位'))).toBe(true)
+    expect(items.map((item) => item.get('.artifact-rail__name-text').text())).toEqual([
+      '实验三自测 · 题目集',
+      '期末模拟 · 题目集',
+      '2PL 讲解 · 视频脚本',
+    ])
+    for (const item of items) {
+      // 占位入口不是按钮：没有点击动作，也不带 role
+      expect(item.element.tagName).not.toBe('BUTTON')
+      expect(item.element.tagName).not.toBe('A')
+      expect(item.attributes('aria-disabled')).toBe('true')
+      expect(item.attributes('role')).toBeUndefined()
+    }
+  })
+
+  it('顶部资料统计按课件 / 试卷拆开，不再给一个总数', async () => {
+    api.getNotebook.mockResolvedValue(detail({ files: shellFiles }))
+    const wrapper = mountShell()
+    await flushPromises()
+
+    expect(wrapper.get('.chat-box__chip').text()).toBe('1 份课件 · 1 份试卷')
+    expect(wrapper.text()).not.toContain('份资料')
+  })
+
+  it('对话区顶部没有「题目集」标签条', async () => {
+    const wrapper = mountShell()
+    await flushPromises()
+
+    expect(wrapper.find('.shell__tabs').exists()).toBe(false)
+    expect(wrapper.find('.shell__tab').exists()).toBe(false)
+    expect(wrapper.get('.chat-box__header').text()).not.toContain('题目集')
+  })
+
+  it('顶栏可切三套主题：写 localStorage 并挂到 <html>', async () => {
+    const wrapper = mountShell()
+    await flushPromises()
+
+    await wrapper.get('.shell__theme').trigger('click')
+    const options = wrapper.findAll('.theme__item')
+    expect(options.map((option) => option.text())).toEqual(['冷白', '墨夜', '纸墨'])
+
+    await options[2].trigger('click')
+
+    expect(localStorage.getItem('theme_preference')).toBe('paper')
+    expect(document.documentElement.dataset.theme).toBe('paper')
+    expect(wrapper.findAll('.theme__item')).toHaveLength(0)
   })
 })

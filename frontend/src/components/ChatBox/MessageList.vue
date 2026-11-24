@@ -456,7 +456,7 @@ onMounted(scrollToBottom)
 .md-body :deep(code) {
   padding: 1px 5px;
   border-radius: 4px;
-  background-color: #f2f2f2;
+  background-color: var(--color-surface-2);
   font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
   font-size: var(--font-size-ui);
 }
@@ -510,14 +510,14 @@ onMounted(scrollToBottom)
   display: flex;
   align-items: center;
   gap: 5px;
-  color: #9a6b1f;
+  color: var(--color-warning);
 }
 
 .msg__dot {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background-color: #9a6b1f;
+  background-color: var(--color-warning);
 }
 
 .msg__actions {

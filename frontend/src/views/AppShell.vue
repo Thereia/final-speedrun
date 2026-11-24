@@ -1,21 +1,25 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import ChatBox from '../components/ChatBox/index.vue'
-import SessionList from '../components/ChatBox/SessionList.vue'
+import NotebookList from '../components/ChatBox/NotebookList.vue'
+import ArtifactRail from '../components/ArtifactRail/index.vue'
 import FilePanel from '../components/FilePanel/index.vue'
 import SourceViewer from '../components/SourceViewer/index.vue'
 import AccountDialog from '../components/ui/AccountDialog.vue'
 import { useAuthStore } from '../stores/auth'
 import { useNotebooksStore } from '../stores/notebooks'
 import { usePreviewStore } from '../stores/preview'
+import { THEMES, useThemeStore } from '../stores/theme'
+import type { ThemeId } from '../stores/theme'
 
-/** 一个都没有时自动建的本；「新会话」新建空本用另一个名字 */
+/** 一个都没有时自动建的本；「新建笔记本」新建空本用另一个名字 */
 const DEFAULT_NOTEBOOK_TITLE = '我的笔记本'
-const NEW_SESSION_TITLE = '新的会话'
+const NEW_NOTEBOOK_TITLE = '新的笔记本'
 
 const auth = useAuthStore()
 const notebooksStore = useNotebooksStore()
 const previewStore = usePreviewStore()
+const themeStore = useThemeStore()
 
 /** 当前打开的笔记本只有 store 里这一份；这里只是只读视图 */
 const activeNotebookId = computed<string | null>(() => notebooksStore.currentNotebookId)
@@ -23,6 +27,7 @@ const activeNotebookId = computed<string | null>(() => notebooksStore.currentNot
 const sideCollapsed = ref(false)
 const accountMenuOpen = ref(false)
 const isAccountOpen = ref(false)
+const themeMenuOpen = ref(false)
 
 const initial = computed(() => (auth.username || '?').slice(0, 1).toUpperCase())
 
@@ -37,12 +42,17 @@ function openNotebook(notebookId: string): void {
   void notebooksStore.openNotebook(notebookId)
 }
 
-/** 「新会话」= 新建一个空笔记本，创建后直接进入 */
-async function newSession(): Promise<void> {
-  const created = await notebooksStore.createNotebook(NEW_SESSION_TITLE)
+/** 「新建笔记本」= 新建一个空笔记本，创建后直接进入 */
+async function createNotebook(): Promise<void> {
+  const created = await notebooksStore.createNotebook(NEW_NOTEBOOK_TITLE)
   if (created) {
     await notebooksStore.openNotebook(created.notebook_id)
   }
+}
+
+function chooseTheme(id: ThemeId): void {
+  themeStore.setTheme(id)
+  themeMenuOpen.value = false
 }
 
 function renameNotebook(notebookId: string, title: string): void {
@@ -120,6 +130,35 @@ watch(
       </div>
 
       <div class="shell__right">
+        <div class="theme">
+          <button
+            type="button"
+            class="shell__theme"
+            title="切换主题（冷白 / 墨夜 / 纸墨）"
+            aria-label="切换主题"
+            :aria-expanded="themeMenuOpen"
+            @click="themeMenuOpen = !themeMenuOpen"
+          >
+            ◐
+          </button>
+          <template v-if="themeMenuOpen">
+            <div class="menu-backdrop" @click="themeMenuOpen = false" />
+            <div class="theme__menu" role="menu" aria-label="界面主题">
+              <button
+                v-for="option in THEMES"
+                :key="option.id"
+                type="button"
+                role="menuitemradio"
+                :aria-checked="themeStore.current === option.id"
+                class="theme__item"
+                :class="{ 'theme__item--active': themeStore.current === option.id }"
+                @click="chooseTheme(option.id)"
+              >
+                {{ option.label }}
+              </button>
+            </div>
+          </template>
+        </div>
         <button
           type="button"
           class="shell__collapse"
@@ -155,39 +194,30 @@ watch(
 
     <p v-if="notebookNotice" class="shell__notice" role="alert">
       {{ notebookNotice }}
-      <button type="button" class="shell__notice-action" @click="newSession">新建会话</button>
+      <button type="button" class="shell__notice-action" @click="createNotebook">新建笔记本</button>
     </p>
 
     <div class="shell__body">
-      <aside class="shell__rail" aria-label="会话">
-        <SessionList
-          :notebooks="notebooksStore.notebooks"
-          :active-notebook-id="activeNotebookId"
-          :loading="notebooksStore.isLoadingList"
-          @select="openNotebook"
-          @create="newSession"
-          @rename="renameNotebook"
-          @pin="pinNotebook"
-          @archive="archiveNotebook"
-          @remove="removeNotebook"
-        />
+      <aside class="shell__rail" aria-label="笔记本与产物">
+        <div class="shell__rail-notebooks">
+          <NotebookList
+            :notebooks="notebooksStore.notebooks"
+            :active-notebook-id="activeNotebookId"
+            :loading="notebooksStore.isLoadingList"
+            @select="openNotebook"
+            @create="createNotebook"
+            @rename="renameNotebook"
+            @pin="pinNotebook"
+            @archive="archiveNotebook"
+            @remove="removeNotebook"
+          />
+        </div>
+        <div class="shell__rail-sep" aria-hidden="true" />
+        <ArtifactRail />
       </aside>
 
       <main class="shell__main">
-        <template v-if="activeNotebookId">
-          <div class="shell__tabs">
-            <button type="button" class="shell__tab shell__tab--active">对话</button>
-            <button
-              type="button"
-              class="shell__tab"
-              disabled
-              title="产物管线未实现，这里先占位"
-            >
-              题目集
-            </button>
-          </div>
-          <ChatBox />
-        </template>
+        <ChatBox v-if="activeNotebookId" />
       </main>
 
       <aside
@@ -284,14 +314,16 @@ watch(
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background-color: var(--color-surface);
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-pop);
 }
 
 .account__item {
   display: block;
   width: 100%;
   padding: 7px 10px;
+  border: 0;
   border-radius: var(--radius-sm);
+  background: none;
   font-size: var(--font-size-ui);
   text-align: left;
 }
@@ -318,6 +350,22 @@ watch(
   overflow: hidden;
   border-right: 1px solid var(--color-border);
   background-color: var(--color-surface);
+}
+
+/* 笔记本列表最多占半栏，剩下的留给产物区；条目多时列表自己滚 */
+.shell__rail-notebooks {
+  display: flex;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 52%;
+  overflow: hidden;
+}
+
+.shell__rail-sep {
+  flex: none;
+  height: 1px;
+  margin: 6px 10px;
+  background-color: var(--color-border);
 }
 
 .shell__main {
@@ -387,40 +435,57 @@ watch(
   color: var(--color-text);
 }
 
-.shell__tabs {
-  display: flex;
-  flex: none;
-  gap: 2px;
-  padding: 6px 12px 0;
-  border-bottom: 1px solid var(--color-border);
+/* 主题切换：顶栏一个 ◐，点开是三选一 */
+.shell__theme {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--color-text-muted);
+  font-size: 15px;
+}
+
+.shell__theme:hover,
+.shell__theme[aria-expanded='true'] {
+  background-color: var(--color-surface-2);
+  color: var(--color-text);
+}
+
+.theme {
+  position: relative;
+}
+
+.theme__menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 30;
+  min-width: 132px;
+  padding: 6px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface);
+  box-shadow: var(--shadow-pop);
+}
+
+.theme__item {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--color-text);
+  font-size: var(--font-size-ui);
+  text-align: left;
+}
+
+.theme__item:hover {
   background-color: var(--color-surface-2);
 }
 
-.shell__tab {
-  padding: 7px 12px 8px;
-  border: 1px solid transparent;
-  border-bottom: 0;
-  border-radius: 8px 8px 0 0;
-  color: var(--color-text-muted);
-  font-size: 12.5px;
-}
-
-.shell__tab:hover:not(:disabled) {
-  background-color: var(--color-surface-3);
-  color: var(--color-text);
-}
-
-.shell__tab--active {
-  position: relative;
-  top: 1px;
-  border-color: var(--color-border);
-  background-color: var(--color-bg);
-  color: var(--color-text);
-}
-
-.shell__tab:disabled {
-  cursor: not-allowed;
-  opacity: 0.55;
+.theme__item--active {
+  color: var(--color-link);
+  font-weight: 600;
 }
 
 .shell__side--collapsed {
@@ -446,7 +511,7 @@ watch(
     display: flex;
     width: min(520px, 92vw);
     border-left: 1px solid var(--color-border);
-    box-shadow: -16px 0 40px rgba(20, 24, 30, 0.18);
+    box-shadow: var(--shadow-overlay);
   }
 
   .shell__side--preview :deep(.file-panel) {

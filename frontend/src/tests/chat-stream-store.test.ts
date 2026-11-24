@@ -142,7 +142,7 @@ describe('notebooks store（笔记本内流式对话）', () => {
       '矩阵的秩是行阶梯形的非零行数。',
     ])
     expect(store.messages[1]?.sources?.[0]?.doc_title).toBe('线性代数.pdf')
-    // 历史消息不会再写第二层会话指针
+    // 历史消息不会再写第二层对话指针
     expect(Object.keys(localStorage)).not.toContain('chat_conversation_id:nb-1')
   })
 
