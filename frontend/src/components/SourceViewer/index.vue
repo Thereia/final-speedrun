@@ -2,13 +2,17 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { downloadFileBlob } from '../../api/files'
 import { openPdfAt } from '../../lib/open-pdf'
+import { useNotebooksStore } from '../../stores/notebooks'
 import { usePreviewStore } from '../../stores/preview'
 
 const preview = usePreviewStore()
+const notebooksStore = useNotebooksStore()
 
 const src = ref('')
 const loading = ref(false)
 const error = ref<string | null>(null)
+/** 原 file_id 失效、按文件名找回来的情况，给用户一句说明 */
+const relocated = ref(false)
 
 /** 只有 PDF 能在浏览器里直接翻页；DOCX 显示片段 + 新标签打开 */
 const isPdf = computed<boolean>(() =>
@@ -24,32 +28,58 @@ function revoke(): void {
   }
 }
 
+/** 旧消息的 file_id 可能指向已删/重传的文件：按文件名在当前笔记本里再找一次 */
+function fileIdByTitle(title: string): string | null {
+  const files = notebooksStore.currentNotebook?.files ?? []
+  return files.find((file) => file.title === title)?.file_id ?? null
+}
+
 async function load(): Promise<void> {
   revoke()
   src.value = ''
   error.value = null
+  relocated.value = false
+
   const target = preview.target
-  if (!target || !isPdf.value || !target.fileId) {
+  if (!target || !isPdf.value) {
     return
   }
 
-  const requested = target
+  const candidates: string[] = []
+  if (target.fileId) {
+    candidates.push(target.fileId)
+  }
+  const byTitle = fileIdByTitle(target.title)
+  if (byTitle && !candidates.includes(byTitle)) {
+    candidates.push(byTitle)
+  }
+  if (candidates.length === 0) {
+    return
+  }
+
   loading.value = true
-  try {
-    const blob = await downloadFileBlob(requested.notebookId, requested.fileId)
-    // 加载期间用户可能已经点到另一条引用
-    if (preview.target !== requested) {
+  for (const fileId of candidates) {
+    try {
+      const blob = await downloadFileBlob(target.notebookId, fileId)
+      // 加载期间用户可能已经点到另一条引用
+      if (preview.target !== target) {
+        loading.value = false
+        return
+      }
+      objectUrl = URL.createObjectURL(blob)
+      src.value =
+        target.page !== null ? `${objectUrl}#page=${target.page}` : objectUrl
+      relocated.value = fileId !== target.fileId
+      loading.value = false
       return
+    } catch {
+      // 换下一个候选（通常是按文件名找回来的那份）
     }
-    objectUrl = URL.createObjectURL(blob)
-    src.value =
-      requested.page !== null ? `${objectUrl}#page=${requested.page}` : objectUrl
-  } catch {
-    if (preview.target === requested) {
-      error.value = '原文加载失败，可以试试在新标签打开'
-    }
-  } finally {
-    loading.value = false
+  }
+
+  loading.value = false
+  if (preview.target === target) {
+    error.value = '原文件已不在这个笔记本里（可能被删除或替换）'
   }
 }
 
@@ -71,6 +101,7 @@ async function openInNewTab(): Promise<void> {
       <span class="source-viewer__title" :title="preview.target.title">
         {{ preview.target.title }}
       </span>
+      <span v-if="relocated" class="source-viewer__note">已按文件名重新定位</span>
       <span class="source-viewer__page">
         {{ preview.target.page !== null ? `第 ${preview.target.page} 页` : '整份' }}
       </span>
@@ -85,7 +116,7 @@ async function openInNewTab(): Promise<void> {
     </header>
 
     <div class="source-viewer__body">
-      <p v-if="!preview.target.fileId" class="source-viewer__hint">
+      <p v-if="!preview.target.fileId && !fileIdByTitle(preview.target.title)" class="source-viewer__hint">
         这条旧引用没有文件信息，回不到原文；编号与片段文字仍以正文为准。
       </p>
       <p v-else-if="!isPdf" class="source-viewer__hint">
@@ -129,6 +160,15 @@ async function openInNewTab(): Promise<void> {
   color: var(--color-text);
   font-size: var(--font-size-aux);
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.source-viewer__note {
+  padding: 0 6px;
+  border-radius: 4px;
+  background-color: var(--color-surface-2);
+  color: var(--color-text-muted);
+  font-size: 11px;
   white-space: nowrap;
 }
 

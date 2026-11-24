@@ -142,6 +142,33 @@ class ChatResult:
 # --------------------------------------------------------------------------
 
 
+
+def _heal_sources(
+    sources: list[dict] | None,
+    by_name: dict[str, str],
+    valid_ids: set[str],
+) -> tuple[list[dict] | None, int]:
+    """把历史消息里失效的 `file_id` 按文件名重新对上。
+
+    旧消息要么没有 `file_id`，要么指向后来被删/重传的文件。前端点角标会 404，
+    用户只看到「原文加载失败」。这里在读取历史时按 `doc_title == 原文件名`
+    在**同一个笔记本**里找回；找不回就保留原样，由前端说明。
+    """
+    if not sources:
+        return sources, 0
+    fixed = 0
+    for source in sources:
+        file_id = source.get("file_id")
+        if file_id and str(file_id) in valid_ids:
+            continue
+        title = source.get("doc_title")
+        replacement = by_name.get(str(title)) if title else None
+        if replacement and replacement != file_id:
+            source["file_id"] = replacement
+            fixed += 1
+    return sources, fixed
+
+
 class ChatRepository:
     """会话与消息的数据访问。
 
@@ -226,6 +253,40 @@ class ChatRepository:
                     {"cid": uuid.UUID(str(conversation_id))},
                 )
             ).mappings().all()
+
+            # 历史消息里的 file_id 可能已失效：按文件名在笔记本内重新对齐
+            by_name: dict[str, str] = {}
+            valid_ids: set[str] = set()
+            if any(row["sources"] for row in rows):
+                notebook_id = await session.scalar(
+                    text("SELECT notebook_id FROM conversations WHERE id = :cid"),
+                    {"cid": uuid.UUID(str(conversation_id))},
+                )
+                if notebook_id is not None:
+                    file_rows = (
+                        await session.execute(
+                            text(
+                                "SELECT f.original_filename AS name, nf.file_id "
+                                "FROM notebook_files nf JOIN files f ON f.id = nf.file_id "
+                                "WHERE nf.notebook_id = :nid ORDER BY nf.added_at"
+                            ),
+                            {"nid": notebook_id},
+                        )
+                    ).mappings().all()
+                    for file_row in file_rows:
+                        file_id = str(file_row["file_id"])
+                        valid_ids.add(file_id)
+                        # 同名文件取最后上传的那份
+                        by_name[str(file_row["name"])] = file_id
+
+        healed = []
+        for row in rows:
+            sources, fixed = _heal_sources(row["sources"], by_name, valid_ids)
+            if fixed:
+                logger.info("sources_healed", conversation_id=str(conversation_id), fixed=fixed)
+            healed.append({**row, "sources": sources})
+
+        rows = healed
 
         return [
             {
