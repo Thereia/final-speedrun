@@ -272,12 +272,15 @@ onMounted(scrollToBottom)
 }
 
 .msg--user .msg__bubble {
-  background-color: var(--color-accent-soft);
-  border-color: rgba(79, 156, 249, 0.5);
+  background-color: var(--color-surface-2);
+  border-color: var(--color-border);
 }
 
 .msg--assistant .msg__bubble {
-  background-color: var(--color-surface);
+  padding-right: 0;
+  padding-left: 0;
+  border-color: transparent;
+  background-color: transparent;
 }
 
 .msg__text {
@@ -291,7 +294,7 @@ onMounted(scrollToBottom)
   width: 7px;
   height: 13px;
   border-radius: 2px;
-  background-color: var(--color-accent);
+  background-color: var(--color-link);
   animation: caret-blink 1s steps(2, start) infinite;
 }
 
@@ -339,7 +342,7 @@ onMounted(scrollToBottom)
 /* 标题用 em 跟随正文，正文调字号时不用再逐个改标题 */
 /* 引用角标：有效可点，越界只标记不跳转 */
 .md-body :deep(a.citation) {
-  color: var(--color-accent);
+  color: var(--color-link);
   text-decoration: none;
   font-size: 0.85em;
   vertical-align: super;
@@ -403,7 +406,7 @@ onMounted(scrollToBottom)
 .md-body :deep(code) {
   padding: 1px 5px;
   border-radius: 4px;
-  background-color: rgba(255, 255, 255, 0.08);
+  background-color: #f2f2f2;
   font-family: 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
   font-size: var(--font-size-ui);
 }
@@ -457,8 +460,8 @@ onMounted(scrollToBottom)
 }
 
 .msg__action:hover {
-  border-color: var(--color-accent);
-  color: var(--color-accent);
+  border-color: var(--color-link);
+  color: var(--color-link);
 }
 
 .msg__time {
@@ -521,7 +524,7 @@ onMounted(scrollToBottom)
 }
 
 .md-body :deep(a) {
-  color: var(--color-accent);
+  color: var(--color-link);
 }
 
 .md-body :deep(table) {

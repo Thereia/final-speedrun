@@ -117,7 +117,7 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   padding: 20px;
-  background-color: rgba(8, 12, 24, 0.66);
+  background-color: rgba(20, 24, 30, 0.35);
 }
 
 .confirm-dialog__panel {
@@ -126,7 +126,7 @@ onMounted(() => {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background-color: var(--color-surface);
-  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 18px 48px rgba(20, 24, 30, 0.18);
 }
 
 .confirm-dialog__title {
@@ -182,12 +182,12 @@ onMounted(() => {
 
 .confirm-dialog__button--primary {
   background-color: var(--color-accent);
-  color: #0b1220;
+  color: var(--color-on-accent);
   font-weight: 600;
 }
 
 .confirm-dialog__button--primary:hover {
-  background-color: #6fb0ff;
+  background-color: var(--color-accent-hover);
 }
 
 /* 触屏弹层按钮也按 44px 命中区走，桌面保持紧凑 */

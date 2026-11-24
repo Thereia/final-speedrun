@@ -1,17 +1,27 @@
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 
-  --color-bg: #1a1a2e;
-  --color-surface: #16213e;
-  --color-surface-2: #1f2a47;
-  --color-surface-3: #263450;
-  --color-border: #2b3a55;
-  --color-text: #e8eaf0;
-  --color-text-muted: #9aa5b8;
-  --color-accent: #4f9cf9;
-  --color-accent-soft: rgba(79, 156, 249, 0.14);
-  --color-danger: #f87171;
-  --color-success: #4ade80;
+  --color-bg: #fafafa;
+  --color-surface: #ffffff;
+  --color-surface-2: #f5f5f5;
+  --color-surface-3: #ececec;
+  --color-border: #e7e7e7;
+  --color-text: #1c1c1c;
+  --color-text-muted: #676767;
+
+  /* 主按钮用近黑；链接与引用用低饱和的墨蓝，避免整屏发蓝 */
+  --color-accent: #1f2328;
+  --color-accent-hover: #3a4048;
+  --color-on-accent: #ffffff;
+  --color-accent-soft: #f0f0f0;
+  --color-link: #2f6690;
+
+  --color-danger: #c2413a;
+  --color-success: #2f7d5e;
+  --color-warning: #8a5a00;
+
+  --color-overlay: rgba(20, 24, 30, 0.35);
+  --color-scroll: #dcdcdc;
 
   --radius-sm: 6px;
   --radius-md: 10px;
@@ -29,7 +39,13 @@
   --font-size-aux: 12px;
   --line-height-body: 1.7;
 
-  font-family: system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-family:
+    system-ui,
+    -apple-system,
+    'Segoe UI',
+    'PingFang SC',
+    'Microsoft YaHei',
+    sans-serif;
 }
 
 * {
@@ -75,7 +91,7 @@ textarea {
 }
 
 ::-webkit-scrollbar-thumb {
-  background-color: #2c3a56;
+  background-color: var(--color-scroll);
   border-radius: 6px;
 }
 

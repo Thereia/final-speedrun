@@ -4,15 +4,14 @@ import type { LearningPath } from '../../types'
 
 interface PathOption {
   value: LearningPath
-  icon: string
   label: string
 }
 
 /** C = 日常解释，A = 深度理解，B = 考试专注（与后端 learning_path 枚举一致） */
 const options: PathOption[] = [
-  { value: 'C', icon: '📖', label: '日常解释' },
-  { value: 'A', icon: '🔬', label: '深度理解' },
-  { value: 'B', icon: '🎯', label: '考试专注' },
+  { value: 'C', label: '日常解释' },
+  { value: 'A', label: '深度理解' },
+  { value: 'B', label: '考试专注' },
 ]
 
 const chatStore = useChatStore()
@@ -33,7 +32,6 @@ function select(path: LearningPath): void {
       :aria-pressed="chatStore.learningPath === option.value"
       @click="select(option.value)"
     >
-      <span class="path-toggle__icon" aria-hidden="true">{{ option.icon }}</span>
       <span class="path-toggle__label">{{ option.label }}</span>
     </button>
   </div>
@@ -76,11 +74,6 @@ function select(path: LearningPath): void {
   border-color: var(--color-accent);
 }
 
-.path-toggle__icon {
-  font-size: 14px;
-  line-height: 1;
-}
-
 @media (max-width: 767px) {
   .path-toggle__btn {
     padding: 6px 8px;
@@ -98,10 +91,6 @@ function select(path: LearningPath): void {
     gap: 4px;
     padding: 5px 6px;
     font-size: var(--font-size-aux);
-  }
-
-  .path-toggle__icon {
-    display: none;
   }
 }
 

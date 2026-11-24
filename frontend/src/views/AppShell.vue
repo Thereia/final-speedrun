@@ -485,7 +485,7 @@ watch(
   place-items: center;
   border-radius: 50%;
   background-color: var(--color-accent);
-  color: #0b1220;
+  color: var(--color-on-accent);
   font-size: 12px;
   font-weight: 700;
 }
@@ -554,6 +554,10 @@ watch(
 
 .shell__body--empty {
   display: flex;
+}
+
+.shell__body--empty .shell__main {
+  flex: 1;
 }
 
 .empty {

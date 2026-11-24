@@ -192,6 +192,29 @@ const md = new MarkdownIt({ html: false, linkify: true, breaks: true })
   .use(citationPlugin)
 
 /**
+ * markdown-it 的强调规则对 CJK 标点不友好：`**结论：**` 里的闭合 `**`
+ * 前面是全角冒号、后面紧接汉字，被判成「左侧不能闭合」，于是原样输出。
+ * 模型又恰好爱这么写，所以在渲染前把「**X：**」规整成「**X**：」。
+ * 只处理正文行，代码块（``` / ~~~）里不动。
+ */
+function normalizeBoldPunctuation(source: string): string {
+  let inFence = false
+  return source
+    .split('\n')
+    .map((line) => {
+      if (/^\s*(```|~~~)/.test(line)) {
+        inFence = !inFence
+        return line
+      }
+      if (inFence) {
+        return line
+      }
+      return line.replace(/\*\*([^*\n]+?)([：:，。；！？、])\*\*/g, '**$1**$2')
+    })
+    .join('\n')
+}
+
+/**
  * 把 markdown 文本渲染成 HTML（含公式）。
  *
  * invalidCitations 是生成后校验出的越界编号：只给这些角标加 data-invalid，
@@ -201,7 +224,7 @@ export function renderMarkdown(
   content: string,
   invalidCitations: number[] = [],
 ): string {
-  let html = md.render(content)
+  let html = md.render(normalizeBoldPunctuation(content))
   for (const n of invalidCitations) {
     html = html
       .split(`data-citation="${n}"`)

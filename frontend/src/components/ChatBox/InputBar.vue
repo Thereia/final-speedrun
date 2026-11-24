@@ -157,7 +157,7 @@ function resetConversation(): void {
   border: 1px solid transparent;
   border-radius: var(--radius-md);
   background-color: var(--color-accent);
-  color: #0b1220;
+  color: var(--color-on-accent);
   font-size: var(--font-size-ui);
   font-weight: 600;
   transition:
@@ -166,7 +166,7 @@ function resetConversation(): void {
 }
 
 .input-bar__send:hover:not(:disabled) {
-  background-color: #6fb0ff;
+  background-color: var(--color-accent-hover);
 }
 
 .input-bar__send:disabled {

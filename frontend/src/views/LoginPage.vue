@@ -121,7 +121,7 @@ async function handleSubmit(): Promise<void> {
   min-height: 100%;
   padding: 24px;
   background:
-    radial-gradient(circle at 20% 0%, rgba(79, 156, 249, 0.12), transparent 45%),
+    radial-gradient(circle at 20% 0%, rgba(47, 102, 144, 0.06), transparent 45%),
     var(--color-bg);
 }
 
@@ -212,7 +212,7 @@ async function handleSubmit(): Promise<void> {
 }
 
 .login__field input::placeholder {
-  color: #61708c;
+  color: #9a9a9a;
 }
 
 .login__field input:focus {
@@ -229,9 +229,9 @@ async function handleSubmit(): Promise<void> {
 .login__notice {
   margin: 0;
   padding: 8px 10px;
-  border: 1px solid rgba(79, 156, 249, 0.35);
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
-  background-color: rgba(79, 156, 249, 0.1);
+  background-color: var(--color-surface-2);
   font-size: var(--font-size-ui);
   color: var(--color-text);
 }
@@ -241,7 +241,7 @@ async function handleSubmit(): Promise<void> {
   border: none;
   border-radius: var(--radius-sm);
   background-color: var(--color-accent);
-  color: #0b1220;
+  color: var(--color-on-accent);
   font-weight: 600;
   transition: opacity 0.15s ease;
 }

@@ -122,8 +122,8 @@ function exportConversation(): void {
   margin: 0;
   padding: 8px 16px;
   border-bottom: 1px solid var(--color-border);
-  background-color: rgba(251, 191, 36, 0.12);
-  color: #fbbf24;
+  background-color: #fdf3d7;
+  color: #8a5a00;
   font-size: var(--font-size-aux);
 }
 

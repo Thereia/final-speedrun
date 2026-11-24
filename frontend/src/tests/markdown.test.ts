@@ -80,4 +80,15 @@ describe('markdown 渲染', () => {
     // 正文文字没有被改写，只是角标多了标记
     expect(html).toContain('>[9]</a>')
   })
+
+  it('**结论：** 这种全角标点写法也能加粗（markdown-it 的 CJK 边界问题）', () => {
+    const html = renderMarkdown('**结论：**实验三计 100 分。')
+    expect(html).toContain('<strong>结论</strong>：')
+    expect(html).not.toContain('**结论')
+  })
+
+  it('代码块里的 **X：** 原样保留，不做规整', () => {
+    const html = renderMarkdown('```\n**结论：**\n```')
+    expect(html).toContain('**结论：**')
+  })
 })
