@@ -52,8 +52,9 @@ storage/models.py 的 MESSAGE_STATUS_*）**不进 prompt**——半截回答会�
 
 依赖注入
 --------
-graph / learner / repository / notebook_service 都由调用方传入（默认取进程级
-单例）。api 层持有它们并把模块级对象传进来，测试替身才能从 api 那一侧整体换掉。
+graph / repository / notebook_service / preference_store / scheduler 都由调用方
+传入（默认取进程级单例）。api 层持有它们并把模块级对象传进来，测试替身才能从
+api 那一侧整体换掉。
 """
 
 import json

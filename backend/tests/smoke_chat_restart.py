@@ -169,7 +169,7 @@ def main() -> int:
             token, notebook_id, "请记住这个事实：我的学号后四位是 7391。回答『记住了』即可。"
         )
         check("第 1 轮 done 帧回 notebook_id", first["notebook_id"] == notebook_id, str(first))
-        check("第 1 轮阶段帧齐全", first["stages"][:2] == ["load_context", "retrieve"], str(first["stages"]))
+        check("第 1 轮阶段帧齐全", first["stages"][:2] == ["retrieve", "compose"], str(first["stages"]))
         print(f"      第 1 轮回答：{first['answer'][:80]}")
     finally:
         print("[4/6] 杀掉进程（模拟重启）")
