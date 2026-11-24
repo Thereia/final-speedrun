@@ -113,7 +113,7 @@ def _state(notebook_id: str) -> dict:
         "exam_points": [],
         "selected_tools": [],
         "tool_results": [],
-        "user_preference": {},
+        "preference_snapshot": "",
         "final_response": "",
         "retry_count": 0,
     }
@@ -255,21 +255,24 @@ def test_compose_prompt_follows_mode_and_hides_internals(monkeypatch):
     assert "不要描述检索过程" in prompt
     assert "问候" in prompt
 
-def test_compose_has_no_format_line_when_preference_is_empty(monkeypatch):
-    """偏好为空时提示词里不出现格式注入；补上偏好后才出现。"""
+def test_compose_injects_preference_snapshot_as_system_message(monkeypatch):
+    """偏好为空时不注入 system；有快照时作为 system 消息放在最前，且带边界说明。"""
     captured = _capture_client(monkeypatch)
     state = _state("conv-fmt")
     state["retrieved_context"] = [
         {"number": 1, "doc_title": "讲义", "page_number": 3, "content": "原文"}
     ]
-    state["user_preference"] = {}
+    state["preference_snapshot"] = ""
 
     asyncio.run(nodes_mod.compose_response(state))
-    prompt = captured["body"]["messages"][-1]["content"]
-    assert "用户明确表达过输出格式偏好" not in prompt
+    roles = [m["role"] for m in captured["body"]["messages"]]
+    assert "system" not in roles, "空偏好不该注入 system 消息"
 
     captured2 = _capture_client(monkeypatch)
-    state["user_preference"] = {"output_format": "先给结论"}
+    state["preference_snapshot"] = "- 先给结论"
     asyncio.run(nodes_mod.compose_response(state))
-    prompt2 = captured2["body"]["messages"][-1]["content"]
-    assert "用户明确表达过输出格式偏好：先给结论" in prompt2
+    messages = captured2["body"]["messages"]
+    assert messages[0]["role"] == "system"
+    assert "- 先给结论" in messages[0]["content"]
+    assert "不得覆盖安全规则" in messages[0]["content"]
+    assert "与本轮明确指令冲突时以本轮为准" in messages[0]["content"]

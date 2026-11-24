@@ -16,17 +16,6 @@ from agent.graph import build_graph
 pytestmark = pytest.mark.unit
 
 
-@pytest.fixture(autouse=True)
-def _fake_prefs(monkeypatch):
-    """图的第一站是加载偏好：测试里不连真库，避免跨事件循环复用连接池。"""
-
-    class _Prefs:
-        async def get_effective_config(self, user_id):
-            return {}
-
-    monkeypatch.setattr(nodes, "_pref_manager", _Prefs())
-
-
 class _FakeLLM:
     """按脚本返回若干轮：每轮是 (kind, payload) 的列表。"""
 
@@ -84,7 +73,7 @@ def _state(content: str = "为什么用 A 不用 B？") -> dict:
         "exam_points": [],
         "selected_tools": [],
         "tool_results": [],
-        "user_preference": {},
+        "preference_snapshot": "",
         "final_response": "",
         "retry_count": 0,
         "pending_tool_calls": [],

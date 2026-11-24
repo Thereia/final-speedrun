@@ -44,7 +44,7 @@ from notebook_test_utils import (
 from services.chat_service import ChatRepository
 from services.notebook_service import NotebookService
 
-from chat_test_utils import FakeLearner, headers_for, install_api_deps
+from chat_test_utils import FakeReviewScheduler, headers_for, install_api_deps
 
 
 # --------------------------------------------------------------------------
@@ -66,7 +66,6 @@ async def _env(monkeypatch):
         install_api_deps(
             monkeypatch,
             graph=build_graph(),
-            learner=FakeLearner(),
             repository=repo,
             notebooks=notebooks,
         )
@@ -75,6 +74,9 @@ async def _env(monkeypatch):
         from api import notebooks as notebooks_module
 
         monkeypatch.setattr(notebooks_module, "notebook_service", notebooks)
+        monkeypatch.setattr(
+            notebooks_module, "scheduler", FakeReviewScheduler()
+        )
         try:
             async with AsyncClient(
                 transport=ASGITransport(app=app), base_url="http://test"

@@ -32,8 +32,9 @@ from auth.dependencies import get_current_user
 from services.chat_service import (
     ChatTurn,
     default_graph as graph,  # 模块级持有，测试可整体替换
-    default_learner as learner,
+    default_preference_store as preferences,
     default_repository as repository,
+    default_scheduler as scheduler,
     load_history,
     prepare,
     run,
@@ -131,9 +132,10 @@ async def chat(
         result = await run(
             _turn(notebook_id, req, current_user),
             graph=graph,
-            learner=learner,
             repository=repository,
             notebooks=notebooks,
+            preferences=preferences,
+            scheduler=scheduler,
         )
     except HTTPException:
         # 401 / 403 / 404 等业务异常自带 status 与 envelope，不能被折叠成 500
@@ -169,6 +171,7 @@ async def chat_stream(
             _turn(notebook_id, req, current_user),
             repository=repository,
             notebooks=notebooks,
+            preferences=preferences,
         )
     except HTTPException:
         # 归属校验失败属于请求本身有问题：在流打开前就用标准 envelope 返回
@@ -236,7 +239,7 @@ async def _sse_frames(prepared) -> AsyncIterator[str]:
     seq = 0
     try:
         async for event in stream_events(
-            prepared, graph=graph, learner=learner, repository=repository
+            prepared, graph=graph, repository=repository, scheduler=scheduler
         ):
             # 先编码成功再提交序号：编码抛错时号不消耗，后续帧仍稠密
             next_seq = seq + 1

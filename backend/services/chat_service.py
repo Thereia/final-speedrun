@@ -2,8 +2,8 @@
 
 一次对话要做哪几步，全部写在这里：
 
-    笔记本归属校验 → 读本笔记本历史（按 token 预算截断）→ 偏好学习
-    → 跑 Agent 图 → 整轮一次入库 → 组装结果
+    笔记本归属校验 → 读本笔记本历史（按 token 预算截断）→ 读一次偏好快照
+    → 跑 Agent 图 → 整轮一次入库 → 通知偏好复盘 → 组装结果
 
 「会话」这一层已经不存在：一个笔记本就是一段对话。笔记本由 POST /notebooks
 显式创建，本模块只往它上面追加消息（messages.notebook_id）并更新
@@ -72,7 +72,8 @@ from agent.runner import TurnOutcome, TurnRunner
 from agent.state import AgentState
 from config import get_settings
 from exceptions import ValidationError
-from preferences.learner import PreferenceLearner
+from preferences.scheduler import preference_scheduler
+from preferences.store import PreferenceStore
 from services.notebook_service import NotebookService, notebook_service
 from storage.database import get_session
 from storage.models import (
@@ -83,9 +84,10 @@ from storage.models import (
 
 logger = structlog.get_logger()
 
-# 进程级单例：都无状态（图没有 checkpointer；仓储只持有 session 工厂，构造时不连库），
-# 可安全复用到整个进程生命周期
-default_learner = PreferenceLearner()
+# 进程级单例：都无状态（图没有 checkpointer；仓储 / 偏好存储只持有 session 工厂，
+# 构造时不连库；复盘调度器只在触发时排后台任务），可安全复用到整个进程生命周期
+default_preference_store = PreferenceStore()
+default_scheduler = preference_scheduler
 
 # 每条消息除正文外的固定开销（role、分隔符、模板包装）按 4 token 估
 MESSAGE_TOKEN_OVERHEAD = 4
@@ -112,12 +114,16 @@ class PreparedTurn:
 
     replace_last_assistant=True 表示本轮要替换库里末尾那条 assistant 消息
     （重新生成）；为 False 时 write_turn 只追加，不删任何行。
+
+    preference_snapshot 是这一轮开始前读到的偏好全文，整轮冻结：同一轮里节点
+    多少次读状态都看到同一份，不会因为中途有人复盘而前后不一致。
     """
 
     turn: ChatTurn
     notebook_id: str
     history: list[dict]
     replace_last_assistant: bool = False
+    preference_snapshot: str = ""
 
 
 @dataclass(frozen=True)
@@ -551,8 +557,9 @@ async def prepare(
     *,
     repository: ChatRepository | None = None,
     notebooks: NotebookService | None = None,
+    preferences: PreferenceStore | None = None,
 ) -> PreparedTurn:
-    """校验归属、加载本笔记本历史。
+    """校验归属、加载本笔记本历史、读一次偏好快照。
 
     只剩一层归属判定：**笔记本是不是当前用户的**。查不到、不是我的，一律 404
     （不区分 403/404——分叉本身就是一条探测信道）。没有第二层 id 可校验：
@@ -560,6 +567,7 @@ async def prepare(
     """
     repo = repository or default_repository
     notebooks = notebooks or notebook_service
+    store = preferences or default_preference_store
 
     notebook = await notebooks.require_notebook(turn.notebook_id, turn.user_id)
     notebook_id = notebook["notebook_id"]
@@ -579,6 +587,16 @@ async def prepare(
 
     selected = select_recent(select_for_model(history))
 
+    # 偏好是「纯内部状态」：每轮读一次，整轮冻结。读失败只记日志——偏好是增量的
+    # 体验优化，不能让一次库抖动把对话打成 500。
+    try:
+        snapshot = await store.load(turn.user_id)
+    except Exception as exc:
+        logger.warning(
+            "preference_snapshot_failed", error=str(exc), user_id=turn.user_id
+        )
+        snapshot = ""
+
     prepared_turn = replace(turn, notebook_id=notebook_id)
     logger.info(
         "chat_turn_prepared",
@@ -592,6 +610,7 @@ async def prepare(
         notebook_id=notebook_id,
         history=selected,
         replace_last_assistant=replace_last_assistant,
+        preference_snapshot=snapshot,
     )
 
 
@@ -654,7 +673,8 @@ def _initial_state(prepared: PreparedTurn) -> AgentState:
         "exam_points": [],
         "selected_tools": [],
         "tool_results": [],
-        "user_preference": {},
+        # 本轮冻结的偏好快照（Markdown 原文）；空串 = 不注入
+        "preference_snapshot": prepared.preference_snapshot,
         "final_response": "",
         "retry_count": 0,
         # 生成循环（生成 ↔ 工具）：初始无待执行调用、无工具往返、未用额度
@@ -673,8 +693,8 @@ async def stream_events(
     prepared: PreparedTurn,
     *,
     graph=None,
-    learner=None,
     repository: ChatRepository | None = None,
+    scheduler=None,
 ) -> AsyncIterator[dict]:
     """跑一轮对话，逐帧产出事件（stage / sources / token / done），并在收尾时入库。
 
@@ -694,18 +714,10 @@ async def stream_events(
     帧。失败写库的唯一调用点在执行器，这里只提供参数。
     """
     graph = default_graph if graph is None else graph
-    learner = default_learner if learner is None else learner
     repo = repository or default_repository
+    scheduler = default_scheduler if scheduler is None else scheduler
 
     turn = prepared.turn
-
-    # 触发偏好学习（异步，不阻塞主流程）；带上笔记本 id 让 LLM 请求归入同一对话。
-    # 重新生成不学：同一句提问已经学过一遍，再跑一次会把「换个例子」这类规则
-    # 又计数一遍，用户没表达任何新偏好却改了偏好。
-    # 偏好学习暂停：现有的规则/抽取式 learner 与 Hermes 方案不同，继续写库会让
-    # 评测结果被「历史学到的格式」干扰。偏好仍然照常读取、注入（默认全空），
-    # 等 Hermes 接入后再恢复学习。learner 参数保留，调用方不用改。
-    _ = learner
 
     # 落库参数：执行器只产出 answer / sources / stages / final_state，「这一轮是谁」
     # 由这里补上。整轮成功才落库：提问 + 回答在一个事务里一次写完（重新生成时是
@@ -803,6 +815,16 @@ async def stream_events(
         # 帧原样转发：顺序、形状、done 都归执行器管，服务层不重排、不改写
         async for event in stream:
             yield event
+
+        # async for 正常走完 = 回答已落库（执行器在 done 之前写），此时叫一声复盘。
+        # on_turn_completed 只排后台任务，不阻塞这一轮流；取消/失败走不到这里。
+        # 排任务本身失败也只记日志：一轮已经成功的回答不能因此变成错误。
+        try:
+            scheduler.on_turn_completed(turn.user_id, prepared.notebook_id)
+        except Exception as exc:
+            logger.warning(
+                "prefs_review_schedule_failed", error=str(exc), user_id=turn.user_id
+            )
     finally:
         # 取消 / 出错时把内层执行器一并关掉（它停在循环里的 yield 上，跳过落库）。
         # 这一句只清资源，不写库：persist 在生成器体内、async for 之后。
@@ -813,23 +835,26 @@ async def run(
     turn: ChatTurn,
     *,
     graph=None,
-    learner=None,
     repository: ChatRepository | None = None,
     notebooks: NotebookService | None = None,
+    preferences: PreferenceStore | None = None,
+    scheduler=None,
 ) -> ChatResult:
     """一次性 JSON 用例：自己完成校验与落库，然后把事件流收干。
 
     答案正文由 token 帧拼接而成，与 SSE 端点出的是同一份增量序列——两条端点
     的最终文本因此天然一致，不做二次生成。
     """
-    prepared = await prepare(turn, repository=repository, notebooks=notebooks)
+    prepared = await prepare(
+        turn, repository=repository, notebooks=notebooks, preferences=preferences
+    )
 
     text_parts: list[str] = []
     sources: list[dict] = []
     done: dict = {}
 
     async for event in stream_events(
-        prepared, graph=graph, learner=learner, repository=repository
+        prepared, graph=graph, repository=repository, scheduler=scheduler
     ):
         kind = event.get("type")
         if kind == "token":

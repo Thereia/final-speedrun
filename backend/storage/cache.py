@@ -2,7 +2,7 @@
 
 生产默认仍然是 ``RedisCache``；``InMemoryCache`` 只给测试与本地单机用。
 两者都只实现偏好缓存实际需要的最小子集（get/set/delete），不做 JSON 编解码
-——序列化由调用方（preferences/manager.py）负责。
+——序列化由调用方（preferences/store.py）负责。
 
 刻意不收 incr/expire/ping：auth 黑名单与限流是 fail-closed 语义，不能共用
 这个 fail-open 端口。
@@ -30,9 +30,9 @@ class Cache(Protocol):
 class RedisCache:
     """``Cache`` 的 Redis 实现。
 
-    每次操作才去取连接，不在构造时连库：``PreferenceManager`` 在模块导入期
+    每次操作才去取连接，不在构造时连库：``PreferenceStore`` 在模块导入期
     就会实例化，而 Redis 初始化发生在应用 lifespan 里。未初始化/连不上时
-    照常抛异常，由 manager 的 fail-open 逻辑兜住。
+    照常抛异常，由 store 的 fail-open 逻辑兜住。
     """
 
     async def _client(self):

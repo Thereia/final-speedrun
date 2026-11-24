@@ -29,7 +29,6 @@ from typing import Any, Iterable
 # id 是给程序判断用的稳定标识（前端要按 id 决定进度条走到哪一格），
 # label 是给人看的一句话。改文案只动这里，不用翻节点。
 STAGE_LABELS: dict[str, str] = {
-    "load_context": "加载偏好",
     "retrieve": "检索文档",
     "extract_kp": "提取知识点",
     "analyze_a": "分析（路径 A）",

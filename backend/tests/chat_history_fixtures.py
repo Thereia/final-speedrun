@@ -14,7 +14,6 @@ import pytest
 from agent.graph import build_graph
 from chat_test_utils import (
     FakeIngestion,
-    FakeLearner,
     FakeLLM,
     FakeNotebookService,
     InMemoryChatRepository,
@@ -36,13 +35,11 @@ class Deps:
         self.ingestion = FakeIngestion()
         self.notebooks = FakeNotebookService()
         self.repository = InMemoryChatRepository()
-        self.learner = FakeLearner()
         install_agent_deps(monkeypatch, self.llm, self.ingestion)
         self.graph = build_graph()
-        install_api_deps(
+        self.preferences, self.scheduler = install_api_deps(
             monkeypatch,
             graph=self.graph,
-            learner=self.learner,
             repository=self.repository,
             notebooks=self.notebooks,
         )

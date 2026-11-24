@@ -23,7 +23,6 @@ from agent.graph import build_graph
 from chat_test_utils import (
     FIXED_ANSWER,
     FakeIngestion,
-    FakeLearner,
     FakeLLM,
     headers_for,
     install_agent_deps,
@@ -87,7 +86,6 @@ async def test_history_survives_restart_with_new_instances(
             install_api_deps(
                 monkeypatch,
                 graph=build_graph(),
-                learner=FakeLearner(),
                 repository=ChatRepository(session_factory=db),
                 notebooks=notebooks,
             )
@@ -110,7 +108,6 @@ async def test_history_survives_restart_with_new_instances(
             install_api_deps(
                 monkeypatch,
                 graph=build_graph(),
-                learner=FakeLearner(),
                 repository=ChatRepository(session_factory=fresh_db),
                 notebooks=fresh_notebooks,
             )

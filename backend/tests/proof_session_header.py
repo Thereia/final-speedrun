@@ -85,7 +85,7 @@ def state(session_id: str) -> dict:
         "exam_points": [],
         "selected_tools": ["analogy_generator"],
         "tool_results": [],
-        "user_preference": {},
+        "preference_snapshot": "",
         "final_response": "",
         "retry_count": 0,
     }

@@ -3,7 +3,6 @@
 覆盖：
 - main.py 的接线（中间件顺序、五个 router、全局异常）
 - 401 / 403 / 404 / 500 的统一 envelope 与 trace_id
-- preferences 把缓存职责交给 manager（接口自己不再读写 Redis）
 - 对话端点挂在笔记本下：401 / 403（别人的笔记本）/ 404（不存在或跨笔记本的会话）
 
 文档 / 文件相关的用例已随旧链路一起迁到 tests/test_notebooks_api.py 与
@@ -39,16 +38,15 @@ if not (BACKEND_ROOT / ".env").exists():
 from fastapi.testclient import TestClient
 
 import api.chat as chat_module
-import api.preferences as preferences_module
 from auth.jwt import create_access_token, create_refresh_token
 from cache.keys import BLACKLIST_KEY, PREFS_KEY
 from main import app
-from preferences.schemas import UserPreference
 
 from chat_test_utils import (
-    FakeLearner,
     FakeNotebookService,
+    FakePreferenceStore,
     FakeRedis,
+    FakeReviewScheduler,
     InMemoryChatRepository,
     headers_for,
 )
@@ -56,19 +54,6 @@ from chat_test_utils import (
 # --------------------------------------------------------------------------
 # 测试替身
 # --------------------------------------------------------------------------
-
-
-class _FakeManager:
-    def __init__(self) -> None:
-        self.get_calls: list[str] = []
-        self.save_calls: list[UserPreference] = []
-
-    async def get(self, user_id: str) -> UserPreference:
-        self.get_calls.append(user_id)
-        return UserPreference(user_id=user_id)
-
-    async def save(self, pref: UserPreference) -> None:
-        self.save_calls.append(pref)
 
 
 class _FakeGraph:
@@ -111,24 +96,19 @@ def client() -> TestClient:
 
 
 @pytest.fixture
-def manager(monkeypatch) -> _FakeManager:
-    fake = _FakeManager()
-    monkeypatch.setattr(preferences_module, "manager", fake)
-    return fake
-
-
-@pytest.fixture
 def chat_deps(monkeypatch):
-    """对话端点的四个注入点：图、偏好学习器、会话仓储、笔记本归属校验。"""
-    learner = FakeLearner()
+    """对话端点的注入点：图、仓储、笔记本归属校验、偏好存储、复盘调度。"""
     graph = _FakeGraph()
     repository = InMemoryChatRepository()
     notebooks = FakeNotebookService()
+    preferences = FakePreferenceStore()
+    scheduler = FakeReviewScheduler()
     monkeypatch.setattr(chat_module, "graph", graph)
-    monkeypatch.setattr(chat_module, "learner", learner)
     monkeypatch.setattr(chat_module, "repository", repository)
     monkeypatch.setattr(chat_module, "notebooks", notebooks)
-    return learner, graph, repository, notebooks
+    monkeypatch.setattr(chat_module, "preferences", preferences)
+    monkeypatch.setattr(chat_module, "scheduler", scheduler)
+    return graph, repository, notebooks, scheduler
 
 
 def _headers(username: str = "alice") -> dict[str, str]:
@@ -209,7 +189,7 @@ def test_blacklisted_access_token_is_rejected(client, redis):
 
 
 def test_chat_uses_jwt_identity_and_notebook(client, redis, chat_deps):
-    _learner, graph, _repository, notebooks = chat_deps
+    graph, _repository, notebooks, _scheduler = chat_deps
     notebook_id = notebooks.new("alice")
 
     resp = client.post(
@@ -229,7 +209,7 @@ def test_chat_uses_jwt_identity_and_notebook(client, redis, chat_deps):
 
 def test_chat_rejects_notebook_owned_by_another_user(client, redis, chat_deps):
     """别人的笔记本：404（不是 403）。归属口径只剩「是不是我的」一条。"""
-    _learner, _graph, _repository, notebooks = chat_deps
+    _graph, _repository, notebooks, _scheduler = chat_deps
     notebook_id = notebooks.new("bob")
 
     resp = client.post(
@@ -256,7 +236,7 @@ def test_chat_returns_404_for_missing_notebook(client, redis, chat_deps):
 
 def test_chat_reuses_own_notebook(client, redis, chat_deps):
     """同一个笔记本的第二轮：历史从库里读，进入图的消息带着第一轮的问答。"""
-    _learner, graph, repository, notebooks = chat_deps
+    graph, repository, notebooks, _scheduler = chat_deps
     notebook_id = notebooks.new("alice")
 
     first = client.post(
@@ -286,7 +266,7 @@ def test_chat_reuses_own_notebook(client, redis, chat_deps):
 
 def test_chat_does_not_touch_session_owner_cache(client, redis, chat_deps):
     """归属由 notebooks.user_id 保证（会话层已合并），不再有 Redis 会话缓存。"""
-    _learner, _graph, _repository, notebooks = chat_deps
+    _graph, _repository, notebooks, _scheduler = chat_deps
     notebook_id = notebooks.new("alice")
 
     client.post(
@@ -298,57 +278,38 @@ def test_chat_does_not_touch_session_owner_cache(client, redis, chat_deps):
     assert not [key for key in redis.values if key.startswith("session:")]
 
 
-# --------------------------------------------------------------------------
-# preferences：越权 403 + 缓存职责归 manager
-# --------------------------------------------------------------------------
-
-
-def test_get_preferences_delegates_to_manager(client, redis, manager):
-    """缓存只有 manager 一份：接口每次都问 manager，自己不再读写 Redis。
-
-    命中/回填/失效的语义在 tests/test_preference_cache.py 里针对真实 manager 验证。
-    """
-    first = client.get("/api/preferences/alice", headers=_headers("alice"))
-    second = client.get("/api/preferences/alice", headers=_headers("alice"))
-
-    assert first.status_code == second.status_code == 200
-    assert first.json()["user_id"] == "alice"
-    assert manager.get_calls == ["alice", "alice"]
-    assert PREFS_KEY.format(user_id="alice") not in redis.values
-
-
-def test_get_preferences_rejects_other_user(client, redis, manager):
-    resp = client.get("/api/preferences/bob", headers=_headers("alice"))
-
-    assert resp.status_code == 403
-    assert "偏好" in resp.json()["message"]
-    assert manager.get_calls == []
-
-
-def test_update_preferences_delegates_to_manager(client, redis, manager):
-    resp = client.patch(
-        "/api/preferences/alice",
-        json={"depth": "brief"},
-        headers=_headers("alice"),
-    )
-
-    assert resp.status_code == 200
-    assert resp.json()["preference"]["depth"] == "brief"
-    assert manager.save_calls[0].depth == "brief"
-    # 失效缓存是 manager.save 的职责，接口不直接删 key
-    assert PREFS_KEY.format(user_id="alice") not in redis.deleted
-
-
-def test_update_preferences_rejects_other_user(client, redis, manager):
-    resp = client.patch(
-        "/api/preferences/bob",
-        json={"depth": "brief"},
-        headers=_headers("alice"),
-    )
-
-    assert resp.status_code == 403
-    assert manager.save_calls == []
-
-
 # 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
 pytestmark = pytest.mark.unit
+
+class _DetailNotebooks:
+    """详情接口的笔记本服务替身：只提供 get。"""
+
+    async def get(self, notebook_id: str, user_id: str) -> dict:
+        return {
+            "notebook_id": notebook_id,
+            "title": "详情",
+            "created_at": None,
+            "updated_at": None,
+            "last_message_at": None,
+            "file_count": 0,
+            "message_count": 0,
+            "is_pinned": False,
+            "is_archived": False,
+            "files": [],
+        }
+
+
+def test_notebook_detail_fires_preference_review_after_return(monkeypatch, client, redis, chat_deps):
+    """GET 详情返回后 fire-and-forget 叫一声复盘，响应不等它。"""
+    import api.notebooks as notebooks_module
+    from chat_test_utils import FakeReviewScheduler
+
+    scheduler = FakeReviewScheduler()
+    monkeypatch.setattr(notebooks_module, "notebook_service", _DetailNotebooks())
+    monkeypatch.setattr(notebooks_module, "scheduler", scheduler)
+    notebook_id = str(uuid.uuid4())
+
+    resp = client.get(f"/api/notebooks/{notebook_id}", headers=_headers("alice"))
+
+    assert resp.status_code == 200, resp.text
+    assert scheduler.opens == [("alice", notebook_id)]

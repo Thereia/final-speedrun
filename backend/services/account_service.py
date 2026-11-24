@@ -34,11 +34,11 @@ class AccountService:
         """删除该用户的全部数据，返回待从磁盘删除的 file_path 列表。
 
         顺序：messages → generation_runs → notebook_files → chunks → files
-        → notebooks → user_preferences → users。
+        → notebooks → preference_review_state → preference_docs → users。
         先收集 files 的路径再删行：files 删掉之后就没有地方能查到它们了。
 
         删完 notebooks 之后 messages / generation_runs / notebook_files 必须是 0
-        （显式删 + 外键双保险）；user_preferences 与 users 同样归零。
+        （显式删 + 外键双保险）；两张偏好表与 users 同样归零。
         """
         async with self._session() as session:
             file_rows = (
@@ -93,8 +93,14 @@ class AccountService:
             await session.execute(
                 text("DELETE FROM notebooks WHERE user_id = :username"), params
             )
+            # 偏好（整份 Markdown）与复盘游标：显式删 + users.username 的
+            # ON DELETE CASCADE 双保险。user_id 存的是 username，不是 users.id。
             await session.execute(
-                text("DELETE FROM user_preferences WHERE user_id = :username"), params
+                text("DELETE FROM preference_review_state WHERE user_id = :username"),
+                params,
+            )
+            await session.execute(
+                text("DELETE FROM preference_docs WHERE user_id = :username"), params
             )
             await session.execute(
                 text("DELETE FROM users WHERE username = :username"), params

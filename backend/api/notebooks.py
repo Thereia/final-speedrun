@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, model_validator
 
 from auth.dependencies import get_current_user
+from preferences.scheduler import preference_scheduler as scheduler
 from services.notebook_service import notebook_service
 
 router = APIRouter(prefix="/notebooks", tags=["notebooks"])
@@ -104,8 +105,13 @@ async def get_notebook(
     notebook_id: str,
     current_user: str = Depends(get_current_user),
 ):
-    """笔记本详情（含文件列表；标题取各自上传时的名字）。"""
+    """笔记本详情（含文件列表；标题取各自上传时的名字）。
+
+    详情返回之后顺手叫一声「打开笔记本」的偏好复盘：调度器只排后台任务，
+    响应不等它；到期与否、失败与否都不影响这个 200。
+    """
     data = await notebook_service.get(notebook_id=notebook_id, user_id=current_user)
+    scheduler.maybe_review_on_open(current_user, notebook_id)
     return NotebookDetail(
         notebook_id=data["notebook_id"],
         title=data["title"],

@@ -25,7 +25,7 @@ from langgraph.types import StreamWriter
 from agent import events
 from agent.state import AgentState
 from parsers.ingestion import FileIngestionService
-from preferences.manager import PreferenceManager
+from preferences.snapshot import build_snapshot
 from tools import learning_tools
 from config import get_chat_client
 import structlog
@@ -34,7 +34,6 @@ logger = structlog.get_logger()
 
 _llm = get_chat_client()
 _ingestion = FileIngestionService()
-_pref_manager = PreferenceManager()
 
 # LangChain 消息类型 → OpenAI 兼容协议的 role
 _OPENAI_ROLE = {
@@ -68,15 +67,6 @@ def _llm_text(messages: list, session_id: str | None = None) -> str:
 # ──────────────────────────────────────────────
 # 节点函数
 # ──────────────────────────────────────────────
-
-async def load_user_context(
-    state: AgentState, writer: StreamWriter = None
-) -> AgentState:
-    """节点1：加载用户偏好"""
-    _emit(writer, events.stage("load_context"))
-    pref = await _pref_manager.get_effective_config(state["user_id"])
-    return {**state, "user_preference": pref}
-
 
 async def retrieve_documents(
     state: AgentState, writer: StreamWriter = None
@@ -282,12 +272,6 @@ def _build_messages(state: AgentState, evidence: list[dict]) -> list[dict]:
         ),
     }.get(state.get("learning_path", "C"), "日常解释：直接回答问题")
     last_message = state["messages"][-1].content if state["messages"] else ""
-    preferred_format = (
-        (state.get("user_preference", {}) or {}).get("output_format") or ""
-    ).strip()
-    format_line = (
-        f"- 用户明确表达过输出格式偏好：{preferred_format}" if preferred_format else ""
-    )
     exam_files = state.get("exam_files", []) or []
     exam_hint = ""
     if exam_files:
@@ -318,12 +302,17 @@ def _build_messages(state: AgentState, evidence: list[dict]) -> list[dict]:
 - 需要换一种讲法时可调用讲解 / 类比 / 对比 / 考点工具；它们同样只能依据上面的片段
 - 出题、闪卡、讲解视频不在这里生成，属于独立的复习产物
 - 回答组织方式：{mode}
-{format_line}
 - 用中文，简洁直接
 - 不要描述检索过程、片段编号或某一段是否缺失；资料不足时就用上面那句简单说明
 - 如果用户只是问候、感谢或闲聊，直接简短回应（例如「你好，有什么想学的？」），不要引用资料、不要套用回答结构""",
     }
-    return [*history, instruction, *state.get("tool_messages", [])]
+    messages = [*history, instruction, *state.get("tool_messages", [])]
+    # 长期偏好作为系统消息放在最前面：它是资料（Markdown），不是本轮指令；
+    # 空偏好不追加，prompt 形状与没有偏好功能时完全一致。
+    snapshot = build_snapshot(state.get("preference_snapshot") or "")
+    if snapshot:
+        messages.insert(0, {"role": "system", "content": snapshot})
+    return messages
 
 
 

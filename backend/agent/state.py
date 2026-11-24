@@ -45,8 +45,9 @@ class AgentState(TypedDict):
     # 工具执行结果
     tool_results: list[dict]
 
-    # 用户偏好配置（从 PreferenceManager 加载）
-    user_preference: dict
+    # 本轮冻结的长期偏好快照（Markdown 原文，由 chat_service.prepare 每轮读一次；
+    # 空串 = 不注入）。节点只读不写。
+    preference_snapshot: str
 
     # 最终输出
     final_response: str

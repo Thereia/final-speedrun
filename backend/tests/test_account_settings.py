@@ -18,7 +18,7 @@ import socket
 import sys
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -50,7 +50,8 @@ from storage.models import (
     Message,
     Notebook,
     NotebookFile,
-    UserPreference,
+    PreferenceDoc,
+    PreferenceReviewState,
 )
 
 from notebook_test_utils import (
@@ -101,7 +102,10 @@ async def _purge(env: Env, username: str) -> None:
     """删掉测试用户在所有表里的残留，以及它名下的 Redis key。"""
     await cleanup_user(env.db, username)
     await execute(
-        env.db, "DELETE FROM user_preferences WHERE user_id = :uid", {"uid": username}
+        env.db, "DELETE FROM preference_review_state WHERE user_id = :uid", {"uid": username}
+    )
+    await execute(
+        env.db, "DELETE FROM preference_docs WHERE user_id = :uid", {"uid": username}
     )
     await execute(env.db, "DELETE FROM users WHERE username = :uid", {"uid": username})
     await env.redis.delete(
@@ -197,7 +201,7 @@ async def delete_account(
 
 
 async def seed_user_data(env: Env, username: str) -> None:
-    """给用户铺齐 notebook / file / chunk / message / generation_run / preference。"""
+    """给用户铺齐 notebook / file / chunk / message / generation_run / 偏好两表。"""
     now = datetime.utcnow()
     notebook_id = uuid.uuid4()
     file_id = uuid.uuid4()
@@ -247,9 +251,10 @@ async def seed_user_data(env: Env, username: str) -> None:
             )
         )
         # 会话层已合并：消息与运行记录直接挂 notebook_id
+        message_id = uuid.uuid4()
         session.add(
             Message(
-                id=uuid.uuid4(),
+                id=message_id,
                 notebook_id=notebook_id,
                 role="user",
                 content="问一句",
@@ -264,7 +269,24 @@ async def seed_user_data(env: Env, username: str) -> None:
                 created_at=now,
             )
         )
-        session.add(UserPreference(user_id=username))
+        # 偏好：整份 Markdown + 复盘游标（user_id 存 username，不是 users.id）
+        session.add(
+            PreferenceDoc(
+                user_id=username,
+                content="- 账号测试偏好",
+                version=1,
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
+        session.add(
+            PreferenceReviewState(
+                user_id=username,
+                notebook_id=notebook_id,
+                reviewed_through_message_id=message_id,
+                reviewed_through_created_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+            )
+        )
 
 
 async def counts_for(env: Env, username: str) -> dict[str, int]:
@@ -281,7 +303,9 @@ async def counts_for(env: Env, username: str) -> dict[str, int]:
         "   (SELECT id FROM notebooks WHERE user_id = :uid)) AS generation_runs, "
         " (SELECT COUNT(*) FROM notebook_files WHERE notebook_id IN "
         "   (SELECT id FROM notebooks WHERE user_id = :uid)) AS notebook_files, "
-        " (SELECT COUNT(*) FROM user_preferences WHERE user_id = :uid) AS user_preferences"
+        " (SELECT COUNT(*) FROM preference_docs WHERE user_id = :uid) AS preference_docs, "
+        " (SELECT COUNT(*) FROM preference_review_state WHERE user_id = :uid) "
+        "   AS preference_review_state"
     )
     async with env.db() as session:
         return dict(
@@ -465,6 +489,8 @@ async def test_delete_account_removes_all_user_data(monkeypatch):
                 "chunks",
                 "messages",
                 "generation_runs",
+                "preference_docs",
+                "preference_review_state",
             )
         ), before
         # 偏好缓存与登录失败计数也该随账号一起清掉
@@ -482,7 +508,8 @@ async def test_delete_account_removes_all_user_data(monkeypatch):
             "messages": 0,
             "generation_runs": 0,
             "notebook_files": 0,
-            "user_preferences": 0,
+            "preference_docs": 0,
+            "preference_review_state": 0,
         }, after
         assert await env.redis.exists(PREFS_KEY.format(user_id=username)) == 0
         assert await env.redis.exists(LOGIN_FAIL_KEY.format(username=username)) == 0

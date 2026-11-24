@@ -472,7 +472,7 @@ async def test_history_endpoint_exposes_status_from_real_db(monkeypatch, db):
     from httpx import ASGITransport, AsyncClient
 
     from agent.graph import build_graph
-    from chat_test_utils import FakeLearner, install_api_deps
+    from chat_test_utils import install_api_deps
     from main import app
     from notebook_test_utils import FakeRedis
     from services.chat_service import ChatRepository
@@ -486,7 +486,6 @@ async def test_history_endpoint_exposes_status_from_real_db(monkeypatch, db):
     install_api_deps(
         monkeypatch,
         graph=build_graph(),
-        learner=FakeLearner(),
         repository=repo,
         notebooks=notebooks,
     )

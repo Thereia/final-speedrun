@@ -385,7 +385,7 @@ async def test_deleting_user_cascades_both_preference_tables(db):
 
 @requires_db
 @pytest.mark.asyncio
-async def test_migration_012_is_idempotent_and_drops_legacy_table(monkeypatch, db):
+async def test_migration_012_is_idempotent_and_drops_legacy_table(db):
     import importlib.util
     import sys
     from pathlib import Path
@@ -401,10 +401,11 @@ async def test_migration_012_is_idempotent_and_drops_legacy_table(monkeypatch, d
         sys.modules[name] = module
         spec.loader.exec_module(module)
     migration = sys.modules[name]
-    monkeypatch.setattr(migration, "get_session", db)
 
-    first = await migration.apply()
-    second = await migration.apply()
+    # 显式传 session 工厂：apply 的默认参数在函数定义时就绑定了全局引擎，
+    # 那个池可能属于另一个事件循环（跨用例复用时 "Event loop is closed"）。
+    first = await migration.apply(session_factory=db)
+    second = await migration.apply(session_factory=db)
 
     assert first.executed is True
     assert second.executed is True  # 全部 IF EXISTS / IF NOT EXISTS，重跑仍是 no-op

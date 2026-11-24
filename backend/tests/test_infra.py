@@ -87,7 +87,7 @@ def test_exception_custom_detail_is_kept():
 
 
 def test_prefs_key():
-    assert keys.PREFS_KEY.format(user_id="u1") == "prefs:u1"
+    assert keys.PREFS_KEY.format(user_id="u1") == "prefs:doc:u1"
 
 
 def test_blacklist_key():

@@ -99,7 +99,7 @@ def _state(messages):
         "exam_points": [],
         "selected_tools": ["knowledge_explainer"],
         "tool_results": [{"tool": "knowledge_explainer", "result": "工具产出的讲解内容"}],
-        "user_preference": {},
+        "preference_snapshot": "",
         "final_response": "",
         "retry_count": 0,
     }

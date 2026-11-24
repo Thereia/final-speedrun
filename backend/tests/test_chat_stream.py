@@ -28,7 +28,6 @@ from main import app
 from chat_test_utils import (
     FIXED_ANSWER,
     FakeIngestion,
-    FakeLearner,
     FakeLLM,
     FakeNotebookService,
     FakeRedis,
@@ -48,13 +47,11 @@ class Deps:
         self.ingestion = FakeIngestion()
         self.notebooks = FakeNotebookService()
         self.repository = InMemoryChatRepository()
-        self.learner = FakeLearner()
         install_agent_deps(monkeypatch, self.llm, self.ingestion)
         self.graph = build_graph()
-        install_api_deps(
+        self.preferences, self.scheduler = install_api_deps(
             monkeypatch,
             graph=self.graph,
-            learner=self.learner,
             repository=self.repository,
             notebooks=self.notebooks,
         )
@@ -152,7 +149,7 @@ def test_stream_endpoint_returns_event_stream_frames(client, redis, deps):
 
     # stage 覆盖本轮路径上的全部阶段，且都有中文 label
     stages = [frame["stage"] for frame in frames if frame["type"] == "stage"]
-    assert stages == ["load_context", "retrieve", "compose"]
+    assert stages == ["retrieve", "compose"]
     for frame in frames:
         if frame["type"] == "stage":
             assert frame["label"], f"阶段缺 label：{frame}"
@@ -701,7 +698,7 @@ def test_sse_frames_leave_the_app_incrementally(client, redis, deps):
     chunks = [chunk.decode() for chunk in bodies if chunk]
 
     assert len(chunks) >= 3, f"响应体被攒成了一块：{chunks}"
-    assert "load_context" in chunks[0], f"首块不是最早的事件：{chunks[0]}"
+    assert "retrieve" in chunks[0], f"首块不是最早的事件：{chunks[0]}"
     assert '"type":"done"' in chunks[-1], f"末块不是收尾帧：{chunks[-1]}"
 
 

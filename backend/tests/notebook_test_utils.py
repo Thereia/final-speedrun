@@ -135,6 +135,12 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
     )
 
     monkeypatch.setattr(notebooks_module, "notebook_service", notebook_service)
+    # 详情接口会在返回后叫一声偏好复盘：默认调度器会连全局引擎，换成替身
+    from chat_test_utils import FakePreferenceStore, FakeReviewScheduler
+
+    monkeypatch.setattr(notebooks_module, "scheduler", FakeReviewScheduler())
+    monkeypatch.setattr(chat_module, "preferences", FakePreferenceStore())
+    monkeypatch.setattr(chat_module, "scheduler", FakeReviewScheduler())
     monkeypatch.setattr(files_module, "file_service", file_service)
     # 对话：归属校验与消息读写在同一个测试库上；图保持默认（越权用例在开流前就 404）
     monkeypatch.setattr(chat_module, "notebooks", notebook_service)

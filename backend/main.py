@@ -5,7 +5,6 @@ from storage.database import init_db, close_db
 from storage.redis_client import init_redis, close_redis
 from api.auth import router as auth_router
 from api.chat import router as chat_router
-from api.preferences import router as preferences_router
 from api.notebooks import router as notebooks_router
 from api.files import router as notebook_files_router
 from middleware.error_handler import setup_exception_handlers
@@ -77,7 +76,6 @@ app.add_middleware(RequestIDMiddleware)
 # 挂载路由（统一 /api 前缀，避免生产环境与前端路由冲突）
 app.include_router(auth_router, prefix="/api")
 app.include_router(chat_router, prefix="/api")
-app.include_router(preferences_router, prefix="/api")
 # 笔记本模型（对话也挂在笔记本下：/api/notebooks/{id}/chat[/stream]）
 app.include_router(notebooks_router, prefix="/api")
 app.include_router(notebook_files_router, prefix="/api")

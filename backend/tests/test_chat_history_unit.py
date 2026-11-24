@@ -299,6 +299,7 @@ async def test_prepare_loads_history_from_the_notebook(deps):
         ),
         repository=deps.repository,
         notebooks=deps.notebooks,
+        preferences=deps.preferences,
     )
 
     assert prepared.notebook_id == notebook_id
@@ -351,9 +352,13 @@ async def test_closing_stream_early_writes_interrupted(deps):
         chat_service.ChatTurn(user_id="alice", notebook_id=notebook_id, message="第一问"),
         repository=deps.repository,
         notebooks=deps.notebooks,
+        preferences=deps.preferences,
     )
     agen = chat_service.stream_events(
-        prepared, graph=deps.graph, learner=deps.learner, repository=deps.repository
+        prepared,
+        graph=deps.graph,
+        repository=deps.repository,
+        scheduler=deps.scheduler,
     )
 
     first = await agen.__anext__()
@@ -376,9 +381,13 @@ async def test_breaking_out_of_stream_writes_interrupted(deps):
         chat_service.ChatTurn(user_id="alice", notebook_id=notebook_id, message="第一问"),
         repository=deps.repository,
         notebooks=deps.notebooks,
+        preferences=deps.preferences,
     )
     agen = chat_service.stream_events(
-        prepared, graph=deps.graph, learner=deps.learner, repository=deps.repository
+        prepared,
+        graph=deps.graph,
+        repository=deps.repository,
+        scheduler=deps.scheduler,
     )
     seen = []
     try:
@@ -688,6 +697,7 @@ async def test_cancelled_regenerate_keeps_old_answer(deps):
         ),
         repository=deps.repository,
         notebooks=deps.notebooks,
+        preferences=deps.preferences,
     )
     # 提问取的是库里的那一句，末尾回答会被替换
     assert prepared.turn.message == "第一问"
@@ -695,7 +705,10 @@ async def test_cancelled_regenerate_keeps_old_answer(deps):
     assert prepared.history == []
 
     agen = chat_service.stream_events(
-        prepared, graph=deps.graph, learner=deps.learner, repository=deps.repository
+        prepared,
+        graph=deps.graph,
+        repository=deps.repository,
+        scheduler=deps.scheduler,
     )
     first = await agen.__anext__()
     assert first["type"] == "stage"
@@ -872,3 +885,77 @@ def test_stage_records_carry_real_data(api_client, deps):
     assert any(ch.isdigit() for stage in stages for ch in stage), f"阶段记录里没有任何真实数据：{joined}"
     # 并且保留了「标签 · 数据」的格式，前端与历史渲染才一致
     assert any(" · " in stage for stage in stages), f"阶段记录缺少「标签 · 数据」格式：{joined}"
+
+# --------------------------------------------------------------------------
+# 偏好快照与复盘触发（接线）
+# --------------------------------------------------------------------------
+
+
+def test_chat_injects_frozen_preference_snapshot(api_client, deps):
+    """每轮读一次偏好，作为 system 消息冻结进本轮 prompt。"""
+    deps.preferences.snapshot = "- 先给结论"
+    notebook_id = deps.notebook()
+
+    resp = api_client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "讲一下 FIRST 集"},
+        headers=headers_for("alice"),
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert deps.preferences.loads == ["alice"], "一轮应只读一次偏好"
+    compose = deps.llm.compose_requests()[-1]
+    assert compose["messages"][0]["role"] == "system"
+    assert "- 先给结论" in compose["messages"][0]["content"]
+
+
+def test_preference_load_failure_does_not_break_chat(api_client, deps):
+    """偏好读失败只降级成「本轮没有偏好」，不能把对话打成错误。"""
+    class _BrokenStore:
+        async def load(self, user_id):
+            raise RuntimeError("preference db down")
+
+    import api.chat as chat_module
+
+    chat_module.preferences = _BrokenStore()
+    notebook_id = deps.notebook()
+
+    resp = api_client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "讲一下 FIRST 集"},
+        headers=headers_for("alice"),
+    )
+
+    assert resp.status_code == 200, resp.text
+    compose = deps.llm.compose_requests()[-1]
+    assert all(m["role"] != "system" for m in compose["messages"])
+
+
+def test_successful_turn_notifies_review_scheduler(api_client, deps):
+    """回答落库之后叫一声复盘（非阻塞），参数是 JWT 身份 + 本轮笔记本。"""
+    notebook_id = deps.notebook()
+
+    resp = api_client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "讲一下 FIRST 集"},
+        headers=headers_for("alice"),
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert deps.scheduler.turns == [("alice", notebook_id)]
+
+
+def test_failed_turn_does_not_notify_review_scheduler(api_client, deps, monkeypatch):
+    """失败轮没有「回答落库」，不该触发复盘。"""
+    import api.chat as chat_module
+
+    notebook_id = deps.notebook()
+    monkeypatch.setattr(chat_module, "graph", ExplodingGraph())
+
+    api_client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={"message": "讲一下 FIRST 集"},
+        headers=headers_for("alice"),
+    )
+
+    assert deps.scheduler.turns == []

@@ -154,24 +154,36 @@ class FakeLLM:
 # --------------------------------------------------------------------------
 
 
-class FakeLearner:
+class FakePreferenceStore:
+    """偏好存储替身：load 返回固定快照，commit 一旦被对话链路调用就报错。
+
+    对话链路只读偏好；写只发生在复盘调度器里，替身不该走到那里。
+    """
+
+    def __init__(self, snapshot: str = "") -> None:
+        self.snapshot = snapshot
+        self.loads: list[str] = []
+
+    async def load(self, user_id: str) -> str:
+        self.loads.append(user_id)
+        return self.snapshot
+
+    async def commit(self, *args, **kwargs):
+        raise AssertionError("对话链路不应写偏好")
+
+
+class FakeReviewScheduler:
+    """复盘调度替身：只记录触发点，不排后台任务（用例不必等异步任务落地）。"""
+
     def __init__(self) -> None:
-        self.calls: list[dict] = []
+        self.turns: list[tuple[str, str]] = []
+        self.opens: list[tuple[str, str]] = []
 
-    async def learn(self, user_id: str, user_message: str, session_id=None) -> None:
-        self.calls.append(
-            {"user_id": user_id, "user_message": user_message, "session_id": session_id}
-        )
+    def on_turn_completed(self, user_id: str, notebook_id: str):
+        self.turns.append((user_id, notebook_id))
 
-
-class FakePreferenceManager:
-    async def get_effective_config(self, user_id: str) -> dict:
-        return {
-            "output_format": "一两行背景引入+公式+适用场景",
-            "depth": "detailed",
-            "example_quality_threshold": 0.6,
-            "preferred_tools": [],
-        }
+    def maybe_review_on_open(self, user_id: str, notebook_id: str):
+        self.opens.append((user_id, notebook_id))
 
 
 class FakeNotebookService:
@@ -385,7 +397,6 @@ def install_agent_deps(monkeypatch, llm: FakeLLM, ingestion: FakeIngestion):
     monkeypatch.setattr(nodes_mod, "_llm", client)
     monkeypatch.setattr(learning_tools, "_llm", client)
     monkeypatch.setattr(nodes_mod, "_ingestion", ingestion)
-    monkeypatch.setattr(nodes_mod, "_pref_manager", FakePreferenceManager())
     return client
 
 
@@ -393,17 +404,22 @@ def install_api_deps(
     monkeypatch,
     *,
     graph,
-    learner: FakeLearner,
     repository: InMemoryChatRepository,
     notebooks: FakeNotebookService,
+    preferences: FakePreferenceStore | None = None,
+    scheduler: FakeReviewScheduler | None = None,
 ):
-    """把 api/chat.py 层持有的四个依赖整体换成替身（它按模块级名字取用）。"""
+    """把 api/chat.py 层持有的依赖整体换成替身（它按模块级名字取用）。"""
     import api.chat as chat_module
 
+    preferences = preferences or FakePreferenceStore()
+    scheduler = scheduler or FakeReviewScheduler()
     monkeypatch.setattr(chat_module, "graph", graph)
-    monkeypatch.setattr(chat_module, "learner", learner)
     monkeypatch.setattr(chat_module, "repository", repository)
     monkeypatch.setattr(chat_module, "notebooks", notebooks)
+    monkeypatch.setattr(chat_module, "preferences", preferences)
+    monkeypatch.setattr(chat_module, "scheduler", scheduler)
+    return preferences, scheduler
 
 
 def parse_sse(body: str) -> list[dict]:
