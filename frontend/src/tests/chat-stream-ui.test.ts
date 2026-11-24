@@ -7,7 +7,7 @@ import type { Component } from 'vue'
 import MessageList from '../components/ChatBox/MessageList.vue'
 import SourceList from '../components/ChatBox/SourceList.vue'
 import ChatBox from '../components/ChatBox/index.vue'
-import { useChatStore } from '../stores/chat'
+import { useNotebooksStore } from '../stores/notebooks'
 import type { ChatSource, Message } from '../types'
 
 const LONG_CONTENT =
@@ -33,11 +33,11 @@ function makeMessage(patch: Partial<Message>): Message {
 
 function mountWithStore(
   component: Component,
-  setup?: (store: ReturnType<typeof useChatStore>) => void,
+  setup?: (store: ReturnType<typeof useNotebooksStore>) => void,
 ) {
   const pinia = createPinia()
   setActivePinia(pinia)
-  const store = useChatStore()
+  const store = useNotebooksStore()
   setup?.(store)
   return { wrapper: mount(component, { global: { plugins: [pinia] } }), store }
 }

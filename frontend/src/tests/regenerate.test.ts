@@ -6,16 +6,21 @@ import { nextTick } from 'vue'
 import type { ChatStreamHandlers } from '../api/chat'
 
 const api = vi.hoisted(() => ({
+  listNotebooks: vi.fn(),
+  createNotebook: vi.fn(),
+  getNotebook: vi.fn(),
+  updateNotebook: vi.fn(),
+  deleteNotebook: vi.fn(),
+}))
+const chatApi = vi.hoisted(() => ({
   streamNotebookChat: vi.fn(),
-  listConversations: vi.fn(),
-  loadConversationMessages: vi.fn(),
-  updateConversation: vi.fn(),
-  deleteConversation: vi.fn(),
+  loadNotebookMessages: vi.fn(),
 }))
 
-vi.mock('../api/chat', () => api)
+vi.mock('../api/notebooks', () => api)
+vi.mock('../api/chat', () => chatApi)
 
-import { useChatStore } from '../stores/chat'
+import { useNotebooksStore } from '../stores/notebooks'
 import MessageList from '../components/ChatBox/MessageList.vue'
 import type { Message } from '../types'
 
@@ -45,7 +50,7 @@ let handlers: ChatStreamHandlers | null = null
 
 /** 让替身卡住直到 abort：用来测取消路径 */
 function mockStall(): void {
-  api.streamNotebookChat.mockImplementation(
+  chatApi.streamNotebookChat.mockImplementation(
     (_notebookId: string, request: { signal?: AbortSignal }, next?: ChatStreamHandlers) =>
       new Promise((_resolve, reject) => {
         handlers = next ?? null
@@ -66,37 +71,37 @@ describe('重新生成上一条回答', () => {
     pinia = createPinia()
     setActivePinia(pinia)
     handlers = null
-    api.streamNotebookChat.mockReset()
-    api.listConversations.mockReset().mockResolvedValue([])
-    api.loadConversationMessages.mockReset().mockResolvedValue([])
+    chatApi.streamNotebookChat.mockReset()
+    chatApi.loadNotebookMessages.mockReset().mockResolvedValue([])
+    api.listNotebooks.mockReset().mockResolvedValue([])
 
-    const store = useChatStore()
-    store.notebookId = 'nb-1'
-    store.activeConversationId = 'conv-1'
+    const store = useNotebooksStore()
+    store.currentNotebookId = 'nb-1'
     store.messages = [USER_MESSAGE, OLD_ANSWER]
   })
 
-  it('不新增用户气泡：请求带 regenerate、conversation_id 与那条提问，原气泡清空重跑', async () => {
-    api.streamNotebookChat.mockImplementation(
+  it('不新增用户气泡：请求带 regenerate 与那条提问，原气泡清空重跑', async () => {
+    chatApi.streamNotebookChat.mockImplementation(
       async (_notebookId: string, _request: unknown, next?: ChatStreamHandlers) => {
         handlers = next ?? null
       },
     )
-    const store = useChatStore()
+    const store = useNotebooksStore()
 
     const pending = store.regenerate()
 
-    const [notebookId, request] = api.streamNotebookChat.mock.calls[0] as [
+    const [notebookId, request] = chatApi.streamNotebookChat.mock.calls[0] as [
       string,
       Record<string, unknown>,
     ]
     expect(notebookId).toBe('nb-1')
     expect(request).toMatchObject({
       message: '2PL 能避免死锁吗？',
-      conversation_id: 'conv-1',
       regenerate: true,
       learning_path: 'C',
     })
+    // 单 id 契约：请求体里没有 conversation_id
+    expect(request.conversation_id).toBeUndefined()
     // 消息条数不变：既不新增用户气泡，也不新增助手气泡
     expect(store.messages).toHaveLength(2)
     expect(store.messages[0]?.content).toBe('2PL 能避免死锁吗？')
@@ -108,12 +113,12 @@ describe('重新生成上一条回答', () => {
   })
 
   it('token 帧写进同一条气泡，done 帧更新知识点与工具', async () => {
-    api.streamNotebookChat.mockImplementation(
+    chatApi.streamNotebookChat.mockImplementation(
       async (_notebookId: string, _request: unknown, next?: ChatStreamHandlers) => {
         handlers = next ?? null
       },
     )
-    const store = useChatStore()
+    const store = useNotebooksStore()
     const pending = store.regenerate()
 
     handlers?.onToken?.('新回答：')
@@ -121,7 +126,7 @@ describe('重新生成上一条回答', () => {
     expect(store.messages[1]?.content).toBe('新回答：严格 2PL 也不能。')
 
     handlers?.onDone?.({
-      conversation_id: 'conv-1',
+      notebook_id: 'nb-1',
       knowledge_points: ['新知识点'],
       selected_tools: ['新工具'],
     })
@@ -135,7 +140,7 @@ describe('重新生成上一条回答', () => {
 
   it('取消后旧回答完整恢复（正文 + 知识点 + 工具 + 来源 + 阶段）', async () => {
     mockStall()
-    const store = useChatStore()
+    const store = useNotebooksStore()
     const pending = store.regenerate()
     await vi.waitFor(() => expect(store.isLoading).toBe(true))
 
@@ -155,12 +160,12 @@ describe('重新生成上一条回答', () => {
   })
 
   it('失败时同样恢复旧回答，并保留失败提示', async () => {
-    api.streamNotebookChat.mockImplementation(
+    chatApi.streamNotebookChat.mockImplementation(
       async (_notebookId: string, _request: unknown, next?: ChatStreamHandlers) => {
         handlers = next ?? null
       },
     )
-    const store = useChatStore()
+    const store = useNotebooksStore()
     const pending = store.regenerate()
 
     handlers?.onToken?.('半截新回答')
@@ -173,23 +178,23 @@ describe('重新生成上一条回答', () => {
     expect(store.errorMessage).toBe('对话失败: 模型超时')
   })
 
-  it('没有 conversation_id（新会话还没落库）时不发请求', async () => {
-    const store = useChatStore()
-    store.activeConversationId = null
+  it('没有打开的笔记本时不发请求', async () => {
+    const store = useNotebooksStore()
+    store.currentNotebookId = null
 
     await store.regenerate()
 
-    expect(api.streamNotebookChat).not.toHaveBeenCalled()
+    expect(chatApi.streamNotebookChat).not.toHaveBeenCalled()
     expect(store.messages[1]?.content).toBe('旧回答：不能。')
   })
 
   it('最后一条不是助手消息时不发请求', async () => {
-    const store = useChatStore()
+    const store = useNotebooksStore()
     store.messages = [USER_MESSAGE]
 
     await store.regenerate()
 
-    expect(api.streamNotebookChat).not.toHaveBeenCalled()
+    expect(chatApi.streamNotebookChat).not.toHaveBeenCalled()
   })
 })
 
@@ -197,15 +202,14 @@ describe('「重新生成」按钮的出现时机', () => {
   beforeEach(() => {
     localStorage.clear()
     setActivePinia(createPinia())
-    api.streamNotebookChat.mockReset()
-    api.listConversations.mockReset().mockResolvedValue([])
-    api.loadConversationMessages.mockReset().mockResolvedValue([])
+    chatApi.streamNotebookChat.mockReset()
+    chatApi.loadNotebookMessages.mockReset().mockResolvedValue([])
+    api.listNotebooks.mockReset().mockResolvedValue([])
   })
 
-  function seed(patch: { active?: string | null; loading?: boolean } = {}) {
-    const store = useChatStore()
-    store.notebookId = 'nb-1'
-    store.activeConversationId = patch.active === undefined ? 'conv-1' : patch.active
+  function seed(patch: { open?: boolean; loading?: boolean } = {}) {
+    const store = useNotebooksStore()
+    store.currentNotebookId = (patch.open ?? true) ? 'nb-1' : null
     store.isLoading = patch.loading ?? false
     store.messages = [
       USER_MESSAGE,
@@ -234,23 +238,23 @@ describe('「重新生成」按钮的出现时机', () => {
     expect(wrapper.find('.msg__regenerate').exists()).toBe(false)
   })
 
-  it('没有 conversation_id 时不显示', async () => {
-    seed({ active: null })
+  it('没有打开的笔记本时不显示', async () => {
+    seed({ open: false })
     const wrapper = mount(MessageList)
     await nextTick()
     expect(wrapper.find('.msg__regenerate').exists()).toBe(false)
   })
 
   it('点了就发起重新生成（不新增气泡）', async () => {
-    api.streamNotebookChat.mockImplementation(async () => undefined)
+    chatApi.streamNotebookChat.mockImplementation(async () => undefined)
     const store = seed()
     const wrapper = mount(MessageList)
 
     await wrapper.get('.msg__regenerate').trigger('click')
     await flushPromises()
 
-    expect(api.streamNotebookChat).toHaveBeenCalledTimes(1)
-    const [, request] = api.streamNotebookChat.mock.calls[0] as [string, Record<string, unknown>]
+    expect(chatApi.streamNotebookChat).toHaveBeenCalledTimes(1)
+    const [, request] = chatApi.streamNotebookChat.mock.calls[0] as [string, Record<string, unknown>]
     expect(request.regenerate).toBe(true)
     expect(store.messages).toHaveLength(4)
   })

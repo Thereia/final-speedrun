@@ -5,6 +5,8 @@ import http from './index'
  *
  * 契约来源：docs/adr-001-message-persistence.md 第六节。
  * 归属人由后端从 JWT 取，前端不传 user_id。
+ * 笔记本就是会话：标题、置顶、归档都在 PATCH /notebooks/{id} 上，
+ * 没有第二层 conversation id。
  */
 
 /** 列表 / 卡片用的笔记本摘要 */
@@ -13,8 +15,16 @@ export interface NotebookSummary {
   title: string
   created_at: string
   updated_at: string
+  /** 最后一次对话时间；没聊过时是 null（列表按它排序） */
+  last_message_at: string | null
   /** 笔记本内文件数（来源数） */
   file_count: number
+  /** 笔记本内的消息条数（一对 user/assistant 记 2） */
+  message_count: number
+  /** 置顶笔记本排最前；前端据此渲染图钉状态 */
+  is_pinned: boolean
+  /** 已归档笔记本仍在列表里（前端自己分组） */
+  is_archived: boolean
 }
 
 /** 笔记本内的文件（GET /notebooks/{id} 的 files 元素） */
@@ -35,37 +45,51 @@ export interface NotebookDetail {
   notebook_id: string
   title: string
   created_at: string
+  updated_at?: string | null
+  last_message_at?: string | null
+  file_count?: number
+  message_count?: number
+  is_pinned?: boolean
+  is_archived?: boolean
   files: NotebookFile[]
+}
+
+/** PATCH /notebooks/{id} 的请求体：title / is_pinned / is_archived 至少给一个 */
+export interface NotebookUpdate {
+  title?: string
+  is_pinned?: boolean
+  is_archived?: boolean
 }
 
 export interface ListNotebooksResponse {
   notebooks: NotebookSummary[]
 }
 
-/** POST /notebooks 的响应（契约里没有 updated_at，用 created_at 兜底） */
-interface CreateNotebookResponse {
-  notebook_id: string
-  title: string
-  created_at: string
-  file_count: number
+/** 后端摘要可能省略可空字段：读的时候统一补齐，界面只面对一种形状 */
+function toSummary(data: Partial<NotebookSummary> & { notebook_id: string; title: string }): NotebookSummary {
+  return {
+    notebook_id: data.notebook_id,
+    title: data.title,
+    created_at: data.created_at ?? '',
+    updated_at: data.updated_at ?? data.created_at ?? '',
+    last_message_at: data.last_message_at ?? null,
+    file_count: data.file_count ?? 0,
+    message_count: data.message_count ?? 0,
+    is_pinned: data.is_pinned ?? false,
+    is_archived: data.is_archived ?? false,
+  }
 }
 
-/** 契约：GET /notebooks —— 当前用户的笔记本，按更新时间倒序由后端决定 */
+/** 契约：GET /notebooks —— 当前用户的笔记本，排序由后端决定 */
 export async function listNotebooks(): Promise<NotebookSummary[]> {
   const { data } = await http.get<ListNotebooksResponse>('/notebooks')
-  return data.notebooks ?? []
+  return (data.notebooks ?? []).map((item) => toSummary(item))
 }
 
 /** POST /notebooks —— 新建笔记本 */
 export async function createNotebook(title: string): Promise<NotebookSummary> {
-  const { data } = await http.post<CreateNotebookResponse>('/notebooks', { title })
-  return {
-    notebook_id: data.notebook_id,
-    title: data.title,
-    created_at: data.created_at,
-    updated_at: data.created_at,
-    file_count: data.file_count ?? 0,
-  }
+  const { data } = await http.post<NotebookSummary>('/notebooks', { title })
+  return toSummary(data)
 }
 
 /** GET /notebooks/{notebook_id} —— 单个笔记本（含文件列表） */
@@ -77,26 +101,20 @@ export async function getNotebook(notebookId: string): Promise<NotebookDetail> {
 }
 
 /**
- * PATCH /notebooks/{notebook_id} —— 改名。
+ * PATCH /notebooks/{notebook_id} —— 改名 / 置顶 / 归档。
  *
- * 契约写的是「同 GET 单体的精简版」，前端只需要 id/title；
- * updated_at 缺失时用当前时间兜底（列表排序的本地近似）。
+ * 三个字段至少给一个（后端空 PATCH 按 422 拒绝）；返回更新后的笔记本摘要。
+ * 标题为空或超过 200 字同样 422，前端不需要自己截断，把后端的文案展示出来即可。
  */
-export async function renameNotebook(
+export async function updateNotebook(
   notebookId: string,
-  title: string,
-): Promise<{ notebook_id: string; title: string; updated_at: string }> {
-  const { data } = await http.patch<{
-    notebook_id: string
-    title: string
-    created_at?: string
-    updated_at?: string
-  }>(`/notebooks/${encodeURIComponent(notebookId)}`, { title })
-  return {
-    notebook_id: data.notebook_id,
-    title: data.title,
-    updated_at: data.updated_at ?? new Date().toISOString(),
-  }
+  patch: NotebookUpdate,
+): Promise<NotebookSummary> {
+  const { data } = await http.patch<NotebookSummary>(
+    `/notebooks/${encodeURIComponent(notebookId)}`,
+    patch,
+  )
+  return toSummary(data)
 }
 
 /** DELETE /notebooks/{notebook_id} → 204 */

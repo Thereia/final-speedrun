@@ -2,11 +2,11 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
 import { mount } from '@vue/test-utils'
-import { useChatStore } from '../stores/chat'
+import { useNotebooksStore } from '../stores/notebooks'
 import MessageList from '../components/ChatBox/MessageList.vue'
 
 function seedMessage(patch: Record<string, unknown>) {
-  const store = useChatStore()
+  const store = useNotebooksStore()
   store.messages = [
     {
       id: 'm1',
@@ -104,7 +104,7 @@ describe('消息的元信息展示', () => {
   })
 
   it('用户消息不渲染流程框', () => {
-    const store = useChatStore()
+    const store = useNotebooksStore()
     store.messages = [
       { id: 'u1', role: 'user', content: '问题', timestamp: new Date().toISOString() },
     ] as never

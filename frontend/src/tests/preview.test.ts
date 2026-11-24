@@ -5,8 +5,7 @@ import { mount } from '@vue/test-utils'
 
 vi.mock('../api/chat', () => ({
   streamNotebookChat: vi.fn(),
-  listConversations: vi.fn().mockResolvedValue([]),
-  loadConversationMessages: vi.fn().mockResolvedValue([]),
+  loadNotebookMessages: vi.fn().mockResolvedValue([]),
 }))
 vi.mock('../api/files', () => ({
   uploadNotebookFile: vi.fn(),
@@ -16,7 +15,7 @@ vi.mock('../api/files', () => ({
 }))
 
 import MessageList from '../components/ChatBox/MessageList.vue'
-import { useChatStore } from '../stores/chat'
+import { useNotebooksStore } from '../stores/notebooks'
 import { usePreviewStore } from '../stores/preview'
 import type { Message } from '../types'
 
@@ -47,9 +46,9 @@ describe('引用预览', () => {
   })
 
   it('点正文角标后，右栏查看器拿到文件与页码', async () => {
-    const chatStore = useChatStore()
-    chatStore.notebookId = 'nb-1'
-    chatStore.messages = [answer()]
+    const store = useNotebooksStore()
+    store.currentNotebookId = 'nb-1'
+    store.messages = [answer()]
     const preview = usePreviewStore()
 
     const wrapper = mount(MessageList)
@@ -65,13 +64,13 @@ describe('引用预览', () => {
   })
 
   it('旧消息没有 file_id 时也打开预览，交给查看器说明', async () => {
-    const chatStore = useChatStore()
-    chatStore.notebookId = 'nb-1'
+    const store = useNotebooksStore()
+    store.currentNotebookId = 'nb-1'
     const message = answer()
     message.sources = [
       { doc_title: '旧资料.pdf', chunk_index: 0, score: 0.8, content: '片段' },
     ]
-    chatStore.messages = [message]
+    store.messages = [message]
     const preview = usePreviewStore()
 
     const wrapper = mount(MessageList)

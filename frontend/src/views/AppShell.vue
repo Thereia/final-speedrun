@@ -1,147 +1,64 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import ChatBox from '../components/ChatBox/index.vue'
-import ConversationList from '../components/ChatBox/ConversationList.vue'
+import SessionList from '../components/ChatBox/SessionList.vue'
 import FilePanel from '../components/FilePanel/index.vue'
 import SourceViewer from '../components/SourceViewer/index.vue'
 import AccountDialog from '../components/ui/AccountDialog.vue'
-import ConfirmDialog from '../components/ui/ConfirmDialog.vue'
-import TextInputDialog from '../components/ui/TextInputDialog.vue'
 import { useAuthStore } from '../stores/auth'
-import { useChatStore } from '../stores/chat'
 import { useNotebooksStore } from '../stores/notebooks'
 import { usePreviewStore } from '../stores/preview'
-import type { NotebookSummary } from '../api/notebooks'
 
-/** 当前打开的笔记本：刷新页面后回到同一本，而不是回到空壳 */
-const ACTIVE_NOTEBOOK_KEY = 'notebook_active_id'
+/** 一个都没有时自动建的本；「新会话」新建空本用另一个名字 */
 const DEFAULT_NOTEBOOK_TITLE = '我的笔记本'
+const NEW_SESSION_TITLE = '新的会话'
 
 const auth = useAuthStore()
 const notebooksStore = useNotebooksStore()
-const chatStore = useChatStore()
 const previewStore = usePreviewStore()
 
-const activeNotebookId = ref<string | null>(
-  typeof localStorage === 'undefined' ? null : localStorage.getItem(ACTIVE_NOTEBOOK_KEY),
-)
+/** 当前打开的笔记本只有 store 里这一份；这里只是只读视图 */
+const activeNotebookId = computed<string | null>(() => notebooksStore.currentNotebookId)
 
-const menuOpen = ref(false)
 const sideCollapsed = ref(false)
 const accountMenuOpen = ref(false)
 const isAccountOpen = ref(false)
 
-const createOpen = ref(false)
-const renameTarget = ref<NotebookSummary | null>(null)
-const deleteTarget = ref<NotebookSummary | null>(null)
-
 const initial = computed(() => (auth.username || '?').slice(0, 1).toUpperCase())
 
-const activeTitle = computed(() => {
-  if (!activeNotebookId.value) {
-    return ''
-  }
-  const summary = notebooksStore.notebooks.find(
-    (notebook) => notebook.notebook_id === activeNotebookId.value,
-  )
-  return notebooksStore.currentNotebook?.title ?? summary?.title ?? '笔记本'
-})
-
 const notebookNotice = computed(() => {
-  if (activeNotebookId.value || notebooksStore.isLoading) {
+  if (activeNotebookId.value || notebooksStore.isLoadingList) {
     return ''
   }
   return notebooksStore.errorMessage ?? '还没有可用的笔记本'
 })
 
-const deleteMessage = computed(() =>
-  deleteTarget.value
-    ? `确定删除笔记本「${deleteTarget.value.title}」吗？笔记本内的文件会一并移除。`
-    : '',
-)
-
-function persistActiveNotebook(notebookId: string | null): void {
-  if (typeof localStorage === 'undefined') {
-    return
-  }
-  if (notebookId) {
-    localStorage.setItem(ACTIVE_NOTEBOOK_KEY, notebookId)
-  } else {
-    localStorage.removeItem(ACTIVE_NOTEBOOK_KEY)
-  }
-}
-
 function openNotebook(notebookId: string): void {
-  menuOpen.value = false
-  activeNotebookId.value = notebookId
+  void notebooksStore.openNotebook(notebookId)
 }
 
-function startCreate(): void {
-  menuOpen.value = false
-  createOpen.value = true
-}
-
-async function onCreateConfirm(title: string): Promise<void> {
-  createOpen.value = false
-  const created = await notebooksStore.createNotebook(title)
+/** 「新会话」= 新建一个空笔记本，创建后直接进入 */
+async function newSession(): Promise<void> {
+  const created = await notebooksStore.createNotebook(NEW_SESSION_TITLE)
   if (created) {
-    openNotebook(created.notebook_id)
+    await notebooksStore.openNotebook(created.notebook_id)
   }
 }
 
-function startRename(notebook: NotebookSummary): void {
-  menuOpen.value = false
-  renameTarget.value = notebook
+function renameNotebook(notebookId: string, title: string): void {
+  void notebooksStore.renameNotebook(notebookId, title)
 }
 
-async function onRenameConfirm(title: string): Promise<void> {
-  const target = renameTarget.value
-  renameTarget.value = null
-  if (!target || title.trim().length === 0) {
-    return
-  }
-  await notebooksStore.renameNotebook(target.notebook_id, title)
+function pinNotebook(notebookId: string, pinned: boolean): void {
+  void notebooksStore.setPinned(notebookId, pinned)
 }
 
-function startDelete(notebook: NotebookSummary): void {
-  menuOpen.value = false
-  deleteTarget.value = notebook
+function archiveNotebook(notebookId: string, archived: boolean): void {
+  void notebooksStore.setArchived(notebookId, archived)
 }
 
-async function onDeleteConfirm(): Promise<void> {
-  const target = deleteTarget.value
-  deleteTarget.value = null
-  if (!target) {
-    return
-  }
-  const removed = await notebooksStore.deleteNotebook(target.notebook_id)
-  if (removed && activeNotebookId.value === target.notebook_id) {
-    activeNotebookId.value = null
-  }
-}
-
-function selectConversation(conversationId: string): void {
-  void chatStore.selectConversation(conversationId)
-}
-
-function newConversation(): void {
-  chatStore.startNewConversation()
-}
-
-function renameConversation(conversationId: string, nextTitle: string): void {
-  void chatStore.renameConversation(conversationId, nextTitle)
-}
-
-function pinConversation(conversationId: string, pinned: boolean): void {
-  void chatStore.pinConversation(conversationId, pinned)
-}
-
-function archiveConversation(conversationId: string, archived: boolean): void {
-  void chatStore.archiveConversation(conversationId, archived)
-}
-
-function removeConversation(conversationId: string): void {
-  void chatStore.removeConversation(conversationId)
+function removeNotebook(notebookId: string): void {
+  void notebooksStore.deleteNotebook(notebookId)
 }
 
 function openAccount(): void {
@@ -157,44 +74,38 @@ function logout(): void {
 onMounted(async () => {
   await notebooksStore.fetchNotebooks()
   const known = notebooksStore.notebooks.map((notebook) => notebook.notebook_id)
-  // 本地记住的笔记本已被删掉时，别停在一个不存在的会话里
-  if (activeNotebookId.value && !known.includes(activeNotebookId.value)) {
-    activeNotebookId.value = null
-  }
-  if (activeNotebookId.value) {
+  // 刷新后回到同一本；本地记的那本已被删（或不是我的）就清掉指针
+  const stored = notebooksStore.currentNotebookId
+  if (stored && known.includes(stored)) {
+    await notebooksStore.openNotebook(stored)
     return
+  }
+  if (stored) {
+    notebooksStore.clearCurrent()
   }
   if (notebooksStore.notebooks.length > 0) {
     // 没有记录「上次打开的笔记本」时，直接进第一个：不留入口页
-    openNotebook(notebooksStore.notebooks[0].notebook_id)
+    await notebooksStore.openNotebook(notebooksStore.notebooks[0].notebook_id)
     return
   }
   // 一个都没有：直接在问答页里建一个默认本，用户不用先过一道「新建」流程
   const created = await notebooksStore.createNotebook(DEFAULT_NOTEBOOK_TITLE)
   if (created) {
-    openNotebook(created.notebook_id)
+    await notebooksStore.openNotebook(created.notebook_id)
   }
 })
 
-watch(
-  activeNotebookId,
-  (notebookId) => {
-    persistActiveNotebook(notebookId)
-    previewStore.close()
-    if (notebookId) {
-      void notebooksStore.fetchNotebook(notebookId)
-      void chatStore.loadForNotebook(notebookId)
-    }
-  },
-  { immediate: true },
-)
+// 切本时关掉右栏原文：新一本不该还挂着上一本的文件
+watch(activeNotebookId, () => {
+  previewStore.close()
+})
 
 watch(
   () => auth.isLoggedIn,
   (loggedIn) => {
     if (!loggedIn) {
-      activeNotebookId.value = null
-      persistActiveNotebook(null)
+      notebooksStore.clearCurrent()
+      previewStore.close()
     }
   },
 )
@@ -206,41 +117,6 @@ watch(
       <div class="shell__brand">
         <b>Final Speedrun</b>
         <span>资料优先的学习助手</span>
-      </div>
-
-      <div class="shell__notebook">
-        <button
-          type="button"
-          class="nb-trigger"
-          :aria-expanded="menuOpen"
-          aria-label="切换笔记本"
-          @click="menuOpen = !menuOpen"
-        >
-          <span class="nb-trigger__title">{{ activeTitle || '选择笔记本' }}</span>
-          <span class="nb-trigger__caret" aria-hidden="true">▾</span>
-        </button>
-
-        <template v-if="menuOpen">
-          <div class="menu-backdrop" @click="menuOpen = false" />
-          <div class="nb-menu" role="menu">
-            <p v-if="notebooksStore.isLoading" class="nb-menu__hint">加载中…</p>
-            <p v-else-if="!notebooksStore.hasNotebooks" class="nb-menu__hint">还没有笔记本</p>
-            <div
-              v-for="notebook in notebooksStore.notebooks"
-              :key="notebook.notebook_id"
-              class="nb-row"
-              :class="{ 'nb-row--active': notebook.notebook_id === activeNotebookId }"
-            >
-              <button type="button" class="nb-row__open" @click="openNotebook(notebook.notebook_id)">
-                <span class="nb-row__title">{{ notebook.title }}</span>
-                <span class="nb-row__meta">{{ notebook.file_count }} 个文件</span>
-              </button>
-              <button type="button" class="nb-row__act" @click="startRename(notebook)">改名</button>
-              <button type="button" class="nb-row__act" @click="startDelete(notebook)">删除</button>
-            </div>
-            <button type="button" class="nb-menu__new" @click="startCreate">＋ 新建笔记本</button>
-          </div>
-        </template>
       </div>
 
       <div class="shell__right">
@@ -279,69 +155,39 @@ watch(
 
     <p v-if="notebookNotice" class="shell__notice" role="alert">
       {{ notebookNotice }}
-      <button type="button" class="shell__notice-action" @click="startCreate">新建笔记本</button>
+      <button type="button" class="shell__notice-action" @click="newSession">新建会话</button>
     </p>
 
     <div class="shell__body">
-      <aside v-if="activeNotebookId" class="shell__rail" aria-label="会话与产物">
-        <div class="shell__conversations">
-          <ConversationList
-            :conversations="chatStore.conversations"
-            :active-conversation-id="chatStore.activeConversationId"
-            :loading="chatStore.isLoadingConversations"
-            @select="selectConversation"
-            @create="newConversation"
-            @rename="renameConversation"
-            @pin="pinConversation"
-            @archive="archiveConversation"
-            @remove="removeConversation"
-          />
-        </div>
-
-        <div class="shell__rail-sep" />
-
-        <div class="shell__rail-head">
-          <h2>产物</h2>
-          <span class="shell__rail-soon">占位</span>
-        </div>
-        <ul class="shell__artifacts">
-          <li class="shell__artifact shell__artifact--disabled" title="产物管线未实现，这里是占位">
-            <span class="shell__artifact-icon">题</span>
-            <span class="shell__artifact-body">
-              <span class="shell__artifact-title">实验三自测 · 题目集</span>
-              <span class="shell__artifact-meta">10 题 · 占位</span>
-            </span>
-          </li>
-          <li class="shell__artifact shell__artifact--disabled" title="产物管线未实现，这里是占位">
-            <span class="shell__artifact-icon">题</span>
-            <span class="shell__artifact-body">
-              <span class="shell__artifact-title">期末模拟 · 题目集</span>
-              <span class="shell__artifact-meta">12 题 · 占位</span>
-            </span>
-          </li>
-          <li class="shell__artifact shell__artifact--disabled" title="产物管线未实现，这里是占位">
-            <span class="shell__artifact-icon shell__artifact-icon--warm">视</span>
-            <span class="shell__artifact-body">
-              <span class="shell__artifact-title">2PL 讲解 · 视频脚本</span>
-              <span class="shell__artifact-meta">3 分 40 秒 · 占位</span>
-            </span>
-          </li>
-        </ul>
+      <aside class="shell__rail" aria-label="会话">
+        <SessionList
+          :notebooks="notebooksStore.notebooks"
+          :active-notebook-id="activeNotebookId"
+          :loading="notebooksStore.isLoadingList"
+          @select="openNotebook"
+          @create="newSession"
+          @rename="renameNotebook"
+          @pin="pinNotebook"
+          @archive="archiveNotebook"
+          @remove="removeNotebook"
+        />
       </aside>
 
       <main class="shell__main">
-        <div v-if="activeNotebookId" class="shell__tabs">
-          <button type="button" class="shell__tab shell__tab--active">对话</button>
-          <button
-            type="button"
-            class="shell__tab"
-            disabled
-            title="产物管线未实现，这里先占位"
-          >
-            题目集
-          </button>
-        </div>
-        <ChatBox v-if="activeNotebookId" />
+        <template v-if="activeNotebookId">
+          <div class="shell__tabs">
+            <button type="button" class="shell__tab shell__tab--active">对话</button>
+            <button
+              type="button"
+              class="shell__tab"
+              disabled
+              title="产物管线未实现，这里先占位"
+            >
+              题目集
+            </button>
+          </div>
+          <ChatBox />
+        </template>
       </main>
 
       <aside
@@ -357,33 +203,6 @@ watch(
   </div>
 
   <AccountDialog :open="isAccountOpen" @close="isAccountOpen = false" />
-
-  <TextInputDialog
-    :open="createOpen"
-    title="新建笔记本"
-    label="笔记本名称"
-    :maxlength="60"
-    @confirm="onCreateConfirm"
-    @cancel="createOpen = false"
-  />
-
-  <TextInputDialog
-    :open="renameTarget !== null"
-    title="重命名笔记本"
-    label="笔记本名称"
-    :initial="renameTarget?.title ?? ''"
-    :maxlength="60"
-    @confirm="onRenameConfirm"
-    @cancel="renameTarget = null"
-  />
-
-  <ConfirmDialog
-    :open="deleteTarget !== null"
-    title="删除笔记本"
-    :message="deleteMessage"
-    @confirm="onDeleteConfirm"
-    @cancel="deleteTarget = null"
-  />
 </template>
 
 <style scoped>
@@ -421,117 +240,10 @@ watch(
   font-size: var(--font-size-aux);
 }
 
-.shell__notebook {
-  position: relative;
-}
-
-.nb-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background-color: var(--color-surface-2);
-  font-size: var(--font-size-ui);
-}
-
-.nb-trigger:hover {
-  border-color: var(--color-accent);
-}
-
-.nb-trigger__title {
-  max-width: 220px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.nb-trigger__caret {
-  color: var(--color-text-muted);
-  font-size: 10px;
-}
-
 .menu-backdrop {
   position: fixed;
   inset: 0;
   z-index: 20;
-}
-
-.nb-menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 30;
-  min-width: 320px;
-  padding: 6px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background-color: var(--color-surface);
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
-}
-
-.nb-menu__hint {
-  margin: 0;
-  padding: 8px 10px;
-  color: var(--color-text-muted);
-  font-size: var(--font-size-aux);
-}
-
-.nb-row {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  border-radius: var(--radius-sm);
-}
-
-.nb-row:hover,
-.nb-row--active {
-  background-color: var(--color-surface-2);
-}
-
-.nb-row__open {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-  padding: 7px 10px;
-  text-align: left;
-}
-
-.nb-row__title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.nb-row__meta {
-  color: var(--color-text-muted);
-  font-size: var(--font-size-aux);
-}
-
-.nb-row__act {
-  flex: none;
-  padding: 4px 7px;
-  border-radius: var(--radius-sm);
-  color: var(--color-text-muted);
-  font-size: var(--font-size-aux);
-}
-
-.nb-row__act:hover {
-  color: var(--color-text);
-  background-color: var(--color-surface-3);
-}
-
-.nb-menu__new {
-  width: 100%;
-  margin-top: 4px;
-  padding: 8px 10px;
-  border-top: 1px solid var(--color-border);
-  color: var(--color-accent);
-  font-size: var(--font-size-ui);
-  text-align: left;
 }
 
 .shell__right {
@@ -661,7 +373,6 @@ watch(
   border-color: var(--color-accent);
 }
 
-/* ── 原型版式：左栏会话 + 产物占位、标签条、右栏宽度 ── */
 .shell__collapse {
   width: 32px;
   height: 32px;
@@ -674,146 +385,6 @@ watch(
 .shell__collapse--on {
   background-color: var(--color-surface-2);
   color: var(--color-text);
-}
-
-.shell__conversations {
-  display: flex;
-  flex: 0 1 auto;
-  max-height: 44%;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.shell__conversations :deep(.conversation-list) {
-  flex: 1;
-  min-height: 0;
-}
-
-.shell__conversations :deep(.conversation-list__header) {
-  padding: 13px 14px 7px;
-}
-
-.shell__conversations :deep(.conversation-list__title) {
-  color: var(--color-text-muted);
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-}
-
-.shell__conversations :deep(.conversation-list__create) {
-  padding: 5px 9px;
-  border-color: var(--color-accent-soft);
-  border-radius: 8px;
-  background-color: var(--color-accent-soft);
-  color: var(--color-link);
-  font-size: 12.5px;
-}
-
-.shell__conversations :deep(.conversation-list__items) {
-  padding: 0 8px 4px;
-}
-
-.shell__conversations :deep(.conversation-list__item) {
-  padding: 8px 10px 8px 12px;
-  border-radius: 8px;
-}
-
-.shell__conversations :deep(.conversation-list__item-title) {
-  font-size: 13px;
-}
-
-.shell__conversations :deep(.conversation-list__item-meta) {
-  font-size: 11.5px;
-}
-
-.shell__rail-sep {
-  height: 1px;
-  margin: 6px 10px;
-  background-color: var(--color-border);
-}
-
-.shell__rail-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 6px 14px 4px;
-}
-
-.shell__rail-head h2 {
-  margin: 0;
-  color: var(--color-text-muted);
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-}
-
-.shell__rail-soon {
-  padding: 0 5px;
-  border: 1px solid var(--color-border);
-  border-radius: 4px;
-  color: var(--color-text-muted);
-  font-size: 10px;
-}
-
-.shell__artifacts {
-  flex: 1 1 auto;
-  min-height: 0;
-  margin: 0;
-  padding: 0 8px 8px;
-  overflow: auto;
-  list-style: none;
-}
-
-.shell__artifact {
-  display: flex;
-  gap: 9px;
-  padding: 8px 10px;
-  border-radius: 8px;
-}
-
-.shell__artifact--disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.shell__artifact-icon {
-  display: grid;
-  flex: none;
-  width: 24px;
-  height: 24px;
-  margin-top: 1px;
-  place-items: center;
-  border-radius: 6px;
-  background-color: var(--color-accent-soft);
-  color: var(--color-link);
-  font-size: 11px;
-  font-weight: 700;
-}
-
-.shell__artifact-icon--warm {
-  background-color: rgba(154, 107, 31, 0.1);
-  color: #9a6b1f;
-}
-
-.shell__artifact-body {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.shell__artifact-title {
-  overflow: hidden;
-  color: var(--color-text);
-  font-size: 12.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.shell__artifact-meta {
-  color: var(--color-text-muted);
-  font-size: 11px;
 }
 
 .shell__tabs {

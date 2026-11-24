@@ -4,7 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
 
 import ChatBox from '../components/ChatBox/index.vue'
-import { useChatStore } from '../stores/chat'
+import { useNotebooksStore } from '../stores/notebooks'
 import type { Message } from '../types'
 
 const MESSAGES: Message[] = [
@@ -55,21 +55,15 @@ describe('会话导出入口', () => {
   })
 
   it('导出当前会话：内容含全部消息，不含知识点与检索片段', async () => {
-    const store = useChatStore()
-    store.notebookId = 'nb-1'
+    const store = useNotebooksStore()
+    store.currentNotebookId = 'nb-1'
+    store.currentNotebook = {
+      notebook_id: 'nb-1',
+      title: '期末复习',
+      created_at: '2026-11-18T09:00:00Z',
+      files: [],
+    }
     store.messages = MESSAGES
-    store.conversations = [
-      {
-        conversation_id: 'c-1',
-        title: '期末复习',
-        created_at: '2026-11-18T09:00:00Z',
-        last_message_at: '2026-11-18T09:00:42Z',
-        message_count: 2,
-        is_pinned: false,
-        is_archived: false,
-      },
-    ]
-    store.activeConversationId = 'c-1'
 
     const wrapper = mount(ChatBox)
     await wrapper.get('.chat-box__export').trigger('click')
@@ -89,8 +83,8 @@ describe('会话导出入口', () => {
   })
 
   it('一条消息都没有时导出按钮不可用', () => {
-    const store = useChatStore()
-    store.notebookId = 'nb-1'
+    const store = useNotebooksStore()
+    store.currentNotebookId = 'nb-1'
     store.messages = []
 
     const wrapper = mount(ChatBox)

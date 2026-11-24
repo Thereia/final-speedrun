@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useChatStore } from '../../stores/chat'
+import { useNotebooksStore } from '../../stores/notebooks'
 import { copyText } from '../../lib/clipboard'
 import { renderMarkdown } from '../../lib/markdown'
 import { usePreviewStore } from '../../stores/preview'
 import type { ChatSource, Message } from '../../types'
 
-const chatStore = useChatStore()
+const notebooksStore = useNotebooksStore()
 
 const MODE_LABELS: Record<string, string> = {
   C: '日常解释',
@@ -14,7 +14,7 @@ const MODE_LABELS: Record<string, string> = {
   B: '考试专注',
 }
 
-const currentModeLabel = computed<string>(() => MODE_LABELS[chatStore.learningPath] ?? '')
+const currentModeLabel = computed<string>(() => MODE_LABELS[notebooksStore.learningPath] ?? '')
 
 function removedCount(message: Message): number {
   return message.invalidCitations?.length ?? 0
@@ -32,7 +32,7 @@ let copyTimer: ReturnType<typeof setTimeout> | null = null
 const preview = usePreviewStore()
 
 function openSource(source: ChatSource): void {
-  const notebookId = chatStore.notebookId
+  const notebookId = notebooksStore.currentNotebookId
   if (!notebookId) return
   // 旧消息可能没有 file_id：照样打开预览，由查看器说明「没有文件信息」，而不是静默无反应
   preview.open({
@@ -124,7 +124,7 @@ function hasTrace(message: { stages?: string[]; selected_tools?: string[] }): bo
 
 /** 是不是列表里最后一条消息：只有最后一条回答能「重新生成」 */
 function isLastMessage(message: Message): boolean {
-  return chatStore.messages[chatStore.messages.length - 1]?.id === message.id
+  return notebooksStore.messages[notebooksStore.messages.length - 1]?.id === message.id
 }
 
 /**
@@ -135,12 +135,12 @@ function showsActions(message: Message): boolean {
   if (message.role !== 'assistant' || message.streaming) {
     return false
   }
-  return message.content.trim().length > 0 || (isLastMessage(message) && chatStore.canRegenerate)
+  return message.content.trim().length > 0 || (isLastMessage(message) && notebooksStore.canRegenerate)
 }
 
 /** 重新生成末尾那条回答：清空同一条气泡重跑，不新增用户/助手气泡 */
 function regenerate(): void {
-  void chatStore.regenerate()
+  void notebooksStore.regenerate()
 }
 
 function traceSummary(message: { stages?: string[]; selected_tools?: string[] }): string {
@@ -162,9 +162,9 @@ function scrollToBottom(): void {
 // token 追加时内容长度变化也要跟着滚，否则用户看不到最新一行
 watch(
   () => [
-    chatStore.messages.length,
-    chatStore.isLoading,
-    chatStore.messages[chatStore.messages.length - 1]?.content.length ?? 0,
+    notebooksStore.messages.length,
+    notebooksStore.isLoading,
+    notebooksStore.messages[notebooksStore.messages.length - 1]?.content.length ?? 0,
   ],
   () => scrollToBottom(),
   { flush: 'post' },
@@ -175,12 +175,19 @@ onMounted(scrollToBottom)
 
 <template>
   <div ref="listRef" class="message-list" role="log" aria-live="polite" aria-label="对话消息">
-    <p v-if="chatStore.messages.length === 0 && !chatStore.isLoading" class="message-list__empty">
+    <p
+      v-if="
+        notebooksStore.messages.length === 0 &&
+        !notebooksStore.isLoading &&
+        !notebooksStore.isLoadingHistory
+      "
+      class="message-list__empty"
+    >
       直接提问即可：回答会基于本笔记本内的全部文件。
     </p>
 
     <article
-      v-for="message in chatStore.messages"
+      v-for="message in notebooksStore.messages"
       :key="message.id"
       class="msg"
       :class="`msg--${message.role}`"
@@ -207,8 +214,8 @@ onMounted(scrollToBottom)
 
       <!-- 流式期间显示「正在做什么」，而不是只留一个静止的气泡让用户以为卡住 -->
       <p v-if="message.role === 'assistant' && message.streaming" class="msg__live">
-        {{ chatStore.stageLabel ? `正在${chatStore.stageLabel}…` : '正在生成…' }}
-        <span v-if="chatStore.elapsedSeconds > 0">· 已等待 {{ chatStore.elapsedSeconds }} 秒</span>
+        {{ notebooksStore.stageLabel ? `正在${notebooksStore.stageLabel}…` : '正在生成…' }}
+        <span v-if="notebooksStore.elapsedSeconds > 0">· 已等待 {{ notebooksStore.elapsedSeconds }} 秒</span>
       </p>
 
       <div class="msg__bubble">
@@ -254,7 +261,7 @@ onMounted(scrollToBottom)
             {{ copiedMessageId === message.id ? '已复制' : failedMessageId === message.id ? '复制失败' : '复制' }}
           </button>
           <button
-            v-if="isLastMessage(message) && chatStore.canRegenerate"
+            v-if="isLastMessage(message) && notebooksStore.canRegenerate"
             type="button"
             class="msg__action msg__regenerate"
             @click="regenerate"

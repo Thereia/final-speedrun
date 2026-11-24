@@ -2,16 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
 
 import http, { ApiRequestError } from '../api/index'
-import {
-  listConversations,
-  loadConversationMessages,
-  streamNotebookChat,
-} from '../api/chat'
+import { loadNotebookMessages, streamNotebookChat } from '../api/chat'
 
 /**
  * 对话 API 测试（node 环境）：
  * - SSE 解析用假 fetch 返回 ReadableStream，验证跨 chunk 切帧与事件回调
- * - 会话/历史消息走 axios 实例，spy http.get 验证路径与解包
+ * - 历史消息走 axios 实例，spy http.get 验证路径与解包
  */
 
 // 流式接口打开前 401 会触发续期（走 axios）。默认让续期请求也立刻 401，
@@ -51,7 +47,6 @@ const NOTEBOOK_ID = 'nb-1'
 const REQUEST = {
   message: '什么是矩阵的秩？',
   learning_path: 'C' as const,
-  conversation_id: 'conv-1',
 }
 
 const fetchMock = vi.fn()
@@ -67,7 +62,7 @@ afterEach(() => {
 })
 
 describe('streamNotebookChat（fetch + ReadableStream）', () => {
-  it('请求打到笔记本内的 chat/stream，且带上 conversation_id', async () => {
+  it('请求打到笔记本内的 chat/stream，请求体不再有 conversation_id', async () => {
     fetchMock.mockResolvedValue(okResponse([]))
 
     await streamNotebookChat(NOTEBOOK_ID, REQUEST, {})
@@ -100,7 +95,7 @@ describe('streamNotebookChat（fetch + ReadableStream）', () => {
     expect(tokens.join('')).toBe('矩阵的秩')
   })
 
-  it('sources / done / error 帧派发到对应回调（done 用 conversation_id）', async () => {
+  it('sources / done / error 帧派发到对应回调（done 用 notebook_id）', async () => {
     const sources = [
       { doc_title: '线性代数.pdf', chunk_index: 2, score: 0.8231, content: '矩阵的秩…' },
     ]
@@ -109,7 +104,7 @@ describe('streamNotebookChat（fetch + ReadableStream）', () => {
         `data: ${JSON.stringify({ type: 'sources', sources })}\r\n\r\n`,
         `data: ${JSON.stringify({
           type: 'done',
-          conversation_id: 'conv-9',
+          notebook_id: 'nb-9',
           knowledge_points: ['矩阵的秩'],
           selected_tools: ['web_search'],
         })}\r\n\r\n`,
@@ -123,7 +118,7 @@ describe('streamNotebookChat（fetch + ReadableStream）', () => {
 
     expect(onSources).toHaveBeenCalledWith(sources)
     expect(onDone).toHaveBeenCalledWith({
-      conversation_id: 'conv-9',
+      notebook_id: 'nb-9',
       knowledge_points: ['矩阵的秩'],
       selected_tools: ['web_search'],
       invalid_citations: [],
@@ -237,25 +232,8 @@ describe('streamNotebookChat（fetch + ReadableStream）', () => {
   })
 })
 
-describe('会话与历史消息接口', () => {
-  it('listConversations 走 GET /notebooks/{id}/conversations 并解包', async () => {
-    const conversations = [
-      {
-        conversation_id: 'conv-1',
-        title: '矩阵的秩',
-        created_at: '2026-11-17T08:00:00Z',
-        last_message_at: '2026-11-17T08:05:00Z',
-        message_count: 4,
-        is_pinned: false,
-      },
-    ]
-    const getSpy = vi.spyOn(http, 'get').mockResolvedValue({ data: { conversations } })
-
-    await expect(listConversations(NOTEBOOK_ID)).resolves.toEqual(conversations)
-    expect(getSpy).toHaveBeenCalledWith('/notebooks/nb-1/conversations')
-  })
-
-  it('loadConversationMessages 走 .../messages 并解包', async () => {
+describe('本笔记本的历史消息接口', () => {
+  it('loadNotebookMessages 走 GET /notebooks/{id}/messages 并解包', async () => {
     const messages = [
       { role: 'user', content: '问', created_at: '2026-11-17T08:00:00Z', sources: null },
       {
@@ -269,8 +247,8 @@ describe('会话与历史消息接口', () => {
     ]
     const getSpy = vi.spyOn(http, 'get').mockResolvedValue({ data: { messages } })
 
-    await expect(loadConversationMessages(NOTEBOOK_ID, 'conv-1')).resolves.toEqual(messages)
-    expect(getSpy).toHaveBeenCalledWith('/notebooks/nb-1/conversations/conv-1/messages')
+    await expect(loadNotebookMessages(NOTEBOOK_ID)).resolves.toEqual(messages)
+    expect(getSpy).toHaveBeenCalledWith('/notebooks/nb-1/messages')
   })
 
   it('序号有缺口时回调 onIncomplete（帧丢了，可能少一句）', async () => {
@@ -280,7 +258,7 @@ describe('会话与历史消息接口', () => {
         'data: {"type":"token","text":"后","seq":3}\n\n',
         `data: ${JSON.stringify({
           type: 'done',
-          conversation_id: 'conv-1',
+          notebook_id: 'nb-1',
           knowledge_points: [],
           selected_tools: [],
           seq: 4,
@@ -302,7 +280,7 @@ describe('会话与历史消息接口', () => {
         'data: {"type":"token","text":"二","seq":2}\n\n',
         `data: ${JSON.stringify({
           type: 'done',
-          conversation_id: 'conv-1',
+          notebook_id: 'nb-1',
           knowledge_points: [],
           selected_tools: [],
           seq: 3,
@@ -337,7 +315,7 @@ describe('会话与历史消息接口', () => {
         'data: {"type":"token","text":"旧"}\n\n',
         `data: ${JSON.stringify({
           type: 'done',
-          conversation_id: 'conv-1',
+          notebook_id: 'nb-1',
           knowledge_points: [],
           selected_tools: [],
         })}\n\n`,
@@ -357,7 +335,7 @@ describe('会话与历史消息接口', () => {
         'data: {"type":"token","text":"二","seq":2}\n\n',
         `data: ${JSON.stringify({
           type: 'done',
-          conversation_id: 'conv-1',
+          notebook_id: 'nb-1',
           knowledge_points: [],
           selected_tools: [],
           seq: 3,

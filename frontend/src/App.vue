@@ -3,23 +3,20 @@ import { watch } from 'vue'
 import AppShell from './views/AppShell.vue'
 import LoginPage from './views/LoginPage.vue'
 import { useAuthStore } from './stores/auth'
+import { ACTIVE_NOTEBOOK_KEY } from './stores/notebooks'
 
 const auth = useAuthStore()
 
-/** 登出时清掉工作区相关的本地状态：当前笔记本、各笔记本上次打开的会话 */
+/**
+ * 登出时清掉工作区相关的本地状态。
+ * 会话已合并进笔记本，所以只有 `notebook_active_id` 一个键；
+ * 上一个用户点开的是哪一本，不能留给下一个用户继续用。
+ */
 function clearWorkspaceState(): void {
   if (typeof localStorage === 'undefined') {
     return
   }
-  localStorage.removeItem('notebook_active_id')
-  const conversationKeys: string[] = []
-  for (let index = 0; index < localStorage.length; index += 1) {
-    const key = localStorage.key(index)
-    if (key && key.startsWith('chat_conversation_id:')) {
-      conversationKeys.push(key)
-    }
-  }
-  conversationKeys.forEach((key) => localStorage.removeItem(key))
+  localStorage.removeItem(ACTIVE_NOTEBOOK_KEY)
 }
 
 watch(

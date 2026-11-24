@@ -1,20 +1,27 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import type { ConversationSummary } from '../../types'
+import type { NotebookSummary } from '../../api/notebooks'
 
+/**
+ * 左栏会话列表。
+ *
+ * 会话层合并进笔记本之后，「会话」就是笔记本：数据来自 notebooks store，
+ * 一行显示标题、文件数、消息数、时间与置顶标记；行内菜单做重命名 / 置顶 /
+ * 归档 / 删除（删除要二次确认）。「新会话」由上层新建一个空笔记本。
+ */
 const props = defineProps<{
-  conversations: ConversationSummary[]
-  activeConversationId: string | null
+  notebooks: NotebookSummary[]
+  activeNotebookId: string | null
   loading: boolean
 }>()
 
 const emit = defineEmits<{
-  select: [conversationId: string]
+  select: [notebookId: string]
   create: []
-  rename: [conversationId: string, title: string]
-  pin: [conversationId: string, pinned: boolean]
-  archive: [conversationId: string, archived: boolean]
-  remove: [conversationId: string]
+  rename: [notebookId: string, title: string]
+  pin: [notebookId: string, pinned: boolean]
+  archive: [notebookId: string, archived: boolean]
+  remove: [notebookId: string]
 }>()
 
 /** 行内展开的三种状态：菜单 / 重命名 / 删除确认 */
@@ -30,47 +37,47 @@ const archivedOpen = ref(false)
 
 /** 列表条目：普通会话行，或列表底部的「已归档（N）」分组标题 */
 type ListEntry =
-  | { kind: 'conversation'; conversation: ConversationSummary }
+  | { kind: 'notebook'; notebook: NotebookSummary }
   | { kind: 'archived-header'; count: number }
 
-const archivedConversations = computed<ConversationSummary[]>(() =>
-  props.conversations.filter((conversation) => conversation.is_archived),
+const archivedNotebooks = computed<NotebookSummary[]>(() =>
+  props.notebooks.filter((notebook) => notebook.is_archived),
 )
 
 /**
  * 把两组会话摊平成一个列表：未归档照旧在前，归档分组标题在底部。
- * 行内状态机（rowMode）按会话 id 判断，两组共用同一套重命名 / 确认逻辑。
+ * 行内状态机（rowMode）按笔记本 id 判断，两组共用同一套重命名 / 确认逻辑。
  */
 const entries = computed<ListEntry[]>(() => {
-  const list: ListEntry[] = props.conversations
-    .filter((conversation) => !conversation.is_archived)
-    .map((conversation) => ({ kind: 'conversation' as const, conversation }))
-  if (archivedConversations.value.length === 0) {
+  const list: ListEntry[] = props.notebooks
+    .filter((notebook) => !notebook.is_archived)
+    .map((notebook) => ({ kind: 'notebook' as const, notebook }))
+  if (archivedNotebooks.value.length === 0) {
     return list
   }
-  list.push({ kind: 'archived-header', count: archivedConversations.value.length })
+  list.push({ kind: 'archived-header', count: archivedNotebooks.value.length })
   if (archivedOpen.value) {
-    for (const conversation of archivedConversations.value) {
-      list.push({ kind: 'conversation', conversation })
+    for (const notebook of archivedNotebooks.value) {
+      list.push({ kind: 'notebook', notebook })
     }
   }
   return list
 })
 
 function entryKey(entry: ListEntry): string {
-  return entry.kind === 'conversation'
-    ? entry.conversation.conversation_id
-    : 'conversation-list-archived'
+  return entry.kind === 'notebook'
+    ? entry.notebook.notebook_id
+    : 'session-list-archived'
 }
 
-/** 历史会话标题可能为空（老数据）；给个可读兜底 */
-function titleOf(conversation: ConversationSummary): string {
-  const title = conversation.title?.trim()
-  return title && title.length > 0 ? title : '未命名对话'
+/** 标题为空（老数据 / 新建本还没起名）时给个可读兜底 */
+function titleOf(notebook: NotebookSummary): string {
+  const title = notebook.title?.trim()
+  return title && title.length > 0 ? title : '未命名笔记本'
 }
 
 /** 列表只显示到分钟，而不是完整 ISO 串 */
-function formatTime(iso: string | null): string {
+function formatTime(iso: string | null | undefined): string {
   if (!iso) {
     return ''
   }
@@ -84,8 +91,13 @@ function formatTime(iso: string | null): string {
   )}`
 }
 
-function isRow(conversation: ConversationSummary, mode: RowMode): boolean {
-  return rowMode.value?.id === conversation.conversation_id && rowMode.value.mode === mode
+/** 最后一次活动时间：没聊过就用更新 / 创建时间兜底 */
+function timeOf(notebook: NotebookSummary): string {
+  return formatTime(notebook.last_message_at ?? notebook.updated_at ?? notebook.created_at)
+}
+
+function isRow(notebook: NotebookSummary, mode: RowMode): boolean {
+  return rowMode.value?.id === notebook.notebook_id && rowMode.value.mode === mode
 }
 
 function closeRow(): void {
@@ -93,23 +105,23 @@ function closeRow(): void {
   draftTitle.value = ''
 }
 
-function onSelect(conversation: ConversationSummary): void {
+function onSelect(notebook: NotebookSummary): void {
   closeRow()
-  emit('select', conversation.conversation_id)
+  emit('select', notebook.notebook_id)
 }
 
-function toggleMenu(conversation: ConversationSummary): void {
-  if (isRow(conversation, 'menu')) {
+function toggleMenu(notebook: NotebookSummary): void {
+  if (isRow(notebook, 'menu')) {
     closeRow()
     return
   }
-  rowMode.value = { id: conversation.conversation_id, mode: 'menu' }
+  rowMode.value = { id: notebook.notebook_id, mode: 'menu' }
   draftTitle.value = ''
 }
 
-function togglePin(conversation: ConversationSummary): void {
+function togglePin(notebook: NotebookSummary): void {
   closeRow()
-  emit('pin', conversation.conversation_id, !conversation.is_pinned)
+  emit('pin', notebook.notebook_id, !notebook.is_pinned)
 }
 
 /** 分组标题只负责折叠 / 展开；收起时顺手关掉行内菜单，别让焦点留在看不见的行上 */
@@ -118,15 +130,15 @@ function toggleArchived(): void {
   archivedOpen.value = !archivedOpen.value
 }
 
-/** 归档 / 取消归档：行会换到另一组，当前会话不跟着切 */
-function toggleArchive(conversation: ConversationSummary): void {
+/** 归档 / 取消归档：行会换到另一组，当前打开的会话不跟着切 */
+function toggleArchive(notebook: NotebookSummary): void {
   closeRow()
-  emit('archive', conversation.conversation_id, !conversation.is_archived)
+  emit('archive', notebook.notebook_id, !notebook.is_archived)
 }
 
-async function startRename(conversation: ConversationSummary): Promise<void> {
-  draftTitle.value = titleOf(conversation)
-  rowMode.value = { id: conversation.conversation_id, mode: 'rename' }
+async function startRename(notebook: NotebookSummary): Promise<void> {
+  draftTitle.value = titleOf(notebook)
+  rowMode.value = { id: notebook.notebook_id, mode: 'rename' }
   await nextTick()
   renameInputRef.value?.[0]?.focus()
   renameInputRef.value?.[0]?.select()
@@ -136,26 +148,26 @@ async function startRename(conversation: ConversationSummary): Promise<void> {
  * 改名提交口径：Enter 提交、Esc 取消、失焦提交。
  * 失焦提交前会先把编辑态收起来，避免「Esc 之后又触发一次 blur 提交」。
  */
-function commitRename(conversation: ConversationSummary): void {
-  if (!isRow(conversation, 'rename')) {
+function commitRename(notebook: NotebookSummary): void {
+  if (!isRow(notebook, 'rename')) {
     return
   }
   const next = draftTitle.value.trim()
-  const current = (conversation.title ?? '').trim()
+  const current = (notebook.title ?? '').trim()
   closeRow()
   if (next.length === 0 || next === current) {
     // 空标题后端会 422，这里直接当取消；没改也不用发请求
     return
   }
-  emit('rename', conversation.conversation_id, next)
+  emit('rename', notebook.notebook_id, next)
 }
 
 function cancelRename(): void {
   closeRow()
 }
 
-async function askDelete(conversation: ConversationSummary): Promise<void> {
-  rowMode.value = { id: conversation.conversation_id, mode: 'confirm' }
+async function askDelete(notebook: NotebookSummary): Promise<void> {
+  rowMode.value = { id: notebook.notebook_id, mode: 'confirm' }
   draftTitle.value = ''
   await nextTick()
   // 把焦点放到「取消」上：删错了只需要一次回车/空格就能退出来
@@ -166,9 +178,9 @@ function cancelDelete(): void {
   closeRow()
 }
 
-function confirmDelete(conversation: ConversationSummary): void {
+function confirmDelete(notebook: NotebookSummary): void {
   closeRow()
-  emit('remove', conversation.conversation_id)
+  emit('remove', notebook.notebook_id)
 }
 
 /**
@@ -181,7 +193,7 @@ function onDocumentPointerDown(event: PointerEvent): void {
     return
   }
   const target = event.target as HTMLElement | null
-  if (target?.closest('.conversation-list__row')) {
+  if (target?.closest('.session-list__row')) {
     return
   }
   closeRow()
@@ -197,82 +209,79 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section class="conversation-list" aria-label="历史会话">
-    <header class="conversation-list__header">
-      <h2 class="conversation-list__title">会话</h2>
-      <button type="button" class="conversation-list__create" @click="emit('create')">
-        新对话
+  <section class="session-list" aria-label="会话列表">
+    <header class="session-list__header">
+      <h2 class="session-list__title">会话</h2>
+      <button type="button" class="session-list__create" @click="emit('create')">
+        新会话
       </button>
     </header>
 
-    <p v-if="props.loading && props.conversations.length === 0" class="conversation-list__status">
+    <p v-if="props.loading && props.notebooks.length === 0" class="session-list__status">
       加载中…
     </p>
 
-    <p v-else-if="props.conversations.length === 0" class="conversation-list__status">
-      还没有历史会话，直接提问即可开始。
+    <p v-else-if="props.notebooks.length === 0" class="session-list__status">
+      还没有会话，点「新会话」开始。
     </p>
 
-    <ul v-else class="conversation-list__items">
+    <ul v-else class="session-list__items">
       <li
         v-for="entry in entries"
         :key="entryKey(entry)"
-        class="conversation-list__row"
-        :class="{ 'conversation-list__row--group': entry.kind === 'archived-header' }"
+        class="session-list__row"
+        :class="{ 'session-list__row--group': entry.kind === 'archived-header' }"
         @keydown.esc.stop="closeRow"
       >
         <!-- 已归档分组标题：默认折叠，点整行展开 / 收起 -->
         <button
           v-if="entry.kind === 'archived-header'"
           type="button"
-          class="conversation-list__group-toggle"
+          class="session-list__group-toggle"
           :aria-expanded="archivedOpen"
           @click="toggleArchived"
         >
-          <span class="conversation-list__group-title">已归档（{{ entry.count }}）</span>
-          <span class="conversation-list__group-caret" aria-hidden="true">{{
+          <span class="session-list__group-title">已归档（{{ entry.count }}）</span>
+          <span class="session-list__group-caret" aria-hidden="true">{{
             archivedOpen ? '▾' : '▸'
           }}</span>
         </button>
 
         <template v-else>
           <!-- 重命名：行内 input，Enter 提交 / Esc 取消 / 失焦提交 -->
-          <div
-            v-if="isRow(entry.conversation, 'rename')"
-            class="conversation-list__rename-row"
-          >
+          <div v-if="isRow(entry.notebook, 'rename')" class="session-list__rename-row">
             <input
               ref="renameInputRef"
               v-model="draftTitle"
-              class="conversation-list__rename"
-              maxlength="100"
+              class="session-list__rename"
+              maxlength="60"
               aria-label="会话标题"
-              @keydown.enter.prevent="commitRename(entry.conversation)"
+              @keydown.enter.prevent="commitRename(entry.notebook)"
               @keydown.esc.prevent.stop="cancelRename"
-              @blur="commitRename(entry.conversation)"
+              @blur="commitRename(entry.notebook)"
             />
           </div>
 
           <!-- 删除确认：自绘，不用系统 confirm -->
           <div
-            v-else-if="isRow(entry.conversation, 'confirm')"
-            class="conversation-list__confirm"
+            v-else-if="isRow(entry.notebook, 'confirm')"
+            class="session-list__confirm"
             role="group"
             aria-label="确认删除会话"
           >
-            <span class="conversation-list__confirm-text">确认删除？</span>
+            <span class="session-list__confirm-text">确认删除？</span>
             <button
               ref="confirmCancelRef"
               type="button"
-              class="conversation-list__confirm-cancel"
+              class="session-list__confirm-cancel"
               @click="cancelDelete"
             >
               取消
             </button>
             <button
               type="button"
-              class="conversation-list__confirm-delete"
-              @click="confirmDelete(entry.conversation)"
+              class="session-list__confirm-delete"
+              @click="confirmDelete(entry.notebook)"
             >
               删除
             </button>
@@ -280,48 +289,44 @@ onUnmounted(() => {
 
           <template v-else>
             <!-- 触发器相对「这一行标题」定位：菜单展开后行变高，⋯ 不能跟着跑到菜单那一行 -->
-            <div class="conversation-list__head">
+            <div class="session-list__head">
               <button
                 type="button"
-                class="conversation-list__item"
+                class="session-list__item"
                 :class="{
-                  'conversation-list__item--active':
-                    entry.conversation.conversation_id === props.activeConversationId,
+                  'session-list__item--active':
+                    entry.notebook.notebook_id === props.activeNotebookId,
                 }"
                 :aria-current="
-                  entry.conversation.conversation_id === props.activeConversationId
-                    ? 'true'
-                    : undefined
+                  entry.notebook.notebook_id === props.activeNotebookId ? 'true' : undefined
                 "
-                @click="onSelect(entry.conversation)"
+                @click="onSelect(entry.notebook)"
               >
-                <span class="conversation-list__item-title">{{
-                  titleOf(entry.conversation)
-                }}</span>
-                <span class="conversation-list__item-meta">
+                <span class="session-list__item-title">{{ titleOf(entry.notebook) }}</span>
+                <span class="session-list__item-meta">
                   <!-- 归档组不显示置顶标记：置顶是「工作集」里的排序手段，归档后没有意义 -->
                   <span
-                    v-if="entry.conversation.is_pinned && !entry.conversation.is_archived"
-                    class="conversation-list__pin"
+                    v-if="entry.notebook.is_pinned && !entry.notebook.is_archived"
+                    class="session-list__pin"
                     >已置顶</span
                   >
-                  {{ entry.conversation.message_count }} 条
-                  <template v-if="formatTime(entry.conversation.last_message_at)">
-                    · {{ formatTime(entry.conversation.last_message_at) }}
+                  {{ entry.notebook.file_count }} 个文件 · {{ entry.notebook.message_count }} 条
+                  <template v-if="timeOf(entry.notebook)">
+                    · {{ timeOf(entry.notebook) }}
                   </template>
                 </span>
               </button>
 
               <button
                 type="button"
-                class="conversation-list__trigger"
+                class="session-list__trigger"
                 :class="{
-                  'conversation-list__trigger--open': isRow(entry.conversation, 'menu'),
+                  'session-list__trigger--open': isRow(entry.notebook, 'menu'),
                 }"
                 aria-haspopup="menu"
-                :aria-expanded="isRow(entry.conversation, 'menu')"
-                :aria-label="`会话操作：${titleOf(entry.conversation)}`"
-                @click="toggleMenu(entry.conversation)"
+                :aria-expanded="isRow(entry.notebook, 'menu')"
+                :aria-label="`会话操作：${titleOf(entry.notebook)}`"
+                @click="toggleMenu(entry.notebook)"
               >
                 ⋯
               </button>
@@ -329,33 +334,33 @@ onUnmounted(() => {
 
             <!-- 菜单就地展开，不做浮层：侧栏可滚动，浮层容易被裁掉一半 -->
             <div
-              v-if="isRow(entry.conversation, 'menu')"
-              class="conversation-list__actions"
+              v-if="isRow(entry.notebook, 'menu')"
+              class="session-list__actions"
               role="menu"
             >
               <!-- 已归档行只保留「取消归档 / 删除」：重命名与置顶在归档分组里没有意义 -->
-              <template v-if="!entry.conversation.is_archived">
+              <template v-if="!entry.notebook.is_archived">
                 <button
                   type="button"
                   role="menuitem"
-                  class="conversation-list__action"
-                  @click="startRename(entry.conversation)"
+                  class="session-list__action"
+                  @click="startRename(entry.notebook)"
                 >
                   重命名
                 </button>
                 <button
                   type="button"
                   role="menuitem"
-                  class="conversation-list__action"
-                  @click="togglePin(entry.conversation)"
+                  class="session-list__action"
+                  @click="togglePin(entry.notebook)"
                 >
-                  {{ entry.conversation.is_pinned ? '取消置顶' : '置顶' }}
+                  {{ entry.notebook.is_pinned ? '取消置顶' : '置顶' }}
                 </button>
                 <button
                   type="button"
                   role="menuitem"
-                  class="conversation-list__action"
-                  @click="toggleArchive(entry.conversation)"
+                  class="session-list__action"
+                  @click="toggleArchive(entry.notebook)"
                 >
                   归档
                 </button>
@@ -364,8 +369,8 @@ onUnmounted(() => {
                 <button
                   type="button"
                   role="menuitem"
-                  class="conversation-list__action"
-                  @click="toggleArchive(entry.conversation)"
+                  class="session-list__action"
+                  @click="toggleArchive(entry.notebook)"
                 >
                   取消归档
                 </button>
@@ -373,8 +378,8 @@ onUnmounted(() => {
               <button
                 type="button"
                 role="menuitem"
-                class="conversation-list__action conversation-list__action--danger"
-                @click="askDelete(entry.conversation)"
+                class="session-list__action session-list__action--danger"
+                @click="askDelete(entry.notebook)"
               >
                 删除
               </button>
@@ -387,149 +392,155 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.conversation-list {
+.session-list {
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
   min-height: 0;
 }
 
-.conversation-list__header {
+.session-list__header {
   display: flex;
   flex: none;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--color-border);
+  padding: 13px 14px 7px;
 }
 
-.conversation-list__title {
+.session-list__title {
   margin: 0;
-  font-size: var(--font-size-title);
-  font-weight: 600;
-  letter-spacing: 0.3px;
-}
-
-.conversation-list__create {
-  padding: 3px 9px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background: transparent;
   color: var(--color-text-muted);
-  font-size: var(--font-size-ui);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
 }
 
-.conversation-list__create:hover {
+.session-list__create {
+  padding: 5px 9px;
+  border: 1px solid var(--color-accent-soft);
+  border-radius: 8px;
+  background-color: var(--color-accent-soft);
+  color: var(--color-link);
+  font-size: 12.5px;
+}
+
+.session-list__create:hover {
   border-color: var(--color-accent);
   color: var(--color-accent);
 }
 
-.conversation-list__status {
+.session-list__status {
   margin: 0;
-  padding: 12px;
+  padding: 12px 14px;
   color: var(--color-text-muted);
   font-size: var(--font-size-ui);
   line-height: 1.6;
 }
 
-.conversation-list__items {
+.session-list__items {
   flex: 1;
   margin: 0;
-  padding: 4px 0;
+  padding: 0 8px 4px;
   overflow-y: auto;
   list-style: none;
 }
 
-.conversation-list__row {
+.session-list__row {
   position: relative;
 }
 
 /* 已归档分组：用一条分隔线与上面的未归档会话分开 */
-.conversation-list__row--group {
+.session-list__row--group {
   margin-top: 4px;
   border-top: 1px solid var(--color-border);
 }
 
-.conversation-list__group-toggle {
+.session-list__group-toggle {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   width: 100%;
-  padding: 8px 12px;
+  padding: 8px 6px;
   border: none;
+  border-radius: 8px;
   background: transparent;
   color: var(--color-text-muted);
   font-size: var(--font-size-aux);
   text-align: left;
 }
 
-.conversation-list__group-toggle:hover {
+.session-list__group-toggle:hover {
   background-color: var(--color-surface-3);
   color: var(--color-text);
 }
 
-.conversation-list__group-title {
+.session-list__group-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.conversation-list__group-caret {
+.session-list__group-caret {
   flex: none;
   font-size: 10px;
 }
 
 /* 标题 + 触发器是一个定位整体；菜单展开只加在这之下 */
-.conversation-list__head {
+.session-list__head {
   position: relative;
 }
 
-.conversation-list__item {
+.session-list__item {
   display: flex;
   flex-direction: column;
   gap: 2px;
   width: 100%;
   /* 右侧给「⋯」让位，标题不会被按钮压住 */
-  padding: 7px 40px 7px 12px;
+  padding: 8px 40px 8px 12px;
   border: none;
+  border-radius: 8px;
   background: transparent;
   text-align: left;
 }
 
-.conversation-list__item:hover {
+.session-list__item:hover {
   background-color: var(--color-surface-3);
 }
 
-.conversation-list__item--active {
+.session-list__item--active {
   background-color: var(--color-accent-soft);
   box-shadow: inset 2px 0 0 var(--color-accent);
 }
 
-.conversation-list__item-title {
+.session-list__item-title {
   overflow: hidden;
   color: var(--color-text);
-  font-size: var(--font-size-ui);
+  font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.conversation-list__item--active .conversation-list__item-title {
+.session-list__item--active .session-list__item-title {
   color: var(--color-accent);
 }
 
-.conversation-list__item-meta {
+.session-list__item-meta {
+  overflow: hidden;
   color: var(--color-text-muted);
-  font-size: var(--font-size-aux);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.conversation-list__pin {
+.session-list__pin {
   margin-right: 4px;
   color: var(--color-accent);
 }
 
-.conversation-list__trigger {
+.session-list__trigger {
   position: absolute;
   top: 50%;
   right: 4px;
@@ -548,20 +559,20 @@ onUnmounted(() => {
   line-height: 1;
 }
 
-.conversation-list__trigger:hover,
-.conversation-list__trigger--open {
+.session-list__trigger:hover,
+.session-list__trigger--open {
   background-color: var(--color-surface-3);
   color: var(--color-text);
 }
 
 /* 菜单就地展开：不覆盖内容、不会被侧栏的滚动容器裁掉 */
-.conversation-list__actions {
+.session-list__actions {
   display: flex;
   gap: 6px;
   padding: 0 12px 8px;
 }
 
-.conversation-list__action {
+.session-list__action {
   flex: 1;
   padding: 3px 8px;
   border: 1px solid var(--color-border);
@@ -571,25 +582,25 @@ onUnmounted(() => {
   font-size: var(--font-size-aux);
 }
 
-.conversation-list__action:hover {
+.session-list__action:hover {
   border-color: var(--color-accent);
   color: var(--color-accent);
 }
 
-.conversation-list__action--danger {
+.session-list__action--danger {
   color: var(--color-danger);
 }
 
-.conversation-list__action--danger:hover {
+.session-list__action--danger:hover {
   border-color: rgba(248, 113, 113, 0.5);
   color: var(--color-danger);
 }
 
-.conversation-list__rename-row {
+.session-list__rename-row {
   padding: 6px 12px;
 }
 
-.conversation-list__rename {
+.session-list__rename {
   width: 100%;
   padding: 5px 8px;
   border: 1px solid var(--color-accent);
@@ -600,21 +611,21 @@ onUnmounted(() => {
   outline: none;
 }
 
-.conversation-list__confirm {
+.session-list__confirm {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
 }
 
-.conversation-list__confirm-text {
+.session-list__confirm-text {
   flex: 1;
   color: var(--color-danger);
   font-size: var(--font-size-ui);
 }
 
-.conversation-list__confirm-cancel,
-.conversation-list__confirm-delete {
+.session-list__confirm-cancel,
+.session-list__confirm-delete {
   flex: none;
   padding: 3px 10px;
   border: 1px solid var(--color-border);
@@ -623,57 +634,57 @@ onUnmounted(() => {
   font-size: var(--font-size-aux);
 }
 
-.conversation-list__confirm-cancel {
+.session-list__confirm-cancel {
   color: var(--color-text-muted);
 }
 
-.conversation-list__confirm-cancel:hover {
+.session-list__confirm-cancel:hover {
   border-color: var(--color-accent);
   color: var(--color-accent);
 }
 
-.conversation-list__confirm-delete {
+.session-list__confirm-delete {
   border-color: rgba(248, 113, 113, 0.5);
   color: var(--color-danger);
 }
 
-.conversation-list__confirm-delete:hover {
+.session-list__confirm-delete:hover {
   background-color: rgba(248, 113, 113, 0.12);
 }
 
 /* 触屏才放大：桌面保持紧凑 */
 @media (pointer: coarse) {
-  .conversation-list__create {
+  .session-list__create {
     min-width: 44px;
     min-height: 44px;
     padding: 0 12px;
   }
 
   /* 列表项本身是整行按钮，已接近 44px；显式兜底，防止字号变化后掉到线下 */
-  .conversation-list__item {
+  .session-list__item {
     min-height: 44px;
   }
 
   /* 分组标题同样是整行可点的折叠开关 */
-  .conversation-list__group-toggle {
+  .session-list__group-toggle {
     min-height: 44px;
   }
 
   /* 「⋯」用伪元素把命中区扩到 44，视觉尺寸不变 */
-  .conversation-list__trigger::before {
+  .session-list__trigger::before {
     content: '';
     position: absolute;
     inset: -9px -9px;
   }
 
-  .conversation-list__action,
-  .conversation-list__confirm-cancel,
-  .conversation-list__confirm-delete {
+  .session-list__action,
+  .session-list__confirm-cancel,
+  .session-list__confirm-delete {
     min-height: 44px;
     padding: 0 10px;
   }
 
-  .conversation-list__rename {
+  .session-list__rename {
     min-height: 44px;
   }
 }

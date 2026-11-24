@@ -4,31 +4,44 @@ import { createPinia, setActivePinia, type Pinia } from 'pinia'
 import { mount } from '@vue/test-utils'
 
 const api = vi.hoisted(() => ({
+  listNotebooks: vi.fn(),
+  createNotebook: vi.fn(),
+  getNotebook: vi.fn(),
+  updateNotebook: vi.fn(),
+  deleteNotebook: vi.fn(),
+}))
+const chatApi = vi.hoisted(() => ({
   streamNotebookChat: vi.fn(),
-  listConversations: vi.fn(),
-  loadConversationMessages: vi.fn(),
+  loadNotebookMessages: vi.fn(),
 }))
 
-vi.mock('../api/chat', () => api)
+vi.mock('../api/notebooks', () => api)
+vi.mock('../api/chat', () => chatApi)
 
-import { useChatStore } from '../stores/chat'
+import { useNotebooksStore } from '../stores/notebooks'
 import MessageList from '../components/ChatBox/MessageList.vue'
 
-describe('历史会话也要显示本轮选中的工具', () => {
+describe('历史消息也要显示本轮选中的工具', () => {
   let pinia: Pinia
 
   beforeEach(() => {
     pinia = createPinia()
     setActivePinia(pinia)
     localStorage.clear()
-    api.streamNotebookChat.mockReset()
-    api.listConversations.mockReset().mockResolvedValue([])
-    api.loadConversationMessages.mockReset().mockResolvedValue([])
+    chatApi.streamNotebookChat.mockReset()
+    chatApi.loadNotebookMessages.mockReset().mockResolvedValue([])
+    api.listNotebooks.mockReset().mockResolvedValue([])
+    api.getNotebook.mockReset().mockResolvedValue({
+      notebook_id: 'nb-1',
+      title: '矩阵',
+      created_at: '2026-11-17T08:00:00Z',
+      files: [],
+    })
   })
 
   it('GET messages 返回的 selected_tools 映射进消息，并渲染成「工具：…」', async () => {
     // 后端契约：assistant 消息带数组，user 消息与旧消息是 null
-    api.loadConversationMessages.mockResolvedValue([
+    chatApi.loadNotebookMessages.mockResolvedValue([
       {
         role: 'user',
         content: '2PL 能避免死锁吗？',
@@ -47,9 +60,8 @@ describe('历史会话也要显示本轮选中的工具', () => {
       },
     ])
 
-    const store = useChatStore()
-    store.notebookId = 'nb-1'
-    await store.selectConversation('conv-1')
+    const store = useNotebooksStore()
+    await store.openNotebook('nb-1')
 
     expect(store.messages[1]?.selected_tools).toEqual([
       'knowledge_explainer',
@@ -64,7 +76,7 @@ describe('历史会话也要显示本轮选中的工具', () => {
   })
 
   it('旧消息的 selected_tools 是 null：不渲染工具行，也不报错', async () => {
-    api.loadConversationMessages.mockResolvedValue([
+    chatApi.loadNotebookMessages.mockResolvedValue([
       {
         role: 'assistant',
         content: '旧回答',
@@ -75,9 +87,8 @@ describe('历史会话也要显示本轮选中的工具', () => {
       },
     ])
 
-    const store = useChatStore()
-    store.notebookId = 'nb-1'
-    await store.selectConversation('conv-old')
+    const store = useNotebooksStore()
+    await store.openNotebook('nb-1')
 
     expect(store.messages[0]?.selected_tools).toBeUndefined()
     const wrapper = mount(MessageList, { global: { plugins: [pinia] } })

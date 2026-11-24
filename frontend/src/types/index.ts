@@ -2,10 +2,10 @@
  * 前端类型定义：与后端接口契约一一对应。
  *
  * 数据模型见 docs/adr-001-message-persistence.md：
- * - 笔记本 / 文件类型定义在 `api/notebooks.ts`（与 T2 保持一致）
+ * - 笔记本类型定义在 `api/notebooks.ts`（笔记本就是会话，没有第二层 id）
  * - 对话与历史消息类型在这里，契约来源：
  *   - `ChatStreamEvent`：`backend/agent/events.py`（SSE 帧的唯一定义处）
- *   - `ConversationSummary` / `ChatHistoryMessage`：ADR-001 第六节
+ *   - `ChatHistoryMessage`：`backend/api/chat.py` 的 MessageItem
  */
 
 /** 消息角色 */
@@ -34,7 +34,7 @@ export interface ChatSource {
 
 /** 前端消息模型（仅用于聊天列表渲染，不直接提交给后端） */
 export interface Message {
-  /** 前端自增 ID（历史消息用 conversation+序号），用于列表 key */
+  /** 前端自增 ID（历史消息按序号 + 时间生成），用于列表 key */
   id: string
   role: MessageRole
   content: string
@@ -54,52 +54,26 @@ export interface Message {
 /** 学习路径：A 深度理解 / B 考试专注 / C 日常解释 */
 export type LearningPath = 'A' | 'B' | 'C'
 
-/** 从后端历史消息映射出来的单条记录（GET .../messages 的 messages 元素） */
+/** 从后端历史消息映射出来的单条记录（GET /notebooks/{id}/messages 的 messages 元素） */
 export interface ChatHistoryMessage {
   role: MessageRole
   content: string
   created_at: string
   /** user 消息为 null；assistant 消息可能带引用来源 */
   sources: ChatSource[] | null
-  /** 本轮经过的处理阶段（assistant 才有）；缺了它历史会话就看不到流程框 */
+  /** 本轮经过的处理阶段（assistant 才有）；缺了它历史对话就看不到流程框 */
   stages?: string[] | null
   /**
    * 本轮选中的工具名（assistant 才有，旧消息是 null）。
-   * 这一列是后加的：不映射的话历史会话永远看不到「工具：…」那一行。
+   * 这一列是后加的：不映射的话历史对话永远看不到「工具：…」那一行。
    */
   selected_tools?: string[] | null
-}
-
-/** 会话摘要（GET /notebooks/{id}/conversations 的 conversations 元素） */
-export interface ConversationSummary {
-  conversation_id: string
-  /** 老数据可能没有标题：后端这个字段是可空的 */
-  title: string | null
-  created_at: string
-  last_message_at: string | null
-  message_count: number
-  /** 置顶会话排最前；后端排序口径是 is_pinned DESC, last_message_at DESC */
-  is_pinned: boolean
-  /**
-   * 已归档的会话在界面上归到列表底部的折叠分组。
-   * 列表接口仍返回全部会话，分组由前端按这个字段自己切。
-   */
-  is_archived: boolean
-}
-
-/** PATCH /notebooks/{id}/conversations/{cid} 请求体：title / is_pinned / is_archived 至少给一个 */
-export interface ConversationUpdate {
-  title?: string
-  is_pinned?: boolean
-  is_archived?: boolean
 }
 
 /** POST /notebooks/{id}/chat/stream 请求体（归属人由后端从 JWT 取） */
 export interface ChatRequest {
   message: string
   learning_path: LearningPath
-  /** null/undefined = 新会话；复用已有会话时先校验归属 */
-  conversation_id?: string
   /**
    * 重新生成上一条回答：message 会被后端忽略（提问从库里取），
    * 末尾那条 assistant 被新回答原地替换、不新增用户消息。
@@ -119,7 +93,7 @@ export interface ChatOptions {
  * - stage：进度推进，stage 是稳定 id，label 是给人看的中文文案
  * - sources：检索来源，只随检索节点发一次
  * - token：增量正文，拼接顺序即最终答案
- * - done：收尾，带 conversation_id 与知识点/工具信息
+ * - done：收尾，带 notebook_id 与知识点/工具信息
  * - error：流打开之后出错只能走这里
  */
 export type ChatStreamEvent = (
@@ -128,7 +102,7 @@ export type ChatStreamEvent = (
   | { type: 'token'; text: string }
   | {
       type: 'done'
-      conversation_id: string
+      notebook_id: string
       knowledge_points: string[]
       selected_tools: string[]
       invalid_citations?: number[]

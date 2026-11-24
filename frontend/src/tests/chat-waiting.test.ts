@@ -4,33 +4,29 @@ import { setActivePinia, createPinia } from 'pinia'
 import type { ChatStreamHandlers } from '../api/chat'
 
 const api = vi.hoisted(() => ({
+  listNotebooks: vi.fn(),
+  createNotebook: vi.fn(),
+  getNotebook: vi.fn(),
+  updateNotebook: vi.fn(),
+  deleteNotebook: vi.fn(),
+}))
+const chatApi = vi.hoisted(() => ({
   streamNotebookChat: vi.fn(),
-  listConversations: vi.fn(),
-  loadConversationMessages: vi.fn(),
+  loadNotebookMessages: vi.fn(),
 }))
 
-vi.mock('../api/chat', () => api)
+vi.mock('../api/notebooks', () => api)
+vi.mock('../api/chat', () => chatApi)
 
-import { useChatStore } from '../stores/chat'
-import type { ConversationSummary } from '../types'
-
-const CONVERSATION: ConversationSummary = {
-  conversation_id: 'conv-1',
-  title: '第一次提问',
-  created_at: '2026-11-17T08:00:00Z',
-  last_message_at: '2026-11-17T08:01:00Z',
-  message_count: 2,
-  is_pinned: false,
-  is_archived: false,
-}
+import { useNotebooksStore, ACTIVE_NOTEBOOK_KEY } from '../stores/notebooks'
 
 /** 让替身按剧本回调：先发正文，再发 done */
-function replyWith(content: string, conversationId: string): void {
-  api.streamNotebookChat.mockImplementation(
+function replyWith(content: string): void {
+  chatApi.streamNotebookChat.mockImplementation(
     async (_notebookId: string, _request: unknown, handlers?: ChatStreamHandlers) => {
       handlers?.onToken?.(content)
       handlers?.onDone?.({
-        conversation_id: conversationId,
+        notebook_id: 'nb-1',
         knowledge_points: [],
         selected_tools: [],
       })
@@ -38,13 +34,14 @@ function replyWith(content: string, conversationId: string): void {
   )
 }
 
-describe('chat store 的等待体验', () => {
+describe('对话的等待体验', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     localStorage.clear()
-    api.streamNotebookChat.mockReset()
-    api.listConversations.mockReset().mockResolvedValue([])
-    api.loadConversationMessages.mockReset().mockResolvedValue([])
+    chatApi.streamNotebookChat.mockReset()
+    chatApi.loadNotebookMessages.mockReset().mockResolvedValue([])
+    api.listNotebooks.mockReset().mockResolvedValue([])
+    api.getNotebook.mockReset()
   })
 
   afterEach(() => {
@@ -52,10 +49,10 @@ describe('chat store 的等待体验', () => {
   })
 
   it('发送后记录开始时间，用户能看到已经等了多久', async () => {
-    replyWith('答', 'conv-1')
+    replyWith('答')
 
-    const store = useChatStore()
-    store.notebookId = 'nb-1'
+    const store = useNotebooksStore()
+    store.currentNotebookId = 'nb-1'
     await store.send('问')
 
     expect(store.isLoading).toBe(false)
@@ -63,7 +60,7 @@ describe('chat store 的等待体验', () => {
   })
 
   it('取消后允许立刻重新发送', async () => {
-    api.streamNotebookChat.mockImplementation(
+    chatApi.streamNotebookChat.mockImplementation(
       (_notebookId: string, request: { signal?: AbortSignal }) =>
         new Promise((_resolve, reject) => {
           request.signal?.addEventListener('abort', () => {
@@ -74,54 +71,52 @@ describe('chat store 的等待体验', () => {
         }),
     )
 
-    const store = useChatStore()
-    store.notebookId = 'nb-1'
+    const store = useNotebooksStore()
+    store.currentNotebookId = 'nb-1'
     const pending = store.send('第一次')
     await vi.waitFor(() => expect(store.isLoading).toBe(true))
     store.cancel()
     await pending
 
-    replyWith('第二次的答', 'conv-2')
+    replyWith('第二次的答')
     await store.send('第二次')
 
     expect(store.messages[store.messages.length - 1]?.content).toBe('第二次的答')
   })
 
-  it('会话 ID 按笔记本持久化，重新进入时仍能续上同一会话', async () => {
-    replyWith('答', 'conv-persist')
-
-    const first = useChatStore()
-    first.notebookId = 'nb-1'
-    await first.send('问')
-    expect(first.activeConversationId).toBe('conv-persist')
-    expect(localStorage.getItem('chat_conversation_id:nb-1')).toBe('conv-persist')
-
-    // 模拟刷新：重建 pinia；会话列表里仍有该会话
-    setActivePinia(createPinia())
-    api.listConversations.mockResolvedValue([
-      { ...CONVERSATION, conversation_id: 'conv-persist' },
-    ])
-    api.loadConversationMessages.mockResolvedValue([
+  it('刷新后回到同一本：本地只记 notebook_active_id，消息按本重新拉', async () => {
+    localStorage.setItem(ACTIVE_NOTEBOOK_KEY, 'nb-1')
+    api.getNotebook.mockResolvedValue({
+      notebook_id: 'nb-1',
+      title: '矩阵',
+      created_at: '2026-11-17T08:00:00Z',
+      files: [],
+    })
+    chatApi.loadNotebookMessages.mockResolvedValue([
       { role: 'user', content: '问', created_at: '2026-11-17T08:00:00Z', sources: null },
       { role: 'assistant', content: '答', created_at: '2026-11-17T08:01:00Z', sources: null },
     ])
 
-    const second = useChatStore()
-    await second.loadForNotebook('nb-1')
+    const store = useNotebooksStore()
+    expect(store.currentNotebookId).toBe('nb-1')
 
-    expect(second.activeConversationId).toBe('conv-persist')
-    expect(second.messages).toHaveLength(2)
+    await store.openNotebook('nb-1')
+
+    expect(store.messages).toHaveLength(2)
+    expect(localStorage.getItem(ACTIVE_NOTEBOOK_KEY)).toBe('nb-1')
+    // 没有第二层会话键
+    expect(Object.keys(localStorage).filter((key) => key.startsWith('chat_'))).toEqual([])
   })
 
-  it('新对话会清掉持久化的会话指针', async () => {
-    replyWith('答', 'conv-old')
-    const store = useChatStore()
-    store.notebookId = 'nb-1'
-    await store.send('问')
+  it('清空工作区（登出）会删掉本地单键', async () => {
+    const store = useNotebooksStore()
+    store.currentNotebookId = 'nb-1'
+    localStorage.setItem(ACTIVE_NOTEBOOK_KEY, 'nb-1')
 
-    store.startNewConversation()
+    store.clearCurrent()
 
-    expect(store.activeConversationId).toBeNull()
-    expect(localStorage.getItem('chat_conversation_id:nb-1')).toBeNull()
+    expect(store.currentNotebookId).toBeNull()
+    expect(store.messages).toEqual([])
+    expect(localStorage.getItem(ACTIVE_NOTEBOOK_KEY)).toBeNull()
   })
 })

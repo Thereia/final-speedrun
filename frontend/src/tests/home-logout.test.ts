@@ -8,16 +8,32 @@ import { flushPromises, mount } from '@vue/test-utils'
  * 依赖的 API 模块整体替换，避免真的发请求。
  */
 vi.mock('../api/notebooks', () => ({
-  listNotebooks: vi.fn().mockResolvedValue([]),
+  listNotebooks: vi.fn().mockResolvedValue([
+    {
+      notebook_id: 'nb-1',
+      title: '操作系统复习',
+      created_at: '2026-11-17T08:00:00Z',
+      updated_at: '2026-11-17T09:00:00Z',
+      last_message_at: null,
+      file_count: 0,
+      message_count: 0,
+      is_pinned: false,
+      is_archived: false,
+    },
+  ]),
   createNotebook: vi.fn(),
-  getNotebook: vi.fn(),
-  renameNotebook: vi.fn(),
+  getNotebook: vi.fn().mockResolvedValue({
+    notebook_id: 'nb-1',
+    title: '操作系统复习',
+    created_at: '2026-11-17T08:00:00Z',
+    files: [],
+  }),
+  updateNotebook: vi.fn(),
   deleteNotebook: vi.fn(),
 }))
 vi.mock('../api/chat', () => ({
   streamNotebookChat: vi.fn(),
-  listConversations: vi.fn().mockResolvedValue([]),
-  loadConversationMessages: vi.fn().mockResolvedValue([]),
+  loadNotebookMessages: vi.fn().mockResolvedValue([]),
 }))
 vi.mock('../api/index', () => ({
   default: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() },
@@ -46,6 +62,7 @@ describe('登录后的顶栏', () => {
     localStorage.setItem('refresh_token', 'refresh-1')
     localStorage.setItem('username', 'alice')
     localStorage.setItem('chat_session_id', 'stale-session')
+    localStorage.setItem('notebook_active_id', 'nb-1')
 
     const wrapper = mountApp()
     await flushPromises()
@@ -69,6 +86,8 @@ describe('登录后的顶栏', () => {
     expect(localStorage.getItem('username')).toBeNull()
     // 上一个用户的会话 ID 不能留给下一个用户续用
     expect(localStorage.getItem('chat_session_id')).toBeNull()
+    // 工作区只剩一个键：登出必须清掉
+    expect(localStorage.getItem('notebook_active_id')).toBeNull()
 
     // 回到登录页：表单与登录标签都在
     expect(wrapper.find('.login').exists()).toBe(true)

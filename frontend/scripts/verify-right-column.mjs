@@ -58,20 +58,13 @@ async function routeApi(page) {
     const { pathname } = new URL(route.request().url())
     if (pathname === '/api/notebooks') {
       return json(route, {
-        notebooks: [{ notebook_id: 'nb-1', title: '数据库系统原理', created_at: '2026-11-20T08:00:00Z', updated_at: '2026-11-24T12:00:00Z', file_count: files.length }],
+        notebooks: [{ notebook_id: 'nb-1', title: '数据库系统原理', created_at: '2026-11-20T08:00:00Z', updated_at: '2026-11-24T12:00:00Z', last_message_at: '2026-11-24T12:58:30Z', file_count: files.length, message_count: messages.length, is_pinned: false, is_archived: false }],
       })
     }
     if (pathname === '/api/notebooks/nb-1') {
       return json(route, { notebook_id: 'nb-1', title: '数据库系统原理', created_at: '2026-11-20T08:00:00Z', files })
     }
-    if (pathname === '/api/notebooks/nb-1/conversations') {
-      return json(route, {
-        conversations: [
-          { conversation_id: 'c1', title: '实验三的评分构成', created_at: '2026-11-24T12:58:00Z', last_message_at: '2026-11-24T12:58:30Z', message_count: 2, is_pinned: true, is_archived: false },
-        ],
-      })
-    }
-    if (pathname.endsWith('/messages')) {
+    if (pathname === '/api/notebooks/nb-1/messages') {
       return json(route, { messages })
     }
     if (pathname.includes('/files/')) {
@@ -87,7 +80,6 @@ async function seed(page) {
     localStorage.setItem('refresh_token', 'verify-refresh')
     localStorage.setItem('username', '刘')
     localStorage.setItem('notebook_active_id', 'nb-1')
-    localStorage.setItem('chat_conversation_id:nb-1', 'c1')
   })
 }
 

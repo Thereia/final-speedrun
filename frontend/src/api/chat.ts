@@ -5,14 +5,13 @@ import type {
   ChatRequest,
   ChatSource,
   ChatStreamEvent,
-  ConversationSummary,
-  ConversationUpdate,
 } from '../types'
 
 /**
- * 对话 API：笔记本内的流式问答 + 历史会话读取。
+ * 对话 API：笔记本内的流式问答 + 本笔记本的历史消息。
  *
  * 契约来源：docs/adr-001-message-persistence.md 第六节。
+ * 会话层已合并进笔记本：没有 conversations 端点，一个笔记本就是一段对话。
  *
  * 流式部分不用 axios：axios 要等响应结束才交出 body，拿不到「边收边渲染」；
  * 这里用 fetch 的 ReadableStream 自己按空行切帧（帧契约见 backend/agent/events.py）。
@@ -25,7 +24,7 @@ export interface ChatStreamHandlers {
   onSources?: (sources: ChatSource[]) => void
   onToken?: (text: string) => void
   onDone?: (payload: {
-    conversation_id: string
+    notebook_id: string
     knowledge_points: string[]
     selected_tools: string[]
     invalid_citations?: number[]
@@ -148,7 +147,7 @@ function dispatch(event: ChatStreamEvent, handlers: ChatStreamHandlers): void {
       break
     case 'done':
       handlers.onDone?.({
-        conversation_id: event.conversation_id,
+        notebook_id: event.notebook_id,
         knowledge_points: event.knowledge_points ?? [],
         selected_tools: event.selected_tools ?? [],
         invalid_citations: event.invalid_citations ?? [],
@@ -279,55 +278,12 @@ export async function streamNotebookChat(
   }
 }
 
-/** GET /notebooks/{id}/conversations —— 笔记本内的历史会话 */
-export async function listConversations(notebookId: string): Promise<ConversationSummary[]> {
-  const { data } = await http.get<{ conversations: ConversationSummary[] }>(
-    `/notebooks/${encodeURIComponent(notebookId)}/conversations`,
-  )
-  return data.conversations ?? []
-}
-
-/** GET /notebooks/{id}/conversations/{cid}/messages —— 某会话的全部消息 */
-export async function loadConversationMessages(
+/** GET /notebooks/{id}/messages —— 本笔记本的全部消息（笔记本就是这段对话） */
+export async function loadNotebookMessages(
   notebookId: string,
-  conversationId: string,
 ): Promise<ChatHistoryMessage[]> {
   const { data } = await http.get<{ messages: ChatHistoryMessage[] }>(
-    `/notebooks/${encodeURIComponent(notebookId)}/conversations/${encodeURIComponent(
-      conversationId,
-    )}/messages`,
+    `/notebooks/${encodeURIComponent(notebookId)}/messages`,
   )
   return data.messages ?? []
-}
-
-/**
- * PATCH /notebooks/{id}/conversations/{cid} —— 重命名 / 置顶 / 归档。
- *
- * title / is_pinned / is_archived 至少给一个（后端空 PATCH 按 422 拒绝）；返回更新后的会话摘要。
- * 标题为空或超过 100 字同样 422，前端不需要自己截断，把后端的文案展示出来即可。
- */
-export async function updateConversation(
-  notebookId: string,
-  conversationId: string,
-  patch: ConversationUpdate,
-): Promise<ConversationSummary> {
-  const { data } = await http.patch<ConversationSummary>(
-    `/notebooks/${encodeURIComponent(notebookId)}/conversations/${encodeURIComponent(
-      conversationId,
-    )}`,
-    patch,
-  )
-  return data
-}
-
-/** DELETE /notebooks/{id}/conversations/{cid} —— 删除会话及其全部消息（204，无 body） */
-export async function deleteConversation(
-  notebookId: string,
-  conversationId: string,
-): Promise<void> {
-  await http.delete(
-    `/notebooks/${encodeURIComponent(notebookId)}/conversations/${encodeURIComponent(
-      conversationId,
-    )}`,
-  )
 }

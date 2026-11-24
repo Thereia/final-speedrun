@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { useChatStore } from '../../stores/chat'
+import { useNotebooksStore } from '../../stores/notebooks'
 import type { LearningPath } from '../../types'
 
 interface ModeOption {
@@ -17,15 +17,15 @@ const options: ModeOption[] = [
   { value: 'B', icon: '考', label: '考试专注', hint: '要点结构，答案要点必须指回页码' },
 ]
 
-const chatStore = useChatStore()
+const notebooksStore = useNotebooksStore()
 const open = ref(false)
 
 const current = computed<ModeOption>(
-  () => options.find((option) => option.value === chatStore.learningPath) ?? options[0],
+  () => options.find((option) => option.value === notebooksStore.learningPath) ?? options[0],
 )
 
 function select(path: LearningPath): void {
-  chatStore.setLearningPath(path)
+  notebooksStore.setLearningPath(path)
   open.value = false
 }
 
@@ -57,7 +57,7 @@ function toggle(): void {
           :key="option.value"
           type="button"
           class="mode-picker__item"
-          :class="{ 'mode-picker__item--active': option.value === chatStore.learningPath }"
+          :class="{ 'mode-picker__item--active': option.value === notebooksStore.learningPath }"
           role="menuitem"
           @click="select(option.value)"
         >

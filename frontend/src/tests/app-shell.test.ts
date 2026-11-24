@@ -7,13 +7,12 @@ const api = vi.hoisted(() => ({
   listNotebooks: vi.fn(),
   createNotebook: vi.fn(),
   getNotebook: vi.fn(),
-  renameNotebook: vi.fn(),
+  updateNotebook: vi.fn(),
   deleteNotebook: vi.fn(),
 }))
 const chatApi = vi.hoisted(() => ({
   streamNotebookChat: vi.fn(),
-  listConversations: vi.fn(),
-  loadConversationMessages: vi.fn(),
+  loadNotebookMessages: vi.fn(),
 }))
 const filesApi = vi.hoisted(() => ({
   uploadNotebookFile: vi.fn(),
@@ -43,7 +42,11 @@ function summary(patch: Partial<NotebookSummary> = {}): NotebookSummary {
     title: '操作系统复习',
     created_at: '2026-11-17T08:00:00Z',
     updated_at: '2026-11-17T09:00:00Z',
+    last_message_at: null,
     file_count: 2,
+    message_count: 4,
+    is_pinned: false,
+    is_archived: false,
     ...patch,
   }
 }
@@ -64,44 +67,21 @@ function mountShell() {
   return mount(AppShell, { global: { plugins: [pinia] } })
 }
 
-function dialogInput(): HTMLInputElement {
-  const input = document.body.querySelector<HTMLInputElement>('.text-input-dialog__input')
-  if (!input) {
-    throw new Error('找不到文本输入弹层')
-  }
-  return input
-}
-
-async function typeIntoDialog(value: string): Promise<void> {
-  const input = dialogInput()
-  input.value = value
-  input.dispatchEvent(new Event('input'))
-  await flushPromises()
-}
-
-async function clickConfirm(dialog: 'text-input-dialog' | 'confirm-dialog'): Promise<void> {
-  const button = document.body.querySelector<HTMLButtonElement>(`.${dialog}__button--confirm`)
-  if (!button) {
-    throw new Error(`找不到确认按钮：${dialog}`)
-  }
-  button.click()
-  await flushPromises()
-}
-
 beforeEach(() => {
   localStorage.clear()
   localStorage.setItem('access_token', 'token-1')
   localStorage.setItem('username', 'alice')
   vi.clearAllMocks()
   api.listNotebooks.mockResolvedValue([summary()])
-  api.createNotebook.mockResolvedValue(summary({ notebook_id: 'nb-2', title: '数据结构' }))
+  api.createNotebook.mockResolvedValue(summary({ notebook_id: 'nb-2', title: '新的会话' }))
   api.getNotebook.mockImplementation((id: string) =>
     Promise.resolve(detail({ notebook_id: id, title: id === 'nb-2' ? '数据结构' : '操作系统复习' })),
   )
-  api.renameNotebook.mockResolvedValue(true)
-  api.deleteNotebook.mockResolvedValue(true)
-  chatApi.listConversations.mockResolvedValue([])
-  chatApi.loadConversationMessages.mockResolvedValue([])
+  api.updateNotebook.mockImplementation((id: string, patch: Record<string, unknown>) =>
+    Promise.resolve(summary({ notebook_id: id, ...patch })),
+  )
+  api.deleteNotebook.mockResolvedValue(undefined)
+  chatApi.loadNotebookMessages.mockResolvedValue([])
 })
 
 afterEach(() => {
@@ -116,10 +96,13 @@ describe('单页壳：空态、进入、切换', () => {
     expect(wrapper.find('.shell__rail').exists()).toBe(true)
     expect(wrapper.find('.shell__side').exists()).toBe(true)
     expect(api.getNotebook).toHaveBeenCalledWith('nb-1')
+    expect(chatApi.loadNotebookMessages).toHaveBeenCalledWith('nb-1')
     expect(localStorage.getItem('notebook_active_id')).toBe('nb-1')
     expect(wrapper.find('.empty__title').exists()).toBe(false)
     // 旧的卡片墙不该再出现
     expect(wrapper.find('.notebooks-home').exists()).toBe(false)
+    // 顶栏的笔记本下拉已合并进左栏
+    expect(wrapper.find('.nb-trigger').exists()).toBe(false)
   })
 
   it('一个笔记本都没有时，自动建一个默认本并直接进问答页', async () => {
@@ -150,8 +133,7 @@ describe('单页壳：空态、进入、切换', () => {
     expect(wrapper.find('.empty__title').exists()).toBe(false)
   })
 
-  it('从顶栏下拉切换笔记本会重新拉取会话', async () => {
-    localStorage.setItem('notebook_active_id', 'nb-1')
+  it('从左栏切换笔记本：拉新详情与本本消息', async () => {
     api.listNotebooks.mockResolvedValue([
       summary(),
       summary({ notebook_id: 'nb-2', title: '数据结构', file_count: 0 }),
@@ -160,46 +142,100 @@ describe('单页壳：空态、进入、切换', () => {
     const wrapper = mountShell()
     await flushPromises()
 
-    await wrapper.get('.nb-trigger').trigger('click')
-    const rows = wrapper.findAll('.nb-row__open')
+    const rows = wrapper.findAll('.session-list__item')
     expect(rows).toHaveLength(2)
-    await rows[1].trigger('click')
+    await rows[1]?.trigger('click')
     await flushPromises()
 
     expect(api.getNotebook).toHaveBeenCalledWith('nb-2')
-    expect(chatApi.listConversations).toHaveBeenCalledWith('nb-2')
+    expect(chatApi.loadNotebookMessages).toHaveBeenCalledWith('nb-2')
     expect(localStorage.getItem('notebook_active_id')).toBe('nb-2')
+  })
+
+  it('刷新后回到上次打开的那一本', async () => {
+    localStorage.setItem('notebook_active_id', 'nb-2')
+    api.listNotebooks.mockResolvedValue([
+      summary(),
+      summary({ notebook_id: 'nb-2', title: '数据结构' }),
+    ])
+
+    mountShell()
+    await flushPromises()
+
+    expect(api.getNotebook).toHaveBeenCalledWith('nb-2')
+    expect(chatApi.loadNotebookMessages).toHaveBeenCalledWith('nb-2')
+    expect(api.getNotebook).not.toHaveBeenCalledWith('nb-1')
+  })
+
+  it('切本不残留上一本的消息', async () => {
+    localStorage.setItem('notebook_active_id', 'nb-1')
+    api.listNotebooks.mockResolvedValue([
+      summary(),
+      summary({ notebook_id: 'nb-2', title: '数据结构' }),
+    ])
+    chatApi.loadNotebookMessages.mockImplementation((id: string) =>
+      Promise.resolve(
+        id === 'nb-1'
+          ? [
+              {
+                role: 'user',
+                content: '上一本的问题',
+                created_at: '2026-11-17T08:00:00Z',
+                sources: null,
+              },
+              {
+                role: 'assistant',
+                content: '上一本的答案',
+                created_at: '2026-11-17T08:01:00Z',
+                sources: null,
+              },
+            ]
+          : [],
+      ),
+    )
+
+    const wrapper = mountShell()
+    await flushPromises()
+    expect(wrapper.text()).toContain('上一本的答案')
+
+    await wrapper.findAll('.session-list__item')[1]?.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('上一本的答案')
   })
 })
 
-describe('单页壳：笔记本增删改', () => {
-  it('新建后直接进入新笔记本', async () => {
+describe('单页壳：会话（笔记本）增删改', () => {
+  it('新建会话后直接进入新笔记本', async () => {
     api.listNotebooks.mockResolvedValue([])
+
     const wrapper = mountShell()
     await flushPromises()
 
-    await wrapper.get('.nb-trigger').trigger('click')
-    await wrapper.get('.nb-menu__new').trigger('click')
-    await typeIntoDialog('数据结构')
-    await clickConfirm('text-input-dialog')
+    await wrapper.get('.session-list__create').trigger('click')
+    await flushPromises()
 
-    expect(api.createNotebook).toHaveBeenCalledWith('数据结构')
+    expect(api.createNotebook).toHaveBeenCalledWith('新的会话')
     expect(localStorage.getItem('notebook_active_id')).toBe('nb-2')
     expect(api.getNotebook).toHaveBeenCalledWith('nb-2')
   })
 
-  it('重命名走弹层，输入框带原名字', async () => {
+  it('行内重命名走 PATCH，只带 title', async () => {
     const wrapper = mountShell()
     await flushPromises()
 
-    await wrapper.get('.nb-trigger').trigger('click')
-    await wrapper.findAll('.nb-row__act')[0].trigger('click')
-    expect(dialogInput().value).toBe('操作系统复习')
+    await wrapper.get('.session-list__trigger').trigger('click')
+    const rename = wrapper.findAll('[role="menuitem"]')[0]
+    expect(rename?.text()).toBe('重命名')
+    await rename?.trigger('click')
 
-    await typeIntoDialog('OS 复习')
-    await clickConfirm('text-input-dialog')
+    const input = wrapper.get('.session-list__rename')
+    expect((input.element as HTMLInputElement).value).toBe('操作系统复习')
+    await input.setValue('OS 复习')
+    await input.trigger('keydown', { key: 'Enter' })
+    await flushPromises()
 
-    expect(api.renameNotebook).toHaveBeenCalledWith('nb-1', 'OS 复习')
+    expect(api.updateNotebook).toHaveBeenCalledWith('nb-1', { title: 'OS 复习' })
   })
 
   it('删除当前笔记本后回到空态并清掉本地记录', async () => {
@@ -207,14 +243,27 @@ describe('单页壳：笔记本增删改', () => {
     const wrapper = mountShell()
     await flushPromises()
 
-    await wrapper.get('.nb-trigger').trigger('click')
-    await wrapper.findAll('.nb-row__act')[1].trigger('click')
-    await clickConfirm('confirm-dialog')
+    await wrapper.get('.session-list__trigger').trigger('click')
+    const remove = wrapper.findAll('[role="menuitem"]')[3]
+    expect(remove?.text()).toBe('删除')
+    await remove?.trigger('click')
+    await wrapper.get('.session-list__confirm-delete').trigger('click')
+    await flushPromises()
 
     expect(api.deleteNotebook).toHaveBeenCalledWith('nb-1')
     expect(localStorage.getItem('notebook_active_id')).toBeNull()
     expect(wrapper.find('.shell__notice').exists()).toBe(true)
     expect(wrapper.text()).toContain('还没有可用的笔记本')
+  })
+
+  it('工作区只留一个本地键（没有第二层会话键）', async () => {
+    mountShell()
+    await flushPromises()
+
+    const workspaceKeys = Object.keys(localStorage).filter(
+      (key) => key === 'notebook_active_id' || key.startsWith('chat_conversation_id:'),
+    )
+    expect(workspaceKeys).toEqual(['notebook_active_id'])
   })
 })
 
@@ -268,7 +317,8 @@ describe('登录态', () => {
     expect(wrapper.find('.shell').exists()).toBe(false)
   })
 
-  it('账户菜单里的退出会清掉凭据并回登录页', async () => {
+  it('账户菜单里的退出会清掉凭据、本地单键并回登录页', async () => {
+    localStorage.setItem('notebook_active_id', 'nb-1')
     const pinia = createPinia()
     setActivePinia(pinia)
     const wrapper = mount(App, { global: { plugins: [pinia] } })

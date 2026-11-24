@@ -4,12 +4,12 @@ import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
 
 import MessageList from '../components/ChatBox/MessageList.vue'
-import { useChatStore } from '../stores/chat'
+import { useNotebooksStore } from '../stores/notebooks'
 
 const CONTENT = '2PL 不能避免死锁。\n\n**严格 2PL** 也不能。'
 
 function seedAssistant(extra: Record<string, unknown> = {}) {
-  const store = useChatStore()
+  const store = useNotebooksStore()
   store.messages = [
     {
       id: 'm1',

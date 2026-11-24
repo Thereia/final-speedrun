@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { useChatStore } from '../../stores/chat'
 import { useNotebooksStore } from '../../stores/notebooks'
 import {
   buildConversationMarkdown,
@@ -11,28 +10,30 @@ import {
 import InputBar from './InputBar.vue'
 import MessageList from './MessageList.vue'
 
-const chatStore = useChatStore()
 const notebooksStore = useNotebooksStore()
 
-const chatTitle = computed(() => chatStore.currentConversation?.title ?? '新对话')
+const chatTitle = computed(() => notebooksStore.currentNotebook?.title ?? '新对话')
 const fileCount = computed(() =>
   notebooksStore.files.filter((file) => file.is_enabled !== false).length,
 )
 
 /** 一条消息都没有时没有可导出的内容 */
 const canExport = computed<boolean>(() =>
-  chatStore.messages.some((message) => message.content.trim().length > 0),
+  notebooksStore.messages.some((message) => message.content.trim().length > 0),
 )
 
 /** 当前会话导出为 Markdown：标题 + 每条消息的角色 / 时间 / 正文 */
 function exportConversation(): void {
-  const title = conversationTitle(chatStore.currentConversation?.title, chatStore.messages)
-  downloadMarkdown(exportFileName(title), buildConversationMarkdown(title, chatStore.messages))
+  const title = conversationTitle(notebooksStore.currentNotebook?.title, notebooksStore.messages)
+  downloadMarkdown(
+    exportFileName(title),
+    buildConversationMarkdown(title, notebooksStore.messages),
+  )
 }
 </script>
 
 <template>
-  <section class="chat-box" :data-stage="chatStore.currentStage?.id ?? undefined" aria-label="对话">
+  <section class="chat-box" :data-stage="notebooksStore.currentStage?.id ?? undefined" aria-label="对话">
     <header class="chat-box__header">
       <h2 class="chat-box__title">{{ chatTitle }}</h2>
       <span class="chat-box__chip">{{ fileCount }} 份资料</span>
@@ -47,27 +48,27 @@ function exportConversation(): void {
       </button>
     </header>
 
-    <p v-if="chatStore.isLoading" class="chat-box__waiting" role="status">
+    <p v-if="notebooksStore.isLoading" class="chat-box__waiting" role="status">
       <span class="chat-box__stage">
-        {{ chatStore.stageLabel ? `正在${chatStore.stageLabel}…` : '正在思考…' }}
+        {{ notebooksStore.stageLabel ? `正在${notebooksStore.stageLabel}…` : '正在思考…' }}
       </span>
-      <span class="chat-box__waiting-hint">已等待 {{ chatStore.elapsedSeconds }} 秒（可取消）</span>
+      <span class="chat-box__waiting-hint">已等待 {{ notebooksStore.elapsedSeconds }} 秒（可取消）</span>
     </p>
 
-    <p v-if="chatStore.cancelled" class="chat-box__cancelled" role="status">
+    <p v-if="notebooksStore.cancelled" class="chat-box__cancelled" role="status">
       已取消本次提问
     </p>
 
-    <p v-if="chatStore.interrupted" class="chat-box__interrupted" role="alert">
+    <p v-if="notebooksStore.interrupted" class="chat-box__interrupted" role="alert">
       {{
-        chatStore.incomplete
-          ? (chatStore.errorMessage ?? '回答可能不完整，可重试')
+        notebooksStore.incomplete
+          ? (notebooksStore.errorMessage ?? '回答可能不完整，可重试')
           : '连接中断，已保留已生成的内容，可重新发送重试'
       }}
     </p>
 
-    <p v-else-if="chatStore.errorMessage" class="chat-box__error" role="alert">
-      {{ chatStore.errorMessage }}
+    <p v-else-if="notebooksStore.errorMessage" class="chat-box__error" role="alert">
+      {{ notebooksStore.errorMessage }}
     </p>
 
     <MessageList />

@@ -1,14 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { useChatStore } from '../../stores/chat'
 import { useNotebooksStore } from '../../stores/notebooks'
 import ModePicker from './ModePicker.vue'
 
-const chatStore = useChatStore()
 const notebooksStore = useNotebooksStore()
 const draft = ref('')
 
-const canSend = computed<boolean>(() => draft.value.trim().length > 0 && !chatStore.isLoading)
+const canSend = computed<boolean>(() => draft.value.trim().length > 0 && !notebooksStore.isLoading)
 
 /**
  * 触屏设备没有 Enter / Shift+Enter 两个键，键盘文案在手机上是误导。
@@ -44,7 +42,7 @@ const placeholder = computed<string>(() =>
 
 /** 输入框上方的提示：模式只影响后续轮，要让人看见切了什么 */
 const modeHint = computed<string>(() => {
-  switch (chatStore.learningPath) {
+  switch (notebooksStore.learningPath) {
     case 'A':
       return '按直觉 → 原理 → 适用条件组织，事实须指回资料'
     case 'B':
@@ -66,10 +64,10 @@ async function submit(): Promise<void> {
   }
   const content = draft.value
   draft.value = ''
-  await chatStore.send(content)
+  await notebooksStore.send(content)
 
   // 发送失败且用户还没继续输入时，把草稿还回去，避免内容丢失
-  if (chatStore.errorMessage && draft.value.trim().length === 0) {
+  if (notebooksStore.errorMessage && draft.value.trim().length === 0) {
     draft.value = content
   }
 }
@@ -106,10 +104,10 @@ function onKeydown(event: KeyboardEvent): void {
         <div class="input-bar__actions">
           <ModePicker />
           <button
-            v-if="chatStore.isLoading"
+            v-if="notebooksStore.isLoading"
             type="button"
             class="input-bar__send input-bar__send--cancel"
-            @click="chatStore.cancel()"
+            @click="notebooksStore.cancel()"
           >
             取消
           </button>

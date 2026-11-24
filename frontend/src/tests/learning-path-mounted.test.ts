@@ -5,14 +5,13 @@ import { mount, flushPromises } from '@vue/test-utils'
 
 vi.mock('../api/chat', () => ({
   streamNotebookChat: vi.fn(),
-  listConversations: vi.fn().mockResolvedValue([]),
-  loadConversationMessages: vi.fn().mockResolvedValue([]),
+  loadNotebookMessages: vi.fn().mockResolvedValue([]),
 }))
 vi.mock('../api/notebooks', () => ({
   listNotebooks: vi.fn().mockResolvedValue([]),
   getNotebook: vi.fn(),
   createNotebook: vi.fn(),
-  renameNotebook: vi.fn(),
+  updateNotebook: vi.fn(),
   deleteNotebook: vi.fn(),
 }))
 vi.mock('../api/files', () => ({
@@ -22,7 +21,7 @@ vi.mock('../api/files', () => ({
 }))
 
 import ChatBox from '../components/ChatBox/index.vue'
-import { useChatStore } from '../stores/chat'
+import { useNotebooksStore } from '../stores/notebooks'
 
 describe('三条学习路径必须在界面上可达', () => {
   beforeEach(() => {
@@ -41,7 +40,7 @@ describe('三条学习路径必须在界面上可达', () => {
   })
 
   it('点「考试专注」会真的改掉 store 里的 learningPath（而不是永远 C）', async () => {
-    const store = useChatStore()
+    const store = useNotebooksStore()
     const wrapper = mount(ChatBox)
     await flushPromises()
     expect(store.learningPath).toBe('C')

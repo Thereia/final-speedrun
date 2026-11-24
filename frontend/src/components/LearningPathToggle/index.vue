@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { useChatStore } from '../../stores/chat'
+import { useNotebooksStore } from '../../stores/notebooks'
 import type { LearningPath } from '../../types'
 
 interface PathOption {
@@ -14,10 +14,10 @@ const options: PathOption[] = [
   { value: 'B', label: '考试专注' },
 ]
 
-const chatStore = useChatStore()
+const notebooksStore = useNotebooksStore()
 
 function select(path: LearningPath): void {
-  chatStore.setLearningPath(path)
+  notebooksStore.setLearningPath(path)
 }
 </script>
 
@@ -28,8 +28,8 @@ function select(path: LearningPath): void {
       :key="option.value"
       type="button"
       class="path-toggle__btn"
-      :class="{ 'path-toggle__btn--active': chatStore.learningPath === option.value }"
-      :aria-pressed="chatStore.learningPath === option.value"
+      :class="{ 'path-toggle__btn--active': notebooksStore.learningPath === option.value }"
+      :aria-pressed="notebooksStore.learningPath === option.value"
       @click="select(option.value)"
     >
       <span class="path-toggle__label">{{ option.label }}</span>
