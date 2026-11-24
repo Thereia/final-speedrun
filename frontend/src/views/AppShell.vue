@@ -142,8 +142,17 @@ function logout(): void {
   auth.logout()
 }
 
-onMounted(() => {
-  void notebooksStore.fetchNotebooks()
+onMounted(async () => {
+  await notebooksStore.fetchNotebooks()
+  const known = notebooksStore.notebooks.map((notebook) => notebook.notebook_id)
+  // 本地记住的笔记本已被删掉时，别停在一个不存在的会话里
+  if (activeNotebookId.value && !known.includes(activeNotebookId.value)) {
+    activeNotebookId.value = null
+  }
+  // 没有记录「上次打开的笔记本」时，直接进第一个：不留空旷的入口页
+  if (!activeNotebookId.value && notebooksStore.notebooks.length > 0) {
+    openNotebook(notebooksStore.notebooks[0].notebook_id)
+  }
 })
 
 watch(
@@ -253,26 +262,16 @@ watch(
 
       <main class="shell__main">
         <ChatBox v-if="activeNotebookId" />
-        <section v-else class="empty" aria-label="选择笔记本">
-          <h1 class="empty__title">把课件和试卷放进来，只回答资料里的问题</h1>
-          <p class="empty__hint">先选一个笔记本，或者新建一个。</p>
+        <section v-else-if="notebooksStore.isLoading" class="empty" aria-label="加载中">
+          <p class="empty__hint">正在加载笔记本…</p>
+        </section>
+        <section v-else class="empty" aria-label="新建第一个笔记本">
+          <h1 class="empty__title">还没有笔记本</h1>
+          <p class="empty__hint">建一个，把课件和试卷放进去，就能开始问。</p>
 
           <p v-if="notebooksStore.errorMessage" class="empty__error" role="alert">
             {{ notebooksStore.errorMessage }}
           </p>
-
-          <div v-if="notebooksStore.hasNotebooks" class="empty__list">
-            <button
-              v-for="notebook in notebooksStore.notebooks"
-              :key="notebook.notebook_id"
-              type="button"
-              class="empty__card"
-              @click="openNotebook(notebook.notebook_id)"
-            >
-              <span class="empty__card-title">{{ notebook.title }}</span>
-              <span class="empty__card-meta">{{ notebook.file_count }} 个文件</span>
-            </button>
-          </div>
 
           <button type="button" class="empty__new" @click="startCreate">＋ 新建笔记本</button>
         </section>
@@ -564,21 +563,19 @@ watch(
   display: flex;
   flex: 1;
   flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 40px 24px;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 56px 40px;
 }
 
 .empty__title {
   margin: 0;
-  font-size: 20px;
+  font-size: 18px;
   font-weight: 600;
-  text-align: center;
 }
 
 .empty__hint {
-  margin: 0 0 10px;
+  margin: 0 0 12px;
   color: var(--color-text-muted);
   font-size: var(--font-size-body);
 }
@@ -587,39 +584,6 @@ watch(
   margin: 0;
   color: var(--color-danger);
   font-size: var(--font-size-ui);
-}
-
-.empty__list {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 10px;
-  max-width: 720px;
-}
-
-.empty__card {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 180px;
-  padding: 12px 16px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background-color: var(--color-surface);
-  text-align: left;
-}
-
-.empty__card:hover {
-  border-color: var(--color-accent);
-}
-
-.empty__card-title {
-  font-size: var(--font-size-ui);
-}
-
-.empty__card-meta {
-  color: var(--color-text-muted);
-  font-size: var(--font-size-aux);
 }
 
 .empty__new {

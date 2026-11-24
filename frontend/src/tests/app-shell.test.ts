@@ -108,31 +108,31 @@ afterEach(() => {
 })
 
 describe('单页壳：空态、进入、切换', () => {
-  it('登录后落在一个空态壳里，列出已有笔记本', async () => {
+  it('登录后直接进入第一个笔记本，没有空的入口页', async () => {
     const wrapper = mountShell()
     await flushPromises()
 
-    expect(wrapper.find('.shell__body--empty').exists()).toBe(true)
-    expect(wrapper.find('.empty__card').exists()).toBe(true)
-    expect(wrapper.text()).toContain('操作系统复习')
+    expect(wrapper.find('.shell__rail').exists()).toBe(true)
+    expect(wrapper.find('.shell__side').exists()).toBe(true)
+    expect(api.getNotebook).toHaveBeenCalledWith('nb-1')
+    expect(localStorage.getItem('notebook_active_id')).toBe('nb-1')
+    expect(wrapper.find('.empty__title').exists()).toBe(false)
     // 旧的卡片墙不该再出现
     expect(wrapper.find('.notebooks-home').exists()).toBe(false)
   })
 
-  it('点空态卡片进入三栏：左会话 / 中对话 / 右资料', async () => {
+  it('一个笔记本都没有时，只在对话区给一小块建本引导', async () => {
+    api.listNotebooks.mockResolvedValue([])
+    localStorage.setItem('notebook_active_id', 'nb-stale')
+
     const wrapper = mountShell()
     await flushPromises()
 
-    await wrapper.get('.empty__card').trigger('click')
-    await flushPromises()
-
-    expect(wrapper.find('.shell__body--empty').exists()).toBe(false)
-    expect(wrapper.find('.shell__rail').exists()).toBe(true)
-    expect(wrapper.find('.shell__main').exists()).toBe(true)
-    expect(wrapper.find('.shell__side').exists()).toBe(true)
-    expect(api.getNotebook).toHaveBeenCalledWith('nb-1')
-    expect(chatApi.listConversations).toHaveBeenCalledWith('nb-1')
-    expect(localStorage.getItem('notebook_active_id')).toBe('nb-1')
+    expect(wrapper.find('.shell__body--empty').exists()).toBe(true)
+    expect(wrapper.text()).toContain('还没有笔记本')
+    expect(wrapper.find('.empty__new').exists()).toBe(true)
+    // 没有任何笔记本可选，就不该出现卡片列表
+    expect(wrapper.find('.empty__card').exists()).toBe(false)
   })
 
   it('从顶栏下拉切换笔记本会重新拉取会话', async () => {
