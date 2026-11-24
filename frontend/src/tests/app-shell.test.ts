@@ -121,18 +121,30 @@ describe('单页壳：空态、进入、切换', () => {
     expect(wrapper.find('.notebooks-home').exists()).toBe(false)
   })
 
-  it('一个笔记本都没有时，只在对话区给一小块建本引导', async () => {
+  it('一个笔记本都没有时，自动建一个默认本并直接进问答页', async () => {
     api.listNotebooks.mockResolvedValue([])
-    localStorage.setItem('notebook_active_id', 'nb-stale')
+    api.createNotebook.mockResolvedValue(summary({ notebook_id: 'nb-2', title: '我的笔记本' }))
+
+    const wrapper = mountShell()
+    await flushPromises()
+
+    expect(api.createNotebook).toHaveBeenCalledWith('我的笔记本')
+    expect(api.getNotebook).toHaveBeenCalledWith('nb-2')
+    expect(localStorage.getItem('notebook_active_id')).toBe('nb-2')
+    expect(wrapper.find('.shell__rail').exists()).toBe(true)
+    expect(wrapper.find('.empty__title').exists()).toBe(false)
+  })
+
+  it('自动建本失败时，在问答区正中间提示「请先创建笔记本」', async () => {
+    api.listNotebooks.mockResolvedValue([])
+    api.createNotebook.mockResolvedValue(null)
 
     const wrapper = mountShell()
     await flushPromises()
 
     expect(wrapper.find('.shell__body--empty').exists()).toBe(true)
-    expect(wrapper.text()).toContain('还没有笔记本')
+    expect(wrapper.text()).toContain('请先创建笔记本')
     expect(wrapper.find('.empty__new').exists()).toBe(true)
-    // 没有任何笔记本可选，就不该出现卡片列表
-    expect(wrapper.find('.empty__card').exists()).toBe(false)
   })
 
   it('从顶栏下拉切换笔记本会重新拉取会话', async () => {
@@ -199,6 +211,7 @@ describe('单页壳：笔记本增删改', () => {
     expect(api.deleteNotebook).toHaveBeenCalledWith('nb-1')
     expect(localStorage.getItem('notebook_active_id')).toBeNull()
     expect(wrapper.find('.shell__body--empty').exists()).toBe(true)
+    expect(wrapper.text()).toContain('请先创建笔记本')
   })
 })
 

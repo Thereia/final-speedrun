@@ -5,7 +5,8 @@
 
 截图：
 
-- `app-empty.png` / `app-workspace.png` —— **真实前端**（假 API）在冷白主题下的空态与工作区
+- `app-workspace.png` —— **真实前端**（假 API）登录后直接落进的三栏
+- `app-empty.png` —— 自动建本失败时，问答区正中的兜底提示
 - `theme-crisp.png` —— 冷白（当前定版）
 - `theme-crisp-artifact.png` —— 冷白下的题目集
 - `theme-ink.png` / `theme-paper.png` —— 备选主题

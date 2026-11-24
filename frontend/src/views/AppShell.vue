@@ -13,6 +13,7 @@ import type { NotebookSummary } from '../api/notebooks'
 
 /** 当前打开的笔记本：刷新页面后回到同一本，而不是回到空壳 */
 const ACTIVE_NOTEBOOK_KEY = 'notebook_active_id'
+const DEFAULT_NOTEBOOK_TITLE = '我的笔记本'
 
 const auth = useAuthStore()
 const notebooksStore = useNotebooksStore()
@@ -149,9 +150,18 @@ onMounted(async () => {
   if (activeNotebookId.value && !known.includes(activeNotebookId.value)) {
     activeNotebookId.value = null
   }
-  // 没有记录「上次打开的笔记本」时，直接进第一个：不留空旷的入口页
-  if (!activeNotebookId.value && notebooksStore.notebooks.length > 0) {
+  if (activeNotebookId.value) {
+    return
+  }
+  if (notebooksStore.notebooks.length > 0) {
+    // 没有记录「上次打开的笔记本」时，直接进第一个：不留入口页
     openNotebook(notebooksStore.notebooks[0].notebook_id)
+    return
+  }
+  // 一个都没有：直接在问答页里建一个默认本，用户不用先过一道「新建」流程
+  const created = await notebooksStore.createNotebook(DEFAULT_NOTEBOOK_TITLE)
+  if (created) {
+    openNotebook(created.notebook_id)
   }
 })
 
@@ -265,8 +275,8 @@ watch(
         <section v-else-if="notebooksStore.isLoading" class="empty" aria-label="加载中">
           <p class="empty__hint">正在加载笔记本…</p>
         </section>
-        <section v-else class="empty" aria-label="新建第一个笔记本">
-          <h1 class="empty__title">还没有笔记本</h1>
+        <section v-else class="empty" aria-label="请先创建笔记本">
+          <h1 class="empty__title">请先创建笔记本</h1>
           <p class="empty__hint">建一个，把课件和试卷放进去，就能开始问。</p>
 
           <p v-if="notebooksStore.errorMessage" class="empty__error" role="alert">
@@ -563,9 +573,11 @@ watch(
   display: flex;
   flex: 1;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
+  justify-content: center;
   gap: 8px;
-  padding: 56px 40px;
+  padding: 40px;
+  text-align: center;
 }
 
 .empty__title {
