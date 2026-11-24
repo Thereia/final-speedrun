@@ -75,7 +75,7 @@ cp backend/.env.example backend/.env
 ### 3. 建库
 
 - **新库**：首次启动自动 `CREATE EXTENSION vector` + `create_all` 建全部表。
-- **已有库 / 升级**：`migrations/` 下的脚本按序手工执行（003 → 010），幂等，可重复跑。**必须先于新代码部署**——新代码的 SELECT/INSERT 直接引用这些列。
+- **已有库 / 升级**：`migrations/` 下脚本按序手工执行（003 → 011）。005–010 是历史列增量；**011 是破坏性的合表步骤**：DROP 领域表（保留 users / user_preferences），执行前必须备份，执行后不要重跑 006/007/008（它们按已删除的 conversations 结构写）。新库不需要迁移，启动时 `create_all` 直接建新形状。顺序与告警见 `migrations/README.md`。
 
 ### 上传两类文件
 
@@ -225,7 +225,7 @@ backend/
 ├── preferences/         # 保留，学习暂停（等 Hermes）
 ├── middleware/          # trace_id、限流、统一异常
 ├── auth/                # JWT、密码哈希、黑名单
-├── migrations/          # 001–010，手工执行、幂等
+├── migrations/          # 001–011；011 破坏性（清领域表），详见 migrations/README.md
 └── tests/               # pytest（默认 unit，-m integration 真库）
 frontend/src/            # Vue 3：views / components / stores / api / lib
 docs/                    # STATUS、ROADMAP、ADR、审计与交接

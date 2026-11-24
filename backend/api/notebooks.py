@@ -36,6 +36,8 @@ class NotebookFileItem(BaseModel):
     file_id: str
     title: str
     doc_type: str
+    # 课件 / 试卷：前端靠它把列表分成两组；漏了字段 pydantic 会静默丢掉
+    category: str = "material"
     chunk_count: int
     added_at: str | None = None
     # 是否参与本笔记本的检索。停用不等于删除（见 services/file_service.set_enabled）
