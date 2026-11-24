@@ -17,16 +17,19 @@ const notebooksStore = useNotebooksStore()
 const fileInputRef = ref<HTMLInputElement | null>(null)
 /** 本次上传的用途：课件进向量检索，试卷只存原文 */
 const uploadCategory = ref<'material' | 'exam'>('material')
-const isDragging = ref(false)
+const uploadMenu = ref(false)
 /** 等待二次确认的文件；null 表示确认弹层没打开 */
 const pendingDelete = ref<NotebookFile | null>(null)
 let queueTimer: ReturnType<typeof setTimeout> | null = null
 
 const files = computed(() => filesStore.files)
+const materialFiles = computed(() => files.value.filter((file) => file.category !== 'exam'))
+const examFiles = computed(() => files.value.filter((file) => file.category === 'exam'))
 const uploadCurrent = computed(() => filesStore.uploadCurrent)
 const deleteMessage = computed(() =>
   pendingDelete.value ? `从笔记本移除「${pendingDelete.value.title}」吗？` : '',
 )
+
 
 function clearQueueTimer(): void {
   if (queueTimer !== null) {
@@ -55,9 +58,15 @@ function scheduleQueueHide(): void {
 
 onUnmounted(clearQueueTimer)
 
-/** 文件直接进当前笔记本；用途由上方两个按钮决定 */
 function openFilePicker(): void {
   fileInputRef.value?.click()
+}
+
+/** 上传菜单里选一类：定了用途再打开文件选择框 */
+function chooseUpload(category: 'material' | 'exam'): void {
+  uploadCategory.value = category
+  uploadMenu.value = false
+  openFilePicker()
 }
 
 /** 选中的文件按顺序逐个上传（串行，见 files store 的 uploadMany） */
@@ -78,27 +87,6 @@ function onFileChange(event: Event): void {
   input.value = ''
 }
 
-function onDragOver(event: DragEvent): void {
-  event.preventDefault()
-  if (!filesStore.isUploading) {
-    isDragging.value = true
-  }
-}
-
-function onDragLeave(): void {
-  isDragging.value = false
-}
-
-function onDrop(event: DragEvent): void {
-  event.preventDefault()
-  isDragging.value = false
-  if (filesStore.isUploading) {
-    return
-  }
-  void handleFiles(event.dataTransfer?.files)
-}
-
-/** 二次确认后从笔记本移除该文件（后端按引用计数决定是否真删文件本体） */
 /** 停用只影响本笔记本检索，不删文件——所以用开关而不是删除 */
 async function onToggle(file: NotebookFile, enabled: boolean): Promise<void> {
   await filesStore.toggleEnabled(props.notebookId, file.file_id, enabled)
@@ -127,133 +115,122 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 </script>
 
 <template>
-  <section class="file-panel" aria-label="笔记本文件">
-    <header class="file-panel__header">
-      <h2 class="file-panel__title">文件</h2>
+  <section class="file-panel" aria-label="资料">
+    <header class="file-panel__head">
+      <h2 class="file-panel__title">资料</h2>
       <span class="file-panel__count">{{ files.length }}</span>
+      <div class="file-panel__upload-wrap">
+        <button type="button" class="file-panel__upload" @click="uploadMenu = !uploadMenu">
+          上传
+        </button>
+        <template v-if="uploadMenu">
+          <div class="file-panel__backdrop" @click="uploadMenu = false" />
+          <div class="file-panel__menu">
+            <button type="button" class="file-panel__menu-item" @click="chooseUpload('material')">
+              <span>上传课件</span>
+              <small>PDF / DOCX · 切块并向量化，参与检索</small>
+            </button>
+            <button type="button" class="file-panel__menu-item" @click="chooseUpload('exam')">
+              <span>上传试卷 / 作业</span>
+              <small>PDF 按页存原文 · 不向量化，按名按页读取</small>
+            </button>
+            <p class="file-panel__menu-note">PPT 请先导出 PDF</p>
+          </div>
+        </template>
+      </div>
+      <input
+        ref="fileInputRef"
+        class="file-panel__input"
+        type="file"
+        accept=".pdf,.docx"
+        multiple
+        @change="onFileChange"
+      />
     </header>
 
-    <div class="file-panel__upload">
-      <div class="file-panel__category" role="group" aria-label="上传类型">
-        <button
-          type="button"
-          class="file-panel__category-btn"
-          :class="{ 'file-panel__category-btn--active': uploadCategory === 'material' }"
-          :aria-pressed="uploadCategory === 'material'"
-          @click="uploadCategory = 'material'"
-        >
-          课件
-        </button>
-        <button
-          type="button"
-          class="file-panel__category-btn"
-          :class="{ 'file-panel__category-btn--active': uploadCategory === 'exam' }"
-          :aria-pressed="uploadCategory === 'exam'"
-          @click="uploadCategory = 'exam'"
-        >
-          试卷 / 作业
-        </button>
-      </div>
+    <p v-if="uploadCurrent" class="file-panel__uploading" role="status">
+      正在上传 {{ uploadCurrent.index }}/{{ uploadCurrent.total }}：{{ uploadCurrent.name }}
+    </p>
 
-      <div
-        class="file-panel__dropzone"
-        :class="{ 'file-panel__dropzone--dragging': isDragging }"
-        role="button"
-        tabindex="0"
-        aria-label="上传文件"
-        @click="openFilePicker"
-        @keydown.enter="openFilePicker"
-        @keydown.space.prevent="openFilePicker"
-        @dragover="onDragOver"
-        @dragleave="onDragLeave"
-        @drop="onDrop"
+    <ul v-if="filesStore.uploadTasks.length > 0" class="file-panel__queue">
+      <li
+        v-for="task in filesStore.uploadTasks"
+        :key="task.id"
+        class="file-panel__queue-item"
+        :class="`file-panel__queue-item--${task.status}`"
+        :role="taskRole(task)"
       >
-        <input
-          ref="fileInputRef"
-          class="file-panel__input"
-          type="file"
-          accept=".pdf,.docx"
-          multiple
-          @change="onFileChange"
-        />
-        <span class="file-panel__upload-text">
-          <template v-if="uploadCurrent">
-            正在上传 {{ uploadCurrent.index }}/{{ uploadCurrent.total }}：{{ uploadCurrent.name }}
-          </template>
-          <template v-else>点击或拖拽上传 PDF / DOCX</template>
-        </span>
-        <span class="file-panel__upload-hint">
-          {{ uploadCategory === 'material' ? '课件会切块并参与检索' : '试卷只存原文，提问时整份读取，不做检索' }}
-        </span>
-      </div>
-
-      <!--
-        队列逐文件给状态：不画进度条（拿不到真实进度的阶段画出来就是假的），
-        只显示「正在上传 2/5：xxx.pdf」+ 每个文件自己的结果。
-      -->
-      <ul v-if="filesStore.uploadTasks.length > 0" class="file-panel__queue">
-        <li
-          v-for="task in filesStore.uploadTasks"
-          :key="task.id"
-          class="file-panel__queue-item"
-          :class="`file-panel__queue-item--${task.status}`"
-          :role="taskRole(task)"
-        >
-          <span class="file-panel__queue-name" :title="task.name">{{ task.name }}</span>
-          <span class="file-panel__queue-message">{{ task.message }}</span>
-        </li>
-      </ul>
-
-      <p v-if="filesStore.errorMessage" class="file-panel__feedback file-panel__feedback--error" role="alert">
-        {{ filesStore.errorMessage }}
-      </p>
-    </div>
-
-    <p v-if="notebooksStore.isLoadingDetail && files.length === 0" class="file-panel__status">
-      加载中…
-    </p>
-
-    <p v-else-if="files.length === 0" class="file-panel__status">
-      这个笔记本还没有文件，上传 PDF / DOCX 开始。
-    </p>
-
-    <ul v-else class="file-panel__list">
-      <li v-for="file in files" :key="file.file_id" class="file-panel__item">
-        <span class="file-panel__type" aria-hidden="true">
-          {{ file.category === 'exam' ? '试卷' : file.doc_type.toUpperCase() }}
-        </span>
-        <label class="file-panel__toggle">
-          <input
-            type="checkbox"
-            :checked="file.is_enabled !== false"
-            :disabled="filesStore.togglingFileId !== null"
-            :aria-label="`${file.is_enabled === false ? '启用' : '停用'}文件 ${file.title}`"
-            @change="onToggle(file, ($event.target as HTMLInputElement).checked)"
-          />
-        </label>
-        <span class="file-panel__body">
-          <span
-            class="file-panel__name"
-            :class="{ 'file-panel__name--off': file.is_enabled === false }"
-            :title="file.title"
-          >{{ file.title }}</span>
-          <span class="file-panel__meta">
-            <template v-if="file.category === 'exam'">试卷 · 不参与检索</template>
-            <template v-else>课件</template>
-            <template v-if="file.is_enabled === false"> · 已停用</template>
-          </span>
-        </span>
-        <button
-          type="button"
-          class="file-panel__delete"
-          :disabled="filesStore.deletingFileId !== null"
-          :aria-label="`删除文件 ${file.title}`"
-          @click="onDelete(file)"
-        >
-          {{ filesStore.deletingFileId === file.file_id ? '移除中…' : '移除' }}
-        </button>
+        <span class="file-panel__queue-name" :title="task.name">{{ task.name }}</span>
+        <span class="file-panel__queue-message">{{ task.message }}</span>
       </li>
     </ul>
+
+    <p v-if="filesStore.errorMessage" class="file-panel__feedback" role="alert">
+      {{ filesStore.errorMessage }}
+    </p>
+
+    <div class="file-panel__files">
+      <p v-if="notebooksStore.isLoadingDetail && files.length === 0" class="file-panel__status">
+        加载中…
+      </p>
+      <p v-else-if="files.length === 0" class="file-panel__status">
+        这个笔记本还没有文件，点右上角「上传」放课件或试卷。
+      </p>
+
+      <template v-else>
+        <div v-if="materialFiles.length" class="file-panel__group">
+          <span>课件</span>
+          <span class="file-panel__badge file-panel__badge--v">向量检索</span>
+        </div>
+        <div
+          v-for="file in materialFiles"
+          :key="file.file_id"
+          class="file-panel__row"
+          :class="{ 'file-panel__row--off': file.is_enabled === false }"
+        >
+          <label class="file-panel__check">
+            <input
+              type="checkbox"
+              :checked="file.is_enabled !== false"
+              :disabled="filesStore.togglingFileId !== null"
+              :aria-label="`${file.is_enabled === false ? '启用' : '停用'}文件 ${file.title}`"
+              @change="onToggle(file, ($event.target as HTMLInputElement).checked)"
+            />
+            <span class="file-panel__box" aria-hidden="true" />
+          </label>
+          <span class="file-panel__name" :title="file.title">{{ file.title }}</span>
+          <span class="file-panel__meta">{{ file.chunk_count }} 切片</span>
+          <button
+            type="button"
+            class="file-panel__remove"
+            :disabled="filesStore.deletingFileId !== null"
+            @click="onDelete(file)"
+          >
+            移除
+          </button>
+        </div>
+
+        <div v-if="examFiles.length" class="file-panel__group file-panel__group--gap">
+          <span>试卷 / 作业</span>
+          <span class="file-panel__badge file-panel__badge--p">按页读取</span>
+        </div>
+        <div v-for="file in examFiles" :key="file.file_id" class="file-panel__row">
+          <span class="file-panel__no-check" />
+          <span class="file-panel__name" :title="file.title">{{ file.title }}</span>
+          <span class="file-panel__meta">按页</span>
+          <button
+            type="button"
+            class="file-panel__remove"
+            :disabled="filesStore.deletingFileId !== null"
+            @click="onDelete(file)"
+          >
+            移除
+          </button>
+        </div>
+      </template>
+    </div>
+
+    <p class="file-panel__note">课件参与向量检索；试卷不切块，模型按文件名与页码读取。</p>
 
     <ConfirmDialog
       :open="pendingDelete !== null"
@@ -269,302 +246,282 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 <style scoped>
 .file-panel {
   display: flex;
-  flex: none;
+  flex: 1;
   flex-direction: column;
-  max-height: 60%;
   min-height: 0;
-  border-bottom: 1px solid var(--color-border);
+  overflow: hidden;
 }
 
-.file-panel__header {
+.file-panel__head {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
+  flex: none;
+  align-items: center;
   gap: 8px;
-  padding: 12px 12px 10px;
+  padding: 11px 14px 7px;
 }
 
 .file-panel__title {
   margin: 0;
-  font-size: var(--font-size-title);
+  color: var(--color-text-muted);
+  font-size: 11.5px;
   font-weight: 600;
-  letter-spacing: 0.3px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
 }
 
 .file-panel__count {
   color: var(--color-text-muted);
-  font-size: var(--font-size-aux);
+  font-size: 11px;
+}
+
+.file-panel__upload-wrap {
+  position: relative;
+  margin-left: auto;
 }
 
 .file-panel__upload {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 0 12px 10px;
-}
-
-.file-panel__category {
-  display: flex;
-  gap: 6px;
-  padding: 8px 12px 0;
-}
-
-.file-panel__category-btn {
-  flex: 1;
-  padding: 5px 8px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-muted);
-  font-size: var(--font-size-aux);
-  cursor: pointer;
-}
-
-.file-panel__category-btn--active {
-  border-color: var(--color-accent);
-  color: var(--color-text);
-  background: var(--color-surface-2);
-}
-
-.file-panel__dropzone {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 3px;
-  padding: 14px 10px;
-  border: 1px dashed var(--color-border);
-  border-radius: var(--radius-md);
-  color: var(--color-text-muted);
-  text-align: center;
-  transition:
-    border-color 0.15s ease,
-    background-color 0.15s ease;
-}
-
-.file-panel__dropzone:hover,
-.file-panel__dropzone--dragging {
-  border-color: var(--color-accent);
+  padding: 4px 9px;
+  border: 1px solid var(--color-accent-soft);
+  border-radius: 7px;
   background-color: var(--color-accent-soft);
+  color: var(--color-link);
+  font-size: 12.5px;
+}
+
+.file-panel__backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+}
+
+.file-panel__menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  min-width: 280px;
+  padding: 6px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background-color: var(--color-surface);
+  box-shadow: 0 18px 40px rgba(20, 24, 30, 0.18);
+}
+
+.file-panel__menu-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: 7px;
+  text-align: left;
+}
+
+.file-panel__menu-item:hover {
+  background-color: var(--color-surface-2);
+}
+
+.file-panel__menu-item small,
+.file-panel__menu-note {
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+}
+
+.file-panel__menu-note {
+  margin: 4px 0 0;
+  padding: 0 9px 4px;
 }
 
 .file-panel__input {
   display: none;
 }
 
-.file-panel__upload-text {
-  color: var(--color-text);
-  font-size: var(--font-size-ui);
-  overflow-wrap: anywhere;
+.file-panel__uploading {
+  margin: 0;
+  padding: 0 14px 6px;
+  color: var(--color-text-muted);
+  font-size: 11.5px;
 }
 
-.file-panel__upload-hint {
-  font-size: var(--font-size-aux);
-}
-
-/* 上传队列：逐文件一行状态，失败行用危险色，成功行用弱化的成功色 */
 .file-panel__queue {
   margin: 0;
-  padding: 0;
-  /* 文件多的时候别把下面的文件列表整个挤掉 */
-  max-height: 120px;
-  overflow-y: auto;
+  padding: 0 12px 6px;
   list-style: none;
 }
 
 .file-panel__queue-item {
   display: flex;
-  align-items: baseline;
   gap: 8px;
-  padding: 3px 0;
-  border-top: 1px dashed var(--color-border);
-  font-size: var(--font-size-aux);
-  line-height: 1.6;
+  padding: 2px 0;
+  color: var(--color-text-muted);
+  font-size: 11.5px;
 }
 
 .file-panel__queue-name {
-  flex: 0 1 auto;
-  min-width: 0;
+  max-width: 55%;
   overflow: hidden;
-  color: var(--color-text);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.file-panel__queue-message {
-  flex: 1 1 auto;
-  min-width: 0;
-  color: var(--color-text-muted);
-  overflow-wrap: anywhere;
-}
-
-.file-panel__queue-item--uploading .file-panel__queue-message {
-  color: var(--color-accent);
-}
-
-.file-panel__queue-item--success .file-panel__queue-message {
-  color: var(--color-success);
-}
-
-.file-panel__queue-item--failed .file-panel__queue-message {
+.file-panel__queue-item--failed {
   color: var(--color-danger);
 }
 
 .file-panel__feedback {
   margin: 0;
-  font-size: var(--font-size-aux);
+  padding: 0 14px 6px;
+  color: var(--color-danger);
+  font-size: 11.5px;
 }
 
-.file-panel__feedback--error {
-  color: var(--color-danger);
+.file-panel__files {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0 8px 8px;
+  overflow: auto;
 }
 
 .file-panel__status {
   margin: 0;
-  padding: 10px 12px 14px;
+  padding: 8px 6px;
   color: var(--color-text-muted);
-  font-size: var(--font-size-ui);
-  line-height: 1.6;
+  font-size: 11.5px;
 }
 
-.file-panel__list {
-  flex: 1 1 auto;
-  min-height: 0;
-  margin: 0;
-  padding: 0 0 6px;
-  overflow-y: auto;
-  list-style: none;
-}
-
-.file-panel__item {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 7px 12px;
-}
-
-.file-panel__item:hover {
-  background-color: var(--color-surface-3);
-}
-
-.file-panel__type {
-  flex: none;
-  margin-top: 1px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background-color: var(--color-surface-3);
-  color: var(--color-text-muted);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.5px;
-  line-height: 1.5;
-}
-
-.file-panel__toggle {
+.file-panel__group {
   display: flex;
   align-items: center;
-  flex: 0 0 auto;
+  gap: 7px;
+  padding: 7px 8px 3px;
+  color: var(--color-text-muted);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
 }
 
-.file-panel__name--off {
-  opacity: 0.5;
+.file-panel__group--gap {
+  margin-top: 2px;
+}
+
+.file-panel__badge {
+  padding: 0 5px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  font-size: 10px;
+  letter-spacing: 0;
+}
+
+.file-panel__badge--v {
+  border-color: var(--color-accent-soft);
+  background-color: var(--color-accent-soft);
+  color: var(--color-link);
+}
+
+.file-panel__badge--p {
+  border-color: rgba(154, 107, 31, 0.18);
+  background-color: rgba(154, 107, 31, 0.1);
+  color: #9a6b1f;
+}
+
+.file-panel__row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  font-size: 12.5px;
+}
+
+.file-panel__row:hover {
+  background-color: var(--color-surface-2);
+}
+
+.file-panel__row--off .file-panel__name {
+  color: var(--color-text-muted);
   text-decoration: line-through;
 }
 
-.file-panel__body {
+.file-panel__check {
+  position: relative;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
+  flex: none;
+  cursor: pointer;
+}
+
+.file-panel__check input {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  opacity: 0;
+}
+
+.file-panel__box {
+  display: block;
+  width: 14px;
+  height: 14px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+}
+
+.file-panel__check input:checked + .file-panel__box {
+  border-color: var(--color-accent);
+  background-color: var(--color-accent);
+}
+
+.file-panel__check input:checked + .file-panel__box::after {
+  display: block;
+  width: 7px;
+  height: 4px;
+  margin: 3px 0 0 2px;
+  border-bottom: 2px solid var(--color-on-accent);
+  border-left: 2px solid var(--color-on-accent);
+  content: '';
+  transform: rotate(-45deg);
+}
+
+.file-panel__no-check {
+  width: 14px;
+  flex: 0 0 14px;
 }
 
 .file-panel__name {
+  flex: 1;
   overflow: hidden;
   color: var(--color-text);
-  font-size: var(--font-size-ui);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .file-panel__meta {
-  color: var(--color-text-muted);
-  font-size: var(--font-size-aux);
-}
-
-.file-panel__delete {
   flex: none;
-  align-self: center;
-  padding: 2px 7px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
   color: var(--color-text-muted);
-  font-size: var(--font-size-aux);
-  opacity: 0.6;
-  transition:
-    opacity 0.12s ease,
-    color 0.12s ease,
-    border-color 0.12s ease;
+  font-size: 11px;
+  white-space: nowrap;
 }
 
-.file-panel__item:hover .file-panel__delete,
-.file-panel__delete:focus-visible {
+.file-panel__remove {
+  flex: none;
+  padding: 0 2px;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  opacity: 0;
+}
+
+.file-panel__row:hover .file-panel__remove {
   opacity: 1;
 }
 
-.file-panel__delete:hover:not(:disabled) {
-  border-color: rgba(248, 113, 113, 0.45);
+.file-panel__remove:hover {
   color: var(--color-danger);
 }
 
-.file-panel__delete:disabled {
-  cursor: not-allowed;
-  opacity: 0.4;
-}
-
-/*
- * 触屏才放大命中区域：桌面保持现在的视觉尺寸。
- * 勾选框与「移除」都用伪元素向外扩，不把整行列表项强行拉到 44px 高，
- * 否则文件列表在手机上会变得很稀。
- */
-@media (pointer: coarse) {
-  .file-panel__dropzone {
-    min-height: 44px;
-  }
-
-  /*
-   * 勾选框：本身只有 ~20px，用 44px 高的 label 承接点击，再用负 margin 抵掉
-   * 多出来的高度，行为高度不变（不加高整行却拿到完整命中区）。
-   * 宽度靠伪元素左右各扩 9px，避免挤压文件名。
-   */
-  .file-panel__toggle {
-    position: relative;
-    justify-content: center;
-    min-width: 44px;
-    min-height: 44px;
-    margin: -9px 0;
-  }
-
-  .file-panel__toggle::before {
-    content: '';
-    position: absolute;
-    inset: 0 -9px;
-  }
-
-  .file-panel__toggle input {
-    width: 20px;
-    height: 20px;
-  }
-
-  .file-panel__delete {
-    position: relative;
-    padding: 6px 10px;
-  }
-
-  .file-panel__delete::before {
-    content: '';
-    position: absolute;
-    inset: -8px -6px;
-  }
+.file-panel__note {
+  flex: none;
+  margin: 0;
+  padding: 7px 15px;
+  border-top: 1px solid var(--color-border);
+  color: var(--color-text-muted);
+  font-size: 11px;
+  line-height: 1.5;
 }
 </style>

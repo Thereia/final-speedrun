@@ -1,17 +1,23 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useChatStore } from '../../stores/chat'
+import { useNotebooksStore } from '../../stores/notebooks'
 import {
   buildConversationMarkdown,
   conversationTitle,
   downloadMarkdown,
   exportFileName,
 } from '../../lib/conversation-export'
-import LearningPathToggle from '../LearningPathToggle/index.vue'
 import InputBar from './InputBar.vue'
 import MessageList from './MessageList.vue'
 
 const chatStore = useChatStore()
+const notebooksStore = useNotebooksStore()
+
+const chatTitle = computed(() => chatStore.currentConversation?.title ?? '新对话')
+const fileCount = computed(() =>
+  notebooksStore.files.filter((file) => file.is_enabled !== false).length,
+)
 
 /** 一条消息都没有时没有可导出的内容 */
 const canExport = computed<boolean>(() =>
@@ -28,18 +34,17 @@ function exportConversation(): void {
 <template>
   <section class="chat-box" :data-stage="chatStore.currentStage?.id ?? undefined" aria-label="对话">
     <header class="chat-box__header">
-      <div class="chat-box__heading">
-        <h2 class="chat-box__title">对话</h2>
-        <button
-          type="button"
-          class="chat-box__export"
-          :disabled="!canExport"
-          title="导出当前会话为 Markdown"
-          @click="exportConversation"
-        >
-          导出 .md
-        </button>
-      </div>
+      <h2 class="chat-box__title">{{ chatTitle }}</h2>
+      <span class="chat-box__chip">{{ fileCount }} 份资料</span>
+      <button
+        type="button"
+        class="chat-box__export"
+        :disabled="!canExport"
+        title="导出当前会话为 Markdown"
+        @click="exportConversation"
+      >
+        导出 .md
+      </button>
     </header>
 
     <p v-if="chatStore.isLoading" class="chat-box__waiting" role="status">
@@ -66,29 +71,11 @@ function exportConversation(): void {
     </p>
 
     <MessageList />
-    <div class="chat-box__mode-bar">
-      <span class="chat-box__mode-label">回答模式</span>
-      <LearningPathToggle />
-    </div>
     <InputBar />
   </section>
 </template>
 
 <style scoped>
-.chat-box__mode-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 16px 0;
-  background-color: var(--color-bg);
-}
-
-.chat-box__mode-label {
-  color: var(--color-text-muted);
-  font-size: var(--font-size-aux);
-}
-
 .chat-box__waiting {
   display: flex;
   flex-wrap: wrap;
@@ -139,41 +126,47 @@ function exportConversation(): void {
 /* 标题 + 导出靠左成组，学习路径切换靠右；窄屏放不下就整体换行 */
 .chat-box__header {
   display: flex;
+  flex: none;
   align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 10px 16px;
+  gap: 10px;
+  padding: 11px 22px;
   border-bottom: 1px solid var(--color-border);
-}
-
-.chat-box__heading {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
 }
 
 .chat-box__title {
   margin: 0;
-  font-size: var(--font-size-title);
+  overflow: hidden;
+  color: var(--color-text);
+  font-size: 13.5px;
   font-weight: 600;
-  letter-spacing: 0.3px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-box__chip {
+  flex: none;
+  padding: 2px 9px;
+  border: 1px solid var(--color-border);
+  border-radius: 20px;
+  color: var(--color-text-muted);
+  font-size: 11.5px;
 }
 
 .chat-box__export {
   position: relative;
-  padding: 2px 8px;
-  border: 1px solid var(--color-border);
+  flex: none;
+  margin-left: auto;
+  padding: 2px 6px;
+  border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-text-muted);
-  font-size: var(--font-size-aux);
+  font-size: 11.5px;
 }
 
 .chat-box__export:hover:not(:disabled) {
-  border-color: var(--color-accent);
-  color: var(--color-accent);
+  color: var(--color-text);
+  background-color: var(--color-surface-2);
 }
 
 .chat-box__export:disabled {

@@ -27,6 +27,7 @@ const activeNotebookId = ref<string | null>(
 )
 
 const menuOpen = ref(false)
+const sideCollapsed = ref(false)
 const accountMenuOpen = ref(false)
 const isAccountOpen = ref(false)
 
@@ -243,6 +244,16 @@ watch(
       </div>
 
       <div class="shell__right">
+        <button
+          type="button"
+          class="shell__collapse"
+          :class="{ 'shell__collapse--on': sideCollapsed }"
+          title="折叠/展开右栏"
+          aria-label="折叠或展开右栏"
+          @click="sideCollapsed = !sideCollapsed"
+        >
+          ▤
+        </button>
         <div class="account">
           <button
             type="button"
@@ -272,32 +283,89 @@ watch(
     </p>
 
     <div class="shell__body">
-      <aside v-if="activeNotebookId" class="shell__rail" aria-label="会话">
-        <ConversationList
-          :conversations="chatStore.conversations"
-          :active-conversation-id="chatStore.activeConversationId"
-          :loading="chatStore.isLoadingConversations"
-          @select="selectConversation"
-          @create="newConversation"
-          @rename="renameConversation"
-          @pin="pinConversation"
-          @archive="archiveConversation"
-          @remove="removeConversation"
-        />
+      <aside v-if="activeNotebookId" class="shell__rail" aria-label="会话与产物">
+        <div class="shell__conversations">
+          <ConversationList
+            :conversations="chatStore.conversations"
+            :active-conversation-id="chatStore.activeConversationId"
+            :loading="chatStore.isLoadingConversations"
+            @select="selectConversation"
+            @create="newConversation"
+            @rename="renameConversation"
+            @pin="pinConversation"
+            @archive="archiveConversation"
+            @remove="removeConversation"
+          />
+        </div>
+
+        <div class="shell__rail-sep" />
+
+        <div class="shell__rail-head">
+          <h2>产物</h2>
+          <span class="shell__rail-soon">占位</span>
+        </div>
+        <ul class="shell__artifacts">
+          <li class="shell__artifact shell__artifact--disabled" title="产物管线未实现，这里是占位">
+            <span class="shell__artifact-icon">题</span>
+            <span class="shell__artifact-body">
+              <span class="shell__artifact-title">实验三自测 · 题目集</span>
+              <span class="shell__artifact-meta">10 题 · 占位</span>
+            </span>
+          </li>
+          <li class="shell__artifact shell__artifact--disabled" title="产物管线未实现，这里是占位">
+            <span class="shell__artifact-icon">题</span>
+            <span class="shell__artifact-body">
+              <span class="shell__artifact-title">期末模拟 · 题目集</span>
+              <span class="shell__artifact-meta">12 题 · 占位</span>
+            </span>
+          </li>
+          <li class="shell__artifact shell__artifact--disabled" title="产物管线未实现，这里是占位">
+            <span class="shell__artifact-icon shell__artifact-icon--warm">视</span>
+            <span class="shell__artifact-body">
+              <span class="shell__artifact-title">2PL 讲解 · 视频脚本</span>
+              <span class="shell__artifact-meta">3 分 40 秒 · 占位</span>
+            </span>
+          </li>
+        </ul>
       </aside>
 
       <main class="shell__main">
+        <div v-if="activeNotebookId" class="shell__tabs">
+          <button type="button" class="shell__tab shell__tab--active">对话</button>
+          <button
+            type="button"
+            class="shell__tab"
+            disabled
+            title="产物管线未实现，这里先占位"
+          >
+            题目集
+          </button>
+        </div>
         <ChatBox v-if="activeNotebookId" />
       </main>
 
       <aside
         v-if="activeNotebookId"
         class="shell__side"
-        :class="{ 'shell__side--preview': previewStore.isOpen }"
+        :class="{ 'shell__side--preview': previewStore.isOpen, 'shell__side--collapsed': sideCollapsed }"
         aria-label="资料与原文"
       >
         <FilePanel :notebook-id="activeNotebookId" />
         <SourceViewer v-if="previewStore.isOpen" />
+        <section v-else class="shell__viewer-empty" aria-label="原文">
+          <header class="shell__viewer-head">
+            <span class="shell__viewer-title">原文</span>
+            <span class="shell__viewer-hint">点正文角标查看</span>
+          </header>
+          <div class="shell__paper-wrap">
+            <div class="shell__paper">
+              <p class="shell__paper-ph">原文预览</p>
+              <h3 class="shell__paper-title">还没有打开原文</h3>
+              <p>点击回答里的 <span class="shell__paper-cite">[1]</span> 角标，这里会翻到对应的那一页。</p>
+              <p>试卷 / 作业同样可以打开；DOCX 会提示只支持在新标签查看。</p>
+            </div>
+          </div>
+        </section>
       </aside>
     </div>
   </div>
@@ -346,7 +414,7 @@ watch(
   align-items: center;
   gap: 16px;
   min-height: 54px;
-  padding: 8px 18px;
+  padding: 0 16px;
   border-bottom: 1px solid var(--color-border);
   background-color: var(--color-surface);
 }
@@ -541,7 +609,7 @@ watch(
 .shell__body {
   display: grid;
   flex: 1;
-  grid-template-columns: 280px minmax(0, 1fr) 340px;
+  grid-template-columns: 264px minmax(0, 1fr) 430px;
   min-height: 0;
 }
 
@@ -562,13 +630,8 @@ watch(
 }
 
 .shell__side :deep(.file-panel) {
-  flex: 1;
-  max-height: none;
-}
-
-.shell__side--preview :deep(.file-panel) {
-  flex: 0 1 45%;
-  max-height: 45%;
+  flex: 0 1 40%;
+  max-height: 40%;
 }
 
 .shell__side {
@@ -604,6 +667,278 @@ watch(
 
 .shell__notice-action:hover {
   border-color: var(--color-accent);
+}
+
+
+
+.shell__viewer-empty {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.shell__viewer-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.shell__viewer-title {
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.shell__viewer-hint {
+  margin-left: auto;
+  color: var(--color-text-muted);
+  font-size: 11px;
+}
+
+.shell__paper-wrap {
+  flex: 1;
+  min-height: 0;
+  padding: 14px;
+  overflow: auto;
+  background-color: var(--color-surface-2);
+}
+
+.shell__paper {
+  min-height: 100%;
+  padding: 28px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  background-color: #fffdf8;
+  box-shadow: 0 12px 30px rgba(20, 24, 30, 0.07);
+  color: #22262e;
+  font-family: 'Songti SC', 'SimSun', Georgia, serif;
+  font-size: 12.5px;
+  line-height: 2;
+}
+
+.shell__paper-ph {
+  margin: 0 0 16px;
+  color: #9aa0a8;
+  font-family: var(--font, inherit);
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+}
+
+.shell__paper-title {
+  margin: 0 0 11px;
+  font-size: 15px;
+  font-family: system-ui, 'Microsoft YaHei', sans-serif;
+}
+
+.shell__paper p {
+  margin: 0 0 9px;
+  text-align: justify;
+}
+
+.shell__paper-cite {
+  color: #2f6690;
+}
+
+/* ── 原型版式：左栏会话 + 产物占位、标签条、右栏宽度 ── */
+.shell__collapse {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--color-text-muted);
+  font-size: 14px;
+}
+
+.shell__collapse:hover,
+.shell__collapse--on {
+  background-color: var(--color-surface-2);
+  color: var(--color-text);
+}
+
+.shell__conversations {
+  display: flex;
+  flex: 0 1 auto;
+  max-height: 44%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.shell__conversations :deep(.conversation-list) {
+  flex: 1;
+  min-height: 0;
+}
+
+.shell__conversations :deep(.conversation-list__header) {
+  padding: 13px 14px 7px;
+}
+
+.shell__conversations :deep(.conversation-list__title) {
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.shell__conversations :deep(.conversation-list__create) {
+  padding: 5px 9px;
+  border-color: var(--color-accent-soft);
+  border-radius: 8px;
+  background-color: var(--color-accent-soft);
+  color: var(--color-link);
+  font-size: 12.5px;
+}
+
+.shell__conversations :deep(.conversation-list__items) {
+  padding: 0 8px 4px;
+}
+
+.shell__conversations :deep(.conversation-list__item) {
+  padding: 8px 10px 8px 12px;
+  border-radius: 8px;
+}
+
+.shell__conversations :deep(.conversation-list__item-title) {
+  font-size: 13px;
+}
+
+.shell__conversations :deep(.conversation-list__item-meta) {
+  font-size: 11.5px;
+}
+
+.shell__rail-sep {
+  height: 1px;
+  margin: 6px 10px;
+  background-color: var(--color-border);
+}
+
+.shell__rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 14px 4px;
+}
+
+.shell__rail-head h2 {
+  margin: 0;
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.shell__rail-soon {
+  padding: 0 5px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  color: var(--color-text-muted);
+  font-size: 10px;
+}
+
+.shell__artifacts {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin: 0;
+  padding: 0 8px 8px;
+  overflow: auto;
+  list-style: none;
+}
+
+.shell__artifact {
+  display: flex;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 8px;
+}
+
+.shell__artifact--disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.shell__artifact-icon {
+  display: grid;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin-top: 1px;
+  place-items: center;
+  border-radius: 6px;
+  background-color: var(--color-accent-soft);
+  color: var(--color-link);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.shell__artifact-icon--warm {
+  background-color: rgba(154, 107, 31, 0.1);
+  color: #9a6b1f;
+}
+
+.shell__artifact-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.shell__artifact-title {
+  overflow: hidden;
+  color: var(--color-text);
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shell__artifact-meta {
+  color: var(--color-text-muted);
+  font-size: 11px;
+}
+
+.shell__tabs {
+  display: flex;
+  flex: none;
+  gap: 2px;
+  padding: 6px 12px 0;
+  border-bottom: 1px solid var(--color-border);
+  background-color: var(--color-surface-2);
+}
+
+.shell__tab {
+  padding: 7px 12px 8px;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 8px 8px 0 0;
+  color: var(--color-text-muted);
+  font-size: 12.5px;
+}
+
+.shell__tab:hover:not(:disabled) {
+  background-color: var(--color-surface-3);
+  color: var(--color-text);
+}
+
+.shell__tab--active {
+  position: relative;
+  top: 1px;
+  border-color: var(--color-border);
+  background-color: var(--color-bg);
+  color: var(--color-text);
+}
+
+.shell__tab:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.shell__side--collapsed {
+  display: none;
 }
 
 @media (max-width: 1200px) {

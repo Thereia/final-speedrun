@@ -43,7 +43,6 @@ describe('输入框提示要区分触屏与桌面', () => {
 
     expect(wrapper.get('textarea').attributes('placeholder')).toContain('Enter 发送')
     expect(wrapper.get('textarea').attributes('placeholder')).toContain('Shift+Enter 换行')
-    expect(wrapper.get('.input-bar__hint').text()).toContain('Shift+Enter')
   })
 
   it('触屏不出现键盘文案（触屏没有这两个键）', async () => {
@@ -55,8 +54,8 @@ describe('输入框提示要区分触屏与桌面', () => {
     const placeholder = wrapper.get('textarea').attributes('placeholder') ?? ''
     expect(placeholder).toBe('输入你的问题…')
     expect(placeholder).not.toContain('Enter')
-    // 输入框下方那条提示同理
-    expect(wrapper.find('.input-bar__hint').exists()).toBe(false)
+    // 模式提示不包含键盘文案
+    expect(wrapper.get('.input-bar__hint').text()).not.toContain('Enter')
   })
 
   it('触屏判定变化时文案跟着变（旋屏 / 外接键盘）', async () => {

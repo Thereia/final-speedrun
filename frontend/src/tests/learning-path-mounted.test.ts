@@ -34,8 +34,9 @@ describe('三条学习路径必须在界面上可达', () => {
     const wrapper = mount(ChatBox)
     await flushPromises()
 
-    expect(wrapper.find('.path-toggle').exists()).toBe(true)
-    const labels = wrapper.findAll('.path-toggle__label').map((n) => n.text())
+    // 模式收进输入框右侧的胶囊里，点开才列出三项
+    await wrapper.get('.mode-picker__trigger').trigger('click')
+    const labels = wrapper.findAll('.mode-picker__item-label').map((n) => n.text())
     expect(labels).toEqual(['日常解释', '深度理解', '考试专注'])
   })
 
@@ -45,10 +46,11 @@ describe('三条学习路径必须在界面上可达', () => {
     await flushPromises()
     expect(store.learningPath).toBe('C')
 
-    const buttons = wrapper.findAll('.path-toggle__btn')
-    await buttons[2].trigger('click')
+    await wrapper.get('.mode-picker__trigger').trigger('click')
+    const items = wrapper.findAll('.mode-picker__item')
+    await items[2].trigger('click')
 
     expect(store.learningPath).toBe('B')
-    expect(buttons[2].classes()).toContain('path-toggle__btn--active')
+    expect(wrapper.get('.mode-picker__trigger').text()).toContain('考试专注')
   })
 })

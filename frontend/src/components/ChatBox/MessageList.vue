@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useChatStore } from '../../stores/chat'
 import { copyText } from '../../lib/clipboard'
 import { renderMarkdown } from '../../lib/markdown'
@@ -7,6 +7,18 @@ import { usePreviewStore } from '../../stores/preview'
 import type { ChatSource, Message } from '../../types'
 
 const chatStore = useChatStore()
+
+const MODE_LABELS: Record<string, string> = {
+  C: '日常解释',
+  A: '深度理解',
+  B: '考试专注',
+}
+
+const currentModeLabel = computed<string>(() => MODE_LABELS[chatStore.learningPath] ?? '')
+
+function removedCount(message: Message): number {
+  return message.invalidCitations?.length ?? 0
+}
 const listRef = ref<HTMLElement | null>(null)
 
 /** 「已复制 / 复制失败」的提示停留时长 */
@@ -221,30 +233,36 @@ onMounted(scrollToBottom)
         <span v-for="point in message.knowledge_points" :key="point" class="chip">{{ point }}</span>
       </div>
 
-      <div v-if="showsActions(message)" class="msg__actions">
-        <button
-          v-if="message.content.trim()"
-          type="button"
-          class="msg__action msg__copy"
-          aria-live="polite"
-          :aria-label="copiedMessageId === message.id ? '已复制' : '复制这条回答'"
-          @click="copyMessage(message)"
-        >
-          {{ copiedMessageId === message.id ? '已复制' : failedMessageId === message.id ? '复制失败' : '复制' }}
-        </button>
-        <button
-          v-if="isLastMessage(message) && chatStore.canRegenerate"
-          type="button"
-          class="msg__action msg__regenerate"
-          @click="regenerate"
-        >
-          重新生成
-        </button>
+      <div v-if="message.role === 'assistant'" class="msg__foot">
+        <span v-if="isLastMessage(message)" class="msg__mode">{{ currentModeLabel }}</span>
+        <time v-if="message.timestamp" class="msg__time" :datetime="message.timestamp">
+          {{ formatTime(message.timestamp) }}
+        </time>
+        <span v-if="removedCount(message) > 0" class="msg__removed">
+          <span class="msg__dot" aria-hidden="true" />
+          本轮移除了 {{ removedCount(message) }} 处越界引用
+        </span>
+        <div v-if="showsActions(message)" class="msg__actions">
+          <button
+            v-if="message.content.trim()"
+            type="button"
+            class="msg__action msg__copy"
+            aria-live="polite"
+            :aria-label="copiedMessageId === message.id ? '已复制' : '复制这条回答'"
+            @click="copyMessage(message)"
+          >
+            {{ copiedMessageId === message.id ? '已复制' : failedMessageId === message.id ? '复制失败' : '复制' }}
+          </button>
+          <button
+            v-if="isLastMessage(message) && chatStore.canRegenerate"
+            type="button"
+            class="msg__action msg__regenerate"
+            @click="regenerate"
+          >
+            重新生成
+          </button>
+        </div>
       </div>
-
-      <time v-if="message.timestamp" class="msg__time" :datetime="message.timestamp">
-        {{ formatTime(message.timestamp) }}
-      </time>
     </article>
   </div>
 </template>
@@ -254,16 +272,19 @@ onMounted(scrollToBottom)
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: 14px;
+  gap: 24px;
+  width: 100%;
+  max-width: 760px;
   min-height: 0;
-  padding: 16px;
+  margin: 0 auto;
+  padding: 22px 24px 8px;
   overflow-y: auto;
 }
 
 .message-list__empty {
   margin: auto;
-  font-size: var(--font-size-body);
-  line-height: var(--line-height-body);
+  font-size: 14.5px;
+  line-height: 1.8;
   color: var(--color-text-muted);
 }
 
@@ -288,8 +309,8 @@ onMounted(scrollToBottom)
   padding: 10px 12px;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
-  font-size: var(--font-size-body);
-  line-height: var(--line-height-body);
+  font-size: 14.5px;
+  line-height: 1.8;
   overflow-wrap: anywhere;
 }
 
@@ -461,10 +482,47 @@ onMounted(scrollToBottom)
   font-style: italic;
 }
 
+.msg__foot {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 9px;
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+}
+
+.msg__mode {
+  padding: 1px 7px;
+  border: 1px solid var(--color-accent-soft);
+  border-radius: 6px;
+  background-color: var(--color-accent-soft);
+  color: var(--color-link);
+}
+
+.msg__removed {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: #9a6b1f;
+}
+
+.msg__dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background-color: #9a6b1f;
+}
+
 .msg__actions {
   display: flex;
   gap: 6px;
-  margin-top: 2px;
+  margin-left: auto;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.msg:hover .msg__actions {
+  opacity: 1;
 }
 
 .msg__action {
@@ -487,11 +545,8 @@ onMounted(scrollToBottom)
 }
 
 .msg__time {
-  display: block;
-  margin-top: 4px;
-  font-size: var(--font-size-aux);
+  margin: 0;
   color: var(--color-text-muted);
-  text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
