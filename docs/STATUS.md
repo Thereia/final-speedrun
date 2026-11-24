@@ -12,6 +12,7 @@
 | 能力 | 现在的行为 |
 |---|---|
 | 界面 | 单页三栏：左栏笔记本列表 + 产物占位；右栏资料按课件/试卷分组（两组都可勾选启停、不显示切片数）、点角标开原文；左右栏可拖拽调宽并记忆；冷白/墨夜/纸墨单击循环切换；顶栏不再有笔记本下拉；没有独立引导页 |
+| 后端分层 | 三个端口：`VectorStore`（pgvector SQL）、`NotebookRepository`（笔记本 SQL）、`Cache`（偏好缓存，get/set/delete）；service 不再直接写检索/笔记本 SQL |
 | 数据模型 | **一个笔记本 = 一段对话**：没有 conversations 表；messages / generation_runs 直接挂 notebook_id（CASCADE）；左栏只有会话（=笔记本） |
 | 资料入库 | 课件：PDF/DOCX → 切块（800/100）→ embedding-3 → pgvector；试卷/作业：PDF 按页、DOCX 整份，**不向量化** |
 | 检索 | 只查当前笔记本、已勾选、有向量的片段；预检索 5 段，带编号 `[n]` 与页码 |
@@ -29,7 +30,7 @@
 
 ## 数字
 
-- 后端：默认 `pytest` **257 passed / ~7s**；`-m integration` **64 passed / ~16s**
+- 后端：默认 `pytest` **258 passed / ~7s**；`-m integration` **72 passed / ~18s**
 - 前端：34 文件 / **259 条**；`vue-tsc --noEmit` 干净
 - Phase 0 审计复跑：**6/6 通过**，基线 3/6；「材料明写却答没有」0 次（基线 3 次）
 - 首字：**2.9–7.7s**（基线 28.8–40.9s）；长回答（写三道题）总耗时 30s 左右
