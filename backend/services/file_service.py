@@ -22,13 +22,18 @@ from sqlalchemy.exc import IntegrityError
 
 from exceptions import NotFoundException, ValidationError
 from parsers.ingestion import FileIngestionService
-from services.notebook_service import (
+from services.file_store import (
     FILE_STORE_DIR,
+    delete_orphaned_file,
+    remove_stored_file,
+)
+from services.notebook_service import (
     TOUCH_NOTEBOOK_SQL,
     NotebookService,
     notebook_service,
 )
 from storage.database import get_session
+from storage.queries import chunk_count_sql
 
 logger = structlog.get_logger()
 
@@ -217,33 +222,10 @@ class FileService:
             relation_deleted = removed.rowcount > 0
 
             if relation_deleted:
-                remaining = (
-                    await session.execute(
-                        text(
-                            "SELECT COUNT(*) FROM notebook_files WHERE file_id = :file_id"
-                        ),
-                        {"file_id": fid},
-                    )
-                ).scalar_one()
-
-                if remaining == 0:
-                    # 显式删 chunks：不依赖数据库外键是否带 ON DELETE CASCADE
-                    await session.execute(
-                        text("DELETE FROM chunks WHERE file_id = :file_id"),
-                        {"file_id": fid},
-                    )
-                    deleted = (
-                        await session.execute(
-                            text(
-                                "DELETE FROM files "
-                                "WHERE id = :file_id AND user_id = :user_id "
-                                "RETURNING file_path"
-                            ),
-                            {"file_id": fid, "user_id": user_id},
-                        )
-                    ).first()
-                    if deleted is not None:
-                        orphan_path = deleted[0]
+                # 引用归零才删 chunks 与 files 行；落盘路径等事务提交后再删
+                _, orphan_path = await delete_orphaned_file(
+                    session, file_id=fid, user_id=user_id
+                )
 
                 await session.execute(
                     text(TOUCH_NOTEBOOK_SQL),
@@ -344,12 +326,10 @@ class FileService:
             row = (
                 await session.execute(
                     text(
-                        "SELECT f.id, COUNT(c.id) AS chunk_count "
+                        f"SELECT f.id, {chunk_count_sql('f.id')} "
                         "FROM files f "
-                        "LEFT JOIN chunks c ON c.file_id = f.id "
                         "WHERE f.user_id = :user_id AND f.sha256 = :sha256 "
-                        "AND f.category = :category "
-                        "GROUP BY f.id"
+                        "AND f.category = :category"
                     ),
                     {"user_id": user_id, "sha256": sha256, "category": category},
                 )
@@ -388,27 +368,8 @@ class FileService:
             )
 
     def _remove_stored_file(self, file_path: str | Path | None) -> None:
-        """删除文件存储目录内的物理文件；只删本目录，失败只记日志。"""
-        if not file_path:
-            return
-        target = Path(file_path)
-        try:
-            root = self.file_store_dir.resolve()
-            resolved = target.resolve()
-            if not resolved.is_relative_to(root):
-                logger.warning(
-                    "file_outside_store",
-                    file_path=str(target),
-                    file_store=str(root),
-                )
-                return
-            if resolved.is_file():
-                resolved.unlink()
-                logger.info("file_removed", file_path=str(resolved))
-        except OSError as exc:
-            logger.warning(
-                "file_remove_failed", file_path=str(file_path), error=str(exc)
-            )
+        """删除存储目录内的物理文件（实现见 services/file_store.py）。"""
+        remove_stored_file(file_path, self.file_store_dir)
 
 
 def _uuid_or_none(value: str) -> uuid.UUID | None:

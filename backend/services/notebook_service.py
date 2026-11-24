@@ -17,7 +17,9 @@ import structlog
 from sqlalchemy import text
 
 from exceptions import NotFoundException, ValidationError
+from services.file_store import FILE_STORE_DIR, delete_orphaned_file, remove_stored_file
 from storage.database import get_session
+from storage.queries import chunk_count_sql
 
 logger = structlog.get_logger()
 
@@ -27,10 +29,6 @@ TITLE_MAX_LENGTH = 200
 # updated_at（上传/改名会把 updated_at 顶起来，所以新建的空笔记本也排得上去）。
 # 聊天只写 last_message_at，不写 updated_at；两者别混。
 LIST_ORDER = "n.is_pinned DESC, COALESCE(n.last_message_at, n.updated_at) DESC"
-
-# 新模型的文件落盘目录（相对 backend 工作目录）。
-# 与旧链路的 ./uploads/ 分开：双轨期两套数据各自删除自己的文件，互不牵连。
-FILE_STORE_DIR = Path("./uploads/files")
 
 
 def _summary_counts_sql(notebook_ref: str) -> str:
@@ -215,14 +213,12 @@ class NotebookService:
                     text(
                         "SELECT nf.file_id, "
                         "       COALESCE(nf.display_name, f.original_filename) AS title, "
-                        "       f.doc_type, f.category, COUNT(c.id) AS chunk_count, "
+                        "       f.doc_type, f.category, "
+                        f"       {chunk_count_sql('nf.file_id')}, "
                         "       nf.added_at, nf.is_enabled "
                         "FROM notebook_files nf "
                         "JOIN files f ON f.id = nf.file_id "
-                        "LEFT JOIN chunks c ON c.file_id = nf.file_id "
                         "WHERE nf.notebook_id = :notebook_id "
-                        "GROUP BY nf.file_id, nf.display_name, f.original_filename, "
-                        "         f.doc_type, f.category, nf.added_at, nf.is_enabled "
                         "ORDER BY nf.added_at"
                     ),
                     {"notebook_id": uuid.UUID(notebook["notebook_id"])},
@@ -359,37 +355,14 @@ class NotebookService:
             )
 
             for file_id in file_ids:
-                remaining = (
-                    await session.execute(
-                        text(
-                            "SELECT COUNT(*) FROM notebook_files "
-                            "WHERE file_id = :file_id"
-                        ),
-                        {"file_id": file_id},
-                    )
-                ).scalar_one()
-                if remaining:
-                    continue
-
-                await session.execute(
-                    text("DELETE FROM chunks WHERE file_id = :file_id"),
-                    {"file_id": file_id},
+                deleted, file_path = await delete_orphaned_file(
+                    session, file_id=file_id, user_id=user_id
                 )
-                deleted = (
-                    await session.execute(
-                        text(
-                            "DELETE FROM files "
-                            "WHERE id = :file_id AND user_id = :user_id "
-                            "RETURNING file_path"
-                        ),
-                        {"file_id": file_id, "user_id": user_id},
-                    )
-                ).first()
-                if deleted is not None:
-                    orphan_paths.append(deleted[0])
+                if deleted:
+                    orphan_paths.append(file_path)
 
         for path in orphan_paths:
-            self._remove_stored_file(path)
+            remove_stored_file(path, self.file_store_dir)
 
         logger.info(
             "notebook_deleted",
@@ -398,39 +371,7 @@ class NotebookService:
             files_removed=len(orphan_paths),
         )
 
-    # ------------------------------------------------------------------
-    # 落盘文件
-    # ------------------------------------------------------------------
-
-    def _remove_stored_file(self, file_path: str | Path | None) -> None:
-        """删除本项目文件存储目录内的物理文件；只记日志，不抛异常。
-
-        只删 file_store_dir 内的文件：file_path 来自数据库，万一被写坏成任意
-        路径，也不该让删除接口变成任意文件删除器。
-        """
-        if not file_path:
-            return
-
-        target = Path(file_path)
-        try:
-            root = self.file_store_dir.resolve()
-            resolved = target.resolve()
-            if not resolved.is_relative_to(root):
-                logger.warning(
-                    "notebook_file_outside_store",
-                    file_path=str(target),
-                    file_store=str(root),
-                )
-                return
-            if resolved.is_file():
-                resolved.unlink()
-                logger.info("notebook_file_removed", file_path=str(resolved))
-        except OSError as exc:
-            logger.warning(
-                "notebook_file_remove_failed",
-                file_path=str(file_path),
-                error=str(exc),
-            )
+    # 磁盘删除与孤儿回收在 services/file_store.py：两个删除入口共用一份实现。
 
 
 # 进程级单例：无状态，HTTP 层直接复用
