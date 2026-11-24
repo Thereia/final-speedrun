@@ -39,7 +39,7 @@ from fastapi.testclient import TestClient
 
 import api.chat as chat_module
 from auth.jwt import create_access_token, create_refresh_token
-from cache.keys import BLACKLIST_KEY, PREFS_KEY
+from cache.keys import BLACKLIST_KEY
 from main import app
 
 from chat_test_utils import (

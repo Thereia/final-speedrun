@@ -5,7 +5,7 @@
 ## 两种库
 
 - **新库 / 清库重建**：不要跑这些脚本。启动后端时 `init_db()` 的 `create_all` 会直接按 `storage/models.py` 建好当前形状。
-- **已有数据的旧库**：从 001 起按序跑到 011。**011 之前必须备份**（例如 `CREATE DATABASE final_speedrun_backup … TEMPLATE final_speedrun`）。
+- **已有数据的旧库**：从 001 起按序跑到 012。**011 之前必须备份**（例如 `CREATE DATABASE final_speedrun_backup … TEMPLATE final_speedrun`）。
 
 ## 顺序与性质
 
@@ -14,6 +14,7 @@
 | 001–002 | 历史 | 旧 `documents` 迁到 notebooks/files/chunks；002 删除更早的 legacy 表 |
 | 003–010 | 历史增量 | messages/stages、文件启停、工具列、置顶、归档、运行记录、文件分类 |
 | 011 | **破坏性** | 合表：DROP messages / generation_runs / notebook_files / chunks / files / notebooks（以及旧的 conversations），保留 users / user_preferences，由重启后的 `create_all` 重建 |
+| 012 | 幂等 | 偏好改成整份 Markdown：建 `preference_docs` / `preference_review_state`，并 DROP 旧的 `user_preferences`（该表已无写入方） |
 
 ## 011 之后不要重跑 006/007/008
 
@@ -21,7 +22,7 @@
 
 ## 只读检查
 
-执行 011 后可以这样确认形状：
+执行 011 / 012 后可以这样确认形状：
 
 ```sql
 SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY 1;  -- 不应有 conversations

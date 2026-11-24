@@ -60,7 +60,7 @@ def analogy_generator(concept: str, output_format: str = "一两行背景引入+
 
     Args:
         concept: 需要类比的概念（如"B+树索引"）
-        output_format: 输出格式模板（从用户偏好传入）
+        output_format: 输出格式模板（由模型在 tool 调用参数里给出，服务端不再注入）
     """
     prompt = f"""请为以下概念生成一个通俗易懂的类比，严格按照格式输出。
 
@@ -98,7 +98,7 @@ def knowledge_explainer(concept: str, depth: str = "detailed", output_format: st
     Args:
         concept: 需要讲解的知识点（如"LRU缓存淘汰算法"）
         depth: 讲解深度，brief/detailed/deep
-        output_format: 输出格式模板（从用户偏好传入）
+        output_format: 输出格式模板（由模型在 tool 调用参数里给出，服务端不再注入）
     """
     depth_instruction = {
         "brief": "简明扼要，100 字以内，只给核心结论",

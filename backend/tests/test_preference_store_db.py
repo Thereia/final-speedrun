@@ -10,6 +10,7 @@
 
 import asyncio
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 import pytest
@@ -326,6 +327,52 @@ async def test_cache_miss_reads_db_and_refills_cache(db):
         # 未命中之后回填，key 与 TTL 与写路径一致
         assert cache.values[PREFS_KEY.format(user_id=user)] == "- 库里的"
         assert cache.expires[PREFS_KEY.format(user_id=user)] == PREFS_TTL
+    finally:
+        await _cleanup(db, user)
+
+
+class _CountingSessions:
+    """包一层 session 工厂：每开一次 session 记一次，用来数「查了几次库」。"""
+
+    def __init__(self, session_factory) -> None:
+        self._factory = session_factory
+        self.opens = 0
+
+    @asynccontextmanager
+    async def _open(self):
+        self.opens += 1
+        async with self._factory() as session:
+            yield session
+
+    def __call__(self):
+        return self._open()
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_cache_hit_skips_db(db):
+    """命中缓存不该再开 session（即不查库）；把 load 改成每次查库这条会红。"""
+    user = unique_user("pref")
+    await _make_user(db, user)
+    notebook_id = await _make_notebook(db, user)
+    cache = RecordingCache()
+    sessions = _CountingSessions(db)
+    store = PreferenceStore(session_factory=sessions, cache=cache)
+
+    try:
+        await store.commit(
+            user, str(notebook_id), "- 命中缓存", uuid.uuid4(), datetime(2026, 5, 1)
+        )
+        # 模拟缓存过期：清掉后第一次 load 必须回源一次并回填
+        cache.values.clear()
+        cache.expires.clear()
+        assert await store.load(user) == "- 命中缓存"
+        after_miss = sessions.opens
+        assert after_miss == 2, f"commit + 一次回源的 session 数应为 2，实际 {after_miss}"
+
+        # 第二次命中缓存：不许再开 session
+        assert await store.load(user) == "- 命中缓存"
+        assert sessions.opens == after_miss, "命中缓存时又开了一次 session（查库了）"
     finally:
         await _cleanup(db, user)
 
