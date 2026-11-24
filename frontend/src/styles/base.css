@@ -8,6 +8,8 @@
   --color-border: #e7e7e7;
   --color-text: #1c1c1c;
   --color-text-muted: #676767;
+  /* 比 muted 再淡一档：分组头、数量、行内元信息这类「扫一眼」的文字 */
+  --color-text-faint: #9c9c9c;
 
   /* 主按钮用近黑；链接与引用用低饱和的墨蓝，避免整屏发蓝 */
   --color-accent: #1f2328;

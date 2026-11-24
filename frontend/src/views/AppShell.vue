@@ -352,20 +352,6 @@ watch(
       >
         <FilePanel :notebook-id="activeNotebookId" />
         <SourceViewer v-if="previewStore.isOpen" />
-        <section v-else class="shell__viewer-empty" aria-label="原文">
-          <header class="shell__viewer-head">
-            <span class="shell__viewer-title">原文</span>
-            <span class="shell__viewer-hint">点正文角标查看</span>
-          </header>
-          <div class="shell__paper-wrap">
-            <div class="shell__paper">
-              <p class="shell__paper-ph">原文预览</p>
-              <h3 class="shell__paper-title">还没有打开原文</h3>
-              <p>点击回答里的 <span class="shell__paper-cite">[1]</span> 角标，这里会翻到对应的那一页。</p>
-              <p>试卷 / 作业同样可以打开；DOCX 会提示只支持在新标签查看。</p>
-            </div>
-          </div>
-        </section>
       </aside>
     </div>
   </div>
@@ -629,7 +615,13 @@ watch(
   min-height: 0;
 }
 
+/* 没开原文：资料自己占满整列；开了原文：资料约 40%，剩下给原文 */
 .shell__side :deep(.file-panel) {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.shell__side--preview :deep(.file-panel) {
   flex: 0 1 40%;
   max-height: 40%;
 }
@@ -667,83 +659,6 @@ watch(
 
 .shell__notice-action:hover {
   border-color: var(--color-accent);
-}
-
-
-
-.shell__viewer-empty {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-  border-top: 1px solid var(--color-border);
-}
-
-.shell__viewer-head {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
-  border-bottom: 1px solid var(--color-border);
-}
-
-.shell__viewer-title {
-  color: var(--color-text-muted);
-  font-size: 11.5px;
-  font-weight: 600;
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-}
-
-.shell__viewer-hint {
-  margin-left: auto;
-  color: var(--color-text-muted);
-  font-size: 11px;
-}
-
-.shell__paper-wrap {
-  flex: 1;
-  min-height: 0;
-  padding: 14px;
-  overflow: auto;
-  background-color: var(--color-surface-2);
-}
-
-.shell__paper {
-  min-height: 100%;
-  padding: 28px;
-  border: 1px solid var(--color-border);
-  border-radius: 4px;
-  background-color: #fffdf8;
-  box-shadow: 0 12px 30px rgba(20, 24, 30, 0.07);
-  color: #22262e;
-  font-family: 'Songti SC', 'SimSun', Georgia, serif;
-  font-size: 12.5px;
-  line-height: 2;
-}
-
-.shell__paper-ph {
-  margin: 0 0 16px;
-  color: #9aa0a8;
-  font-family: var(--font, inherit);
-  font-size: 10.5px;
-  letter-spacing: 0.12em;
-}
-
-.shell__paper-title {
-  margin: 0 0 11px;
-  font-size: 15px;
-  font-family: system-ui, 'Microsoft YaHei', sans-serif;
-}
-
-.shell__paper p {
-  margin: 0 0 9px;
-  text-align: justify;
-}
-
-.shell__paper-cite {
-  color: #2f6690;
 }
 
 /* ── 原型版式：左栏会话 + 产物占位、标签条、右栏宽度 ── */

@@ -186,7 +186,6 @@ function taskRole(task: UploadTask): 'alert' | undefined {
           v-for="file in materialFiles"
           :key="file.file_id"
           class="file-panel__row"
-          :class="{ 'file-panel__row--off': file.is_enabled === false }"
         >
           <label class="file-panel__check">
             <input
@@ -262,7 +261,7 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 
 .file-panel__title {
   margin: 0;
-  color: var(--color-text-muted);
+  color: var(--color-text-faint);
   font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.09em;
@@ -270,7 +269,7 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 }
 
 .file-panel__count {
-  color: var(--color-text-muted);
+  color: var(--color-text-faint);
   font-size: 11px;
 }
 
@@ -313,7 +312,9 @@ function taskRole(task: UploadTask): 'alert' | undefined {
   gap: 1px;
   width: 100%;
   padding: 7px 9px;
+  border: 0;
   border-radius: 7px;
+  background: none;
   text-align: left;
 }
 
@@ -394,7 +395,7 @@ function taskRole(task: UploadTask): 'alert' | undefined {
   align-items: center;
   gap: 7px;
   padding: 7px 8px 3px;
-  color: var(--color-text-muted);
+  color: var(--color-text-faint);
   font-size: 10.5px;
   letter-spacing: 0.06em;
 }
@@ -418,12 +419,13 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 }
 
 .file-panel__badge--p {
-  border-color: rgba(154, 107, 31, 0.18);
-  background-color: rgba(154, 107, 31, 0.1);
+  border-color: rgba(154, 107, 31, 0.08);
+  background-color: rgba(154, 107, 31, 0.08);
   color: #9a6b1f;
 }
 
 .file-panel__row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -434,11 +436,6 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 
 .file-panel__row:hover {
   background-color: var(--color-surface-2);
-}
-
-.file-panel__row--off .file-panel__name {
-  color: var(--color-text-muted);
-  text-decoration: line-through;
 }
 
 .file-panel__check {
@@ -456,7 +453,8 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 }
 
 .file-panel__box {
-  display: block;
+  display: grid;
+  place-items: center;
   width: 14px;
   height: 14px;
   border: 1px solid var(--color-border);
@@ -468,15 +466,20 @@ function taskRole(task: UploadTask): 'alert' | undefined {
   background-color: var(--color-accent);
 }
 
+/* 原生 input 是透明的，焦点环要画在可见方框上，否则键盘操作看不到焦点 */
+.file-panel__check input:focus-visible + .file-panel__box {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
 .file-panel__check input:checked + .file-panel__box::after {
   display: block;
   width: 7px;
   height: 4px;
-  margin: 3px 0 0 2px;
   border-bottom: 2px solid var(--color-on-accent);
   border-left: 2px solid var(--color-on-accent);
   content: '';
-  transform: rotate(-45deg);
+  transform: rotate(-45deg) translateY(-1px);
 }
 
 .file-panel__no-check {
@@ -486,6 +489,7 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 
 .file-panel__name {
   flex: 1;
+  min-width: 0;
   overflow: hidden;
   color: var(--color-text);
   text-overflow: ellipsis;
@@ -494,21 +498,32 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 
 .file-panel__meta {
   flex: none;
-  color: var(--color-text-muted);
+  color: var(--color-text-faint);
   font-size: 11px;
   white-space: nowrap;
 }
 
+/* 移除是覆盖式按钮：不占常驻宽度，元信息才能像原型那样贴右 */
 .file-panel__remove {
-  flex: none;
+  position: absolute;
+  top: 50%;
+  right: 8px;
   padding: 0 2px;
+  border: 0;
+  background: none;
   color: var(--color-text-muted);
   font-size: 11px;
   opacity: 0;
+  transform: translateY(-50%);
 }
 
-.file-panel__row:hover .file-panel__remove {
+.file-panel__row:hover .file-panel__remove,
+.file-panel__remove:focus-visible {
   opacity: 1;
+}
+
+.file-panel__row:hover .file-panel__meta {
+  visibility: hidden;
 }
 
 .file-panel__remove:hover {
@@ -520,7 +535,7 @@ function taskRole(task: UploadTask): 'alert' | undefined {
   margin: 0;
   padding: 7px 15px;
   border-top: 1px solid var(--color-border);
-  color: var(--color-text-muted);
+  color: var(--color-text-faint);
   font-size: 11px;
   line-height: 1.5;
 }

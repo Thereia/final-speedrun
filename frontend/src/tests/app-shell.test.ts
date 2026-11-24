@@ -34,6 +34,7 @@ vi.mock('../api/index', () => ({
 import AppShell from '../views/AppShell.vue'
 import App from '../App.vue'
 import { useAuthStore } from '../stores/auth'
+import { usePreviewStore } from '../stores/preview'
 import type { NotebookDetail, NotebookSummary } from '../api/notebooks'
 
 function summary(patch: Partial<NotebookSummary> = {}): NotebookSummary {
@@ -214,6 +215,44 @@ describe('单页壳：笔记本增删改', () => {
     expect(localStorage.getItem('notebook_active_id')).toBeNull()
     expect(wrapper.find('.shell__notice').exists()).toBe(true)
     expect(wrapper.text()).toContain('还没有可用的笔记本')
+  })
+})
+
+describe('右栏：资料与原文', () => {
+  it('没打开原文时右栏只放资料面板，不留常驻占位', async () => {
+    const wrapper = mountShell()
+    await flushPromises()
+
+    const side = wrapper.get('.shell__side')
+    expect(side.find('.file-panel').exists()).toBe(true)
+    // 原型没有「原文」占位页：没点角标时不该出现假纸张
+    expect(wrapper.find('.shell__viewer-empty').exists()).toBe(false)
+    expect(wrapper.find('.shell__paper').exists()).toBe(false)
+    expect(side.text()).not.toContain('还没有打开原文')
+    expect(side.classes()).not.toContain('shell__side--preview')
+  })
+
+  it('点角标后资料与原文并存，关闭原文回到只有资料', async () => {
+    const wrapper = mountShell()
+    await flushPromises()
+    const preview = usePreviewStore()
+
+    preview.open({ notebookId: 'nb-1', fileId: 'f-1', title: '讲义.pdf', page: 3 })
+    await flushPromises()
+
+    const opened = wrapper.get('.shell__side')
+    expect(opened.find('.source-viewer').exists()).toBe(true)
+    expect(opened.find('.file-panel').exists()).toBe(true)
+    expect(opened.classes()).toContain('shell__side--preview')
+
+    preview.close()
+    await flushPromises()
+
+    const closed = wrapper.get('.shell__side')
+    expect(wrapper.find('.source-viewer').exists()).toBe(false)
+    expect(closed.classes()).not.toContain('shell__side--preview')
+    expect(closed.find('.file-panel').exists()).toBe(true)
+    expect(wrapper.find('.shell__viewer-empty').exists()).toBe(false)
   })
 })
 

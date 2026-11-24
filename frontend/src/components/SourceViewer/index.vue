@@ -143,6 +143,7 @@ async function openInNewTab(): Promise<void> {
   flex: 1;
   flex-direction: column;
   min-height: 0;
+  border-top: 1px solid var(--color-border);
   background-color: var(--color-bg);
 }
 
@@ -151,14 +152,14 @@ async function openInNewTab(): Promise<void> {
   flex: none;
   align-items: center;
   gap: 8px;
-  padding: 8px 12px;
+  padding: 9px 14px;
   border-bottom: 1px solid var(--color-border);
 }
 
 .source-viewer__title {
   overflow: hidden;
   color: var(--color-text);
-  font-size: var(--font-size-aux);
+  font-size: 12.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -174,15 +175,17 @@ async function openInNewTab(): Promise<void> {
 
 .source-viewer__page {
   margin-left: auto;
-  color: var(--color-text-muted);
-  font-size: var(--font-size-aux);
+  color: var(--color-text-faint);
+  font-size: 11.5px;
   white-space: nowrap;
 }
 
 .source-viewer__close {
   padding: 0 4px;
+  border: 0;
   border-radius: var(--radius-sm);
-  color: var(--color-text-muted);
+  background: none;
+  color: var(--color-text-faint);
   font-size: 16px;
   line-height: 1.2;
 }
@@ -214,6 +217,8 @@ async function openInNewTab(): Promise<void> {
 }
 
 .source-viewer__link {
+  border: 0;
+  background: none;
   color: var(--color-link);
   text-decoration: underline;
   text-underline-offset: 2px;

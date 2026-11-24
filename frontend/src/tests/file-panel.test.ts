@@ -109,6 +109,43 @@ describe('资料面板', () => {
     expect(wrapper.text()).toContain('按页')
   })
 
+  it('表头是「资料 + 数量 + 上传」，分组徽标按类别给', async () => {
+    const { wrapper } = await mountPanel()
+
+    const head = wrapper.get('.file-panel__head')
+    expect(head.get('.file-panel__title').text()).toBe('资料')
+    expect(head.get('.file-panel__count').text()).toBe('2')
+    expect(head.get('.file-panel__upload').text()).toBe('上传')
+    expect(wrapper.get('.file-panel__badge--v').text()).toBe('向量检索')
+    expect(wrapper.get('.file-panel__badge--p').text()).toBe('按页读取')
+  })
+
+  it('空分组不渲染：只有课件时没有试卷分组', async () => {
+    notebooksApi.getNotebook.mockResolvedValue(detail([file('f-1', 'os-0.docx')]))
+    const { wrapper } = await mountPanel()
+
+    expect(wrapper.findAll('.file-panel__row')).toHaveLength(1)
+    expect(wrapper.text()).not.toContain('试卷 / 作业')
+  })
+
+  it('试卷行只写「按页」，不编造页数', async () => {
+    const { wrapper } = await mountPanel()
+
+    const rows = wrapper.findAll('.file-panel__row')
+    const examRow = rows[rows.length - 1]
+    expect(examRow.get('.file-panel__meta').text()).toBe('按页')
+    // 后端 files 表没有页数字段，任何「48 页」之类的数字都是假的
+    expect(wrapper.text()).not.toMatch(/\d+\s*页/)
+  })
+
+  it('勾选框是自绘方框：原生 checkbox 藏进 label，外面套 14px 方框', async () => {
+    const { wrapper } = await mountPanel()
+
+    const label = wrapper.get('label.file-panel__check')
+    expect(label.find('input[type="checkbox"]').exists()).toBe(true)
+    expect(label.find('.file-panel__box').exists()).toBe(true)
+  })
+
   it('上传菜单选「课件」后按 material 上传', async () => {
     const { wrapper } = await mountPanel()
 
