@@ -149,3 +149,42 @@ describe('知识点灰块必须有标签', () => {
     expect(wrapper.findAll('.chip')).toHaveLength(2)
   })
 })
+
+describe('消息作者行（照原型）', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    localStorage.clear()
+  })
+
+  it('用户消息带「我 · HH:MM」作者行', () => {
+    const store = useNotebooksStore()
+    store.messages = [
+      {
+        id: 'u1',
+        role: 'user',
+        content: '实验三怎么算分？',
+        timestamp: new Date().toISOString(),
+      } as never,
+    ]
+    const wrapper = mount(MessageList)
+
+    const who = wrapper.get('.msg--user .msg__who')
+    expect(who.text()).toMatch(/^我 · \d{1,2}:\d{2}$/)
+  })
+
+  it('助手消息带「Final Speedrun + 当前模式」作者行', () => {
+    seedMessage({})
+    const wrapper = mount(MessageList)
+
+    expect(wrapper.get('.msg--assistant .msg__who-name').text()).toBe('Final Speedrun')
+    expect(wrapper.get('.msg--assistant .msg__who-mode').text()).toBe('日常理解')
+  })
+
+  it('模式中文名统一为「日常理解」，旧文案不再出现', () => {
+    seedMessage({})
+    const wrapper = mount(MessageList)
+
+    expect(wrapper.text()).not.toContain('\u65e5\u5e38\u89e3\u91ca')
+    expect(wrapper.text()).toContain('日常理解')
+  })
+})

@@ -10,9 +10,9 @@ interface ModeOption {
   hint: string
 }
 
-/** 与后端 learning_path 枚举一致：C 日常解释 / A 深度理解 / B 考试专注 */
+/** 与后端 learning_path 枚举一致：C 日常理解 / A 深度理解 / B 考试专注 */
 const options: ModeOption[] = [
-  { value: 'C', icon: '日', label: '日常解释', hint: '直接回答，可用常识与网络' },
+  { value: 'C', icon: '日', label: '日常理解', hint: '直接回答，可用常识与网络' },
   { value: 'A', icon: '深', label: '深度理解', hint: '直觉 → 原理 → 适用条件，事实须指回资料' },
   { value: 'B', icon: '考', label: '考试专注', hint: '要点结构，答案要点必须指回页码' },
 ]

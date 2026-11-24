@@ -36,7 +36,7 @@ describe('三条学习路径必须在界面上可达', () => {
     // 模式收进输入框右侧的胶囊里，点开才列出三项
     await wrapper.get('.mode-picker__trigger').trigger('click')
     const labels = wrapper.findAll('.mode-picker__item-label').map((n) => n.text())
-    expect(labels).toEqual(['日常解释', '深度理解', '考试专注'])
+    expect(labels).toEqual(['日常理解', '深度理解', '考试专注'])
   })
 
   it('点「考试专注」会真的改掉 store 里的 learningPath（而不是永远 C）', async () => {

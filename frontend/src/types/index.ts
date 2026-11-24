@@ -51,7 +51,7 @@ export interface Message {
   invalidCitations?: number[]
 }
 
-/** 学习路径：A 深度理解 / B 考试专注 / C 日常解释 */
+/** 学习路径：A 深度理解 / B 考试专注 / C 日常理解 */
 export type LearningPath = 'A' | 'B' | 'C'
 
 /** 从后端历史消息映射出来的单条记录（GET /notebooks/{id}/messages 的 messages 元素） */

@@ -102,8 +102,40 @@ describe('单页壳：空态、进入、切换', () => {
     expect(wrapper.find('.empty__title').exists()).toBe(false)
     // 旧的卡片墙不该再出现
     expect(wrapper.find('.notebooks-home').exists()).toBe(false)
-    // 顶栏的笔记本下拉已合并进左栏
+    // 顶栏是新的笔记本切换器，不是旧的 nb-trigger 下拉
     expect(wrapper.find('.nb-trigger').exists()).toBe(false)
+    expect(wrapper.get('.notebook-picker__trigger').text()).toContain('操作系统复习')
+  })
+
+  it('顶栏笔记本切换器列出全部笔记本，选中即切换（与左栏同一个当前本）', async () => {
+    api.listNotebooks.mockResolvedValue([
+      summary(),
+      summary({ notebook_id: 'nb-2', title: '数据结构' }),
+    ])
+
+    const wrapper = mountShell()
+    await flushPromises()
+
+    await wrapper.get('.notebook-picker__trigger').trigger('click')
+    const items = wrapper.findAll('.notebook-picker__item')
+    expect(items.map((item) => item.get('.notebook-picker__item-name').text())).toEqual([
+      '操作系统复习',
+      '数据结构',
+    ])
+    expect(items[0]?.attributes('aria-checked')).toBe('true')
+
+    await items[1]?.trigger('click')
+    await flushPromises()
+
+    expect(api.getNotebook).toHaveBeenCalledWith('nb-2')
+    expect(chatApi.loadNotebookMessages).toHaveBeenCalledWith('nb-2')
+    expect(localStorage.getItem('notebook_active_id')).toBe('nb-2')
+    expect(wrapper.get('.notebook-picker__trigger').text()).toContain('数据结构')
+    // 左栏与顶栏读同一个 currentNotebookId：高亮同步过去
+    expect(wrapper.get('.notebook-list__item--active .notebook-list__item-title').text()).toBe(
+      '数据结构',
+    )
+    expect(wrapper.findAll('.notebook-picker__item')).toHaveLength(0)
   })
 
   it('一个笔记本都没有时，自动建一个默认本并直接进问答页', async () => {

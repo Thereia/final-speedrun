@@ -28,6 +28,19 @@ const sideCollapsed = ref(false)
 const accountMenuOpen = ref(false)
 const isAccountOpen = ref(false)
 const themeMenuOpen = ref(false)
+const notebookMenuOpen = ref(false)
+
+/** 顶栏切换器的标题：优先用详情，详情还没回来就用列表里这一条 */
+const currentNotebookTitle = computed<string>(() => {
+  const detailTitle = notebooksStore.currentNotebook?.title?.trim()
+  if (detailTitle) {
+    return detailTitle
+  }
+  const summary = notebooksStore.notebooks.find(
+    (notebook) => notebook.notebook_id === activeNotebookId.value,
+  )
+  return summary?.title?.trim() || '未命名笔记本'
+})
 
 const initial = computed(() => (auth.username || '?').slice(0, 1).toUpperCase())
 
@@ -53,6 +66,38 @@ async function createNotebook(): Promise<void> {
 function chooseTheme(id: ThemeId): void {
   themeStore.setTheme(id)
   themeMenuOpen.value = false
+}
+
+/** 顶栏三个菜单同一时刻只开一个，点另一个先把前一个收起来 */
+function toggleThemeMenu(): void {
+  themeMenuOpen.value = !themeMenuOpen.value
+  notebookMenuOpen.value = false
+  accountMenuOpen.value = false
+}
+
+function toggleAccountMenu(): void {
+  accountMenuOpen.value = !accountMenuOpen.value
+  notebookMenuOpen.value = false
+  themeMenuOpen.value = false
+}
+
+/** 顶栏切换器：只控制下拉开合，当前笔记本仍然只有 store 里那一个 id */
+function toggleNotebookMenu(): void {
+  if (notebooksStore.notebooks.length === 0) {
+    return
+  }
+  themeMenuOpen.value = false
+  accountMenuOpen.value = false
+  notebookMenuOpen.value = !notebookMenuOpen.value
+}
+
+/** 与点左栏同一条路径：openNotebook 负责切当前 + 拉详情 + 拉消息 */
+function switchNotebook(notebookId: string): void {
+  notebookMenuOpen.value = false
+  if (notebookId === activeNotebookId.value) {
+    return
+  }
+  openNotebook(notebookId)
 }
 
 function renameNotebook(notebookId: string, title: string): void {
@@ -129,6 +174,45 @@ watch(
         <span>资料优先的学习助手</span>
       </div>
 
+      <div class="notebook-picker">
+        <button
+          type="button"
+          class="notebook-picker__trigger"
+          title="切换笔记本"
+          aria-haspopup="menu"
+          :aria-expanded="notebookMenuOpen"
+          :disabled="notebooksStore.notebooks.length === 0"
+          @click="toggleNotebookMenu"
+        >
+          <span class="notebook-picker__name">{{ currentNotebookTitle }}</span>
+          <span class="notebook-picker__caret" aria-hidden="true">▼</span>
+        </button>
+        <template v-if="notebookMenuOpen">
+          <div class="menu-backdrop" @click="notebookMenuOpen = false" />
+          <div class="notebook-picker__menu" role="menu" aria-label="笔记本">
+            <p class="notebook-picker__heading">笔记本（资料范围）</p>
+            <button
+              v-for="notebook in notebooksStore.notebooks"
+              :key="notebook.notebook_id"
+              type="button"
+              role="menuitemradio"
+              :aria-checked="notebook.notebook_id === activeNotebookId"
+              class="notebook-picker__item"
+              @click="switchNotebook(notebook.notebook_id)"
+            >
+              <span class="notebook-picker__item-name">{{
+                notebook.title?.trim() || '未命名笔记本'
+              }}</span>
+              <small class="notebook-picker__item-meta">
+                {{ notebook.file_count }} 个文件
+                <template v-if="notebook.is_archived"> · 已归档</template>
+                <template v-if="notebook.notebook_id === activeNotebookId"> · 当前</template>
+              </small>
+            </button>
+          </div>
+        </template>
+      </div>
+
       <div class="shell__right">
         <div class="theme">
           <button
@@ -137,7 +221,7 @@ watch(
             title="切换主题（冷白 / 墨夜 / 纸墨）"
             aria-label="切换主题"
             :aria-expanded="themeMenuOpen"
-            @click="themeMenuOpen = !themeMenuOpen"
+            @click="toggleThemeMenu"
           >
             ◐
           </button>
@@ -175,7 +259,7 @@ watch(
             class="account__trigger"
             :aria-expanded="accountMenuOpen"
             aria-label="账户菜单"
-            @click="accountMenuOpen = !accountMenuOpen"
+            @click="toggleAccountMenu"
           >
             <span class="account__avatar">{{ initial }}</span>
           </button>
@@ -268,6 +352,99 @@ watch(
 .shell__brand span {
   color: var(--color-text-muted);
   font-size: var(--font-size-aux);
+}
+
+/* 顶栏笔记本切换器：显示当前本，点开列全部；切换只走 store 的 openNotebook */
+.notebook-picker {
+  position: relative;
+}
+
+.notebook-picker__trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 280px;
+  padding: 6px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 8px;
+  background-color: var(--color-surface-2);
+  color: var(--color-text);
+  font-size: 13px;
+}
+
+.notebook-picker__trigger:hover:not(:disabled) {
+  border-color: var(--color-accent);
+}
+
+.notebook-picker__trigger:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.notebook-picker__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notebook-picker__caret {
+  flex: none;
+  color: var(--color-text-faint);
+  font-size: 10px;
+}
+
+.notebook-picker__menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 60;
+  min-width: 280px;
+  padding: 6px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface);
+  box-shadow: var(--shadow-pop);
+}
+
+.notebook-picker__heading {
+  margin: 0;
+  padding: 4px 9px 6px;
+  color: var(--color-text-faint);
+  font-size: 11px;
+}
+
+.notebook-picker__item {
+  display: block;
+  width: 100%;
+  padding: 7px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  text-align: left;
+}
+
+.notebook-picker__item:hover {
+  background-color: var(--color-surface-2);
+}
+
+.notebook-picker__item-name {
+  display: block;
+  overflow: hidden;
+  color: var(--color-text);
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notebook-picker__item-meta {
+  display: block;
+  color: var(--color-text-faint);
+  font-size: 11.5px;
+}
+
+.notebook-picker__item[aria-checked='true'] .notebook-picker__item-name {
+  color: var(--color-link);
+  font-weight: 600;
 }
 
 .menu-backdrop {

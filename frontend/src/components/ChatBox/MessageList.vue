@@ -9,7 +9,7 @@ import type { ChatSource, Message } from '../../types'
 const notebooksStore = useNotebooksStore()
 
 const MODE_LABELS: Record<string, string> = {
-  C: '日常解释',
+  C: '日常理解',
   A: '深度理解',
   B: '考试专注',
 }
@@ -192,6 +192,17 @@ onMounted(scrollToBottom)
       class="msg"
       :class="`msg--${message.role}`"
     >
+      <!-- 作者行照原型放在内容上方：用户「我 · 时间」，助手「Final Speedrun + 当前模式」 -->
+      <div class="msg__who">
+        <template v-if="message.role === 'assistant'">
+          <b class="msg__who-name">Final Speedrun</b>
+          <span class="msg__who-mode">{{ currentModeLabel }}</span>
+        </template>
+        <template v-else>
+          我<template v-if="message.timestamp"> · {{ formatTime(message.timestamp) }}</template>
+        </template>
+      </div>
+
       <details
         v-if="message.role === 'assistant' && hasTrace(message)"
         class="msg__trace"
@@ -299,17 +310,33 @@ onMounted(scrollToBottom)
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-width: min(86%, 46rem);
+  width: 100%;
+  max-width: 100%;
 }
 
+/* 原型里用户和助手都左对齐：用户内容靠左（气泡不贴右），助手正文占满内容宽度 */
 .msg--user {
-  align-self: flex-end;
-  align-items: flex-end;
+  align-self: flex-start;
+  align-items: flex-start;
 }
 
 .msg--assistant {
   align-self: flex-start;
   align-items: flex-start;
+}
+
+.msg__who {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-text-faint);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.msg__who-name {
+  color: var(--color-text-muted);
+  font-weight: 600;
 }
 
 .msg__bubble {
@@ -322,14 +349,17 @@ onMounted(scrollToBottom)
 }
 
 .msg--user .msg__bubble {
-  background-color: var(--color-surface-2);
+  display: inline-block;
+  max-width: 92%;
+  padding: 9px 13px;
   border-color: var(--color-border);
+  background-color: var(--color-surface-2);
 }
 
 .msg--assistant .msg__bubble {
-  padding-right: 0;
-  padding-left: 0;
-  border-color: transparent;
+  align-self: stretch;
+  padding: 0;
+  border: 0;
   background-color: transparent;
 }
 

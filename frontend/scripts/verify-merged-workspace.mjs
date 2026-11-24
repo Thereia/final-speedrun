@@ -243,11 +243,12 @@ try {
     active: document.querySelector('.notebook-list__item--active .notebook-list__item-title')?.textContent?.trim(),
     archived: document.querySelector('.notebook-list__group-toggle')?.textContent?.replace(/\s+/g, ''),
     dropdown: !!document.querySelector('.nb-trigger'),
+    switcher: document.querySelector('.notebook-picker__trigger')?.textContent?.replace(/\s+/g, ' ').trim() ?? '',
     title: document.querySelector('.chat-box__title')?.textContent?.trim(),
     messages: [...document.querySelectorAll('.msg')].map((el) => el.textContent ?? ''),
     workspaceKeys: Object.keys(localStorage).filter((key) => key === 'notebook_active_id' || key.startsWith('chat_conversation_id:')),
   }))
-  check('顶栏笔记本下拉已移除', !opened.dropdown, opened.dropdown)
+  check('顶栏笔记本切换器显示当前本', !opened.dropdown && opened.switcher.includes('数据库系统原理'), [opened.dropdown, opened.switcher])
   check('左栏只列笔记本（3 条未归档 + 归档分组）', opened.rows.length === 3 && opened.archived?.includes('已归档（1）'), [opened.rows, opened.archived])
   check('当前笔记本高亮为数据库系统原理', opened.active === '数据库系统原理', opened.active)
   check('打开即拉本本消息', opened.messages.length === 2 && opened.messages[1]?.includes('实验三'), opened.messages.map((text) => text.slice(0, 12)))

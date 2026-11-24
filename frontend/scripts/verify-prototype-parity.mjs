@@ -346,6 +346,152 @@ try {
   await page.locator('.notebook-list__item').nth(1).click()
   await page.waitForTimeout(600)
 
+  /* 3c. D1：顶栏笔记本切换器与左栏共用同一个 currentNotebookId */
+  const switcher = await page.evaluate(() => ({
+    title: document.querySelector('.notebook-picker__trigger')?.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+    expanded: document.querySelector('.notebook-picker__trigger')?.getAttribute('aria-expanded'),
+  }))
+  check('顶栏切换器显示当前笔记本标题', switcher.title.includes('数据库系统原理'), switcher)
+  await page.click('.notebook-picker__trigger')
+  await page.waitForTimeout(200)
+  const menu = await page.evaluate(() => ({
+    names: [...document.querySelectorAll('.notebook-picker__item-name')].map((el) => el.textContent?.trim()),
+    checked: [...document.querySelectorAll('.notebook-picker__item[aria-checked="true"] .notebook-picker__item-name')].map((el) => el.textContent?.trim()),
+  }))
+  check(
+    '下拉列出全部笔记本（含已归档）',
+    menu.names.length === 4 &&
+      ['数据库系统原理', '操作系统 · 进程调度', '编译原理 · 期末冲刺', '暑假预习 · 线性代数'].every(
+        (name) => menu.names.includes(name),
+      ),
+    menu.names,
+  )
+  check('下拉里当前笔记本有标记', menu.checked.join('|') === '数据库系统原理', menu.checked)
+  await page.screenshot({ path: path.join(SHOTS, 'prototype-parity-topbar-switcher.png') })
+
+  await page.getByRole('menuitemradio', { name: /操作系统 · 进程调度/ }).click()
+  await page.waitForTimeout(600)
+  const switched = await page.evaluate(() => ({
+    picker: document.querySelector('.notebook-picker__trigger')?.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+    chatTitle: document.querySelector('.chat-box__title')?.textContent?.trim() ?? '',
+    activeRow: document.querySelector('.notebook-list__item--active .notebook-list__item-title')?.textContent?.trim() ?? '',
+    stored: localStorage.getItem('notebook_active_id'),
+  }))
+  check(
+    '顶栏选中即切换，且与左栏高亮/本地指针一致（没有第二份当前状态）',
+    switched.chatTitle === '操作系统 · 进程调度' &&
+      switched.picker.includes('操作系统 · 进程调度') &&
+      switched.activeRow === '操作系统 · 进程调度' &&
+      switched.stored === 'nb-2',
+    switched,
+  )
+
+  await page.click('.notebook-picker__trigger')
+  await page.waitForTimeout(150)
+  await page.getByRole('menuitemradio', { name: /数据库系统原理/ }).click()
+  await page.waitForTimeout(600)
+  const switchedBack = await page.evaluate(() => ({
+    chatTitle: document.querySelector('.chat-box__title')?.textContent?.trim() ?? '',
+    stored: localStorage.getItem('notebook_active_id'),
+  }))
+  check(
+    '顶栏能切回原笔记本',
+    switchedBack.chatTitle === '数据库系统原理' && switchedBack.stored === 'nb-1',
+    switchedBack,
+  )
+
+  /* 3d. D2：用户消息左对齐 + 两侧作者行；助手正文占满内容宽度（照原型 .who / .user） */
+  const messages = await page.evaluate(() => {
+    const list = document.querySelector('.message-list')
+    const user = document.querySelector('.msg--user')
+    const assistant = document.querySelector('.msg--assistant')
+    const userBubble = user?.querySelector('.msg__bubble')
+    const answer = assistant?.querySelector('.md-body')
+    const userWho = user?.querySelector('.msg__who')
+    const assistantWho = assistant?.querySelector('.msg__who')
+    const whoStyle = assistantWho ? getComputedStyle(assistantWho) : null
+    const nameStyle = assistant.querySelector('.msg__who-name')
+      ? getComputedStyle(assistant.querySelector('.msg__who-name'))
+      : null
+    const listStyle = getComputedStyle(list)
+    const listRect = list.getBoundingClientRect()
+    const contentLeft =
+      listRect.left + parseFloat(listStyle.paddingLeft)
+    const contentWidth =
+      listRect.width - parseFloat(listStyle.paddingLeft) - parseFloat(listStyle.paddingRight)
+    const bubbleRect = userBubble?.getBoundingClientRect()
+    const answerRect = answer?.getBoundingClientRect()
+    const bubbleStyle = userBubble ? getComputedStyle(userBubble) : null
+    return {
+      userWho: userWho?.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+      userAlign: user ? getComputedStyle(user).alignSelf : '',
+      userBubbleLeftGap: bubbleRect ? Math.round(bubbleRect.left - contentLeft) : -1,
+      userBubblePadding: bubbleStyle?.padding ?? '',
+      userBubbleRadius: bubbleStyle?.borderRadius ?? '',
+      userBubbleMaxWidth: bubbleStyle?.maxWidth ?? '',
+      assistantWho: assistantWho?.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+      assistantMode: assistant.querySelector('.msg__who-mode')?.textContent?.trim() ?? '',
+      whoFontSize: whoStyle?.fontSize ?? '',
+      whoGap: whoStyle?.gap ?? '',
+      whoColor: whoStyle?.color ?? '',
+      nameWeight: nameStyle?.fontWeight ?? '',
+      answerLeftGap: answerRect ? Math.round(answerRect.left - contentLeft) : -1,
+      answerWidth: answerRect ? Math.round(answerRect.width) : 0,
+      contentWidth: Math.round(contentWidth),
+      bodyText: document.body.innerText,
+    }
+  })
+  check('用户作者行是「我 · HH:MM」', /^我 · \d{1,2}:\d{2}$/.test(messages.userWho), messages.userWho)
+  check(
+    '用户消息左对齐、气泡贴内容左边缘',
+    ['flex-start', 'flow-start'].includes(messages.userAlign) && messages.userBubbleLeftGap === 0,
+    [messages.userAlign, messages.userBubbleLeftGap],
+  )
+  check(
+    '用户气泡 9px 13px / 圆角 10px / 最大 92%',
+    messages.userBubblePadding === '9px 13px' &&
+      messages.userBubbleRadius === '10px' &&
+      messages.userBubbleMaxWidth === '92%',
+    [messages.userBubblePadding, messages.userBubbleRadius, messages.userBubbleMaxWidth],
+  )
+  check(
+    '助手作者行是「Final Speedrun + 当前模式」',
+    messages.assistantWho.startsWith('Final Speedrun') && messages.assistantMode === '日常理解',
+    [messages.assistantWho, messages.assistantMode],
+  )
+  check(
+    '作者行照原型：12px / 8px / 名称 600',
+    messages.whoFontSize === '12px' && messages.whoGap === '8px' && messages.nameWeight === '600',
+    [messages.whoFontSize, messages.whoGap, messages.nameWeight],
+  )
+  check(
+    '助手正文占满内容宽度（与原型同宽）',
+    Math.abs(messages.answerLeftGap) <= 1 &&
+      Math.abs(messages.answerWidth - messages.contentWidth) <= 1,
+    [messages.answerLeftGap, messages.answerWidth, messages.contentWidth],
+  )
+
+  /* 3e. 模式文案三处一致：模式菜单 / 消息标签 / 输入框模式胶囊 */
+  await page.click('.mode-picker__trigger')
+  await page.waitForTimeout(150)
+  const modes = await page.evaluate(() => ({
+    menu: [...document.querySelectorAll('.mode-picker__item-label')].map((el) => el.textContent?.trim()),
+    trigger: document.querySelector('.mode-picker__trigger')?.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+    tag: document.querySelector('.msg__mode')?.textContent?.trim() ?? '',
+    whoMode: document.querySelector('.msg__who-mode')?.textContent?.trim() ?? '',
+    bodyText: document.body.innerText,
+  }))
+  check(
+    '模式菜单三项是「日常理解 / 深度理解 / 考试专注」',
+    modes.menu.join('|') === '日常理解|深度理解|考试专注',
+    modes.menu,
+  )
+  check('输入框模式胶囊也是「日常理解」', modes.trigger.includes('日常理解'), modes.trigger)
+  check('消息标签与作者行同为「日常理解」', modes.tag === '日常理解' && modes.whoMode === '日常理解', modes)
+  check('页面不再出现「日常解释」', !modes.bodyText.includes('日常解释'), modes.bodyText.slice(0, 120))
+  await page.getByRole('menuitem', { name: /日常理解/ }).click()
+  await page.waitForTimeout(150)
+
   /* 4. 顶部不再有「题目集」标签条，对话区只有对话 */
   const tabs = await page.evaluate(() => ({
     tabStrip: !!document.querySelector('.shell__tabs'),
@@ -377,6 +523,9 @@ try {
   await page.mouse.move(760, 900)
   await page.waitForTimeout(150)
   await page.screenshot({ path: path.join(SHOTS, 'prototype-parity-cold.png') })
+  await page.locator('.message-list').screenshot({
+    path: path.join(SHOTS, 'prototype-parity-messages-cold.png'),
+  })
 
   await openThemeMenu(page)
   check(
@@ -392,6 +541,9 @@ try {
   await page.mouse.move(760, 900)
   await page.waitForTimeout(150)
   await page.screenshot({ path: path.join(SHOTS, 'prototype-parity-ink.png') })
+  await page.locator('.message-list').screenshot({
+    path: path.join(SHOTS, 'prototype-parity-messages-ink.png'),
+  })
 
   await pickTheme(page, '纸墨')
   const paper = await readTheme(page)
@@ -399,6 +551,9 @@ try {
   await page.mouse.move(760, 900)
   await page.waitForTimeout(150)
   await page.screenshot({ path: path.join(SHOTS, 'prototype-parity-paper.png') })
+  await page.locator('.message-list').screenshot({
+    path: path.join(SHOTS, 'prototype-parity-messages-paper.png'),
+  })
 
   const variants = [crisp, ink, paper]
   check(

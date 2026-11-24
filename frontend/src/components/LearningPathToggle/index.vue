@@ -7,9 +7,9 @@ interface PathOption {
   label: string
 }
 
-/** C = 日常解释，A = 深度理解，B = 考试专注（与后端 learning_path 枚举一致） */
+/** C = 日常理解，A = 深度理解，B = 考试专注（与后端 learning_path 枚举一致） */
 const options: PathOption[] = [
-  { value: 'C', label: '日常解释' },
+  { value: 'C', label: '日常理解' },
   { value: 'A', label: '深度理解' },
   { value: 'B', label: '考试专注' },
 ]
