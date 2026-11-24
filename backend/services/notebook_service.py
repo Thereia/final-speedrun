@@ -33,6 +33,24 @@ LIST_ORDER = "n.is_pinned DESC, COALESCE(n.last_message_at, n.updated_at) DESC"
 FILE_STORE_DIR = Path("./uploads/files")
 
 
+def _summary_counts_sql(notebook_ref: str) -> str:
+    """文件数 / 消息数两个相关子查询的唯一出处。
+
+    notebook_ref 是 notebooks 行的引用表达式：列表里是 ``n.id``，单条查询里是
+    ``:notebook_id``，UPDATE ... RETURNING 里是 ``notebooks.id``。改统计口径只改这里。
+    """
+    return (
+        f"(SELECT COUNT(*) FROM notebook_files nf "
+        f"WHERE nf.notebook_id = {notebook_ref}) AS file_count, "
+        f"(SELECT COUNT(*) FROM messages m "
+        f"WHERE m.notebook_id = {notebook_ref}) AS message_count"
+    )
+
+
+# 上传/删文件后要推进列表排序的时间戳；file_service 在自己的事务里执行
+TOUCH_NOTEBOOK_SQL = "UPDATE notebooks SET updated_at = :now WHERE id = :notebook_id"
+
+
 class NotebookService:
     """笔记本（以及笔记本内文件关系）的用例编排。"""
 
@@ -168,10 +186,7 @@ class NotebookService:
                     text(
                         "SELECT n.id, n.title, n.created_at, n.updated_at, "
                         "       n.last_message_at, n.is_pinned, n.archived_at, "
-                        "       (SELECT COUNT(*) FROM notebook_files nf "
-                        "        WHERE nf.notebook_id = n.id) AS file_count, "
-                        "       (SELECT COUNT(*) FROM messages m "
-                        "        WHERE m.notebook_id = n.id) AS message_count "
+                        f"       {_summary_counts_sql('n.id')} "
                         "FROM notebooks n "
                         "WHERE n.user_id = :user_id "
                         f"ORDER BY {LIST_ORDER}"
@@ -189,10 +204,7 @@ class NotebookService:
             counts = (
                 await session.execute(
                     text(
-                        "SELECT (SELECT COUNT(*) FROM notebook_files nf "
-                        "        WHERE nf.notebook_id = :notebook_id) AS file_count, "
-                        "       (SELECT COUNT(*) FROM messages m "
-                        "        WHERE m.notebook_id = :notebook_id) AS message_count"
+                        f"SELECT {_summary_counts_sql(':notebook_id')}"
                     ),
                     {"notebook_id": uuid.UUID(notebook["notebook_id"])},
                 )
@@ -286,10 +298,7 @@ class NotebookService:
                         "WHERE id = :nid AND user_id = :user_id "
                         "RETURNING id, title, created_at, updated_at, "
                         "  last_message_at, is_pinned, archived_at, "
-                        "  (SELECT COUNT(*) FROM notebook_files nf "
-                        "   WHERE nf.notebook_id = notebooks.id) AS file_count, "
-                        "  (SELECT COUNT(*) FROM messages m "
-                        "   WHERE m.notebook_id = notebooks.id) AS message_count"
+                        f"  {_summary_counts_sql('notebooks.id')}"
                     ),
                     {
                         "title": normalized_title,
