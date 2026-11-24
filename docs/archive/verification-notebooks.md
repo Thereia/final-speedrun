@@ -4,7 +4,7 @@
 > 验收时间：2026-11-17 16:33–16:50（Asia/Shanghai）  
 > 被测对象：工作区改动（基于 `e07d4fa`，T1–T4 交付：新数据模型 + 笔记本/文件 API + 消息持久化 + 前端接真实 API）  
 > 环境：真实 PostgreSQL 18.7 + pgvector（`192.168.153.129:5432`）、真实 Redis（`192.168.153.129:7000`）、真实 LLM 网关（`opencode.ai/zen/go/v1`，`deepseek-v4.1-flash`）、真实 Chromium（Playwright）  
-> 原始数据：`verification-data/t11-*`；截图：`shots/35~43-t11-*.png`  
+> 原始数据：`verification-data/t11-*`；截图已删除（仓库瘦身），文中「截图 N」仅作历史索引  
 > 验收标准依据：`../adr-001-message-persistence.md` 第七节 T5
 
 ---
@@ -354,7 +354,7 @@ SELECT COUNT(*) FROM notebook_files WHERE file_id='<file_id>';
 | `t11-llm_calls_before_restart.jsonl` | 重启前每次 LLM 调用的 prompt 形状（role/长度/首块耗时） |
 | `t11-llm_calls_after_restart.jsonl` | 重启后同上；含「user → assistant（上一轮回答）→ user」三段证据 |
 
-## 附录 B：截图清单（`shots/`）
+## 附录 B：截图清单（已删除，仅作索引）
 
 | 截图 | 说明 |
 |---|---|

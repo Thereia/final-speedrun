@@ -4,7 +4,7 @@
 > 验收时间：2026-11-17 12:50–13:07（Asia/Shanghai）  
 > 被测对象：工作区改动（基于 `ee3b083`，24 个修改文件 + 19 个新增代码/测试文件，含 t1–t5 交付；本次验收另加报告与 `frontend/e2e/t6-check.mjs`）  
 > 环境：真实 PostgreSQL 18.7 + pgvector（`192.168.153.129:5432`）、真实 Redis（`192.168.153.129:7000`）、真实 LLM 网关（`opencode.ai/zen/go/v1`，`deepseek-v4.1-flash`）、真实浏览器 Chromium（Playwright）  
-> 本文所有结论都可在 `verification-data/` 与 `shots/` 里找到原始数据/截图
+> 本文所有结论都可在 `verification-data/` 里找到原始数据；截图已删除（仓库瘦身），文中「截图 N」仅作历史索引
 
 ---
 
@@ -150,7 +150,7 @@ data: {"type":"done","session_id":"11c52913-…","knowledge_points":["…"],"sel
 | 36.21 s | `compose` | 正在组织回答…（已等待 56 秒） | 0 → 8 → 45 → 65 → … |
 | 61.83 s | — | 等待区消失 | 833 |
 
-截图（`shots/`）：
+截图（已删除，文件名仅作索引）：
 
 - `24-t6-register.png` 注册页
 - `25-t6-uploaded.png` 上传成功 + 文档选中
@@ -430,6 +430,6 @@ data: {"type":"done","session_id":"c013b9e1-…","knowledge_points":["时间片�
 | `raw_frames.txt` | 一次完整 SSE 的原始帧 + 每帧到达时间 |
 | `t6_llm_calls.jsonl` | 计时包装器记录的每次 LLM 调用（开始时间、prompt 字符数、消息角色/长度、首块耗时、分块数） |
 
-截图（`shots/`）：`24-t6-register.png`、`25-t6-uploaded.png`、`26-t6-stage-waiting.png`、`27-t6-token-streaming.png`、`28-t6-answer.png`、`29-t6-sources.png`、`30-t6-followup-stage.png`、`31-t6-followup-token.png`、`32-t6-followup-answer.png`、`33-t6-after-delete.png`、`34-t6-logout.png`。
+截图（已删除，文件名仅作索引）：`24-t6-register.png`、`25-t6-uploaded.png`、`26-t6-stage-waiting.png`、`27-t6-token-streaming.png`、`28-t6-answer.png`、`29-t6-sources.png`、`30-t6-followup-stage.png`、`31-t6-followup-token.png`、`32-t6-followup-answer.png`、`33-t6-after-delete.png`、`34-t6-logout.png`。
 
 测试数据清理：本轮创建的 2 个账号（`vf125314`、`uivf891562493`）名下文档均为 0 篇；上传落盘文件数回到 7（与验收前一致）；真实库里其余 5 篇文档是既有数据，未触碰。
