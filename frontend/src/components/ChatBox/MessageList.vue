@@ -19,12 +19,13 @@ let copyTimer: ReturnType<typeof setTimeout> | null = null
 /** 打开一条来源对应的原文（PDF 定位到页；DOCX 直接打开文件）。 */
 const preview = usePreviewStore()
 
-async function openSource(source: ChatSource): Promise<void> {
+function openSource(source: ChatSource): void {
   const notebookId = chatStore.notebookId
-  if (!notebookId || !source.file_id) return
+  if (!notebookId) return
+  // 旧消息可能没有 file_id：照样打开预览，由查看器说明「没有文件信息」，而不是静默无反应
   preview.open({
     notebookId,
-    fileId: source.file_id,
+    fileId: source.file_id ?? '',
     title: source.doc_title,
     page: source.page_number ?? null,
   })
@@ -38,7 +39,11 @@ async function onAnswerClick(event: MouseEvent, message: Message): Promise<void>
   // 越界引用不跳转：它本来就不在本轮证据里
   if (target.hasAttribute('data-invalid')) return
   const number = Number(target.getAttribute('data-citation'))
-  const source = message.sources?.find((item) => (item.number ?? 0) === number)
+  const sources = message.sources ?? []
+  // 旧消息的 sources 没带 number，按编号顺序对应第 n 条
+  const source =
+    sources.find((item) => (item.number ?? 0) === number) ??
+    (sources.every((item) => item.number == null) ? sources[number - 1] : undefined)
   if (source) await openSource(source)
 }
 

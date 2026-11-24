@@ -29,7 +29,7 @@ async function load(): Promise<void> {
   src.value = ''
   error.value = null
   const target = preview.target
-  if (!target || !isPdf.value) {
+  if (!target || !isPdf.value || !target.fileId) {
     return
   }
 
@@ -85,7 +85,10 @@ async function openInNewTab(): Promise<void> {
     </header>
 
     <div class="source-viewer__body">
-      <p v-if="!isPdf" class="source-viewer__hint">
+      <p v-if="!preview.target.fileId" class="source-viewer__hint">
+        这条旧引用没有文件信息，回不到原文；编号与片段文字仍以正文为准。
+      </p>
+      <p v-else-if="!isPdf" class="source-viewer__hint">
         DOCX 暂不支持在线预览。
         <button type="button" class="source-viewer__link" @click="openInNewTab">
           在新标签打开

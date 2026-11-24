@@ -205,7 +205,7 @@ cd backend
 - `e2e`：保留标记，留给真进程 + 真 LLM 的用例
 
 ```bash
-cd frontend && pnpm test     # 33 个文件 / 234 条
+cd frontend && pnpm test     # 33 个文件 / 235 条
 cd frontend && pnpm build    # 构建即校验（vue-tsc 类型 + 产物）
 ```
 

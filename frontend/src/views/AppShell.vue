@@ -614,6 +614,23 @@ watch(
   .shell__side {
     display: none;
   }
+
+  /* 窄屏不再把右栏藏死：点引用时以抽屉形式盖在右侧，关掉就退回两栏 */
+  .shell__side--preview {
+    position: fixed;
+    top: 54px;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    display: flex;
+    width: min(520px, 92vw);
+    border-left: 1px solid var(--color-border);
+    box-shadow: -16px 0 40px rgba(20, 24, 30, 0.18);
+  }
+
+  .shell__side--preview :deep(.file-panel) {
+    display: none;
+  }
 }
 
 @media (max-width: 900px) {
