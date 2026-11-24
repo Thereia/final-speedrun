@@ -1,7 +1,7 @@
 """笔记本用例编排：创建 / 列表 / 详情 / 改名 / 置顶 / 归档 / 删除。
 
 「会话」这一层已经合并进笔记本：一个笔记本就是一段对话，置顶、归档、重命名、
-删除都落在 notebooks 上，列表排序也由本模块统一口径（见 LIST_ORDER）。
+删除都落在 notebooks 上，列表排序口径在 storage/notebook_repository.py（LIST_ORDER）。
 网页层只做参数与身份注入，归属校验、文件计数、引用计数清理都在这里。
 只服务新模型（notebooks / files / notebook_files / chunks / messages）——旧
 documents 链路已在 T3 删除，`migrations/002_drop_legacy_tables.py` 负责清理旧表。
@@ -14,46 +14,30 @@ from datetime import datetime
 from pathlib import Path
 
 import structlog
-from sqlalchemy import text
 
 from exceptions import NotFoundException, ValidationError
 from services.file_store import FILE_STORE_DIR, delete_orphaned_file, remove_stored_file
 from storage.database import get_session
-from storage.queries import chunk_count_sql
+from storage.notebook_repository import NotebookRepository
+from storage.notebook_repository import TOUCH_NOTEBOOK_SQL  # noqa: F401  (兼容旧导入)
 
 logger = structlog.get_logger()
 
 TITLE_MAX_LENGTH = 200
 
-# 列表排序口径（唯一一处）：置顶优先，其次「最近消息时间」，没聊过的回落到
-# updated_at（上传/改名会把 updated_at 顶起来，所以新建的空笔记本也排得上去）。
-# 聊天只写 last_message_at，不写 updated_at；两者别混。
-LIST_ORDER = "n.is_pinned DESC, COALESCE(n.last_message_at, n.updated_at) DESC"
-
-
-def _summary_counts_sql(notebook_ref: str) -> str:
-    """文件数 / 消息数两个相关子查询的唯一出处。
-
-    notebook_ref 是 notebooks 行的引用表达式：列表里是 ``n.id``，单条查询里是
-    ``:notebook_id``，UPDATE ... RETURNING 里是 ``notebooks.id``。改统计口径只改这里。
-    """
-    return (
-        f"(SELECT COUNT(*) FROM notebook_files nf "
-        f"WHERE nf.notebook_id = {notebook_ref}) AS file_count, "
-        f"(SELECT COUNT(*) FROM messages m "
-        f"WHERE m.notebook_id = {notebook_ref}) AS message_count"
-    )
-
-
-# 上传/删文件后要推进列表排序的时间戳；file_service 在自己的事务里执行
-TOUCH_NOTEBOOK_SQL = "UPDATE notebooks SET updated_at = :now WHERE id = :notebook_id"
-
 
 class NotebookService:
     """笔记本（以及笔记本内文件关系）的用例编排。"""
 
-    def __init__(self, session_factory=get_session, file_store_dir=None) -> None:
+    def __init__(
+        self,
+        session_factory=get_session,
+        file_store_dir=None,
+        repository: NotebookRepository | None = None,
+    ) -> None:
         self._session = session_factory
+        # SQL 在 storage/notebook_repository.py；这里只做校验、编排与错误映射。
+        self.repository = repository or NotebookRepository()
         self.file_store_dir = (
             Path(file_store_dir) if file_store_dir is not None else FILE_STORE_DIR
         )
@@ -114,16 +98,7 @@ class NotebookService:
         """
         nid = self._parse_uuid(notebook_id)
         async with self._session() as session:
-            row = (
-                await session.execute(
-                    text(
-                        "SELECT id, user_id, title, created_at, updated_at, "
-                        "       is_pinned, archived_at, last_message_at "
-                        "FROM notebooks WHERE id = :notebook_id AND user_id = :user_id"
-                    ),
-                    {"notebook_id": nid, "user_id": user_id},
-                )
-            ).mappings().first()
+            row = await self.repository.get(session, nid, user_id)
 
         if row is None:
             raise NotFoundException("笔记本不存在")
@@ -148,13 +123,12 @@ class NotebookService:
         now = datetime.utcnow()
 
         async with self._session() as session:
-            await session.execute(
-                text(
-                    "INSERT INTO notebooks "
-                    "(id, user_id, title, created_at, updated_at, is_pinned) "
-                    "VALUES (:id, :user_id, :title, :now, :now, false)"
-                ),
-                {"id": notebook_id, "user_id": user_id, "title": title, "now": now},
+            await self.repository.create(
+                session,
+                notebook_id=notebook_id,
+                user_id=user_id,
+                title=title,
+                now=now,
             )
 
         logger.info(
@@ -173,25 +147,13 @@ class NotebookService:
         }
 
     async def list_for_user(self, user_id: str) -> list[dict]:
-        """当前用户的笔记本列表：排序口径见 LIST_ORDER。
+        """当前用户的笔记本列表：排序口径见 repository 的 LIST_ORDER。
 
         已归档的笔记本**照样返回**（is_archived=True）：前端自己分组，服务端不帮它
         过滤，排序口径也不因归档而变。
         """
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT n.id, n.title, n.created_at, n.updated_at, "
-                        "       n.last_message_at, n.is_pinned, n.archived_at, "
-                        f"       {_summary_counts_sql('n.id')} "
-                        "FROM notebooks n "
-                        "WHERE n.user_id = :user_id "
-                        f"ORDER BY {LIST_ORDER}"
-                    ),
-                    {"user_id": user_id},
-                )
-            ).mappings().all()
+            rows = await self.repository.list_for_user(session, user_id)
 
         return [self._summary(row) for row in rows]
 
@@ -199,31 +161,12 @@ class NotebookService:
         notebook = await self.require_notebook(notebook_id, user_id)
 
         async with self._session() as session:
-            counts = (
-                await session.execute(
-                    text(
-                        f"SELECT {_summary_counts_sql(':notebook_id')}"
-                    ),
-                    {"notebook_id": uuid.UUID(notebook["notebook_id"])},
-                )
-            ).mappings().one()
-
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT nf.file_id, "
-                        "       COALESCE(nf.display_name, f.original_filename) AS title, "
-                        "       f.doc_type, f.category, "
-                        f"       {chunk_count_sql('nf.file_id')}, "
-                        "       nf.added_at, nf.is_enabled "
-                        "FROM notebook_files nf "
-                        "JOIN files f ON f.id = nf.file_id "
-                        "WHERE nf.notebook_id = :notebook_id "
-                        "ORDER BY nf.added_at"
-                    ),
-                    {"notebook_id": uuid.UUID(notebook["notebook_id"])},
-                )
-            ).mappings().all()
+            counts = await self.repository.counts(
+                session, uuid.UUID(notebook["notebook_id"])
+            )
+            rows = await self.repository.list_files(
+                session, uuid.UUID(notebook["notebook_id"])
+            )
 
         return {
             "notebook_id": notebook["notebook_id"],
@@ -260,51 +203,22 @@ class NotebookService:
     ) -> dict:
         """改标题 / 置顶 / 归档状态（只改传入的字段），返回更新后的摘要。
 
-        title 与 is_pinned 走 COALESCE：「没传」= NULL = 保持原值，false 是有效值。
-        archived_at 不能这么写——取消归档要把列写回 NULL，而 COALESCE 的 NULL
-        语义正好是「保持原值」。所以用 CASE 区分三态：没传保持、true 写当前时间、
-        false 写 NULL。CAST 不能省：asyncpg 无法推断 NULL 参数的类型。
-
-        时间用 now() AT TIME ZONE 'UTC' 而不是裸 now()：now() 是 timestamptz，直接
-        存进 timestamp 列会按服务器 TimeZone 换算（本机是 +08），与 created_at
-        （Python utcnow）差一个时区。这里固定成 UTC 的 naive 时间，同表同一把尺子。
-
-        改标题同时把 updated_at 顶到当前时间（重命名是一次主动编辑）；置顶 / 归档
-        不算编辑，不动 updated_at，否则一次「归档」会把排序口径里的回落时间改掉。
+        三态语义（NULL = 保持原值、false 是有效值）与 UTC 时间口径的 SQL 细节
+        见 storage/notebook_repository.py；这里只做标题校验与 404 映射。
         """
         notebook = await self.require_notebook(notebook_id, user_id)
         nid = uuid.UUID(notebook["notebook_id"])
         normalized_title = self._normalize_title(title) if title is not None else None
 
         async with self._session() as session:
-            row = (
-                await session.execute(
-                    text(
-                        "UPDATE notebooks "
-                        "SET title = COALESCE(CAST(:title AS varchar), title), "
-                        "    updated_at = CASE WHEN CAST(:title AS varchar) IS NULL "
-                        "        THEN updated_at "
-                        "        ELSE now() AT TIME ZONE 'UTC' END, "
-                        "    is_pinned = COALESCE(CAST(:is_pinned AS boolean), is_pinned), "
-                        "    archived_at = CASE CAST(:is_archived AS boolean) "
-                        "        WHEN true THEN now() AT TIME ZONE 'UTC' "
-                        "        WHEN false THEN NULL "
-                        "        ELSE archived_at "
-                        "    END "
-                        "WHERE id = :nid AND user_id = :user_id "
-                        "RETURNING id, title, created_at, updated_at, "
-                        "  last_message_at, is_pinned, archived_at, "
-                        f"  {_summary_counts_sql('notebooks.id')}"
-                    ),
-                    {
-                        "title": normalized_title,
-                        "is_pinned": is_pinned,
-                        "is_archived": is_archived,
-                        "nid": nid,
-                        "user_id": user_id,
-                    },
-                )
-            ).mappings().first()
+            row = await self.repository.update(
+                session,
+                notebook_id=nid,
+                user_id=user_id,
+                title=normalized_title,
+                is_pinned=is_pinned,
+                is_archived=is_archived,
+            )
 
         # 归属判定之后行被并发删掉：结果与「本来就没有」一致
         if row is None:
@@ -335,24 +249,8 @@ class NotebookService:
         orphan_paths: list[str] = []
 
         async with self._session() as session:
-            file_ids = [
-                row[0]
-                for row in (
-                    await session.execute(
-                        text(
-                            "SELECT DISTINCT file_id FROM notebook_files "
-                            "WHERE notebook_id = :notebook_id"
-                        ),
-                        {"notebook_id": nid},
-                    )
-                ).all()
-            ]
-
-            # messages / generation_runs / notebook_files 由外键 ON DELETE CASCADE 带走
-            await session.execute(
-                text("DELETE FROM notebooks WHERE id = :notebook_id"),
-                {"notebook_id": nid},
-            )
+            file_ids = await self.repository.file_ids(session, nid)
+            await self.repository.delete(session, nid)
 
             for file_id in file_ids:
                 deleted, file_path = await delete_orphaned_file(
