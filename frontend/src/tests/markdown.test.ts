@@ -60,21 +60,34 @@ describe('markdown 渲染', () => {
     expect(html).toContain('$100')
   })
 
-  it('把 [1] 这样的引用编号渲染成可点链接', () => {
-    const html = renderMarkdown('结论见 [1]，另见 [12]。')
+  it('把 [E1] 渲染成显示为 [1] 的可点链接', () => {
+    const html = renderMarkdown('结论见 [E1]，另见 [E12]。')
     expect(html).toContain('class="citation"')
     expect(html).toContain('data-citation="1"')
     expect(html).toContain('data-citation="12"')
+    expect(html).toContain('>[1]</a>')
+  })
+
+  it('旧数据里的裸 [1] 只有编号在本轮来源里才链接', () => {
+    const linked = renderMarkdown('结论见 [1]，另见 [2]。', [], [1])
+    expect(linked).toContain('data-citation="1"')
+    expect(linked).not.toContain('data-citation="2"')
+    expect(linked).toContain('[2]')
+  })
+
+  it('列表序号 [1] 不会被当成引用', () => {
+    const html = renderMarkdown('1. 第一条\n2. 第二条')
+    expect(html).not.toContain('data-citation')
   })
 
   it('不拆 markdown 链接 [1](url)', () => {
-    const html = renderMarkdown('[1](https://example.com)')
+    const html = renderMarkdown('[1](https://example.com)', [], [1])
     expect(html).toContain('href="https://example.com"')
     expect(html).not.toContain('data-citation')
   })
 
   it('越界引用只加 data-invalid，不改正文', () => {
-    const html = renderMarkdown('结论 [1]，另一处 [9]。', [9])
+    const html = renderMarkdown('结论 [1]，另一处 [9]。', [9], [1, 9])
     expect(html).toContain('data-citation="1"')
     expect(html).toContain('data-citation="9" data-invalid="true"')
     // 正文文字没有被改写，只是角标多了标记

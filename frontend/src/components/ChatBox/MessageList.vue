@@ -39,6 +39,20 @@ async function onAnswerClick(event: MouseEvent, message: Message): Promise<void>
   if (source) await openSource(source)
 }
 
+/**
+ * 本条消息允许被链接的引用编号。
+ *
+ * 新回答由后端下发编号；旧数据的 sources 可能没带 number，就按顺序 1..n 兜底。
+ * 一条来源都没有时返回空数组：裸 [1] 只当普通文字，不制造死链。
+ */
+function knownCitations(message: Message): number[] {
+  const sources = message.sources ?? []
+  const numbers = sources
+    .map((source) => source.number)
+    .filter((number): number is number => typeof number === 'number')
+  return numbers.length > 0 ? numbers : sources.map((_, index) => index + 1)
+}
+
 function clearCopyTimer(): void {
   if (copyTimer !== null) {
     clearTimeout(copyTimer)
@@ -181,7 +195,7 @@ onMounted(scrollToBottom)
         <div
           v-if="message.role === 'assistant'"
           class="md-body"
-          v-html="renderMarkdown(message.content, message.invalidCitations)"
+          v-html="renderMarkdown(message.content, message.invalidCitations, knownCitations(message))"
           @click="onAnswerClick($event, message)"
         />
         <p v-else class="msg__text">{{ message.content }}</p>

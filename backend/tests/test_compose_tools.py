@@ -462,10 +462,10 @@ def test_processing_tool_prompt_requires_evidence_even_when_empty(monkeypatch):
     assert "（本轮没有检索到任何片段）" in captured["prompt"]
     assert "资料未覆盖" in captured["prompt"]
 
-def test_invalid_citations_are_marked_not_rewritten(monkeypatch):
-    """正文里的越界编号只记录、不改写；合法编号不受影响。"""
+def test_invalid_citations_are_dropped_at_stream(monkeypatch):
+    """越界编号在流式出口直接丢掉；合法编号原样保留。"""
     monkeypatch.setattr(
-        nodes, "_llm", _FakeLLM([[("text", "结论见 [1]，另一处 [9]。")]])
+        nodes, "_llm", _FakeLLM([[("text", "结论见 [E1]，另一处 [E9]。")]])
     )
     monkeypatch.setattr(
         nodes,
@@ -475,5 +475,22 @@ def test_invalid_citations_are_marked_not_rewritten(monkeypatch):
 
     out = _run_graph(_state())
 
-    assert out["final_response"] == "结论见 [1]，另一处 [9]。"
+    assert out["final_response"] == "结论见 [E1]，另一处 。"
     assert out["invalid_citations"] == [9]
+
+
+def test_bare_bracket_numbers_are_not_citations(monkeypatch):
+    """模型写成 [1] 时只是普通文字，不当作引用、也不会被删。"""
+    monkeypatch.setattr(
+        nodes, "_llm", _FakeLLM([[("text", "1. 第一条\n2. 第二条 [1]")]])
+    )
+    monkeypatch.setattr(
+        nodes,
+        "_ingestion",
+        _FakeIngestion([{"doc_title": "讲义", "page_number": 1, "content": "原文"}]),
+    )
+
+    out = _run_graph(_state())
+
+    assert out["final_response"] == "1. 第一条\n2. 第二条 [1]"
+    assert out["invalid_citations"] == []

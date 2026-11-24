@@ -221,8 +221,8 @@ def test_compose_feeds_numbered_evidence_not_tool_outputs(monkeypatch):
     asyncio.run(nodes_mod.compose_response(state))
 
     prompt = captured["body"]["messages"][-1]["content"]
-    assert "[1] 讲义 · 第 3 页" in prompt
-    assert "[2] 讲义 · 页码未知" in prompt
+    assert "[E1] 讲义 · 第 3 页" in prompt
+    assert "[E2] 讲义 · 页码未知" in prompt
     assert "资料里没有找到相关内容" in prompt
     assert "工具复述的内容" not in prompt
 

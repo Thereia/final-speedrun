@@ -167,15 +167,34 @@ function katexPlugin(md: MarkdownIt): void {
  * 只认「[数字] 且后面不是 (」：markdown 链接 `[1](url)` 的方括号也长这样，
  * 但它是链接文本，不能拆。代码块里的方括号不会被行内规则碰到，天然排除。
  */
+/**
+ * 新协议写 `[E3]`；旧数据里的裸 `[1]` 只有在「编号确实在本条消息的来源里」时才算引用，
+ * 否则当普通文字（列表序号、代码下标不会被误渲染成死链）。
+ * 当前消息的合法编号通过 renderMarkdown 的第三个参数临时挂在这里——md.render 是同步的。
+ */
+let citationContext: Set<number> | null = null
+
+function pushCitation(state: StateInline, number: string): void {
+  const token = state.push('citation', 'a', 0)
+  token.content = number
+}
+
 function citationInline(state: StateInline, silent: boolean): boolean {
-  const match = /^\[(\d{1,3})\]/.exec(state.src.slice(state.pos))
-  if (!match) return false
-  if (state.src[state.pos + match[0].length] === '(') return false
-  if (!silent) {
-    const token = state.push('citation', 'a', 0)
-    token.content = match[1]
+  const rest = state.src.slice(state.pos)
+
+  const explicit = /^\[E(\d{1,3})\]/.exec(rest)
+  if (explicit) {
+    if (rest[explicit[0].length] === '(') return false
+    if (!silent) pushCitation(state, explicit[1])
+    state.pos += explicit[0].length
+    return true
   }
-  state.pos += match[0].length
+
+  const legacy = /^\[(\d{1,3})\]/.exec(rest)
+  if (!legacy || !citationContext?.has(Number(legacy[1]))) return false
+  if (rest[legacy[0].length] === '(') return false
+  if (!silent) pushCitation(state, legacy[1])
+  state.pos += legacy[0].length
   return true
 }
 
@@ -223,8 +242,16 @@ function normalizeBoldPunctuation(source: string): string {
 export function renderMarkdown(
   content: string,
   invalidCitations: number[] = [],
+  knownCitations: number[] = [],
 ): string {
-  let html = md.render(normalizeBoldPunctuation(content))
+  const previousContext = citationContext
+  citationContext = new Set(knownCitations)
+  let html: string
+  try {
+    html = md.render(normalizeBoldPunctuation(content))
+  } finally {
+    citationContext = previousContext
+  }
   for (const n of invalidCitations) {
     html = html
       .split(`data-citation="${n}"`)

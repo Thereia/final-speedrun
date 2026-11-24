@@ -249,7 +249,7 @@ def _format_snippet(row: dict) -> str:
         if row.get("page_number") is not None
         else "页码未知"
     )
-    return f"[{row.get('number')}] {row.get('doc_title') or '资料'} · {page}\n{row.get('content') or ''}"
+    return f"[E{row.get('number')}] {row.get('doc_title') or '资料'} · {page}\n{row.get('content') or ''}"
 
 
 def _normalized_evidence(state: AgentState) -> list[dict]:
@@ -309,7 +309,8 @@ def _build_messages(state: AgentState, evidence: list[dict]) -> list[dict]:
 
 要求：
 - 只能使用上面的片段作为事实依据；片段里没写的，直接说「资料里没有找到相关内容」，不要用常识补
-- 引用具体内容时在句末标编号，例如 [1]；编号必须是上面出现过的
+- 引用具体内容时在句末用 `[E编号]`，例如 `[E1]`；编号必须是上面出现过的
+- 列举用 `1.` 或 `-`，不要用 `[n]` 这种写法（会被当成引用）
 - 如果这些片段不足以回答，可以调用 search_evidence 再检索（最多 {MAX_EXTRA_SEARCHES} 次）
 {exam_hint}
 - 需要换一种讲法时可调用讲解 / 类比 / 对比 / 考点工具；它们同样只能依据上面的片段
@@ -321,6 +322,60 @@ def _build_messages(state: AgentState, evidence: list[dict]) -> list[dict]:
 - 如果用户只是问候、感谢或闲聊，直接简短回应（例如「你好，有什么想学的？」），不要引用资料、不要套用回答结构""",
     }
     return [*history, instruction, *state.get("tool_messages", [])]
+
+
+
+class _CitationFilter:
+    """流式出口：只放行本轮登记过的 `[E编号]`。
+
+    模型仍可能写出不存在的编号；与其让它流到界面上再标红，不如在这里整段丢掉。
+    遇到 `[` 先看是不是 `[E…]` 的开头：不是就立刻放行，是就缓冲到 `]` 再判定。
+    缓冲最多几个字符，不影响首字延迟。
+    """
+
+    _CITATION = re.compile(r"\[E(\d+)\]")
+    _PARTIAL = re.compile(r"\[E?\d*")
+
+    def __init__(self, known: set[int]) -> None:
+        self._known = known
+        self._buffer = ""
+        self.removed: list[int] = []
+
+    def feed(self, text: str) -> str:
+        data = self._buffer + text
+        self._buffer = ""
+        out: list[str] = []
+        index = 0
+        while index < len(data):
+            char = data[index]
+            if char != "[":
+                out.append(char)
+                index += 1
+                continue
+
+            match = self._CITATION.match(data, index)
+            if match:
+                number = int(match.group(1))
+                if number in self._known:
+                    out.append(match.group(0))
+                else:
+                    self.removed.append(number)
+                index = match.end()
+                continue
+
+            rest = data[index:]
+            if self._PARTIAL.fullmatch(rest):
+                # 可能是被 token 切开的引用，先留着
+                self._buffer = rest
+                break
+
+            out.append(char)
+            index += 1
+        return "".join(out)
+
+    def flush(self) -> str:
+        rest, self._buffer = self._buffer, ""
+        return rest
 
 
 async def compose_response(
@@ -344,16 +399,25 @@ async def compose_response(
     sentinel = object()
     round_text: list[str] = []
     calls: list[dict] = []
+    known = {int(row["number"]) for row in evidence if row.get("number")}
+    citation_filter = _CitationFilter(known)
     while True:
         item = await asyncio.to_thread(next, iterator, sentinel)
         if item is sentinel:
             break
         kind, payload = item
         if kind == "text":
-            round_text.append(payload)
-            _emit(writer, events.token(payload))
+            chunk = citation_filter.feed(payload)
+            if chunk:
+                round_text.append(chunk)
+                _emit(writer, events.token(chunk))
         else:
             calls = payload
+
+    tail = citation_filter.flush()
+    if tail:
+        round_text.append(tail)
+        _emit(writer, events.token(tail))
 
     draft = state.get("draft_text", "") + "".join(round_text)
 
@@ -364,21 +428,22 @@ async def compose_response(
             "retrieved_context": evidence,
             "pending_tool_calls": calls,
             "draft_text": draft,
+            "invalid_citations": [
+                *state.get("invalid_citations", []),
+                *citation_filter.removed,
+            ],
         }
 
     if not draft.strip():
         raise RuntimeError("模型没有返回任何内容")
 
-    # 引用校验：只认本轮登记簿里的编号。越界只标记（进 done 帧 + 前端样式），
-    # 不改写已经流出的正文。
-    known = {int(row["number"]) for row in evidence if row.get("number")}
-    cited = {int(n) for n in re.findall(r"\[(\d+)\]", draft)}
-    invalid = sorted(cited - known)
-    if invalid:
+    # 越界编号已经在流式出口丢弃；这里只把「丢了哪些」累积进状态，供 done 帧展示
+    invalid = [*state.get("invalid_citations", []), *citation_filter.removed]
+    if citation_filter.removed:
         logger.warning(
             "invalid_citations",
             conversation_id=state["conversation_id"],
-            invalid=invalid,
+            removed=sorted(set(citation_filter.removed)),
             known=sorted(known),
         )
 
