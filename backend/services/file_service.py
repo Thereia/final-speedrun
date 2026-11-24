@@ -22,7 +22,12 @@ from sqlalchemy.exc import IntegrityError
 
 from exceptions import NotFoundException, ValidationError
 from parsers.ingestion import FileIngestionService
-from services.notebook_service import FILE_STORE_DIR, NotebookService, notebook_service
+from services.notebook_service import (
+    FILE_STORE_DIR,
+    TOUCH_NOTEBOOK_SQL,
+    NotebookService,
+    notebook_service,
+)
 from storage.database import get_session
 
 logger = structlog.get_logger()
@@ -241,10 +246,7 @@ class FileService:
                         orphan_path = deleted[0]
 
                 await session.execute(
-                    text(
-                        "UPDATE notebooks SET updated_at = :now "
-                        "WHERE id = :notebook_id"
-                    ),
+                    text(TOUCH_NOTEBOOK_SQL),
                     {"now": datetime.utcnow(), "notebook_id": nid},
                 )
 
@@ -381,7 +383,7 @@ class FileService:
     async def _touch_notebook(self, notebook_id: str) -> None:
         async with self._session() as session:
             await session.execute(
-                text("UPDATE notebooks SET updated_at = :now WHERE id = :notebook_id"),
+                text(TOUCH_NOTEBOOK_SQL),
                 {"now": datetime.utcnow(), "notebook_id": uuid.UUID(notebook_id)},
             )
 
