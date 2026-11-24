@@ -25,5 +25,6 @@ graphify god-nodes --top 10            # 连接最多的符号（改动影响面
 graphify extract . --code-only && graphify cluster-only . --no-label
 ```
 
-图数据在 `graphify-out/graph.json`，`graphify-out/GRAPH_REPORT.md` 用于整体架构浏览。
+图数据在本地 `graphify-out/`（**不入库**，随代码变动会过时）：查之前先按上面的命令重建，
+`GRAPH_REPORT.md` 只用于整体架构浏览，不要当成当前事实。
 文档/图片的语义抽取需要 LLM 后端 Key（当前环境只有智谱 key，graphify 不支持），因此不要尝试建语义图。

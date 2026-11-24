@@ -44,11 +44,11 @@
 
 | 文档 | 性质 |
 |---|---|
-| 本文 `STATUS.md` | **当前事实**，改动后优先更新这里 |
-| `ROADMAP.md` | 待办台账 + 决策记录（历史） |
+| `STATUS.md` | **当前事实**，改动后优先更新这里 |
+| `PRODUCT.md` | 产品定义（目标口径，不是现状） |
+| `ui-spec.md` | 界面规格（目标形态） |
+| `ROADMAP.md` | 待办台账 + 决策记录 |
 | `adr-002-agent-pipeline.md` | 已接受的架构决策 + 实现备注 |
 | `adr-001-message-persistence.md` | 为什么不用 checkpointer（仍然有效） |
-| `agent-audit.md` / `e2e-baseline.md` | 改造前基线（历史） |
-| `agent-audit-rerun.md` | 改造后复跑证据（当前） |
-| `handoff-2026-11-23.md` | 上一次会话交接（历史） |
-| `review-fresh-user.md` | 陌生用户走查（历史，见文首说明） |
+| `prototype/` | 界面静态原型（假数据，不参与构建与测试） |
+| `archive/` | 历史材料：调研、评审、走查、基线、复跑证据、旧交接与截图 |

@@ -13,36 +13,16 @@ frontend/.vite/
 frontend/dist/
 backend/frontend/dist/
 
-# Build artifacts
-*.pyc
-*.pyo
-__pycache__/
-dist/
-build/
+# graphify 生成物（可重跑，不入库）
+graphify-out/
 
-# graphify — keep report and graph, skip cache and AST blobs
-graphify-out/cache/
-graphify-out/.graphify_analysis.json
-graphify-out/.graphify_root
+# 运行时数据
+backend/uploads/
+frontend/shots/
 
-# Docker
-.dockerignore
-
-# OS
-.DS_Store
-Thumbs.db
-
-# IDE
+# IDE / OS
 .idea/
 .vscode/
 *.swp
-
-# Playwright 走查截图与临时脚本产物
-frontend/shots/
-
-# 用户上传的原始文件（运行时数据，不入库）
-backend/uploads/
-
-# Playwright 走查截图
-frontend/shots/
-graphify-out/cache/
+.DS_Store
+Thumbs.db

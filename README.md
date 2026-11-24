@@ -1,6 +1,6 @@
 # Final Speedrun
 
-上传自己的课件与试卷，**只根据材料**回答问题的学习助手。单仓应用：FastAPI + LangGraph + PostgreSQL/pgvector + Vue 3，前后端同源部署。
+上传自己的课件与试卷，**优先依据材料**回答、结论可核验的学习助手。单仓应用：FastAPI + LangGraph + PostgreSQL/pgvector + Vue 3，前后端同源部署。
 
 > 当前能力、测试数字与未完成项见 **[docs/STATUS.md](docs/STATUS.md)**（唯一事实源）。历史过程见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 
@@ -243,13 +243,14 @@ docs/                    # STATUS、ROADMAP、ADR、审计与交接
 
 ## 文档
 
-- [docs/STATUS.md](docs/STATUS.md) —— **当前事实**（能力、数字、未完成）
-- [docs/ROADMAP.md](docs/ROADMAP.md) —— 待办台账 + 决策记录（含历史）
+- [docs/STATUS.md](docs/STATUS.md) —— **当前事实**：能力、数字、未完成
+- [docs/PRODUCT.md](docs/PRODUCT.md) —— 产品定义：定位、证据等级、三模式、不做清单
+- [docs/ui-spec.md](docs/ui-spec.md) —— 界面规格（harness 单页三栏）
+- [docs/ROADMAP.md](docs/ROADMAP.md) —— 待办台账 + 决策记录
 - [docs/adr-002-agent-pipeline.md](docs/adr-002-agent-pipeline.md) —— 当前 agent 架构决策
 - [docs/adr-001-message-persistence.md](docs/adr-001-message-persistence.md) —— 为什么不用 checkpointer
-- [docs/agent-audit-rerun.md](docs/agent-audit-rerun.md) —— 改造后 6 用例复跑
-- [docs/agent-audit.md](docs/agent-audit.md) / [docs/e2e-baseline.md](docs/e2e-baseline.md) —— 改造前基线（历史）
-- [docs/handoff-2026-11-23.md](docs/handoff-2026-11-23.md) —— 上一次会话交接
+- [docs/prototype/harness-v1.html](docs/prototype/harness-v1.html) —— 界面静态原型（假数据，不接后端）
+- [docs/archive/](docs/archive/) —— 历史材料：调研、评审、走查、基线、复跑证据、旧交接
 
 ## License
 

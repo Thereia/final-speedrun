@@ -1,0 +1,19 @@
+# 构建上下文瘦身 + 防止本地产物/密钥进镜像
+# 注意：frontend/node_modules 被排除后，Stage 1 的 `COPY frontend/ ./` 不会覆盖已安装依赖；
+# 但 frontend/pnpm-workspace.yaml 与 pnpm-lock.yaml 必须保留（--frozen-lockfile 依赖它们）。
+backend/.venv
+backend/__pycache__
+**/__pycache__
+**/*.pyc
+frontend/node_modules
+frontend/.vite
+# 本地跑 pnpm build 会生成 backend/frontend/dist，镜像里的这份只能来自 Stage 1
+backend/frontend/dist
+frontend/dist
+# 本地运行时写入的上传文件
+backend/uploads
+# 密钥只从运行环境注入（compose environment），不烤进镜像
+backend/.env
+graphify-out
+.git
+.agents

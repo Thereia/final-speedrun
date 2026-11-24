@@ -2,7 +2,7 @@
 
 > 这份文件是本项目的**唯一待办台账**。新会话接手前先读这里，不要凭记忆推断进度。
 > 押后的事项必须写清「为什么押后」，否则半年后会有人重复决定一次。
-> 已完成项与各批次记录已移入 [docs/roadmap-history.md](roadmap-history.md)（2026-11-19 清理）。
+> 已完成项与各批次记录已移入 [docs/archive/roadmap-history.md](archive/roadmap-history.md)（2026-11-19 清理）。
 >
 > 最后更新：2026-11-23
 > **当前能力与数字以 [STATUS.md](STATUS.md) 为准**；本文是待办与决策历史，不是现状快照。
@@ -12,8 +12,8 @@
 ## 一、当前状态
 
 - 测试：后端默认 `pytest` **260 passed / 7s**（不碰真库），`-m integration` **59 / 16s**，全量 **319**；前端 34 文件 / **238 条**；`pnpm build` 通过
-- 真实链路基线（2026-11-19）：写入语义（取消 / 重新生成 / 重启持久化）**可靠**；回答的证据链**断裂**，见 [docs/e2e-baseline.md](e2e-baseline.md)
-- Agent 取证（2026-11-21）：6 用例 3 通过 / 2 部分 / 1 不通过，首字 28.8–40.9s；三次漏答定位到截断与「工具→compose」断点，见 [docs/agent-audit.md](agent-audit.md)
+- 真实链路基线（2026-11-19）：写入语义（取消 / 重新生成 / 重启持久化）**可靠**；回答的证据链**断裂**，见 [docs/archive/e2e-baseline.md](archive/e2e-baseline.md)
+- Agent 取证（2026-11-21）：6 用例 3 通过 / 2 部分 / 1 不通过，首字 28.8–40.9s；三次漏答定位到截断与「工具→compose」断点，见 [docs/archive/agent-audit.md](archive/agent-audit.md)
 - 甲轨（非 agent 外壳）：**已完成**——基线、README、多 worker、会话归档、账号设置、共享弹层、正文宽度、测试分层、夹具抽取、健康检查免限流、原文定位地基。剩 Docker（等构建环境）与原文定位入口（归乙轨）
 - 最大未解问题：compose 读不到检索原文 + extract_kp 的 2000 字截断把「没看到」写成「材料没有」（乙轨要解决的两件事）
 
@@ -29,9 +29,9 @@
 | 4 | 长会话压缩 | 现在按 token 预算截断够用；要额外 LLM 调用与摘要失效处理 | 2 天 |
 | 5 | 引入 LangGraph checkpointer | 触发条件：需要中途暂停 / 人工确认 / 从断点恢复。现在是「生成 ↔ 工具」的小环，没有人工确认点；一旦引入会与 messages 表形成两份事实，必须先解决 ADR-001 的冲突 | 1 天 |
 
-本轮已完成、不再列入：原文定位地基（`433776f`、`ac0214b`）、测试夹具抽取（`e3e880c`）、健康检查免限流（`05c3d0b`）。明细见 [docs/roadmap-history.md](roadmap-history.md) 末节。
+本轮已完成、不再列入：原文定位地基（`433776f`、`ac0214b`）、测试夹具抽取（`e3e880c`）、健康检查免限流（`05c3d0b`）。明细见 [docs/archive/roadmap-history.md](archive/roadmap-history.md) 末节。
 
-押后项的完整理由（job 化的三点约束、checkpointer 的触发条件、长会话压缩的取舍、原文视图的地基）见 [docs/roadmap-history.md](roadmap-history.md) 的 §三。
+押后项的完整理由（job 化的三点约束、checkpointer 的触发条件、长会话压缩的取舍、原文视图的地基）见 [docs/archive/roadmap-history.md](archive/roadmap-history.md) 的 §三。
 
 ---
 
