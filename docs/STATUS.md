@@ -25,12 +25,12 @@
 | 超时/重试 | 首字 90s、分片 90s、整轮 240s；text/json 对连接/超时/429/5xx 重试 2 次，4xx 不重试，流式不重试 |
 | 事件 | SSE 每帧 `seq`，`done` 带 `last_seq`；新增 `tool_call` / `tool_result`；前端校验完整性 |
 | 学习模式 | A 深度理解 / B 考试专注 / C 日常解释；**目前只改变回答结构**，检索与工具相同 |
-| 偏好 | 模块保留，学习暂停；已清空数据与缓存，注入为空（等 Hermes 重做） |
+| 偏好 | 每 6 个用户回合后台复盘一次；整份 Markdown 存 `preference_docs`（乐观锁 + 游标同事务）；每轮冻结注入 system；无 API/UI，纠错只靠对话；每本复盘游标在 `preference_review_state` |
 | 账号 | 双 token + Redis 黑名单、改密、注销、限流、trace_id |
 
 ## 数字
 
-- 后端：默认 `pytest` **258 passed / ~7s**；`-m integration` **72 passed / ~18s**
+- 后端：默认 `pytest` **271 passed / ~7s**；`-m integration` **85 passed / ~19s**
 - 前端：34 文件 / **259 条**；`vue-tsc --noEmit` 干净
 - Phase 0 审计复跑：**6/6 通过**，基线 3/6；「材料明写却答没有」0 次（基线 3 次）
 - 首字：**2.9–7.7s**（基线 28.8–40.9s）；长回答（写三道题）总耗时 30s 左右
