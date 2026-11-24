@@ -243,17 +243,47 @@ try {
     active: document.querySelector('.notebook-list__item--active .notebook-list__item-title')?.textContent?.trim(),
     archived: document.querySelector('.notebook-list__group-toggle')?.textContent?.replace(/\s+/g, ''),
     dropdown: !!document.querySelector('.nb-trigger'),
-    switcher: document.querySelector('.notebook-picker__trigger')?.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+    picker: !!document.querySelector('.notebook-picker, .nb-trigger'),
     title: document.querySelector('.chat-box__title')?.textContent?.trim(),
     messages: [...document.querySelectorAll('.msg')].map((el) => el.textContent ?? ''),
     workspaceKeys: Object.keys(localStorage).filter((key) => key === 'notebook_active_id' || key.startsWith('chat_conversation_id:')),
   }))
-  check('顶栏笔记本切换器显示当前本', !opened.dropdown && opened.switcher.includes('数据库系统原理'), [opened.dropdown, opened.switcher])
+  check('顶栏没有笔记本下拉（切换只留左栏）', !opened.dropdown && !opened.picker, [opened.dropdown, opened.picker])
   check('左栏只列笔记本（3 条未归档 + 归档分组）', opened.rows.length === 3 && opened.archived?.includes('已归档（1）'), [opened.rows, opened.archived])
   check('当前笔记本高亮为数据库系统原理', opened.active === '数据库系统原理', opened.active)
   check('打开即拉本本消息', opened.messages.length === 2 && opened.messages[1]?.includes('实验三'), opened.messages.map((text) => text.slice(0, 12)))
   check('localStorage 只有 notebook_active_id 一个工作区键', JSON.stringify(opened.workspaceKeys) === '["notebook_active_id"]', opened.workspaceKeys)
   check('请求数：列表 + 详情 + 消息（没有第二层对话请求）', requests.filter((item) => item.includes('/conversations')).length === 0 && requests.includes('GET /api/notebooks/nb-1') && requests.includes('GET /api/notebooks/nb-1/messages'), requests)
+
+  /* 1b. 拖左栏手柄：实时变宽，松手落盘，刷新后恢复 */
+  const beforeDrag = await page.evaluate(() => {
+    const rail = document.querySelector('.shell__rail')
+    const handle = document.querySelector('.shell__handle--rail')
+    const rect = handle?.getBoundingClientRect()
+    return {
+      width: Math.round(rail.getBoundingClientRect().width),
+      handle: !!handle && getComputedStyle(handle).cursor === 'col-resize',
+      point: rect ? { x: rect.left, y: Math.round(rect.top + rect.height / 2) } : null,
+      stored: localStorage.getItem('layout_rail_width'),
+    }
+  })
+  check('左栏有拖拽手柄（默认 264px）', beforeDrag.handle && beforeDrag.width === 264 && beforeDrag.stored === null, beforeDrag)
+  await page.mouse.move(beforeDrag.point.x, beforeDrag.point.y)
+  await page.mouse.down()
+  await page.mouse.move(beforeDrag.point.x + 80, beforeDrag.point.y, { steps: 6 })
+  await page.mouse.up()
+  await page.waitForTimeout(150)
+  const dragged = await page.evaluate(() => ({
+    width: Math.round(document.querySelector('.shell__rail').getBoundingClientRect().width),
+    stored: localStorage.getItem('layout_rail_width'),
+    valuenow: document.querySelector('.shell__handle--rail')?.getAttribute('aria-valuenow'),
+  }))
+  check('拖左栏手柄向右 80px：宽度实时变宽并落盘', Math.abs(dragged.width - 344) <= 2 && dragged.stored === '344' && dragged.valuenow === '344', dragged)
+  await page.screenshot({ path: path.join(SHOTS, 'merged-dragged-rail.png') })
+  await page.reload({ waitUntil: 'networkidle' })
+  await page.waitForTimeout(500)
+  const restored = await page.evaluate(() => Math.round(document.querySelector('.shell__rail').getBoundingClientRect().width))
+  check('刷新后恢复拖动后的左栏宽度', Math.abs(restored - 344) <= 2, restored)
 
   // 点正文角标：右栏资料 + 原文，与 9acc50c 的样子一致
   await page.click('a.citation')

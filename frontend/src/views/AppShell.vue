@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import ChatBox from '../components/ChatBox/index.vue'
 import NotebookList from '../components/ChatBox/NotebookList.vue'
 import ArtifactRail from '../components/ArtifactRail/index.vue'
@@ -9,12 +9,24 @@ import AccountDialog from '../components/ui/AccountDialog.vue'
 import { useAuthStore } from '../stores/auth'
 import { useNotebooksStore } from '../stores/notebooks'
 import { usePreviewStore } from '../stores/preview'
-import { THEMES, useThemeStore } from '../stores/theme'
-import type { ThemeId } from '../stores/theme'
+import { themeLabel, useThemeStore } from '../stores/theme'
 
 /** 一个都没有时自动建的本；「新建笔记本」新建空本用另一个名字 */
 const DEFAULT_NOTEBOOK_TITLE = '我的笔记本'
 const NEW_NOTEBOOK_TITLE = '新的笔记本'
+
+/** 左右两栏的默认宽度与可拖范围（原型里是 264 / 430） */
+const DEFAULT_RAIL_WIDTH = 264
+const DEFAULT_SIDE_WIDTH = 430
+const RAIL_MIN_WIDTH = 200
+const RAIL_MAX_WIDTH = 420
+const SIDE_MIN_WIDTH = 320
+const SIDE_MAX_WIDTH = 680
+/** 拖动结束才落盘；键名刻意不叫 notebook_*，别和「当前笔记本」混在一起 */
+const RAIL_WIDTH_KEY = 'layout_rail_width'
+const SIDE_WIDTH_KEY = 'layout_side_width'
+/** 键盘微调一步的像素，拖动仍是连续值 */
+const RESIZE_STEP = 16
 
 const auth = useAuthStore()
 const notebooksStore = useNotebooksStore()
@@ -27,20 +39,18 @@ const activeNotebookId = computed<string | null>(() => notebooksStore.currentNot
 const sideCollapsed = ref(false)
 const accountMenuOpen = ref(false)
 const isAccountOpen = ref(false)
-const themeMenuOpen = ref(false)
-const notebookMenuOpen = ref(false)
-
-/** 顶栏切换器的标题：优先用详情，详情还没回来就用列表里这一条 */
-const currentNotebookTitle = computed<string>(() => {
-  const detailTitle = notebooksStore.currentNotebook?.title?.trim()
-  if (detailTitle) {
-    return detailTitle
-  }
-  const summary = notebooksStore.notebooks.find(
-    (notebook) => notebook.notebook_id === activeNotebookId.value,
-  )
-  return summary?.title?.trim() || '未命名笔记本'
-})
+const railWidth = ref(
+  readStoredWidth(RAIL_WIDTH_KEY, DEFAULT_RAIL_WIDTH, RAIL_MIN_WIDTH, RAIL_MAX_WIDTH),
+)
+const sideWidth = ref(
+  readStoredWidth(SIDE_WIDTH_KEY, DEFAULT_SIDE_WIDTH, SIDE_MIN_WIDTH, SIDE_MAX_WIDTH),
+)
+const themeButtonLabel = computed(() => `当前：${themeLabel(themeStore.current)}，点击切换`)
+/** 宽度只写 CSS 变量；列轨道仍由 media query 决定，断点逻辑不搬进 JS */
+const layoutStyle = computed(() => ({
+  '--rail-width': `${railWidth.value}px`,
+  '--side-width': `${sideWidth.value}px`,
+}))
 
 const initial = computed(() => (auth.username || '?').slice(0, 1).toUpperCase())
 
@@ -63,41 +73,12 @@ async function createNotebook(): Promise<void> {
   }
 }
 
-function chooseTheme(id: ThemeId): void {
-  themeStore.setTheme(id)
-  themeMenuOpen.value = false
-}
-
-/** 顶栏三个菜单同一时刻只开一个，点另一个先把前一个收起来 */
-function toggleThemeMenu(): void {
-  themeMenuOpen.value = !themeMenuOpen.value
-  notebookMenuOpen.value = false
-  accountMenuOpen.value = false
+function onToggleTheme(): void {
+  themeStore.cycleTheme()
 }
 
 function toggleAccountMenu(): void {
   accountMenuOpen.value = !accountMenuOpen.value
-  notebookMenuOpen.value = false
-  themeMenuOpen.value = false
-}
-
-/** 顶栏切换器：只控制下拉开合，当前笔记本仍然只有 store 里那一个 id */
-function toggleNotebookMenu(): void {
-  if (notebooksStore.notebooks.length === 0) {
-    return
-  }
-  themeMenuOpen.value = false
-  accountMenuOpen.value = false
-  notebookMenuOpen.value = !notebookMenuOpen.value
-}
-
-/** 与点左栏同一条路径：openNotebook 负责切当前 + 拉详情 + 拉消息 */
-function switchNotebook(notebookId: string): void {
-  notebookMenuOpen.value = false
-  if (notebookId === activeNotebookId.value) {
-    return
-  }
-  openNotebook(notebookId)
 }
 
 function renameNotebook(notebookId: string, title: string): void {
@@ -125,6 +106,111 @@ function logout(): void {
   accountMenuOpen.value = false
   auth.logout()
 }
+
+function clampWidth(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, Math.round(value)))
+}
+
+/** 刷新后恢复上次拖出来的宽度；存坏了就退回默认，不让布局失真 */
+function readStoredWidth(
+  key: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (typeof localStorage === 'undefined') {
+    return fallback
+  }
+  try {
+    const stored = Number(localStorage.getItem(key))
+    return Number.isFinite(stored) && stored > 0 ? clampWidth(stored, min, max) : fallback
+  } catch {
+    return fallback
+  }
+}
+
+/** 只在拖动结束后落盘：拖的过程里每一帧都写 localStorage 没有意义 */
+function persistWidth(key: string, value: number): void {
+  if (typeof localStorage === 'undefined') {
+    return
+  }
+  try {
+    localStorage.setItem(key, String(value))
+  } catch {
+    // 存储写不进去就只在本次生效，拖动本身不能因此中断
+  }
+}
+
+interface ResizeSession {
+  which: 'rail' | 'side'
+  startX: number
+  startWidth: number
+}
+
+let resizeSession: ResizeSession | null = null
+
+function onResizeMove(event: PointerEvent): void {
+  if (!resizeSession) {
+    return
+  }
+  const delta = event.clientX - resizeSession.startX
+  if (resizeSession.which === 'rail') {
+    railWidth.value = clampWidth(resizeSession.startWidth + delta, RAIL_MIN_WIDTH, RAIL_MAX_WIDTH)
+    return
+  }
+  // 右栏手柄往左拖才是变宽
+  sideWidth.value = clampWidth(resizeSession.startWidth - delta, SIDE_MIN_WIDTH, SIDE_MAX_WIDTH)
+}
+
+function endResize(): void {
+  if (!resizeSession) {
+    return
+  }
+  const { which } = resizeSession
+  resizeSession = null
+  window.removeEventListener('pointermove', onResizeMove)
+  window.removeEventListener('pointerup', endResize)
+  window.removeEventListener('pointercancel', endResize)
+  if (typeof document !== 'undefined') {
+    document.body.classList.remove('is-resizing')
+  }
+  if (which === 'rail') {
+    persistWidth(RAIL_WIDTH_KEY, railWidth.value)
+  } else {
+    persistWidth(SIDE_WIDTH_KEY, sideWidth.value)
+  }
+}
+
+function beginResize(which: 'rail' | 'side', event: PointerEvent): void {
+  if (event.button !== 0) {
+    return
+  }
+  event.preventDefault()
+  resizeSession = {
+    which,
+    startX: event.clientX,
+    startWidth: which === 'rail' ? railWidth.value : sideWidth.value,
+  }
+  if (typeof document !== 'undefined') {
+    document.body.classList.add('is-resizing')
+  }
+  window.addEventListener('pointermove', onResizeMove)
+  window.addEventListener('pointerup', endResize)
+  window.addEventListener('pointercancel', endResize)
+}
+
+/** 键盘也能调：手柄聚焦后左右键按 16px 一格走 */
+function stepWidth(which: 'rail' | 'side', pixels: number): void {
+  if (which === 'rail') {
+    railWidth.value = clampWidth(railWidth.value + pixels, RAIL_MIN_WIDTH, RAIL_MAX_WIDTH)
+    persistWidth(RAIL_WIDTH_KEY, railWidth.value)
+    return
+  }
+  sideWidth.value = clampWidth(sideWidth.value - pixels, SIDE_MIN_WIDTH, SIDE_MAX_WIDTH)
+  persistWidth(SIDE_WIDTH_KEY, sideWidth.value)
+}
+
+onUnmounted(endResize)
 
 onMounted(async () => {
   await notebooksStore.fetchNotebooks()
@@ -174,75 +260,16 @@ watch(
         <span>资料优先的学习助手</span>
       </div>
 
-      <div class="notebook-picker">
+      <div class="shell__right">
         <button
           type="button"
-          class="notebook-picker__trigger"
-          title="切换笔记本"
-          aria-haspopup="menu"
-          :aria-expanded="notebookMenuOpen"
-          :disabled="notebooksStore.notebooks.length === 0"
-          @click="toggleNotebookMenu"
+          class="shell__theme"
+          :title="themeButtonLabel"
+          :aria-label="themeButtonLabel"
+          @click="onToggleTheme"
         >
-          <span class="notebook-picker__name">{{ currentNotebookTitle }}</span>
-          <span class="notebook-picker__caret" aria-hidden="true">▼</span>
+          ◐
         </button>
-        <template v-if="notebookMenuOpen">
-          <div class="menu-backdrop" @click="notebookMenuOpen = false" />
-          <div class="notebook-picker__menu" role="menu" aria-label="笔记本">
-            <p class="notebook-picker__heading">笔记本（资料范围）</p>
-            <button
-              v-for="notebook in notebooksStore.notebooks"
-              :key="notebook.notebook_id"
-              type="button"
-              role="menuitemradio"
-              :aria-checked="notebook.notebook_id === activeNotebookId"
-              class="notebook-picker__item"
-              @click="switchNotebook(notebook.notebook_id)"
-            >
-              <span class="notebook-picker__item-name">{{
-                notebook.title?.trim() || '未命名笔记本'
-              }}</span>
-              <small class="notebook-picker__item-meta">
-                {{ notebook.file_count }} 个文件
-                <template v-if="notebook.is_archived"> · 已归档</template>
-                <template v-if="notebook.notebook_id === activeNotebookId"> · 当前</template>
-              </small>
-            </button>
-          </div>
-        </template>
-      </div>
-
-      <div class="shell__right">
-        <div class="theme">
-          <button
-            type="button"
-            class="shell__theme"
-            title="切换主题（冷白 / 墨夜 / 纸墨）"
-            aria-label="切换主题"
-            :aria-expanded="themeMenuOpen"
-            @click="toggleThemeMenu"
-          >
-            ◐
-          </button>
-          <template v-if="themeMenuOpen">
-            <div class="menu-backdrop" @click="themeMenuOpen = false" />
-            <div class="theme__menu" role="menu" aria-label="界面主题">
-              <button
-                v-for="option in THEMES"
-                :key="option.id"
-                type="button"
-                role="menuitemradio"
-                :aria-checked="themeStore.current === option.id"
-                class="theme__item"
-                :class="{ 'theme__item--active': themeStore.current === option.id }"
-                @click="chooseTheme(option.id)"
-              >
-                {{ option.label }}
-              </button>
-            </div>
-          </template>
-        </div>
         <button
           type="button"
           class="shell__collapse"
@@ -281,7 +308,11 @@ watch(
       <button type="button" class="shell__notice-action" @click="createNotebook">新建笔记本</button>
     </p>
 
-    <div class="shell__body">
+    <div
+      class="shell__body"
+      :class="{ 'shell__body--collapsed': sideCollapsed }"
+      :style="layoutStyle"
+    >
       <aside class="shell__rail" aria-label="笔记本与产物">
         <div class="shell__rail-notebooks">
           <NotebookList
@@ -300,9 +331,38 @@ watch(
         <ArtifactRail />
       </aside>
 
+      <div
+        class="shell__handle shell__handle--rail"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整左栏宽度"
+        :aria-valuenow="railWidth"
+        :aria-valuemin="RAIL_MIN_WIDTH"
+        :aria-valuemax="RAIL_MAX_WIDTH"
+        tabindex="0"
+        @pointerdown="beginResize('rail', $event)"
+        @keydown.left.prevent="stepWidth('rail', -RESIZE_STEP)"
+        @keydown.right.prevent="stepWidth('rail', RESIZE_STEP)"
+      />
+
       <main class="shell__main">
         <ChatBox v-if="activeNotebookId" />
       </main>
+
+      <div
+        v-if="!sideCollapsed"
+        class="shell__handle shell__handle--side"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整右栏宽度"
+        :aria-valuenow="sideWidth"
+        :aria-valuemin="SIDE_MIN_WIDTH"
+        :aria-valuemax="SIDE_MAX_WIDTH"
+        tabindex="0"
+        @pointerdown="beginResize('side', $event)"
+        @keydown.left.prevent="stepWidth('side', -RESIZE_STEP)"
+        @keydown.right.prevent="stepWidth('side', RESIZE_STEP)"
+      />
 
       <aside
         v-if="activeNotebookId"
@@ -354,99 +414,7 @@ watch(
   font-size: var(--font-size-aux);
 }
 
-/* 顶栏笔记本切换器：显示当前本，点开列全部；切换只走 store 的 openNotebook */
-.notebook-picker {
-  position: relative;
-}
-
-.notebook-picker__trigger {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  max-width: 280px;
-  padding: 6px 10px;
-  border: 1px solid var(--color-border);
-  border-radius: 8px;
-  background-color: var(--color-surface-2);
-  color: var(--color-text);
-  font-size: 13px;
-}
-
-.notebook-picker__trigger:hover:not(:disabled) {
-  border-color: var(--color-accent);
-}
-
-.notebook-picker__trigger:disabled {
-  cursor: default;
-  opacity: 0.55;
-}
-
-.notebook-picker__name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.notebook-picker__caret {
-  flex: none;
-  color: var(--color-text-faint);
-  font-size: 10px;
-}
-
-.notebook-picker__menu {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 60;
-  min-width: 280px;
-  padding: 6px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background-color: var(--color-surface);
-  box-shadow: var(--shadow-pop);
-}
-
-.notebook-picker__heading {
-  margin: 0;
-  padding: 4px 9px 6px;
-  color: var(--color-text-faint);
-  font-size: 11px;
-}
-
-.notebook-picker__item {
-  display: block;
-  width: 100%;
-  padding: 7px 9px;
-  border: 0;
-  border-radius: 7px;
-  background: none;
-  text-align: left;
-}
-
-.notebook-picker__item:hover {
-  background-color: var(--color-surface-2);
-}
-
-.notebook-picker__item-name {
-  display: block;
-  overflow: hidden;
-  color: var(--color-text);
-  font-size: 13px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.notebook-picker__item-meta {
-  display: block;
-  color: var(--color-text-faint);
-  font-size: 11.5px;
-}
-
-.notebook-picker__item[aria-checked='true'] .notebook-picker__item-name {
-  color: var(--color-link);
-  font-weight: 600;
-}
-
+/* 笔记本切换只留左栏一个入口：顶栏不再有第二套下拉 */
 .menu-backdrop {
   position: fixed;
   inset: 0;
@@ -513,11 +481,44 @@ watch(
   color: var(--color-danger);
 }
 
+/* 两栏宽度来自 JS 的 CSS 变量；手柄占 0 宽，不改变原型的列宽 */
 .shell__body {
   display: grid;
   flex: 1;
-  grid-template-columns: 264px minmax(0, 1fr) 430px;
+  grid-template-columns:
+    var(--rail-width, 264px) 0 minmax(0, 1fr)
+    0 var(--side-width, 430px);
   min-height: 0;
+}
+
+/* 右栏折叠时只剩两列：手柄和右栏都不占轨道 */
+.shell__body--collapsed {
+  grid-template-columns: var(--rail-width, 264px) 0 minmax(0, 1fr);
+}
+
+/* 拖拽手柄：0 宽贴在两栏交界上，命中区靠伪元素向两侧各探 3px */
+.shell__handle {
+  position: relative;
+  z-index: 30;
+  width: 0;
+  cursor: col-resize;
+  outline: none;
+  touch-action: none;
+}
+
+.shell__handle::after {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  width: 6px;
+  content: '';
+  transition: background-color 0.15s ease;
+}
+
+.shell__handle:hover::after,
+.shell__handle:focus-visible::after {
+  background-color: var(--color-accent-soft);
 }
 
 .shell__rail {
@@ -612,7 +613,7 @@ watch(
   color: var(--color-text);
 }
 
-/* 主题切换：顶栏一个 ◐，点开是三选一 */
+/* 主题切换：顶栏一个 ◐，单击循环三套，不再弹菜单 */
 .shell__theme {
   width: 32px;
   height: 32px;
@@ -621,48 +622,9 @@ watch(
   font-size: 15px;
 }
 
-.shell__theme:hover,
-.shell__theme[aria-expanded='true'] {
+.shell__theme:hover {
   background-color: var(--color-surface-2);
   color: var(--color-text);
-}
-
-.theme {
-  position: relative;
-}
-
-.theme__menu {
-  position: absolute;
-  top: calc(100% + 8px);
-  right: 0;
-  z-index: 30;
-  min-width: 132px;
-  padding: 6px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background-color: var(--color-surface);
-  box-shadow: var(--shadow-pop);
-}
-
-.theme__item {
-  display: block;
-  width: 100%;
-  padding: 7px 10px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: none;
-  color: var(--color-text);
-  font-size: var(--font-size-ui);
-  text-align: left;
-}
-
-.theme__item:hover {
-  background-color: var(--color-surface-2);
-}
-
-.theme__item--active {
-  color: var(--color-link);
-  font-weight: 600;
 }
 
 .shell__side--collapsed {
@@ -670,8 +632,14 @@ watch(
 }
 
 @media (max-width: 1200px) {
-  .shell__body {
-    grid-template-columns: 260px minmax(0, 1fr);
+  /* 右栏退成抽屉：只剩左栏 + 手柄 + 对话，右栏手柄隐藏 */
+  .shell__body,
+  .shell__body--collapsed {
+    grid-template-columns: var(--rail-width, 264px) 0 minmax(0, 1fr);
+  }
+
+  .shell__handle--side {
+    display: none;
   }
 
   .shell__side {
@@ -697,11 +665,14 @@ watch(
 }
 
 @media (max-width: 900px) {
-  .shell__body {
+  /* 左栏也没了：只剩对话，两只手柄都隐藏 */
+  .shell__body,
+  .shell__body--collapsed {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .shell__rail {
+  .shell__rail,
+  .shell__handle--rail {
     display: none;
   }
 }

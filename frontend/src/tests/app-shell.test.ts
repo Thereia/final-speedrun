@@ -102,12 +102,14 @@ describe('单页壳：空态、进入、切换', () => {
     expect(wrapper.find('.empty__title').exists()).toBe(false)
     // 旧的卡片墙不该再出现
     expect(wrapper.find('.notebooks-home').exists()).toBe(false)
-    // 顶栏是新的笔记本切换器，不是旧的 nb-trigger 下拉
+    // 顶栏不再有第二套笔记本入口：切换只留左栏
     expect(wrapper.find('.nb-trigger').exists()).toBe(false)
-    expect(wrapper.get('.notebook-picker__trigger').text()).toContain('操作系统复习')
+    expect(wrapper.find('.notebook-picker').exists()).toBe(false)
+    expect(wrapper.find('.notebook-picker__trigger').exists()).toBe(false)
+    expect(wrapper.find('.shell__top').text()).not.toContain('未命名笔记本')
   })
 
-  it('顶栏笔记本切换器列出全部笔记本，选中即切换（与左栏同一个当前本）', async () => {
+  it('顶栏没有笔记本下拉，切换只走左栏（currentNotebookId 仍只有一份）', async () => {
     api.listNotebooks.mockResolvedValue([
       summary(),
       summary({ notebook_id: 'nb-2', title: '数据结构' }),
@@ -116,26 +118,23 @@ describe('单页壳：空态、进入、切换', () => {
     const wrapper = mountShell()
     await flushPromises()
 
-    await wrapper.get('.notebook-picker__trigger').trigger('click')
-    const items = wrapper.findAll('.notebook-picker__item')
-    expect(items.map((item) => item.get('.notebook-picker__item-name').text())).toEqual([
-      '操作系统复习',
-      '数据结构',
-    ])
-    expect(items[0]?.attributes('aria-checked')).toBe('true')
+    // 左栏是唯一切换入口：顶栏连触发器都不渲染
+    expect(wrapper.find('.notebook-picker').exists()).toBe(false)
+    expect(wrapper.find('.notebook-picker__menu').exists()).toBe(false)
 
-    await items[1]?.trigger('click')
+    const rows = wrapper.findAll('.notebook-list__item')
+    expect(rows).toHaveLength(2)
+    await rows[1]?.trigger('click')
     await flushPromises()
 
     expect(api.getNotebook).toHaveBeenCalledWith('nb-2')
     expect(chatApi.loadNotebookMessages).toHaveBeenCalledWith('nb-2')
     expect(localStorage.getItem('notebook_active_id')).toBe('nb-2')
-    expect(wrapper.get('.notebook-picker__trigger').text()).toContain('数据结构')
-    // 左栏与顶栏读同一个 currentNotebookId：高亮同步过去
+    // 左栏高亮与对话区读的是同一个 currentNotebookId
     expect(wrapper.get('.notebook-list__item--active .notebook-list__item-title').text()).toBe(
       '数据结构',
     )
-    expect(wrapper.findAll('.notebook-picker__item')).toHaveLength(0)
+    expect(wrapper.get('.chat-box__title').text()).toBe('数据结构')
   })
 
   it('一个笔记本都没有时，自动建一个默认本并直接进问答页', async () => {
@@ -430,18 +429,117 @@ describe('单页壳：原型对齐（产物 / 资料统计 / 主题）', () => {
     expect(wrapper.get('.chat-box__header').text()).not.toContain('题目集')
   })
 
-  it('顶栏可切三套主题：写 localStorage 并挂到 <html>', async () => {
+  it('顶栏主题按钮单击循环三套主题：写 localStorage 并挂到 <html>，不弹菜单', async () => {
     const wrapper = mountShell()
     await flushPromises()
 
-    await wrapper.get('.shell__theme').trigger('click')
-    const options = wrapper.findAll('.theme__item')
-    expect(options.map((option) => option.text())).toEqual(['冷白', '墨夜', '纸墨'])
+    const button = wrapper.get('.shell__theme')
+    expect(button.attributes('title')).toBe('当前：冷白，点击切换')
+    expect(wrapper.find('.theme__menu').exists()).toBe(false)
+    expect(wrapper.find('.theme__item').exists()).toBe(false)
 
-    await options[2].trigger('click')
+    await button.trigger('click')
+    expect(localStorage.getItem('theme_preference')).toBe('ink')
+    expect(document.documentElement.dataset.theme).toBe('ink')
+    expect(button.attributes('title')).toBe('当前：墨夜，点击切换')
+    // 单击不该展开任何菜单：主题名只出现在按钮的 title / aria-label 上
+    expect(wrapper.find('.theme__menu').exists()).toBe(false)
+    expect(wrapper.get('.shell__top').find('[aria-haspopup="menu"]').exists()).toBe(false)
 
+    await button.trigger('click')
     expect(localStorage.getItem('theme_preference')).toBe('paper')
     expect(document.documentElement.dataset.theme).toBe('paper')
-    expect(wrapper.findAll('.theme__item')).toHaveLength(0)
+    expect(button.attributes('aria-label')).toBe('当前：纸墨，点击切换')
+
+    await button.trigger('click')
+    expect(localStorage.getItem('theme_preference')).toBe('crisp')
+    expect(document.documentElement.dataset.theme).toBe('crisp')
+    expect(button.attributes('title')).toBe('当前：冷白，点击切换')
+    expect(wrapper.find('.theme__menu').exists()).toBe(false)
+  })
+})
+
+describe('左右栏拖动', () => {
+  function firePointer(target: EventTarget, type: string, clientX: number): void {
+    target.dispatchEvent(new MouseEvent(type, { clientX, button: 0, bubbles: true }))
+  }
+
+  function cssVar(wrapper: ReturnType<typeof mountShell>, name: string): string {
+    return (wrapper.get('.shell__body').element as HTMLElement).style.getPropertyValue(name)
+  }
+
+  it('拖左栏手柄：拖动中实时改宽度，松手才落盘，刷新后恢复', async () => {
+    const wrapper = mountShell()
+    await flushPromises()
+
+    const handle = wrapper.get('.shell__handle--rail')
+    expect(handle.attributes('role')).toBe('separator')
+    expect(cssVar(wrapper, '--rail-width')).toBe('264px')
+
+    firePointer(handle.element, 'pointerdown', 300)
+    firePointer(window, 'pointermove', 360)
+    await wrapper.vm.$nextTick()
+
+    expect(cssVar(wrapper, '--rail-width')).toBe('324px')
+    // 拖动过程中不写 localStorage：只有松手才落盘
+    expect(localStorage.getItem('layout_rail_width')).toBeNull()
+
+    firePointer(window, 'pointerup', 360)
+    await wrapper.vm.$nextTick()
+
+    expect(localStorage.getItem('layout_rail_width')).toBe('324')
+
+    wrapper.unmount()
+    const remounted = mountShell()
+    await flushPromises()
+    expect(cssVar(remounted, '--rail-width')).toBe('324px')
+  })
+
+  it('拖右栏手柄：往左拖变宽，且夹在 320–680px', async () => {
+    localStorage.setItem('layout_side_width', '9999')
+    const wrapper = mountShell()
+    await flushPromises()
+
+    // 存进来的超界值也不能把布局撑坏
+    expect(cssVar(wrapper, '--side-width')).toBe('680px')
+    const handle = wrapper.get('.shell__handle--side')
+
+    firePointer(handle.element, 'pointerdown', 1000)
+    firePointer(window, 'pointermove', 900)
+    await wrapper.vm.$nextTick()
+    expect(cssVar(wrapper, '--side-width')).toBe('680px')
+
+    firePointer(window, 'pointermove', 1400)
+    await wrapper.vm.$nextTick()
+    expect(cssVar(wrapper, '--side-width')).toBe('320px')
+
+    firePointer(window, 'pointerup', 1400)
+    await wrapper.vm.$nextTick()
+    expect(localStorage.getItem('layout_side_width')).toBe('320')
+  })
+
+  it('右栏折叠后右栏手柄消失，网格退回两列', async () => {
+    const wrapper = mountShell()
+    await flushPromises()
+
+    expect(wrapper.find('.shell__handle--side').exists()).toBe(true)
+    await wrapper.get('.shell__collapse').trigger('click')
+
+    const body = wrapper.get('.shell__body')
+    expect(body.classes()).toContain('shell__body--collapsed')
+    expect(wrapper.find('.shell__handle--side').exists()).toBe(false)
+    expect(wrapper.find('.shell__handle--rail').exists()).toBe(true)
+  })
+
+  it('键盘左右键也能调宽度并落盘', async () => {
+    const wrapper = mountShell()
+    await flushPromises()
+
+    const handle = wrapper.get('.shell__handle--rail')
+    await handle.trigger('keydown', { key: 'ArrowRight' })
+    await handle.trigger('keydown', { key: 'ArrowRight' })
+
+    expect(cssVar(wrapper, '--rail-width')).toBe('296px')
+    expect(localStorage.getItem('layout_rail_width')).toBe('296')
   })
 })

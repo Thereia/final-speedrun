@@ -169,6 +169,12 @@ textarea {
   color: inherit;
 }
 
+/* 拖动分栏时全页统一光标，且不选中文字（由 AppShell 在手势期间挂/摘） */
+body.is-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
 :focus-visible {
   outline: 2px solid var(--color-accent);
   outline-offset: 1px;

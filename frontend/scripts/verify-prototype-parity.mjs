@@ -158,7 +158,7 @@ const readTheme = (page) =>
       surface,
       bodyText: css('body', 'color'),
       mutedText: css('.chat-box__chip', 'color'),
-      faintText: css('.file-panel__meta', 'color'),
+      faintText: css('.file-panel__count', 'color'),
       border: css('.shell__top', 'border-bottom-color'),
       sendBg: css('.input-bar__send', 'background-color'),
       sendText: css('.input-bar__send', 'color'),
@@ -166,7 +166,7 @@ const readTheme = (page) =>
       contrasts: {
         bodyText: contrast(css('body', 'color'), bodyBg),
         mutedText: contrast(css('.chat-box__chip', 'color'), surface),
-        faintMeta: contrast(css('.file-panel__meta', 'color'), surface),
+        faintText: contrast(css('.file-panel__count', 'color'), surface),
         border: contrast(css('.shell__top', 'border-bottom-color'), surface),
         link: contrast(css('.msg a.citation', 'color'), bodyBg),
         send: contrast(css('.input-bar__send', 'color'), css('.input-bar__send', 'background-color')),
@@ -186,17 +186,6 @@ async function waitForServer(timeoutMs = 30000) {
     await new Promise((resolve) => setTimeout(resolve, 250))
   }
   throw new Error(`预览服务没起来：${BASE}`)
-}
-
-async function openThemeMenu(page) {
-  await page.click('.shell__theme')
-  await page.waitForTimeout(120)
-}
-
-async function pickTheme(page, label) {
-  await openThemeMenu(page)
-  await page.getByRole('menuitemradio', { name: label, exact: true }).click()
-  await page.waitForTimeout(200)
 }
 
 /* ── 跑 ──────────────────────────────────────────────── */
@@ -285,7 +274,7 @@ try {
   check('不再只给「N 份资料」总数', !chip.body.includes('份资料'), chip.body.slice(0, 120))
   check('输入框范围同口径', chip.scope.includes('3 份课件 · 2 份试卷'), chip.scope)
 
-  /* 3. 右栏资料面板：课件 / 试卷两组，各自有勾选框 / 切片数 / 按页 */
+  /* 3. 右栏资料面板：课件 / 试卷两组，两组行同构（勾选框 + 文件名，无切片/页数） */
   const side = await page.evaluate(() => {
     const groups = [...document.querySelectorAll('.file-panel__group')].map((el) =>
       el.textContent?.replace(/\s+/g, ' ').trim(),
@@ -293,7 +282,7 @@ try {
     const rows = [...document.querySelectorAll('.file-panel__row')].map((row) => ({
       name: row.querySelector('.file-panel__name')?.textContent?.trim() ?? '',
       checkbox: !!row.querySelector('input[type="checkbox"]'),
-      meta: row.querySelector('.file-panel__meta')?.textContent?.trim() ?? '',
+      text: row.textContent?.replace(/\s+/g, ' ').trim() ?? '',
     }))
     return { groups, rows }
   })
@@ -305,13 +294,13 @@ try {
     side.groups,
   )
   check(
-    '课件行有勾选框与「N 切片」',
-    side.rows.slice(0, 3).every((row) => row.checkbox && /^\d+ 切片$/.test(row.meta)),
+    '课件行有勾选框、行内不再显示切片数',
+    side.rows.slice(0, 3).every((row) => row.checkbox && !row.text.includes('切片')),
     side.rows.slice(0, 3),
   )
   check(
-    '试卷行没有勾选框、右侧是「按页」',
-    side.rows.slice(3).every((row) => !row.checkbox && row.meta === '按页'),
+    '试卷行也有勾选框、行内没有「按页」元信息',
+    side.rows.slice(3).every((row) => row.checkbox && !row.text.includes('按页')),
     side.rows.slice(3),
   )
 
@@ -346,56 +335,46 @@ try {
   await page.locator('.notebook-list__item').nth(1).click()
   await page.waitForTimeout(600)
 
-  /* 3c. D1：顶栏笔记本切换器与左栏共用同一个 currentNotebookId */
-  const switcher = await page.evaluate(() => ({
-    title: document.querySelector('.notebook-picker__trigger')?.textContent?.replace(/\s+/g, ' ').trim() ?? '',
-    expanded: document.querySelector('.notebook-picker__trigger')?.getAttribute('aria-expanded'),
+  /* 3c. D1：顶栏不再有笔记本下拉，切换只走左栏（同一个 currentNotebookId） */
+  const topbar = await page.evaluate(() => ({
+    picker: !!document.querySelector('.notebook-picker, .nb-trigger'),
+    topText: document.querySelector('.shell__top')?.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+    chatTitle: document.querySelector('.chat-box__title')?.textContent?.trim() ?? '',
+    activeRow: document.querySelector('.notebook-list__item--active .notebook-list__item-title')?.textContent?.trim() ?? '',
   }))
-  check('顶栏切换器显示当前笔记本标题', switcher.title.includes('数据库系统原理'), switcher)
-  await page.click('.notebook-picker__trigger')
-  await page.waitForTimeout(200)
-  const menu = await page.evaluate(() => ({
-    names: [...document.querySelectorAll('.notebook-picker__item-name')].map((el) => el.textContent?.trim()),
-    checked: [...document.querySelectorAll('.notebook-picker__item[aria-checked="true"] .notebook-picker__item-name')].map((el) => el.textContent?.trim()),
-  }))
+  check('顶栏没有笔记本下拉（只有左栏一个入口）', !topbar.picker, topbar.topText)
   check(
-    '下拉列出全部笔记本（含已归档）',
-    menu.names.length === 4 &&
-      ['数据库系统原理', '操作系统 · 进程调度', '编译原理 · 期末冲刺', '暑假预习 · 线性代数'].every(
-        (name) => menu.names.includes(name),
-      ),
-    menu.names,
+    '对话标题与左栏高亮读同一个当前本',
+    topbar.chatTitle === '数据库系统原理' && topbar.activeRow === '数据库系统原理',
+    topbar,
   )
-  check('下拉里当前笔记本有标记', menu.checked.join('|') === '数据库系统原理', menu.checked)
-  await page.screenshot({ path: path.join(SHOTS, 'prototype-parity-topbar-switcher.png') })
+  await page.screenshot({ path: path.join(SHOTS, 'prototype-parity-topbar.png') })
 
-  await page.getByRole('menuitemradio', { name: /操作系统 · 进程调度/ }).click()
+  await page.locator('.notebook-list__item').nth(2).click()
   await page.waitForTimeout(600)
   const switched = await page.evaluate(() => ({
-    picker: document.querySelector('.notebook-picker__trigger')?.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+    picker: !!document.querySelector('.notebook-picker'),
     chatTitle: document.querySelector('.chat-box__title')?.textContent?.trim() ?? '',
     activeRow: document.querySelector('.notebook-list__item--active .notebook-list__item-title')?.textContent?.trim() ?? '',
     stored: localStorage.getItem('notebook_active_id'),
   }))
   check(
-    '顶栏选中即切换，且与左栏高亮/本地指针一致（没有第二份当前状态）',
-    switched.chatTitle === '操作系统 · 进程调度' &&
-      switched.picker.includes('操作系统 · 进程调度') &&
+    '左栏选中即切换，标题 / 高亮 / 本地指针一致（没有第二份当前状态）',
+    !switched.picker &&
+      switched.chatTitle === '操作系统 · 进程调度' &&
       switched.activeRow === '操作系统 · 进程调度' &&
       switched.stored === 'nb-2',
     switched,
   )
 
-  await page.click('.notebook-picker__trigger')
-  await page.waitForTimeout(150)
-  await page.getByRole('menuitemradio', { name: /数据库系统原理/ }).click()
+  await page.locator('.notebook-list__item').nth(1).click()
   await page.waitForTimeout(600)
   const switchedBack = await page.evaluate(() => ({
     chatTitle: document.querySelector('.chat-box__title')?.textContent?.trim() ?? '',
     stored: localStorage.getItem('notebook_active_id'),
   }))
   check(
-    '顶栏能切回原笔记本',
+    '左栏能切回原笔记本',
     switchedBack.chatTitle === '数据库系统原理' && switchedBack.stored === 'nb-1',
     switchedBack,
   )
@@ -527,17 +506,22 @@ try {
     path: path.join(SHOTS, 'prototype-parity-messages-cold.png'),
   })
 
-  await openThemeMenu(page)
+  const themeBefore = await page.evaluate(() => ({
+    title: document.querySelector('.shell__theme')?.getAttribute('title') ?? '',
+    ariaLabel: document.querySelector('.shell__theme')?.getAttribute('aria-label') ?? '',
+    menus: document.querySelectorAll('.theme__menu, .theme__item, [role="menuitemradio"]').length,
+  }))
   check(
-    '顶栏有主题切换入口（三个选项）',
-    (await page.$$('.theme__item')).length === 3,
-    await page.$$eval('.theme__item', (els) => els.map((el) => el.textContent?.trim())),
+    '主题按钮写明当前主题，且没有下拉菜单',
+    themeBefore.title === '当前：冷白，点击切换' &&
+      themeBefore.ariaLabel === '当前：冷白，点击切换' &&
+      themeBefore.menus === 0,
+    themeBefore,
   )
-  await page.screenshot({ path: path.join(SHOTS, 'prototype-parity-theme-menu.png') })
-  await page.getByRole('menuitemradio', { name: '墨夜', exact: true }).click()
+  await page.click('.shell__theme')
   await page.waitForTimeout(200)
   const ink = await readTheme(page)
-  check('顶栏可切到墨夜，并写 localStorage', ink.theme === 'ink' && ink.stored === 'ink', ink)
+  check('第一下切到墨夜，并写 localStorage', ink.theme === 'ink' && ink.stored === 'ink', ink)
   await page.mouse.move(760, 900)
   await page.waitForTimeout(150)
   await page.screenshot({ path: path.join(SHOTS, 'prototype-parity-ink.png') })
@@ -545,9 +529,16 @@ try {
     path: path.join(SHOTS, 'prototype-parity-messages-ink.png'),
   })
 
-  await pickTheme(page, '纸墨')
+  await page.evaluate(() => {
+    const title = document.querySelector('.shell__theme')?.getAttribute('title') ?? ''
+    if (title !== '当前：墨夜，点击切换') {
+      throw new Error(`按钮文案没跟上当前主题：${title}`)
+    }
+  })
+  await page.click('.shell__theme')
+  await page.waitForTimeout(200)
   const paper = await readTheme(page)
-  check('顶栏可切到纸墨，并写 localStorage', paper.theme === 'paper' && paper.stored === 'paper', paper)
+  check('第二下切到纸墨，并写 localStorage', paper.theme === 'paper' && paper.stored === 'paper', paper)
   await page.mouse.move(760, 900)
   await page.waitForTimeout(150)
   await page.screenshot({ path: path.join(SHOTS, 'prototype-parity-paper.png') })
@@ -565,7 +556,7 @@ try {
     const name = theme.theme
     check(`[${name}] 正文对比度 ≥ 7`, theme.contrasts.bodyText >= 7, theme.contrasts.bodyText)
     check(`[${name}] 次要文字对比度 ≥ 4.5`, theme.contrasts.mutedText >= 4.5, theme.contrasts.mutedText)
-    check(`[${name}] 行内元信息对比度 ≥ 2.5`, theme.contrasts.faintMeta >= 2.5, theme.contrasts.faintMeta)
+    check(`[${name}] 淡文字（资料计数）对比度 ≥ 2.5`, theme.contrasts.faintText >= 2.5, theme.contrasts.faintText)
     check(`[${name}] 边框与底色可区分`, theme.contrasts.border >= 1.15, theme.contrasts.border)
     check(`[${name}] 引用链接对比度 ≥ 4.5`, theme.contrasts.link >= 4.5, theme.contrasts.link)
     check(`[${name}] 主按钮文字对比度 ≥ 4.5`, theme.contrasts.send >= 4.5, theme.contrasts.send)

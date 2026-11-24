@@ -4,8 +4,11 @@ import { createPinia, setActivePinia } from 'pinia'
 import {
   DEFAULT_THEME,
   THEMES,
+  THEME_CYCLE,
   THEME_STORAGE_KEY,
+  nextTheme,
   readStoredTheme,
+  themeLabel,
   useThemeStore,
 } from '../stores/theme'
 
@@ -47,5 +50,33 @@ describe('主题偏好', () => {
 
   it('三套主题都有中文名', () => {
     expect(THEMES.map((theme) => theme.label)).toEqual(['冷白', '墨夜', '纸墨'])
+  })
+
+  it('单击循环顺序是 冷白 → 墨夜 → 纸墨 → 冷白', () => {
+    expect(THEME_CYCLE).toEqual(['crisp', 'ink', 'paper'])
+    expect(nextTheme('crisp')).toBe('ink')
+    expect(nextTheme('ink')).toBe('paper')
+    expect(nextTheme('paper')).toBe('crisp')
+  })
+
+  it('cycleTheme 走下一套主题并落盘', () => {
+    setActivePinia(createPinia())
+    const store = useThemeStore()
+    expect(store.current).toBe('crisp')
+
+    expect(store.cycleTheme()).toBe('ink')
+    expect(store.current).toBe('ink')
+    expect(document.documentElement.dataset.theme).toBe('ink')
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('ink')
+
+    expect(store.cycleTheme()).toBe('paper')
+    expect(store.cycleTheme()).toBe('crisp')
+    expect(localStorage.getItem(THEME_STORAGE_KEY)).toBe('crisp')
+  })
+
+  it('按钮文案要的当前主题名只从 THEMES 取', () => {
+    expect(themeLabel('crisp')).toBe('冷白')
+    expect(themeLabel('ink')).toBe('墨夜')
+    expect(themeLabel('paper')).toBe('纸墨')
   })
 })

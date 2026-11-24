@@ -30,6 +30,37 @@ const deleteMessage = computed(() =>
   pendingDelete.value ? `从笔记本移除「${pendingDelete.value.title}」吗？` : '',
 )
 
+interface FileGroup {
+  key: 'material' | 'exam'
+  title: string
+  badge: string
+  badgeClass: string
+  empty: string
+  files: NotebookFile[]
+}
+
+/**
+ * 两组行现在完全同构（勾选框 + 文件名 + 移除），只是分组标题与徽标不同；
+ * 行本身不再显示切片数 / 页数这类用户不关心的元信息。
+ */
+const groups = computed<FileGroup[]>(() => [
+  {
+    key: 'material',
+    title: '课件',
+    badge: '向量检索',
+    badgeClass: 'file-panel__badge--v',
+    empty: '还没有课件，点右上角「上传」放课件。',
+    files: materialFiles.value,
+  },
+  {
+    key: 'exam',
+    title: '试卷 / 作业',
+    badge: '按页读取',
+    badgeClass: 'file-panel__badge--p',
+    empty: '还没有试卷 / 作业，点右上角「上传」放试卷。',
+    files: examFiles.value,
+  },
+])
 
 function clearQueueTimer(): void {
   if (queueTimer !== null) {
@@ -175,60 +206,37 @@ function taskRole(task: UploadTask): 'alert' | undefined {
       </p>
 
       <template v-else>
-        <div class="file-panel__group">
-          <span>课件</span>
-          <span class="file-panel__badge file-panel__badge--v">向量检索</span>
-        </div>
-        <p v-if="materialFiles.length === 0" class="file-panel__empty">
-          还没有课件，点右上角「上传」放课件。
-        </p>
-        <div
-          v-for="file in materialFiles"
-          :key="file.file_id"
-          class="file-panel__row"
-        >
-          <label class="file-panel__check">
-            <input
-              type="checkbox"
-              :checked="file.is_enabled !== false"
-              :disabled="filesStore.togglingFileId !== null"
-              :aria-label="`${file.is_enabled === false ? '启用' : '停用'}文件 ${file.title}`"
-              @change="onToggle(file, ($event.target as HTMLInputElement).checked)"
-            />
-            <span class="file-panel__box" aria-hidden="true" />
-          </label>
-          <span class="file-panel__name" :title="file.title">{{ file.title }}</span>
-          <span class="file-panel__meta">{{ file.chunk_count }} 切片</span>
-          <button
-            type="button"
-            class="file-panel__remove"
-            :disabled="filesStore.deletingFileId !== null"
-            @click="onDelete(file)"
+        <template v-for="group in groups" :key="group.key">
+          <div
+            class="file-panel__group"
+            :class="{ 'file-panel__group--gap': group.key === 'exam' }"
           >
-            移除
-          </button>
-        </div>
-
-        <div class="file-panel__group file-panel__group--gap">
-          <span>试卷 / 作业</span>
-          <span class="file-panel__badge file-panel__badge--p">按页读取</span>
-        </div>
-        <p v-if="examFiles.length === 0" class="file-panel__empty">
-          还没有试卷 / 作业，点右上角「上传」放试卷。
-        </p>
-        <div v-for="file in examFiles" :key="file.file_id" class="file-panel__row">
-          <span class="file-panel__no-check" />
-          <span class="file-panel__name" :title="file.title">{{ file.title }}</span>
-          <span class="file-panel__meta">按页</span>
-          <button
-            type="button"
-            class="file-panel__remove"
-            :disabled="filesStore.deletingFileId !== null"
-            @click="onDelete(file)"
-          >
-            移除
-          </button>
-        </div>
+            <span>{{ group.title }}</span>
+            <span class="file-panel__badge" :class="group.badgeClass">{{ group.badge }}</span>
+          </div>
+          <p v-if="group.files.length === 0" class="file-panel__empty">{{ group.empty }}</p>
+          <div v-for="file in group.files" :key="file.file_id" class="file-panel__row">
+            <label class="file-panel__check">
+              <input
+                type="checkbox"
+                :checked="file.is_enabled !== false"
+                :disabled="filesStore.togglingFileId !== null"
+                :aria-label="`${file.is_enabled === false ? '启用' : '停用'}文件 ${file.title}`"
+                @change="onToggle(file, ($event.target as HTMLInputElement).checked)"
+              />
+              <span class="file-panel__box" aria-hidden="true" />
+            </label>
+            <span class="file-panel__name" :title="file.title">{{ file.title }}</span>
+            <button
+              type="button"
+              class="file-panel__remove"
+              :disabled="filesStore.deletingFileId !== null"
+              @click="onDelete(file)"
+            >
+              移除
+            </button>
+          </div>
+        </template>
       </template>
     </div>
 
@@ -494,11 +502,6 @@ function taskRole(task: UploadTask): 'alert' | undefined {
   transform: rotate(-45deg) translateY(-1px);
 }
 
-.file-panel__no-check {
-  width: 14px;
-  flex: 0 0 14px;
-}
-
 .file-panel__name {
   flex: 1;
   min-width: 0;
@@ -508,14 +511,7 @@ function taskRole(task: UploadTask): 'alert' | undefined {
   white-space: nowrap;
 }
 
-.file-panel__meta {
-  flex: none;
-  color: var(--color-text-faint);
-  font-size: 11px;
-  white-space: nowrap;
-}
-
-/* 移除是覆盖式按钮：不占常驻宽度，元信息才能像原型那样贴右 */
+/* 移除是覆盖式按钮：不占常驻宽度，悬停时盖在文件名右侧 */
 .file-panel__remove {
   position: absolute;
   top: 50%;
@@ -532,10 +528,6 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 .file-panel__row:hover .file-panel__remove,
 .file-panel__remove:focus-visible {
   opacity: 1;
-}
-
-.file-panel__row:hover .file-panel__meta {
-  visibility: hidden;
 }
 
 .file-panel__remove:hover {

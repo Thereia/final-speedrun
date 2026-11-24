@@ -1,7 +1,7 @@
 // 右栏验收：资料面板 + 原文查看器。
 //
 // 为什么要一个真浏览器脚本：jsdom 看不到 CSS，而这一页的验收标准就是
-// 版式（资料是否占满整列、行高/字号/复选框尺寸、元信息贴不贴右）。
+// 版式（资料是否占满整列、行高/字号/复选框尺寸、两组行都没有元信息、拖宽后落盘）。
 // 这里自己起 vite preview 的临时端口（4180），拦 /api/** 造数据，量真实布局，
 // 截图存到 docs/prototype/after/，任何一条断言不过就以非 0 退出。
 //
@@ -94,11 +94,9 @@ const readSide = (page) =>
     const row = document.querySelector('.file-panel__row')
     const cb = document.querySelector('.file-panel__box')
     const checkedBox = document.querySelector('.file-panel__check input:checked + .file-panel__box')
-    const meta = document.querySelector('.file-panel__row .file-panel__meta')
     const sideRect = box(side)
     const panelRect = box(panel)
     const rowRect = box(row)
-    const metaRect = box(meta)
     return {
       children: side ? [...side.children].map((el) => el.className) : [],
       panelRatio: sideRect && panelRect ? panelRect.height / sideRect.height : 0,
@@ -114,19 +112,18 @@ const readSide = (page) =>
       rowRadius: css(row, 'border-radius'),
       rowFontSize: css(row, 'font-size'),
       rowHeight: rowRect ? Math.round(rowRect.height) : 0,
+      rowWidth: rowRect ? Math.round(rowRect.width) : 0,
       checkWidth: cb ? Math.round(box(cb).width) : 0,
       checkHeight: cb ? Math.round(box(cb).height) : 0,
       checkRadius: css(cb, 'border-radius'),
       checkedBackground: checkedBox ? getComputedStyle(checkedBox).backgroundColor : '',
-      metaText: meta?.textContent?.trim() ?? '',
-      metaGapToRowRight: rowRect && metaRect ? Math.round(rowRect.right - metaRect.right) : -1,
-      metaFontSize: css(meta, 'font-size'),
-      metaColor: css(meta, 'color'),
       note: document.querySelector('.file-panel__note')?.textContent?.trim() ?? '',
       pageCounting: /\d+\s*页/.test(document.querySelector('.file-panel')?.textContent ?? ''),
-      examMeta: [...document.querySelectorAll('.file-panel__row')]
-        .map((el) => el.querySelector('.file-panel__no-check') ? el.querySelector('.file-panel__meta')?.textContent?.trim() : null)
-        .filter(Boolean),
+      rows: [...document.querySelectorAll('.file-panel__row')].map((el) => ({
+        name: el.querySelector('.file-panel__name')?.textContent?.trim() ?? '',
+        checkbox: !!el.querySelector('input[type="checkbox"]'),
+        text: el.textContent?.replace(/\s+/g, ' ').trim() ?? '',
+      })),
     }
   })
 
@@ -181,19 +178,17 @@ try {
   check('没有「原文」常驻占位', closed.placeholders === 0 && !closed.placeholderText, closed.placeholderText)
   check('表头是资料 + 数量 + 上传', closed.title === '资料' && closed.count === '5' && closed.upload === '上传', [closed.title, closed.count, closed.upload])
   check('分组徽标：向量检索 / 按页读取', closed.badges.join('|') === '向量检索|按页读取', closed.badges)
-  check('试卷行元信息是「按页」', closed.examMeta.every((text) => text === '按页') && closed.examMeta.length === 2, closed.examMeta)
-  check('不编造页数', !closed.pageCounting, closed.metaText)
-  check('课件行元信息是切片数', closed.metaText === '48 切片', closed.metaText)
+  check('两组行都有复选框（试卷不再是占位空格）', closed.rows.length === 5 && closed.rows.every((row) => row.checkbox), closed.rows.map((row) => row.checkbox))
+  check('行内不再显示切片数 / 「按页」', closed.rows.every((row) => !/切片|按页/.test(row.text)), closed.rows.map((row) => row.text))
+  check('不编造页数', !closed.pageCounting, closed.note)
   check('行内边距 6px 8px / 圆角 7px / 字号 12.5px', closed.rowPadding === '6px 8px' && closed.rowRadius === '7px' && closed.rowFontSize === '12.5px', [closed.rowPadding, closed.rowRadius, closed.rowFontSize])
   check('行高 31px（原型 unpadded 6+6 + 19）', Math.abs(closed.rowHeight - 31) <= 1, closed.rowHeight)
   check('复选框 14×14、圆角 4px', closed.checkWidth === 14 && closed.checkHeight === 14 && closed.checkRadius === '4px', [closed.checkWidth, closed.checkHeight, closed.checkRadius])
   check('选中时深色底（自绘，非原生外观）', closed.checkedBackground === 'rgb(31, 35, 40)', closed.checkedBackground)
-  check('元信息贴右（离行右边缘 8px）', closed.metaGapToRowRight === 8, closed.metaGapToRowRight)
-  check('元信息字号 11px / 次要色', closed.metaFontSize === '11px' && closed.metaColor === 'rgb(156, 156, 156)', [closed.metaFontSize, closed.metaColor])
   check('底部说明照原型', closed.note === '课件参与向量检索；试卷不切块，模型按文件名与页码读取。', closed.note)
   await page.screenshot({ path: path.join(SHOTS, 'right-column-closed.png') })
 
-  /* 2. 悬停一行：移除出现，元信息让位 */
+  /* 2. 悬停一行：移除出现，勾选框与行宽不受影响 */
   await page.hover('.file-panel__row')
   await page.waitForTimeout(200)
   const hover = await page.evaluate(() => {
@@ -201,12 +196,43 @@ try {
     return {
       remove: row?.querySelector('.file-panel__remove')?.textContent?.trim() ?? '',
       removeOpacity: getComputedStyle(row.querySelector('.file-panel__remove')).opacity,
-      metaVisibility: getComputedStyle(row.querySelector('.file-panel__meta')).visibility,
+      checkVisibility: getComputedStyle(row.querySelector('.file-panel__box')).visibility,
+      rowWidth: Math.round(row.getBoundingClientRect().width),
     }
   })
   check('「移除」只在悬停时出现', hover.remove === '移除' && hover.removeOpacity === '1', hover)
-  check('悬停时元信息让位、不跳版', hover.metaVisibility === 'hidden', hover.metaVisibility)
+  check('悬停时勾选框仍在、行宽不跳', hover.checkVisibility === 'visible' && Math.abs(hover.rowWidth - closed.rowWidth) <= 1, [hover.checkVisibility, hover.rowWidth, closed.rowWidth])
   await page.screenshot({ path: path.join(SHOTS, 'right-column-hover.png') })
+
+  /* 2b. 拖右栏手柄：实时变宽，松手落盘，刷新后恢复 */
+  const beforeDrag = await page.evaluate(() => {
+    const side = document.querySelector('.shell__side')
+    const handle = document.querySelector('.shell__handle--side')
+    const rect = handle?.getBoundingClientRect()
+    return {
+      width: Math.round(side.getBoundingClientRect().width),
+      handle: !!handle && getComputedStyle(handle).cursor === 'col-resize',
+      point: rect ? { x: rect.left, y: Math.round(rect.top + rect.height / 2) } : null,
+      stored: localStorage.getItem('layout_side_width'),
+    }
+  })
+  check('右栏有拖拽手柄（默认 430px）', beforeDrag.handle && beforeDrag.width === 430 && beforeDrag.stored === null, beforeDrag)
+  await page.mouse.move(beforeDrag.point.x, beforeDrag.point.y)
+  await page.mouse.down()
+  await page.mouse.move(beforeDrag.point.x - 120, beforeDrag.point.y, { steps: 6 })
+  await page.mouse.up()
+  await page.waitForTimeout(150)
+  const dragged = await page.evaluate(() => ({
+    width: Math.round(document.querySelector('.shell__side').getBoundingClientRect().width),
+    stored: localStorage.getItem('layout_side_width'),
+    valuenow: document.querySelector('.shell__handle--side')?.getAttribute('aria-valuenow'),
+  }))
+  check('拖右栏手柄向左 120px：宽度实时变宽并落盘', Math.abs(dragged.width - 550) <= 2 && dragged.stored === '550' && dragged.valuenow === '550', dragged)
+  await page.screenshot({ path: path.join(SHOTS, 'right-column-dragged.png') })
+  await page.reload({ waitUntil: 'networkidle' })
+  await page.waitForTimeout(500)
+  const restored = await page.evaluate(() => Math.round(document.querySelector('.shell__side').getBoundingClientRect().width))
+  check('刷新后恢复拖动后的宽度', Math.abs(restored - 550) <= 2, restored)
 
   /* 3. 点角标：资料约 40% + 原文 */
   await page.click('a.citation')
@@ -243,7 +269,10 @@ try {
   await routeApi(narrow)
   await narrow.goto(BASE, { waitUntil: 'networkidle' })
   await narrow.waitForTimeout(500)
-  const narrowClosed = await narrow.evaluate(() => getComputedStyle(document.querySelector('.shell__side')).display)
+  const narrowClosed = await narrow.evaluate(() => ({
+    side: getComputedStyle(document.querySelector('.shell__side')).display,
+    handle: getComputedStyle(document.querySelector('.shell__handle--side')).display,
+  }))
   await narrow.click('a.citation')
   await narrow.waitForTimeout(600)
   const narrowOpen = await narrow.evaluate(() => {
@@ -255,7 +284,8 @@ try {
       viewer: !!document.querySelector('.source-viewer__frame'),
     }
   })
-  check('窄屏默认不显示右栏', narrowClosed === 'none', narrowClosed)
+  check('窄屏默认不显示右栏', narrowClosed.side === 'none', narrowClosed.side)
+  check('窄屏隐藏右栏手柄', narrowClosed.handle === 'none', narrowClosed.handle)
   check('窄屏点角标出 520px 抽屉，只放原文', narrowOpen.position === 'fixed' && narrowOpen.width === 520 && narrowOpen.panelDisplay === 'none' && narrowOpen.viewer, narrowOpen)
   await narrow.screenshot({ path: path.join(SHOTS, 'right-column-narrow-drawer.png') })
 
