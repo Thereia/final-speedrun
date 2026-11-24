@@ -14,24 +14,15 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import declarative_base
 from pgvector.sqlalchemy import Vector
-from datetime import datetime
+from datetime import datetime, timezone
 import uuid
 
 Base = declarative_base()
 
 
-class UserPreference(Base):
-    """用户学习偏好表"""
-    __tablename__ = "user_preferences"
-    
-    user_id = Column(String(255), primary_key=True)
-    output_format = Column(String(500), default="一两行背景引入+公式+适用场景")
-    example_quality_threshold = Column(Integer, default=70)  # 0-100
-    depth = Column(String(20), default="detailed")  # brief/detailed/deep
-    analogy_frequency = Column(Integer, default=0)
-    comparison_frequency = Column(Integer, default=0)
-    preferences_data = Column(JSONB)  # 扩展字段
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+def _utcnow_aware() -> datetime:
+    """timestamptz 列的默认值：asyncpg 把 naive datetime 当本地时间，必须带时区。"""
+    return datetime.now(timezone.utc)
 
 
 class User(Base):
@@ -43,6 +34,55 @@ class User(Base):
     hashed_password = Column(String(255), nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+# ==========================================================================
+# 用户长期偏好（纯内部状态）
+#
+# 整份 Markdown 就是全部状态：写是它、读也是它，没有 API、没有 UI、没有逐条 id，
+# 纠错只靠对话。review_state 记录「每本笔记本复盘到哪条消息」，是复盘的游标。
+#
+# 用户身份一律是 JWT 里的 username（varchar），而 users.id 是 UUID——全库的
+# user_id 列都取前者。所以两处外键挂在 users.username（唯一约束）上，而不是
+# users.id；删号时由 ON DELETE CASCADE 连带清掉偏好与游标。
+# ==========================================================================
+
+
+class PreferenceDoc(Base):
+    """用户偏好全文（每人一份）。version 是乐观锁，每次提交 +1。"""
+    __tablename__ = "preference_docs"
+
+    user_id = Column(
+        String(255),
+        ForeignKey("users.username", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    content = Column(Text, nullable=False, default="", server_default=text("''"))
+    version = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+
+
+class PreferenceReviewState(Base):
+    """某用户在某笔记本里的复盘游标：只推进到「实际喂给复盘 LLM 的最后一条」。"""
+    __tablename__ = "preference_review_state"
+
+    user_id = Column(
+        String(255),
+        ForeignKey("users.username", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    notebook_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    reviewed_through_message_id = Column(UUID(as_uuid=True), nullable=False)
+    reviewed_through_created_at = Column(DateTime(timezone=True), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
 
 
 # ==========================================================================

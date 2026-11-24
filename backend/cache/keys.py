@@ -7,8 +7,9 @@ TTL 跟 key 放在一起，避免"key 改了、过期时间忘了改"。
 改造后已无调用方，随功能一起删除，避免「测试还在断言一段死代码」。
 """
 
-# 用户偏好缓存
-PREFS_KEY = "prefs:{user_id}"
+# 用户长期偏好全文缓存（整份 Markdown；键里带 doc 是为了与已删除的逐字段
+# 偏好缓存区分开，旧键不会再被读到）
+PREFS_KEY = "prefs:doc:{user_id}"
 PREFS_TTL = 1800
 
 # JWT 黑名单：TTL 由调用方按 token 剩余有效期计算，不设固定值
