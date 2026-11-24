@@ -109,7 +109,7 @@ advisory lock（`storage/database.py`）的验证靠两件事：6 进程在 SQL 
 | 2026-11-19 | **账号级失效用 Redis 标记 + 浮点 iat** | 删号/改密要立刻废掉所有已签发凭据，而 access 无 DB 校验、refresh 能在 7 天内续发。故用 `deleted_user` / `pwd_changed` 两个 7 天标记，鉴权依赖与 `/refresh` 共用 `check_account_state`。`iat` 用带小数的 epoch 秒——整秒分不清「先签发、后改密」。副作用：升级前无 `iat` 的 token 一律失效，需重新登录一次 |
 | 2026-11-19 | **归档用时间戳而非布尔列** | `archived_at` 非空即归档，顺带记下时间；取消归档写 NULL。SQL 必须用 CASE 区分三态（COALESCE 的 NULL 语义是「保持原值」，写不回 NULL）。时间用 `now() AT TIME ZONE 'UTC'`，与 `created_at` 的 naive UTC 对齐——裸 `now()` 在本机 `TimeZone=Asia/Shanghai` 下会偏 8 小时 |
 | 2026-11-19 | **前端测试基线纠偏：以 exit code 为准** | 交接说「前端 195 passed」，实测 HEAD `12d8541` 上 `pnpm test` **exit 1**：`ConversationList.vue` 的 `v-for` 模板 ref 拿到数组，`.focus`/`.select` 抛 TypeError，vitest 记 6 个 Unhandled Rejection。修后 31 文件 / 209 条、exit 0。条数全绿不等于通过 |
-| 2026-11-24 | **笔记本与会话合并成一层** | 用户的心智模型是「一个笔记本 = 一段对话」。保留 `notebooks` 表并吸收 `is_pinned/archived_at/last_message_at`，删除 `conversations`；messages / generation_runs 改挂 `notebook_id` 并补 CASCADE。对外仍是 `/api/notebooks/{id}` 单 id。代价：取消「一份资料开多个会话」（新会话 = 新空本，同内容重传只补关系不重解析）。旧库执行 `migrations/011` 前必须 pg_dump |
+| 2026-11-24 | **笔记本与会话合并成一层** | 用户的心智模型是「一个笔记本 = 一段对话」。保留 `notebooks` 表并吸收 `is_pinned/archived_at/last_message_at`，删除 `conversations`；messages / generation_runs 改挂 `notebook_id` 并补 CASCADE。对外仍是 `/api/notebooks/{id}` 单 id。代价：取消「一份资料开多个会话」（新会话 = 新空本，同内容重传只补关系不重解析）。旧库执行 `migrations/011` 前必须备份。2026-11-24 正式库已用 `CREATE DATABASE … TEMPLATE` 备份为 `final_speedrun_backup_20261124_1727`（确认无误后可删） |
 | 2026-11-19 | **基线只记录不修复** | 首次真跑 6 轮：首 token 33.2–74.7s；答对 15% 却说「迟交扣分未提供」、说「补考记分未提供」而知识点里就有；取消 4→4、重生 4→4、重启逐字一致 |
 
 ---
