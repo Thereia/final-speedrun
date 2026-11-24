@@ -6,7 +6,7 @@
 截图：
 
 - `app-workspace.png` —— **真实前端**（假 API）登录后直接落进的三栏
-- `app-empty.png` —— 自动建本失败时，问答区正中的兜底提示
+- `app-empty.png` —— 自动建本失败时，顶栏下方的一条提示（没有独立引导页）
 - `theme-crisp.png` —— 冷白（当前定版）
 - `theme-crisp-artifact.png` —— 冷白下的题目集
 - `theme-ink.png` / `theme-paper.png` —— 备选主题

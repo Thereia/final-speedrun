@@ -43,6 +43,13 @@ const activeTitle = computed(() => {
   return notebooksStore.currentNotebook?.title ?? summary?.title ?? '笔记本'
 })
 
+const notebookNotice = computed(() => {
+  if (activeNotebookId.value || notebooksStore.isLoading) {
+    return ''
+  }
+  return notebooksStore.errorMessage ?? '还没有可用的笔记本'
+})
+
 const deleteMessage = computed(() =>
   deleteTarget.value
     ? `确定删除笔记本「${deleteTarget.value.title}」吗？笔记本内的文件会一并移除。`
@@ -255,7 +262,12 @@ watch(
       </div>
     </header>
 
-    <div class="shell__body" :class="{ 'shell__body--empty': !activeNotebookId }">
+    <p v-if="notebookNotice" class="shell__notice" role="alert">
+      {{ notebookNotice }}
+      <button type="button" class="shell__notice-action" @click="startCreate">新建笔记本</button>
+    </p>
+
+    <div class="shell__body">
       <aside v-if="activeNotebookId" class="shell__rail" aria-label="会话">
         <ConversationList
           :conversations="chatStore.conversations"
@@ -272,19 +284,6 @@ watch(
 
       <main class="shell__main">
         <ChatBox v-if="activeNotebookId" />
-        <section v-else-if="notebooksStore.isLoading" class="empty" aria-label="加载中">
-          <p class="empty__hint">正在加载笔记本…</p>
-        </section>
-        <section v-else class="empty" aria-label="请先创建笔记本">
-          <h1 class="empty__title">请先创建笔记本</h1>
-          <p class="empty__hint">建一个，把课件和试卷放进去，就能开始问。</p>
-
-          <p v-if="notebooksStore.errorMessage" class="empty__error" role="alert">
-            {{ notebooksStore.errorMessage }}
-          </p>
-
-          <button type="button" class="empty__new" @click="startCreate">＋ 新建笔记本</button>
-        </section>
       </main>
 
       <aside v-if="activeNotebookId" class="shell__side" aria-label="资料">
@@ -561,50 +560,30 @@ watch(
   background-color: var(--color-surface);
 }
 
-.shell__body--empty {
+/* 没有笔记本时只在顶栏下方留一条提示，不再有独立引导页 */
+.shell__notice {
   display: flex;
-}
-
-.shell__body--empty .shell__main {
-  flex: 1;
-}
-
-.empty {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
+  flex: none;
   align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 40px;
-  text-align: center;
-}
-
-.empty__title {
+  gap: 10px;
   margin: 0;
-  font-size: 18px;
-  font-weight: 600;
-}
-
-.empty__hint {
-  margin: 0 0 12px;
+  padding: 6px 18px;
+  border-bottom: 1px solid var(--color-border);
+  background-color: var(--color-surface-2);
   color: var(--color-text-muted);
-  font-size: var(--font-size-body);
-}
-
-.empty__error {
-  margin: 0;
-  color: var(--color-danger);
   font-size: var(--font-size-ui);
 }
 
-.empty__new {
-  margin-top: 8px;
-  padding: 8px 16px;
-  border: 1px solid var(--color-accent);
+.shell__notice-action {
+  padding: 2px 8px;
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-sm);
-  color: var(--color-accent);
-  font-size: var(--font-size-ui);
+  color: var(--color-text);
+  font-size: var(--font-size-aux);
+}
+
+.shell__notice-action:hover {
+  border-color: var(--color-accent);
 }
 
 @media (max-width: 1200px) {

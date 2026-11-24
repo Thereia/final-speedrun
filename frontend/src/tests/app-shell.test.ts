@@ -135,16 +135,18 @@ describe('单页壳：空态、进入、切换', () => {
     expect(wrapper.find('.empty__title').exists()).toBe(false)
   })
 
-  it('自动建本失败时，在问答区正中间提示「请先创建笔记本」', async () => {
+  it('自动建本失败时只留一条顶栏提示，不出现独立引导页', async () => {
     api.listNotebooks.mockResolvedValue([])
-    api.createNotebook.mockResolvedValue(null)
+    api.createNotebook.mockRejectedValue(new Error('boom'))
 
     const wrapper = mountShell()
     await flushPromises()
 
-    expect(wrapper.find('.shell__body--empty').exists()).toBe(true)
-    expect(wrapper.text()).toContain('请先创建笔记本')
-    expect(wrapper.find('.empty__new').exists()).toBe(true)
+    expect(wrapper.find('.shell__notice').exists()).toBe(true)
+    expect(wrapper.text()).toContain('boom')
+    // 引导页（hero / 居中空态）已经彻底删除
+    expect(wrapper.find('.empty').exists()).toBe(false)
+    expect(wrapper.find('.empty__title').exists()).toBe(false)
   })
 
   it('从顶栏下拉切换笔记本会重新拉取会话', async () => {
@@ -210,8 +212,8 @@ describe('单页壳：笔记本增删改', () => {
 
     expect(api.deleteNotebook).toHaveBeenCalledWith('nb-1')
     expect(localStorage.getItem('notebook_active_id')).toBeNull()
-    expect(wrapper.find('.shell__body--empty').exists()).toBe(true)
-    expect(wrapper.text()).toContain('请先创建笔记本')
+    expect(wrapper.find('.shell__notice').exists()).toBe(true)
+    expect(wrapper.text()).toContain('还没有可用的笔记本')
   })
 })
 
