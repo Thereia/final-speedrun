@@ -4,6 +4,7 @@ from parsers.embedding import EmbeddingService
 from parsers.base import ParsedDocument
 from storage.database import get_session
 from storage.models import DocumentFile, Chunk
+from storage.queries import chunk_count_sql
 from domain import FILE_CATEGORY_EXAM, FILE_CATEGORY_MATERIAL
 from dataclasses import dataclass
 from pathlib import Path
@@ -199,20 +200,18 @@ class FileIngestionService:
 
     async def list_exam_files(self, notebook_id: str, user_id: str) -> list[dict]:
         """本笔记本里可用于 read_document 的试卷/作业列表（只列启用的）。"""
-        sql = """
+        sql = f"""
             SELECT f.id AS file_id,
                    COALESCE(nf.display_name, f.original_filename) AS title,
                    f.doc_type,
-                   COUNT(c.id) AS segment_count
+                   {chunk_count_sql("f.id", alias="segment_count")}
             FROM notebook_files nf
             JOIN notebooks n ON n.id = nf.notebook_id AND n.user_id = :user_id
             JOIN files f ON f.id = nf.file_id
-            LEFT JOIN chunks c ON c.file_id = f.id
             WHERE nf.notebook_id = :notebook_id
               AND nf.is_enabled
               AND f.user_id = :user_id
               AND f.category = :category
-            GROUP BY f.id, nf.display_name, f.original_filename, f.doc_type
             ORDER BY title
         """
         async with self._session() as session:
