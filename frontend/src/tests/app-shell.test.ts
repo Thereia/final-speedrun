@@ -20,10 +20,18 @@ const filesApi = vi.hoisted(() => ({
   downloadFileBlob: vi.fn(),
   setNotebookFileEnabled: vi.fn(),
 }))
+// 产物区在挂载时就按当前笔记本拉题：不 mock 会打到真实 axios 实例上
+const quizzesApi = vi.hoisted(() => ({
+  listQuizzes: vi.fn(),
+  createGenerationJob: vi.fn(),
+  getGenerationJob: vi.fn(),
+  submitQuizAnswer: vi.fn(),
+}))
 
 vi.mock('../api/notebooks', () => api)
 vi.mock('../api/chat', () => chatApi)
 vi.mock('../api/files', () => filesApi)
+vi.mock('../api/quizzes', () => quizzesApi)
 vi.mock('../api/index', () => ({
   default: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() },
   AUTH_LOGOUT_EVENT: 'auth:logout',
@@ -84,6 +92,10 @@ beforeEach(() => {
   )
   api.deleteNotebook.mockResolvedValue(undefined)
   chatApi.loadNotebookMessages.mockResolvedValue([])
+  quizzesApi.listQuizzes.mockResolvedValue({
+    quizzes: [],
+    pagination: { total: 0, limit: 50, offset: 0 },
+  })
 })
 
 afterEach(() => {
@@ -399,25 +411,33 @@ describe('单页壳：原型对齐（产物 / 资料统计 / 主题）', () => {
     },
   ]
 
-  it('左栏「产物」区有 3 条注明占位的不可点击项', async () => {
+  it('左栏「产物」区跟当前笔记本拉题，视频仍是明确占位', async () => {
+    quizzesApi.listQuizzes.mockResolvedValue({
+      quizzes: [
+        {
+          id: 'q-1',
+          question: 'LR(1) 与 SLR(1) 的区别？',
+          difficulty: 'medium',
+          quiz_type: 'material_quiz',
+          options: ['向前看符不同', '状态数不同'],
+        },
+      ],
+      pagination: { total: 1, limit: 50, offset: 0 },
+    })
     const wrapper = mountShell()
     await flushPromises()
 
-    const items = wrapper.findAll('.artifact-rail__item')
-    expect(items).toHaveLength(3)
-    expect(items.every((item) => item.text().includes('占位'))).toBe(true)
-    expect(items.map((item) => item.get('.artifact-rail__name-text').text())).toEqual([
-      '实验三自测 · 题目集',
-      '期末模拟 · 题目集',
-      '2PL 讲解 · 视频脚本',
-    ])
-    for (const item of items) {
-      // 占位入口不是按钮：没有点击动作，也不带 role
-      expect(item.element.tagName).not.toBe('BUTTON')
-      expect(item.element.tagName).not.toBe('A')
-      expect(item.attributes('aria-disabled')).toBe('true')
-      expect(item.attributes('role')).toBeUndefined()
-    }
+    // 进入的笔记本是 nb-1：产物区按它的 id 拉题，不是写死的数据
+    expect(quizzesApi.listQuizzes).toHaveBeenCalledWith({ notebookId: 'nb-1', limit: 50, offset: 0 })
+    const items = wrapper.findAll('button.artifact-rail__item')
+    expect(items).toHaveLength(1)
+    expect(items[0]?.text()).toContain('LR(1) 与 SLR(1)')
+
+    // 视频功能没做：占位行保留，且不可点
+    const locked = wrapper.get('.artifact-rail__item--locked')
+    expect(locked.attributes('aria-disabled')).toBe('true')
+    expect(locked.text()).toContain('占位')
+    expect(locked.element.tagName).not.toBe('BUTTON')
   })
 
   it('顶部资料统计按课件 / 试卷拆开，不再给一个总数', async () => {
