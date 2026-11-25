@@ -345,6 +345,10 @@ class MaterialQuiz(Base):
         String(10),
         nullable=True,
     )  # easy / medium / hard；生成时填充
+    # 出题依据的材料片段（可空），两个数组按下标一一对应。凭常识出的题就是
+    # NULL——空数组会被误读成「查过，没查到」。历史库由 migrations/015 补列。
+    source_chunk_ids = Column(JSONB)
+    source_pages = Column(JSONB)
     created_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
     )
@@ -374,6 +378,9 @@ class PastExamQuiz(Base):
     options = Column(JSONB)
     difficulty = Column(String(10), nullable=True)
     exam_name = Column(String(255))  # e.g. "2023年数据库系统原理期末"
+    # 出处两列与 material_quiz 同义（见上）
+    source_chunk_ids = Column(JSONB)
+    source_pages = Column(JSONB)
     created_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
     )

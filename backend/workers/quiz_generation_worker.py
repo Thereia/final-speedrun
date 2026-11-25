@@ -98,6 +98,9 @@ class QuizGenerationWorker:
                 difficulty = request.get("difficulty", "medium")
                 quiz_type = request.get("quiz_type", "material_quiz")
                 topic = request.get("topic")
+                # 出题依据由调度的上一步决定（检索 / 指定的课件片段），worker 只
+                # 原样传下去；现在没人往请求体里写它，所以是 None（凭常识出题）。
+                evidence = request.get("evidence")
 
                 # JSONB 是整列替换，不能在原列表上原地 append 后指望 ORM 发现变更
                 generated_ids = list(job.quiz_ids or [])
@@ -111,6 +114,7 @@ class QuizGenerationWorker:
                             notebook_id=str(job.notebook_id),
                             user_id=job.user_id,
                             topic=topic,
+                            evidence=evidence,
                             max_retries=3,
                         )
                     except Exception as e:

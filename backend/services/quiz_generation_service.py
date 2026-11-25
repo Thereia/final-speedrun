@@ -1,25 +1,29 @@
 """题目生成服务：LLM 生成题目 + GLM-4 二次校验 + 重试逻辑。
 
 关键设计：
-1. LLM 生成题目（带难度约束）
-2. GLM-4 二次校验难度是否符合要求
-3. 重试逻辑：最多 3 次
-4. 失败不落库半成品，返回 500 + 明确错误日志
-5. 异步任务（generate-job）的落库与进度读取也在这里：job 是生成流程的
+1. LLM 生成题目（带难度约束）；prompt 是模块级模板，改文案只动文件开头
+2. 出题可以按材料出题：evidence 给片段，不给就凭常识（行为与改造前一致）
+3. GLM-4 二次校验难度是否符合要求
+4. 重试逻辑：最多 3 次
+5. 失败不落库半成品，返回 500 + 明确错误日志
+6. 两个模型端点都走 config 的工厂，不在这里拼第二套 HTTP 通道
+7. 异步任务（generate-job）的落库与进度读取也在这里：job 是生成流程的
    状态载体，和「生成一道题」属于同一个用例边界
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
+import re
 import uuid
 from datetime import datetime, timezone
 from typing import Literal
-import httpx
 
 import structlog
 from sqlalchemy import select
 
+from config import create_zhipu_client, get_chat_client
 from exceptions import NotFoundException, PermissionException, ValidationError
 from storage.database import get_session
 from storage.models import (
@@ -35,11 +39,102 @@ logger = structlog.get_logger()
 # 请求占住 worker 很久；50 是「一个章节」的量级，够用又不至于失控。
 JOB_MAX_COUNT = 50
 
-# 这里应该从配置读取，现在假设有这些环境变量
-LLM_API_KEY = "your-llm-key"  # DeepSeek 或类似
-GLM_API_KEY = "your-glm-key"  # 智谱 GLM-4
-LLM_BASE_URL = "https://api.deepseek.com/v1"
-GLM_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
+# ----------------------------------------------------------------------
+# 出题 prompt 的词汇表与模板
+#
+# 改文案、换材料来源、换模型端点，都只动本文件开头这一块，不碰下面的流程代码。
+# evidence_block / evidence_requirement 为空串时渲染结果与改造前逐字一致。
+# ----------------------------------------------------------------------
+
+_DIFFICULTY_DESCRIPTIONS = {
+    "easy": "简单（单个概念或简单操作，2-5 分钟）",
+    "medium": "中等（需要多步推理或组合概念，5-10 分钟）",
+    "hard": "困难（需要深入理解或综合应用，10+ 分钟）",
+}
+
+# 没给主题时的兜底值。它是 prompt 的一部分（模型据此选题材），不是空串。
+_DEFAULT_TOPIC = "数据库系统"
+
+_QUIZ_PROMPT_TEMPLATE = """生成一道 {difficulty_desc} 的 {topic_hint} 题目。
+{evidence_block}
+要求：
+1. 题目是选择题或填空题
+2. 返回 JSON 格式，必须包含以下字段：
+   - question: 题目文本
+   - correct_answer: 标准答案
+   - options: 选项列表（如果是选择题）或 null（如果是填空题）
+   - explanation: 解答过程或为什么这是正确答案
+{evidence_requirement}
+示例：
+{{
+  "question": "关系数据库中，第一范式（1NF）要求...",
+  "correct_answer": "属性值必须是原子的，不能再分割",
+  "options": ["A) 属性值必须是原子的", "B) 任何字段都不能为空", "C) 所有字段都是主键", "D) 表必须有外键"],
+  "explanation": "1NF 的定义就是要求所有属性值都是原子的..."
+}}
+
+现在生成题目（返回纯 JSON，无额外文字）："""
+
+# 有材料时才追加的要求：答案要说得清依据哪一段（片段在 prompt 里是 [1] [2] ...，
+# 答案里写同一个编号即可对上）
+_EVIDENCE_REQUIREMENT = (
+    "3. 题目必须基于以上片段，correct_answer 要给出来源编号（如 [1]）"
+)
+
+# 难度校验用哪个模型：这是端点上的模型名，换校验模型只改这里
+_GLM_VERIFY_MODEL = "glm-4"
+
+# 沿用改造前的 0.7 / 1000：解耦不改出题行为，换端点时这两个数仍由调用处显式给出
+_GENERATION_TEMPERATURE = 0.7
+_GENERATION_MAX_TOKENS = 1000
+
+
+def _evidence_items(evidence: list[dict] | None) -> list[dict]:
+    """把检索结果规整成出题这一层认的形状（唯一一处做字段归一）。
+
+    契约是 ingestion.search() 的行：text / doc_title / page_number / file_id。
+    真实检索行里正文列叫 content，所以两个键都接；其余字段按原样取，缺就是 None。
+    """
+    items: list[dict] = []
+    for row in evidence or []:
+        items.append(
+            {
+                "text": row.get("text") or row.get("content") or "",
+                "doc_title": row.get("doc_title"),
+                "page_number": row.get("page_number"),
+                "file_id": row.get("file_id"),
+            }
+        )
+    return items
+
+
+def _render_evidence_block(items: list[dict]) -> str:
+    """片段列表 → prompt 里的一段编号材料；没有材料时返回空串（prompt 不加料）。"""
+    if not items:
+        return ""
+    lines = []
+    for number, item in enumerate(items, start=1):
+        page = item["page_number"]
+        title = item["doc_title"] or "资料"
+        where = f"{title} 第 {page} 页" if page is not None else title
+        lines.append(f"[{number}] {where}：{item['text']}")
+    return "\n参考片段：\n" + "\n".join(lines) + "\n"
+
+
+def _render_quiz_prompt(
+    *,
+    difficulty: Literal["easy", "medium", "hard"],
+    topic: str | None,
+    evidence: list[dict] | None,
+) -> str:
+    """渲染出题 prompt。纯函数：同样的入参永远得到同一段文字。"""
+    items = _evidence_items(evidence)
+    return _QUIZ_PROMPT_TEMPLATE.format(
+        difficulty_desc=_DIFFICULTY_DESCRIPTIONS[difficulty],
+        topic_hint=f"主题：{topic}" if topic else _DEFAULT_TOPIC,
+        evidence_block=_render_evidence_block(items),
+        evidence_requirement=f"{_EVIDENCE_REQUIREMENT}\n" if items else "",
+    )
 
 
 class QuizGenerationService:
@@ -55,6 +150,7 @@ class QuizGenerationService:
         notebook_id: str,
         user_id: str,
         topic: str | None = None,
+        evidence: list[dict] | None = None,
         max_retries: int = 3,
     ) -> dict:
         """生成一道题目，经过 GLM-4 验证，失败重试。
@@ -71,6 +167,9 @@ class QuizGenerationService:
             notebook_id: 所属笔记本
             user_id: 创建者
             topic: 题目主题（可选，用于 LLM 生成提示）
+            evidence: 出题依据的材料片段（形状见 _evidence_items）。给了就按材料
+                出题并把出处记进 source_chunk_ids / source_pages；None 表示凭常识
+                出题，与改造前行为一致
             max_retries: 最多重试次数，默认 3
 
         Returns:
@@ -98,6 +197,7 @@ class QuizGenerationService:
                     generated = await self._generate_quiz_by_llm(
                         difficulty=difficulty,
                         topic=topic,
+                        evidence=evidence,
                         attempt=attempt + 1,
                     )
                     logger.info(
@@ -140,6 +240,7 @@ class QuizGenerationService:
                         correct_answer=generated.get("correct_answer", ""),
                         options=generated.get("options"),
                         session=session,
+                        evidence=evidence,
                     )
                     logger.info(
                         "quiz_persisted",
@@ -320,9 +421,12 @@ class QuizGenerationService:
         self,
         difficulty: Literal["easy", "medium", "hard"],
         topic: str | None = None,
+        evidence: list[dict] | None = None,
         attempt: int = 1,
     ) -> dict:
         """调用 LLM 生成题目。
+
+        evidence 见 _evidence_items：给了就按材料出题，不给就凭常识出题。
 
         Returns:
             {
@@ -332,73 +436,34 @@ class QuizGenerationService:
                 "explanation": str or None
             }
         """
-        difficulty_desc = {
-            "easy": "简单（单个概念或简单操作，2-5 分钟）",
-            "medium": "中等（需要多步推理或组合概念，5-10 分钟）",
-            "hard": "困难（需要深入理解或综合应用，10+ 分钟）",
-        }
+        prompt = _render_quiz_prompt(
+            difficulty=difficulty, topic=topic, evidence=evidence
+        )
 
-        topic_hint = f"主题：{topic}" if topic else "数据库系统"
+        # 端点 / 模型 / 私有请求头全部来自配置，与问答链路共用同一个客户端：
+        # 换模型只改 Settings，不在出题这里维护第二套地址与密钥。
+        client = get_chat_client()
+        content = await asyncio.to_thread(
+            client.text,
+            [{"role": "user", "content": prompt}],
+            temperature=_GENERATION_TEMPERATURE,
+            max_tokens=_GENERATION_MAX_TOKENS,
+        )
 
-        prompt = f"""生成一道 {difficulty_desc[difficulty]} 的 {topic_hint} 题目。
-
-要求：
-1. 题目是选择题或填空题
-2. 返回 JSON 格式，必须包含以下字段：
-   - question: 题目文本
-   - correct_answer: 标准答案
-   - options: 选项列表（如果是选择题）或 null（如果是填空题）
-   - explanation: 解答过程或为什么这是正确答案
-
-示例：
-{{
-  "question": "关系数据库中，第一范式（1NF）要求...",
-  "correct_answer": "属性值必须是原子的，不能再分割",
-  "options": ["A) 属性值必须是原子的", "B) 任何字段都不能为空", "C) 所有字段都是主键", "D) 表必须有外键"],
-  "explanation": "1NF 的定义就是要求所有属性值都是原子的..."
-}}
-
-现在生成题目（返回纯 JSON，无额外文字）："""
-
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                f"{LLM_BASE_URL}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {LLM_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": "deepseek-chat",
-                    "messages": [
-                        {"role": "user", "content": prompt}
-                    ],
-                    "temperature": 0.7,
-                    "max_tokens": 1000,
-                },
-                timeout=30,
+        # 模型常把 JSON 包在解释文字或 ```json 里：先直连解析，失败再从文本里
+        # 捞第一个对象，两条都失败才算「不是 JSON」。
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            match = re.search(r"\{.*\}", content, re.DOTALL)
+            if match:
+                try:
+                    return json.loads(match.group())
+                except json.JSONDecodeError:
+                    pass
+            raise ValidationError(
+                f"LLM 返回不是有效 JSON（attempt {attempt}）：{content[:100]}"
             )
-
-            if response.status_code != 200:
-                raise ValidationError(
-                    f"LLM 调用失败（attempt {attempt}）：{response.status_code} {response.text}"
-                )
-
-            data = response.json()
-            content = data["choices"][0]["message"]["content"]
-
-            # 尝试解析 JSON
-            try:
-                quiz = json.loads(content)
-            except json.JSONDecodeError:
-                # 尝试从文本中提取 JSON
-                import re
-                match = re.search(r"\{.*\}", content, re.DOTALL)
-                if match:
-                    quiz = json.loads(match.group())
-                else:
-                    raise ValidationError(f"LLM 返回不是有效 JSON：{content[:100]}")
-
-            return quiz
 
     async def _verify_difficulty_by_glm(
         self,
@@ -422,41 +487,28 @@ class QuizGenerationService:
 
 请返回纯文本，仅一个单词：easy / medium / hard"""
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(
-                f"{GLM_BASE_URL}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {GLM_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": "glm-4",
-                    "messages": [
-                        {"role": "user", "content": prompt}
-                    ],
-                    "temperature": 0.3,
-                    "max_tokens": 50,
-                },
-                timeout=30,
+        # 走 config 的智谱客户端：它带 trust_env=False，绕开 Windows 系统代理
+        # 那个 [::1] 解析坑（见 create_zhipu_client）；自己拼 httpx 会再踩一次。
+        client = create_zhipu_client()
+        response = await asyncio.to_thread(
+            client.chat.completions.create,
+            model=_GLM_VERIFY_MODEL,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+            max_tokens=50,
+        )
+        content = response.choices[0].message.content.strip().lower()
+
+        if "hard" in content:
+            return "hard"
+        elif "medium" in content or "中等" in content:
+            return "medium"
+        elif "easy" in content:
+            return "easy"
+        else:
+            raise ValidationError(
+                f"GLM-4 返回无法识别的难度（attempt {attempt}）：{content}"
             )
-
-            if response.status_code != 200:
-                raise ValidationError(
-                    f"GLM-4 调用失败（attempt {attempt}）：{response.status_code} {response.text}"
-                )
-
-            data = response.json()
-            content = data["choices"][0]["message"]["content"].strip().lower()
-
-            # 解析难度
-            if "hard" in content:
-                return "hard"
-            elif "medium" in content or "中等" in content:
-                return "medium"
-            elif "easy" in content:
-                return "easy"
-            else:
-                raise ValidationError(f"GLM-4 返回无法识别的难度：{content}")
 
     async def _save_quiz(
         self,
@@ -468,34 +520,43 @@ class QuizGenerationService:
         correct_answer: str,
         options: list[str] | None,
         session,
+        evidence: list[dict] | None = None,
     ) -> dict:
-        """存库。"""
-        quiz_id = uuid.uuid4()
+        """存库，并记下这道题引用了哪些材料片段。
 
-        if quiz_type == "material_quiz":
-            quiz = MaterialQuiz(
-                id=quiz_id,
-                notebook_id=uuid.UUID(notebook_id),
-                user_id=user_id,
-                question=question,
-                correct_answer=correct_answer,
-                options=options,
-                difficulty=difficulty,
-                created_at=datetime.now(timezone.utc),
-                updated_at=datetime.now(timezone.utc),
-            )
-        else:
-            quiz = PastExamQuiz(
-                id=quiz_id,
-                notebook_id=uuid.UUID(notebook_id),
-                user_id=user_id,
-                question=question,
-                correct_answer=correct_answer,
-                options=options,
-                difficulty=difficulty,
-                created_at=datetime.now(timezone.utc),
-                updated_at=datetime.now(timezone.utc),
-            )
+        两张表的字段除表名外完全一样，所以只写一份 kwargs：加列时不会出现
+        「material_quiz 记了来源、past_exam_quiz 忘了」。
+
+        source_chunk_ids 与 source_pages 都按 evidence 的顺序，**同一下标就是
+        同一段材料**，所以两个数组都不做过滤（缺文件 id 的片段在对应位置留 null，
+        否则页码会整体错位）。evidence 为 None 时两列都写 NULL：凭常识出的题
+        没有出处，NULL 比空数组诚实。
+        """
+        quiz_id = uuid.uuid4()
+        now = datetime.now(timezone.utc)
+
+        items = _evidence_items(evidence)
+        source_ids = [item["file_id"] for item in items] or None
+        source_pages = [item["page_number"] for item in items] or None
+
+        fields = dict(
+            id=quiz_id,
+            notebook_id=uuid.UUID(notebook_id),
+            user_id=user_id,
+            question=question,
+            correct_answer=correct_answer,
+            options=options,
+            difficulty=difficulty,
+            created_at=now,
+            updated_at=now,
+            source_chunk_ids=source_ids,
+            source_pages=source_pages,
+        )
+        quiz = (
+            MaterialQuiz(**fields)
+            if quiz_type == "material_quiz"
+            else PastExamQuiz(**fields)
+        )
 
         session.add(quiz)
         await session.commit()

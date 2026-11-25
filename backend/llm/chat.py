@@ -116,12 +116,30 @@ class ChatClient:
             delay = self._retry_backoff[min(attempt, len(self._retry_backoff) - 1)]
             time.sleep(delay + random.uniform(0, self._retry_jitter))
 
-    def text(self, messages: list, *, session_id: str | None = None) -> str:
-        """调用 LLM 返回纯文本。"""
+    def text(
+        self,
+        messages: list,
+        *,
+        session_id: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> str:
+        """调用 LLM 返回纯文本。
+
+        temperature / max_tokens 由调用方按用途给（例如出题要 0.7 / 1000，
+        问答走端点默认值）：这两个是采样参数，不该在这里定死成一套，
+        否则换了用途就只能绕过本类自己拼 HTTP。
+        """
+        sampling: dict[str, Any] = {}
+        if temperature is not None:
+            sampling["temperature"] = temperature
+        if max_tokens is not None:
+            sampling["max_tokens"] = max_tokens
         response = self._create(
             model=self._model,
             messages=messages,
             extra_headers=self._session_headers(session_id),
+            **sampling,
         )
         return response.choices[0].message.content
 
