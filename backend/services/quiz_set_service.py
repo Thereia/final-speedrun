@@ -361,11 +361,11 @@ class QuizSetService:
 
             # 一次捞全这套的最后一次作答，再按 quiz_id 映射：逐题查就是 N+1
             latest = await _latest_attempts(session, row.id, user_id)
-            stats = await _set_stats(session, row.id, user_id, len(quizzes))
 
         data = _summary(row)
         data["quizzes"] = [_quiz_item(quiz, latest.get(str(quiz.id))) for quiz in quizzes]
-        data["stats"] = stats
+        # 统计是同一份题目列表的投影，不另发 SQL：两套口径迟早会互相打脸
+        data["stats"] = _set_stats(data["quizzes"])
         return data
 
     async def rename(self, set_id: str, user_id: str, title: str) -> dict:
@@ -551,8 +551,9 @@ async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:
     """这套卡里每题的最后一次作答，按 quiz_id 索引。
 
     一条 DISTINCT ON 捞全这套（一次最多 50 题），不按题循环查——否则详情接口
-    的查询数随题数线性增长。排序口径与 `_set_stats` 一致：created_at 相同时
-    用 attempt_number 兜底，保证「最后一次」是确定的那一条。
+    的查询数随题数线性增长。这里是「每题最后一次作答」的唯一口径：`_set_stats`
+    只是按题数它的结果，不再自己查库。排序按 created_at，同刻用 attempt_number
+    兜底，保证「最后一次」是确定的那一条。
     """
     rows = (
         await session.execute(
@@ -588,39 +589,23 @@ async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:
     }
 
 
-async def _set_stats(session, set_id, user_id: str, quiz_count: int) -> dict:
-    """按套统计（前端详情页要的四个数）。
+def _set_stats(quizzes: list[dict]) -> dict:
+    """按套统计（前端详情页要的四个数），是 `_latest_attempts` 结果的投影。
+
+    「每题最后一次作答」的口径只有一处，就是 `_latest_attempts`；这里只是按题
+    数一遍它的结果，自己不发 SQL。以前这里另写了一条同源的 DISTINCT ON，改一处
+    忘一处就会出现「统计说已做 1，题目却显示未答」，统计和题目列表各说各话。
 
     - total：这套有几道题
-    - attempted：答过几道题（按题去重，不是记录条数）
-    - correct：每题只认最后一次尝试，最后一次对才算对
-    - accuracy：correct / attempted，一道没答时是 0
+    - attempted：有 latest_attempt 的题数（按题去重，不是记录条数）
+    - correct：latest_attempt 里 is_correct 为真的题数
+    - accuracy：correct / attempted，一道没答时是 0.0
     """
-    row = (
-        await session.execute(
-            text(
-                """
-                WITH latest AS (
-                    SELECT DISTINCT ON (h.quiz_id)
-                        h.quiz_id, h.is_correct
-                    FROM user_quiz_history h
-                    WHERE h.set_id = :set_id AND h.user_id = :user_id
-                    ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
-                )
-                SELECT
-                    COUNT(*) AS attempted,
-                    COALESCE(SUM(CASE WHEN is_correct THEN 1 ELSE 0 END), 0) AS correct
-                FROM latest
-                """
-            ),
-            {"set_id": set_id, "user_id": user_id},
-        )
-    ).mappings().first()
-
-    attempted = row["attempted"] or 0
-    correct = row["correct"] or 0
+    latests = [item["latest_attempt"] for item in quizzes]
+    attempted = sum(1 for latest in latests if latest is not None)
+    correct = sum(1 for latest in latests if latest is not None and latest["is_correct"])
     return {
-        "total": quiz_count,
+        "total": len(quizzes),
         "attempted": attempted,
         "correct": correct,
         "accuracy": round(correct / attempted, 3) if attempted else 0.0,

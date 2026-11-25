@@ -350,6 +350,125 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
             await cleanup_user(db, user)
 
 
+@pytest.mark.asyncio
+async def test_stats_is_projection_of_latest_attempts(no_worker, monkeypatch, tmp_path):
+    """stats 与题目列表同源：统计里的每个数都能在 latest_attempt 里逐条数出来。
+
+    回归：统计原来自己发一条 DISTINCT ON，与 `latest_attempt` 各写一份「每题最后
+    一次作答」，改一处忘一处就会出现「统计说已做 1，题目却显示未答」。这里除了
+    核对数字，还把 stats 拿去和同一响应里的 latest_attempt 对账：谁再把口径拆成
+    两套，这条就挂。
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import text
+
+    user = unique_user("t_qsa_consistency")
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, tmp_path / "store") as (client, *_):
+                headers = headers_for(user)
+                notebook_id = await _create_notebook(client, headers)
+                created = (await _create_set(client, headers, notebook_id)).json()
+
+                answered_thrice = uuid.uuid4()
+                answered_once = uuid.uuid4()
+                untouched = uuid.uuid4()
+                base = datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc)
+
+                async with db() as session:
+                    for quiz_id, question in (
+                        (answered_thrice, "答三次的题"),
+                        (answered_once, "答一次的题"),
+                        (untouched, "没答过的题"),
+                    ):
+                        await session.execute(
+                            text(
+                                """
+                                INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
+                                VALUES (:id, :set_id, :q, '标准答案', 'medium')
+                                """
+                            ),
+                            {
+                                "id": quiz_id,
+                                "set_id": uuid.UUID(created["id"]),
+                                "q": question,
+                            },
+                        )
+
+                    # 第 1 题：错、错、对（只认第三次）；第 2 题：一次答对；第 3 题没答
+                    attempts = (
+                        (answered_thrice, 1, "错答案", False),
+                        (answered_thrice, 2, "又错", False),
+                        (answered_thrice, 3, "对答案", True),
+                        (answered_once, 1, "对答案", True),
+                    )
+                    for index, (quiz_id, attempt, answer, is_correct) in enumerate(attempts):
+                        await session.execute(
+                            text(
+                                """
+                                INSERT INTO user_quiz_history
+                                    (id, quiz_id, set_id, user_id, notebook_id, user_answer,
+                                     correct_answer, is_correct, time_spent_seconds,
+                                     attempt_number, created_at)
+                                VALUES (:id, :quiz_id, :set_id, :user_id, :notebook_id,
+                                        :answer, '标准答案', :is_correct, 3, :attempt,
+                                        :created_at)
+                                """
+                            ),
+                            {
+                                "id": uuid.uuid4(),
+                                "quiz_id": quiz_id,
+                                "set_id": uuid.UUID(created["id"]),
+                                "user_id": user,
+                                "notebook_id": uuid.UUID(notebook_id),
+                                "answer": answer,
+                                "is_correct": is_correct,
+                                "attempt": attempt,
+                                "created_at": base + timedelta(minutes=index),
+                            },
+                        )
+                    await session.commit()
+
+                detail = await client.get(
+                    f"/api/quiz-sets/{created['id']}", headers=headers
+                )
+                assert detail.status_code == 200, detail.text
+                body = detail.json()
+                by_id = {quiz["id"]: quiz for quiz in body["quizzes"]}
+
+                # 四个数：3 道题，2 道答过且最后一次都对
+                stats = body["stats"]
+                assert stats == {
+                    "total": 3,
+                    "attempted": 2,
+                    "correct": 2,
+                    "accuracy": 1.0,
+                }
+
+                # 同一响应里的题目：第 1 题认第三次，第 3 题没有作答
+                assert by_id[str(answered_thrice)]["latest_attempt"]["attempt_number"] == 3
+                assert by_id[str(answered_thrice)]["latest_attempt"]["is_correct"] is True
+                assert by_id[str(untouched)]["latest_attempt"] is None
+
+                # 对账：stats 必须是 latest_attempt 的投影，而不是另一套口径
+                latests = [quiz["latest_attempt"] for quiz in body["quizzes"]]
+                assert (
+                    sum(1 for latest in latests if latest is not None)
+                    == stats["attempted"]
+                )
+                assert (
+                    sum(
+                        1
+                        for latest in latests
+                        if latest is not None and latest["is_correct"]
+                    )
+                    == stats["correct"]
+                )
+        finally:
+            await cleanup_user(db, user)
+
+
 # --------------------------------------------------------------------------
 # 改名 / 补全 / 重练 / 删除
 # --------------------------------------------------------------------------
