@@ -21,12 +21,14 @@
 | `verification-streaming.md` | 手工验证：流式与取消（T6） |
 | `verification-data/` | 上述验证的原始 JSON / 帧记录，**成果举证用这一份** |
 
-## 2026-11-24 瘦身删掉的东西
+## 2026-11-25 瘦身删掉的东西
 
 以下内容已过期或与新文档冲突，从仓库删除（历史仍在 git 里）：
 
-- `design-web-frontend.md` —— 卡片墙时代的旧设计，与 `ui-spec.md` 正面冲突，留着会误导
+- `design-web-frontend.md` —— 卡片墙时代的旧设计，与当时的界面规格冲突，留着会误导
 - `handoff-2026-11-23.md` —— 被 STATUS + PRODUCT 取代
+- `ui-spec.md` —— 界面已实现并被 STATUS/原型取代，留着会与实现漂移
+- `prototype/app-*.png` —— 旧三栏截图，验收截图在 `prototype/after/`
 - `python-async-demo.py` —— 一次性讲课 demo
 - `review-tester-2.md` / `review-user-2.md` —— 截图从未入库、链接全断，结论已被 `review-fresh-user.md` 覆盖
 - `research-retrieval-frameworks.md` / `research-retrieval-oss.md` —— 结论是「不采用」，之后不再回看

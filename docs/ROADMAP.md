@@ -4,18 +4,17 @@
 > 押后的事项必须写清「为什么押后」，否则半年后会有人重复决定一次。
 > 已完成项与各批次记录已移入 [docs/archive/roadmap-history.md](archive/roadmap-history.md)（2026-11-19 清理）。
 >
-> 最后更新：2026-11-23
+> 最后更新：2026-11-25
 > **当前能力与数字以 [STATUS.md](STATUS.md) 为准**；本文是待办与决策历史，不是现状快照。
 
 ---
 
 ## 一、当前状态
 
-- 测试：后端默认 `pytest` **260 passed / 7s**（不碰真库），`-m integration` **59 / 16s**，全量 **319**；前端 34 文件 / **238 条**；`pnpm build` 通过
-- 真实链路基线（2026-11-19）：写入语义（取消 / 重新生成 / 重启持久化）**可靠**；回答的证据链**断裂**，见 [docs/archive/e2e-baseline.md](archive/e2e-baseline.md)
-- Agent 取证（2026-11-21）：6 用例 3 通过 / 2 部分 / 1 不通过，首字 28.8–40.9s；三次漏答定位到截断与「工具→compose」断点，见 [docs/archive/agent-audit.md](archive/agent-audit.md)
-- 甲轨（非 agent 外壳）：**已完成**——基线、README、多 worker、会话归档、账号设置、共享弹层、正文宽度、测试分层、夹具抽取、健康检查免限流、原文定位地基。剩 Docker（等构建环境）与原文定位入口（归乙轨）
-- 最大未解问题：compose 读不到检索原文 + extract_kp 的 2000 字截断把「没看到」写成「材料没有」（乙轨要解决的两件事）
+- 测试：后端默认 `pytest` **271 passed / 7s**（不碰真库），`-m integration` **85 / 19s**，全量 **356**；前端 34 文件 / **259 条**；`pnpm build` 通过
+- 主链路：合表（一个笔记本 = 一段对话）、引用 `[n]` + 右栏原文、取消/重新生成落库、端口化（VectorStore / NotebookRepository / Cache）、偏好学习（6 轮复盘 + Markdown + 游标）均已完成
+- 真实链路：Phase 0 复跑 6/6、首字 2.9–7.7s；真实 LLM 偏好联调通过（修掉复盘缺 session header 的 400）
+- 最大缺口：没有产物管线、没有固化评测数字、没有 CI/本地化形态
 
 ---
 
@@ -23,15 +22,16 @@
 
 | # | 事项 | 为什么 / 边界 | 代价 |
 |---|---|---|---|
-| 1 | **Docker build + CI** | 本机没有 Docker。CI 四件事：`pytest`（261/7s）、`pytest -m integration`（59，带 PG service）、`pnpm test`（239）、`pnpm build` | 1 天 |
-| 2 | **乙轨：ADR-002 已实现**（证据直达、图上生成↔工具、失败/取消留痕、超时重试、序号、两类上传；Phase 0 复跑 6/6、首字 2.9–7.7s）。剩余：模式差异、证据预算、18 次统计；详见 [STATUS.md](STATUS.md) | 现在：主链路可用；接口与测试口径见 STATUS | 模式/硬化按需排期 |
-| 3 | 生成 job 化 | **必须等 ADR-002**：取消 / 补发 / 完成三点由新帧契约决定（`chat_service.py:845`、`events.py:80`） | 3–4 天 + 乙落地时适配 1 天 |
-| 4 | 长会话压缩 | 现在按 token 预算截断够用；要额外 LLM 调用与摘要失效处理 | 2 天 |
-| 5 | 引入 LangGraph checkpointer | 触发条件：需要中途暂停 / 人工确认 / 从断点恢复。现在是「生成 ↔ 工具」的小环，没有人工确认点；一旦引入会与 messages 表形成两份事实，必须先解决 ADR-001 的冲突 | 1 天 |
+| 1 | **评测体系**：18 条黄金用例（材料明写/缺失/跨文件/试卷/越界引用/多轮），指标 = 引用 precision/recall、拒答准确率、「材料有却说没有」次数、首字 P50/P90、token 成本 | 简历需要数字；当前只有一次 6 用例复跑 | 2 天 |
+| 2 | **题目集异步产物**：`artifacts` / `artifact_assets` / `artifact_jobs` + 本地 `JobRunner`/`BlobStore`；material 与 past_exam 两种输入模式同一管线；最小 UI（列表/状态/打开/删除/重生成） | 一次把异步状态机、幂等、版本化、对象存储讲全 | 5 天 |
+| 3 | **去 Redis + CI**：token 黑名单改 `users.token_valid_after` 列、限流改进程内；GitHub Actions 跑默认/集成（PG service）/前端 | 工程完整度 + 本地化第一步 | 2 天 |
+| 4 | **SQLite 全量适配** | 128 处裸 SQL、44 处 PG 专有写法；独立工程，不要和产物绑 | 5–7 天，押后 |
+| 5 | 视频模板管线：LLM 出受限 JSON 分镜 → 固定渲染器 → TTS → MP4；不做代码生成 | 先验证画面/许可；anything2explainer 是 PolyForm Noncommercial，Remotion 自动化另有商业许可 | 5–7 天，押后 |
+| 6 | 云端沙箱 + 代码生成视频（`Sandbox` 端口） | Windows 本地无真隔离；只放云端；简历亮点是端口+失败分类+预算，不是自研隔离 | 10 天+，非必要不做 |
 
 本轮已完成、不再列入：原文定位地基（`433776f`、`ac0214b`）、测试夹具抽取（`e3e880c`）、健康检查免限流（`05c3d0b`）。明细见 [docs/archive/roadmap-history.md](archive/roadmap-history.md) 末节。
 
-押后项的完整理由（job 化的三点约束、checkpointer 的触发条件、长会话压缩的取舍、原文视图的地基）见 [docs/archive/roadmap-history.md](archive/roadmap-history.md) 的 §三。
+押后项的完整理由见 [docs/archive/roadmap-history.md](archive/roadmap-history.md) 的 §三；本轮新增的「评测优先、视频/沙箱押后」见 §四决策记录 2026-11-25 行。
 
 ---
 
@@ -39,7 +39,7 @@
 
 | 条目 | 决定与理由 |
 |---|---|
-| 偏好设置面板 | 用户不要「自己调」，要 AI 自己学（后端 4 字段保留给工具用） |
+| 偏好设置面板 | 用户不要「自己调」；偏好由后台复盘自动维护，无 API/UI（2026-11-25 上线） |
 | 全局搜索 / 学习进度看板 / 闪卡与间隔重复 / 标签体系 | 非主链路，2026-11-18 用户决定删除 |
 | `category` 自动分类 | 分类被当成能力边界（「没试卷就不能备考」是错的），已删 |
 | DOCX 原文定位 | 格式本身没有字符坐标，不划算 |
@@ -100,7 +100,7 @@ advisory lock（`storage/database.py`）的验证靠两件事：6 进程在 SQL 
 | 2026-11-18 | **复制 / 导出只取消息正文，不取 DOM** | 从 DOM 抄会把「知识点」「检索到的相关片段」的标签文字一起带出；导出同理只带正文，不带来源与工具 |
 | 2026-11-18 | **触控放大只写在 `@media (pointer: coarse)`** | 桌面保持现有视觉密度；用 padding / 伪元素扩命中区，不把列表行整体拉高。教训：折叠标题不能用负 margin 偷高度——看着 44px 实际下半截被盖住，点不到 |
 | 2026-11-19 | **先做甲轨（非 agent），乙轨暂缓** | 用户决定：外壳补好再动 agent。基线证明写入语义可靠、证据链断裂——先补外壳不阻断后续 |
-| 2026-11-19 | **job 化必须等 ADR-002** | 曾有过「趁重构前先做」的想法，被代码证据否掉：取消语义挂在生成器尾部（`chat_service.py:845`）、token 帧无 seq（`events.py:80`）。先做等于按旧帧契约签字 |
+| 2026-11-19 | **job 化必须等 ADR-002**（ADR-002 已实现，2026-11-25 起可做） | 曾有过「趁重构前先做」的想法，被代码证据否掉：取消语义挂在生成器尾部（`chat_service.py:845`）、token 帧无 seq（`events.py:80`）。先做等于按旧帧契约签字 |
 | 2026-11-19 | **god-node 排名不能用来衡量夹具收敛** | 夹具抽取后重跑 graphify，前 10 仍有 5 个是 `headers_for`/`cleanup_user`/`make_db`/`make_client`/`unique_user`。这是必然的：它们被每个测试使用，度数高；该指标数的是边数，不是重复代码。判断夹具是否收敛要看「实现份数」与「作用域是否写明」，不看排名 |
 | 2026-11-19 | **集成测试不与宿主时钟比较** | `test_unarchive_sets_archived_at_back_to_null` 曾因「PG 在虚拟机、比宿主慢 1226 秒」而红，代码其实是对的。改为与库自己的 `now() AT TIME ZONE 'UTC'` 比（阈值 60s）；裸 `now()` 的 +08 偏移仍会被抓住。跨时钟断言是环境噪声，不是被测性质 |
 | 2026-11-19 | **夹具抽取的收益是结构，不是行数** | 原计划写「减 800–1200 行」，实测 **+127**：重复实现净减 217，但 conftest 247 + 专属夹具 96 + 拆分后的 import 开销。教训：行数是结果不是目标；这次买的是「一份实现 + 作用域写清 + 1576 行拆开」，行数没降也要如实记 |
@@ -110,6 +110,7 @@ advisory lock（`storage/database.py`）的验证靠两件事：6 进程在 SQL 
 | 2026-11-19 | **归档用时间戳而非布尔列** | `archived_at` 非空即归档，顺带记下时间；取消归档写 NULL。SQL 必须用 CASE 区分三态（COALESCE 的 NULL 语义是「保持原值」，写不回 NULL）。时间用 `now() AT TIME ZONE 'UTC'`，与 `created_at` 的 naive UTC 对齐——裸 `now()` 在本机 `TimeZone=Asia/Shanghai` 下会偏 8 小时 |
 | 2026-11-19 | **前端测试基线纠偏：以 exit code 为准** | 交接说「前端 195 passed」，实测 HEAD `12d8541` 上 `pnpm test` **exit 1**：`ConversationList.vue` 的 `v-for` 模板 ref 拿到数组，`.focus`/`.select` 抛 TypeError，vitest 记 6 个 Unhandled Rejection。修后 31 文件 / 209 条、exit 0。条数全绿不等于通过 |
 | 2026-11-25 | **偏好学习照 Hermes 内置闭环，不做 UI** | 每 6 个用户回合后台复盘一次；模型输出整份 Markdown（只认有原话出处的显式长期纠正，禁止从话题/语气推断）；整份存 `preference_docs`，乐观锁 + 复盘游标同事务；每轮冻结注入 system。没有 API/UI/逐条 id，纠错只靠对话。旧逐字段偏好（`user_preferences`/learner）已下线，012 迁移删表 |
+| 2026-11-25 | **简历优先：先评测与题目集，视频/沙箱押后** | 剩余时间有限，按「数字 → 异步产物 → CI」排序；anything2explainer 是 PolyForm Noncommercial、Remotion 自动化渲染另有商业许可，视频先走模板、不做代码生成；Windows 本地无真隔离，沙箱只放云端 |
 | 2026-11-24 | **笔记本与会话合并成一层** | 用户的心智模型是「一个笔记本 = 一段对话」。保留 `notebooks` 表并吸收 `is_pinned/archived_at/last_message_at`，删除 `conversations`；messages / generation_runs 改挂 `notebook_id` 并补 CASCADE。对外仍是 `/api/notebooks/{id}` 单 id。代价：取消「一份资料开多个会话」（新会话 = 新空本，同内容重传只补关系不重解析）。旧库执行 `migrations/011` 前必须备份。2026-11-24 正式库已用 `CREATE DATABASE … TEMPLATE` 备份为 `final_speedrun_backup_20261124_1727`（确认无误后可删） |
 | 2026-11-19 | **基线只记录不修复** | 首次真跑 6 轮：首 token 33.2–74.7s；答对 15% 却说「迟交扣分未提供」、说「补考记分未提供」而知识点里就有；取消 4→4、重生 4→4、重启逐字一致 |
 

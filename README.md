@@ -19,7 +19,7 @@
 | 会话管理 | 重命名、置顶、归档、删除；历史消息与「本轮流程」从库里重建 |
 | 账号与安全 | JWT 双 token + Redis 黑名单、登录失败锁定、限流、trace_id、统一错误 envelope |
 
-明确没做：出题/闪卡/讲解视频的产物管线、Docker/CI 实跑、18 次统计、证据字符预算、job 化、本地化形态、多租户。
+明确没做：出题/讲解视频的产物管线、Docker/CI 实跑、18 次统计与引用准确率、证据字符预算、本地化形态、多租户。
 
 ## 架构
 
@@ -75,7 +75,7 @@ cp backend/.env.example backend/.env
 ### 3. 建库
 
 - **新库**：首次启动自动 `CREATE EXTENSION vector` + `create_all` 建全部表。
-- **已有库 / 升级**：`migrations/` 下脚本按序手工执行（003 → 011）。005–010 是历史列增量；**011 是破坏性的合表步骤**：DROP 领域表（保留 users / user_preferences），执行前必须备份，执行后不要重跑 006/007/008（它们按已删除的 conversations 结构写）。新库不需要迁移，启动时 `create_all` 直接建新形状。顺序与告警见 `migrations/README.md`。
+- **已有库 / 升级**：`migrations/` 下脚本按序手工执行（003 → 012）。005–010 是历史列增量；**011 是破坏性的合表步骤**：DROP 领域表（保留 users），执行前必须备份，执行后不要重跑 006/007/008（它们按已删除的 conversations 结构写）；**012** 建偏好两表并删掉空的 `user_preferences`。新库不需要迁移，启动时 `create_all` 直接建新形状。顺序与告警见 `migrations/README.md`。
 
 ### 上传两类文件
 
@@ -153,7 +153,6 @@ docker compose up -d --build
 | POST | `/notebooks/{id}/chat` | 同一请求体的非流式版本 |
 | GET | `/notebooks/{id}/conversations` | 会话列表（置顶优先，最近消息倒序） |
 | GET / PATCH / DELETE | `/notebooks/{id}/conversations/{cid}` | 历史消息 / 重命名、置顶、归档 / 删除 |
-| GET / PATCH | `/preferences/{user_id}` | 偏好（后端保留；学习暂停、注入为空，等 Hermes） |
 | GET | `/health` | 健康检查 |
 
 SSE 请求体：
@@ -195,9 +194,9 @@ users ──(username)── notebooks ──< notebook_files >── files ─�
 
 ```bash
 cd backend
-.venv\Scripts\python -m pytest -q                          # 默认：261 passed，约 7s，不碰外部服务
-.venv\Scripts\python -m pytest -m integration -q          # 59 passed：需要真实 PostgreSQL（部分还要 Redis）
-.venv\Scripts\python -m pytest -m "unit or integration" -q  # 全量 320
+.venv\Scripts\python -m pytest -q                          # 默认：271 passed，约 7s，不碰外部服务
+.venv\Scripts\python -m pytest -m integration -q          # 85 passed：需要真实 PostgreSQL（部分还要 Redis）
+.venv\Scripts\python -m pytest -m "unit or integration" -q  # 全量 356
 ```
 
 - `unit`：只依赖内存替身 / 纯函数
@@ -205,7 +204,7 @@ cd backend
 - `e2e`：保留标记，留给真进程 + 真 LLM 的用例
 
 ```bash
-cd frontend && pnpm test     # 34 个文件 / 231 条
+cd frontend && pnpm test     # 34 个文件 / 259 条
 cd frontend && pnpm build    # 构建即校验（vue-tsc 类型 + 产物）
 ```
 
@@ -222,10 +221,10 @@ backend/
 ├── storage/             # models.py、database.py、redis_client.py
 ├── parsers/             # pdf_parser、docx_parser、embedding、ingestion（课件切块 / 试卷按页）
 ├── tools/               # learning_tools：5 个 @tool（聊天只用 4 个加工 + 检索/读取）
-├── preferences/         # 保留，学习暂停（等 Hermes）
+├── preferences/         # 后台复盘：整份 Markdown + 每本游标
 ├── middleware/          # trace_id、限流、统一异常
 ├── auth/                # JWT、密码哈希、黑名单
-├── migrations/          # 001–011；011 破坏性（清领域表），详见 migrations/README.md
+├── migrations/          # 001–012；011 破坏性、012 建偏好表，详见 migrations/README.md
 └── tests/               # pytest（默认 unit，-m integration 真库）
 frontend/src/            # Vue 3：views / components / stores / api / lib
 docs/                    # STATUS、ROADMAP、ADR、审计与交接
@@ -233,11 +232,11 @@ docs/                    # STATUS、ROADMAP、ADR、审计与交接
 
 ## 已知限制
 
-1. **产物管线未做**：出题/闪卡/讲解视频只有概念；当前「出题」仍由聊天内联生成，属过渡行为。
+1. **产物管线未做**：题目集与视频只有设计；聊天里没有出题工具，也没有产物表。
 2. **试卷 DOCX 无页码**：只能整份读取；PDF 才能按页。
 3. **模式差异有限**：A/B/C 目前只改回答结构，检索与工具相同。
-4. **偏好暂停**：不学习、注入为空，等 Hermes 方案。
-5. **统计未固化**：首字与通过率只来自一次 6 用例复跑，尚未跑 18 次 P50/P90。
+4. **本地化未做**：仍依赖 PostgreSQL + Redis；端口已留，SQLite/内存适配器未写。
+5. **统计未固化**：首字与通过率只来自一次 6 用例复跑，尚未跑 18 次 P50/P90 与引用准确率。
 6. **未验证**：Docker 构建、CI、大文件 PDF 解析质量。
 7. **升级会让旧会话失效**：账号级失效依赖 token 里的 `iat`，升级前的 token 需要重新登录。
 
@@ -245,7 +244,7 @@ docs/                    # STATUS、ROADMAP、ADR、审计与交接
 
 - [docs/STATUS.md](docs/STATUS.md) —— **当前事实**：能力、数字、未完成
 - [docs/PRODUCT.md](docs/PRODUCT.md) —— 产品定义：定位、证据等级、三模式、不做清单
-- [docs/ui-spec.md](docs/ui-spec.md) —— 界面规格（harness 单页三栏）
+- [CONTEXT.md](CONTEXT.md) —— 术语表（资料、证据、产物、偏好）
 - [docs/ROADMAP.md](docs/ROADMAP.md) —— 待办台账 + 决策记录
 - [docs/adr-002-agent-pipeline.md](docs/adr-002-agent-pipeline.md) —— 当前 agent 架构决策
 - [docs/adr-001-message-persistence.md](docs/adr-001-message-persistence.md) —— 为什么不用 checkpointer
