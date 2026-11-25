@@ -113,12 +113,36 @@ const state = {
   submitBody: null,
 }
 
+/**
+ * 「这题答过没有」的唯一数据来源：详情里每题的 latest_attempt。
+ *
+ * 只有真提交过（state.submitBody 有值）才带它，第一次进页面时是 null——
+ * 否则「进来就该是表单」这一步会被假数据带偏。
+ */
+function latestAttemptOf(index) {
+  if (index !== 0 || !state.submitBody) {
+    return null
+  }
+  const answer = state.submitBody.user_answer ?? ''
+  const correct = QUESTIONS[0].options[0]
+  return {
+    user_answer: answer,
+    correct_answer: correct,
+    is_correct: answer === correct,
+    attempt_number: 2,
+    created_at: '2026-11-25T14:05:00Z',
+  }
+}
+
 function detailOf() {
   state.detailCalls += 1
   const answered = state.detailCalls > 1
   return {
     ...SET_COMPLETED,
-    quizzes: QUESTIONS,
+    quizzes: QUESTIONS.map((question, index) => ({
+      ...question,
+      latest_attempt: latestAttemptOf(index),
+    })),
     stats: answered
       ? { total: 3, attempted: 1, correct: 1, accuracy: 1 }
       : { total: 3, attempted: 0, correct: 0, accuracy: 0 },
@@ -401,6 +425,50 @@ report(
   '答完一题后自动刷新统计（已做 1 / 100.0%）',
   after.attempted === '1' && after.accuracy === '100.0%',
   JSON.stringify(after),
+)
+
+/* ---------- 4b. 刷新 → 已答的那题仍是已答状态 ---------- */
+// 回归：作答结果原来只存在组件内存里，一刷新就回到表单（用户报告的 bug）。
+// 现在详情带 latest_attempt，页面必须据此恢复结果面板。
+
+await page.reload({ waitUntil: 'networkidle' })
+await page.waitForSelector('.quiz-set-question', { timeout: 10000 })
+await page.waitForTimeout(300)
+await page.screenshot({ path: `${SHOT_DIR}/04-after-reload.png`, fullPage: true })
+
+const reloaded = page.locator('.quiz-set-question').first()
+const reloadedForms = await reloaded.locator('.quiz-set-question__form').count()
+report(
+  '刷新后已答的题不再出现答题表单',
+  reloadedForms === 0,
+  `form=${reloadedForms}`,
+)
+const reloadedVerdict = await reloaded.locator('.quiz-set-question__verdict').innerText().catch(() => '')
+const reloadedFacts = (await reloaded.locator('.quiz-set-question__facts').innerText().catch(() => '')).replace(/\s+/g, ' ')
+report(
+  '刷新后仍显示对错、标准答案与第几次',
+  reloadedVerdict.includes('答对了') &&
+    reloadedFacts.includes(QUESTIONS[0].options[0]) &&
+    reloadedFacts.includes('第 2 次'),
+  `${reloadedVerdict} | ${reloadedFacts}`,
+)
+
+// 没答过的题刷新后仍是表单：latest_attempt 只该影响答过的那道
+const untouchedForms = await page.locator('.quiz-set-question').nth(1).locator('.quiz-set-question__form').count()
+report('刷新后没答过的题仍是表单', untouchedForms === 1, `form=${untouchedForms}`)
+
+// 「再答一次」：只清展示状态，回到空表单（次数由后端累加）
+const againButtons = await reloaded.locator('.quiz-set-question__again').count()
+if (againButtons === 1) {
+  // 没有按钮时先别点，让上面的 report 报 FAIL，而不是让脚本崩在半路
+  await reloaded.locator('.quiz-set-question__again').click()
+}
+const formsAfterAgain = await reloaded.locator('.quiz-set-question__form').count()
+const resultsAfterAgain = await reloaded.locator('.quiz-set-question__result').count()
+report(
+  '「再答一次」退回空表单',
+  againButtons === 1 && formsAfterAgain === 1 && resultsAfterAgain === 0,
+  `again=${againButtons} form=${formsAfterAgain} result=${resultsAfterAgain}`,
 )
 
 /* ---------- 5. 返回工作台，产物区还在 ---------- */

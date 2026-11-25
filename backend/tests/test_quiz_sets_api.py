@@ -240,6 +240,116 @@ async def test_detail_returns_quizzes_and_stats(no_worker, monkeypatch, tmp_path
             await cleanup_user(db, user)
 
 
+@pytest.mark.asyncio
+async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tmp_path):
+    """详情要回显「这题答过没有」：答过的题带最新一次作答摘要，没答过的是 null。
+
+    回归：详情原来只回 id/question/difficulty/options，页面刷新后作答状态全丢，
+    库里有记录却重新出现答题表单（用户报告的现象）。
+    同一题答两次只认最后一次，attempt 1 不能盖住 attempt 2。
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import text
+
+    user = unique_user("t_qsa_attempt")
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, tmp_path / "store") as (client, *_):
+                headers = headers_for(user)
+                notebook_id = await _create_notebook(client, headers)
+                created = (await _create_set(client, headers, notebook_id)).json()
+
+                answered_quiz = uuid.uuid4()
+                untouched_quiz = uuid.uuid4()
+                # 时间写死成本机常量：既保证 attempt 2 晚于 attempt 1，也不让服务器钟参与排序
+                first_at = datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc)
+
+                async with db() as session:
+                    for quiz_id, question in (
+                        (answered_quiz, "答过的题"),
+                        (untouched_quiz, "没答过的题"),
+                    ):
+                        await session.execute(
+                            text(
+                                """
+                                INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
+                                VALUES (:id, :set_id, :q, '标准答案', 'medium')
+                                """
+                            ),
+                            {
+                                "id": quiz_id,
+                                "set_id": uuid.UUID(created["id"]),
+                                "q": question,
+                            },
+                        )
+
+                    for attempt, answer, is_correct in (
+                        (1, "错答案", False),
+                        (2, "对答案", True),
+                    ):
+                        await session.execute(
+                            text(
+                                """
+                                INSERT INTO user_quiz_history
+                                    (id, quiz_id, set_id, user_id, notebook_id, user_answer,
+                                     correct_answer, is_correct, time_spent_seconds,
+                                     attempt_number, created_at)
+                                VALUES (:id, :quiz_id, :set_id, :user_id, :notebook_id,
+                                        :answer, '标准答案', :is_correct, 3, :attempt,
+                                        :created_at)
+                                """
+                            ),
+                            {
+                                "id": uuid.uuid4(),
+                                "quiz_id": answered_quiz,
+                                "set_id": uuid.UUID(created["id"]),
+                                "user_id": user,
+                                "notebook_id": uuid.UUID(notebook_id),
+                                "answer": answer,
+                                "is_correct": is_correct,
+                                "attempt": attempt,
+                                "created_at": first_at + timedelta(minutes=attempt),
+                            },
+                        )
+                    await session.commit()
+
+                detail = await client.get(
+                    f"/api/quiz-sets/{created['id']}", headers=headers
+                )
+                assert detail.status_code == 200, detail.text
+                by_id = {quiz["id"]: quiz for quiz in detail.json()["quizzes"]}
+
+                # 已作答：最新一次（attempt 2）的摘要，标准答案答过之后才回显
+                latest = by_id[str(answered_quiz)]["latest_attempt"]
+                assert latest is not None
+                assert set(latest) == {
+                    "user_answer",
+                    "correct_answer",
+                    "is_correct",
+                    "attempt_number",
+                    "created_at",
+                }
+                assert latest["user_answer"] == "对答案"
+                assert latest["correct_answer"] == "标准答案"
+                assert latest["is_correct"] is True
+                assert latest["attempt_number"] == 2
+                assert latest["created_at"].startswith("2026-11-25T10:02")
+
+                # 没作答：null（前端据此渲染答题表单）
+                assert by_id[str(untouched_quiz)]["latest_attempt"] is None
+
+                # 与按套统计同一口径：只算了这一道
+                assert detail.json()["stats"] == {
+                    "total": 2,
+                    "attempted": 1,
+                    "correct": 1,
+                    "accuracy": 1.0,
+                }
+        finally:
+            await cleanup_user(db, user)
+
+
 # --------------------------------------------------------------------------
 # 改名 / 补全 / 重练 / 删除
 # --------------------------------------------------------------------------
