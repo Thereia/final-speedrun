@@ -27,27 +27,38 @@
 | 事件 | SSE 每帧 `seq`，`done` 带 `last_seq`；新增 `tool_call` / `tool_result`；前端校验完整性 |
 | 学习模式 | A 深度理解 / B 考试专注 / C 日常解释；**目前只改变回答结构**，检索与工具相同 |
 | 偏好 | 每 6 个用户回合后台复盘一次；整份 Markdown 存 `preference_docs`（乐观锁 + 游标同事务）；每轮冻结注入 system；无 API/UI，纠错只靠对话；每本复盘游标在 `preference_review_state` |
-| 题目集 | 题库分两张表（`material_quiz` / `past_exam_quiz`，都有 `difficulty`）；做题走 `POST /api/notebooks/{id}/quizzes/{qid}/submit?quiz_type=`，提交后才回标准答案；`attempt_number` 后端自增；`GET /api/user/quiz-history` 全局统计（正确率按**每题最后一次尝试**，`?user_id=` 被忽略防越权）；`GET /api/quizzes?difficulty=&notebook_id=` 列题；生成走异步 job（`quiz_generation_job` + worker，成功逐题写 `quiz_ids`，失败写 `error_message` 且不落半成品） |
+| 题目集 | 题库分两张表（`material_quiz` / `past_exam_quiz`，都有 `difficulty` 与可空的 `source_chunk_ids` / `source_pages`）；做题走 `POST /api/notebooks/{id}/quizzes/{qid}/submit?quiz_type=`，提交后才回标准答案；`attempt_number` 后端自增；`GET /api/user/quiz-history` 全局统计（正确率按**每题最后一次尝试**，`?user_id=` 被忽略防越权）；`GET /api/quizzes?difficulty=&notebook_id=` 列题；生成走异步 job（`quiz_generation_job` + worker，成功逐题写 `quiz_ids`，失败写 `error_message` 且不落半成品） |
+| 出题层接缝 | prompt 是模块级模板；`_generate_quiz_by_llm(difficulty, topic, evidence=None)` 的 `evidence` 是「输入材料」的唯一入口（None 时与旧行为逐字等价，有快照测试钉住）；模型调用走 `get_chat_client()` / `create_zhipu_client()`，不再有硬编码 key；出题请求带 `x-opencode-session`（`quiz-{job_id}`），否则网关注回 400 |
+| 产物区 | 左栏「产物」已从写死占位换成真实题目列表：拉 `GET /api/quizzes`、生成按钮 + 2s 轮询进度、点题做题并显示对错/标准答案/第几次；空态/加载/失败重试都有；视频那一条仍是占位 |
 | 做题历史页 | 前端有独立全局页 `/user/quiz-history`（统计卡片 + 难度分组 + 筛选 + 可展开的多次尝试）；入口在账户菜单「做题历史」；`vue-router` 只有两条路由：`/`（工作台）与 `/user/quiz-history` |
 | 账号 | 双 token + Redis 黑名单、改密、注销、限流、trace_id |
 
 ## 数字
 
-- 后端：默认 `pytest` **271 passed / ~7s**；`-m integration` **89 passed / ~19s**（含题目集 4 条）
-- 前端：34 文件 / **259 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
-- 题目集浏览器用例：`frontend/e2e/quiz-history-verify.mjs` **13 项全过**（真实 Chromium，截图在 `frontend/e2e/shots/quiz-history/`）
+- 后端：默认 `pytest` **276 passed / ~6s**；`-m integration` **90 passed / ~19s**
+- 前端：35 文件 / **273 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
+- 浏览器用例：
+  - `frontend/e2e/quiz-history-verify.mjs` **13 项全过**（做题历史页）
+  - `frontend/e2e/artifact-rail-verify.mjs` **25 项全过**（产物区，canned 数据验 UI 分支）
+  - `frontend/e2e/artifact-rail-real.mjs` **11 项全过**（**真后端 + 真 LLM**，不做任何 route mock）
+- 真链路实测（2026-11-25，本机 `.env` 指向 opencode zen 网关）：
+  - `easy × 2`：12.1s 完成，2/2 落库；做题两次（先错后对）→ `attempt_number` 1→2、统计 `accuracy=1.0`
+  - UI 全链路（easy × 1）：9.1s 出题并出现在产物区，点进去答对、显示标准答案
+  - `medium × 2`：**1 道成功、1 道失败**——失败原因是 LLM 返回被截断的 JSON（`max_tokens=1000`），3 次重试都没凑出完整 JSON，job 按设计置 `failed` 并中止
 - 偏好 A/B：见 `experiment-report-preference-ab.md`（GLM-4 评分，3.0 → 9.33；口径是手写对照组，不是端到端系统效果）
 - Phase 0 审计复跑：**6/6 通过**，基线 3/6；「材料明写却答没有」0 次（基线 3 次）
 - 首字：**2.9–7.7s**（基线 28.8–40.9s）；长回答（写三道题）总耗时 30s 左右
 
 ## 明确没做
 
-- 讲解视频（先走模板渲染，不做代码生成/沙箱）
+- **出题质量**：题目仍由模型凭常识生成（`evidence=None`），**不读课件**；主题默认「数据库系统」，与笔记本资料无关；一道题里 `correct_answer` 也不带来源。接缝已备好（`evidence` 参数 + `source_*` 列），但没接线。
+- **难度校验会误杀**：GLM 说不是目标难度就重做，3 次不符整题丢弃；`medium` 实测已出现 1/2 失败（JSON 截断）。阈值与重试策略未调。
+- 讲解视频（先走模板渲染，不做代码生成/沙箱）；产物区视频条目仍是占位
 - Docker/CI 实跑；18 次统计与引用准确率（P50/P90、失败率）
 - 证据字符预算；「本轮检索次数」入运行记录
 - 模式差异只到提示词；按模式分配工具/检索策略未做
 - 自适应难度（C²）：题库与做题历史已就位，选题策略未写
-- 题目生成的**真实 LLM 链路未联网验证**（worker 状态流转用 stub 验过；`generate_quiz_with_verification` 本身没改）
+- 进入中的 job 在后端重启后不会续跑（`worker.start()` 常驻轮询器未在 `main.py` 启动）
 - 本地化形态（SQLite/去 Redis）；多租户
 
 ## 文档地图
