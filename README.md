@@ -32,7 +32,7 @@ Vue 3 ──/api──▶ FastAPI ──▶ 回合执行器 ──▶ LangGraph�
 
 - 图：`load_context → retrieve → compose`；`compose` 要工具时走条件边到 `tools`，执行完回 `compose`，不要工具才结束。
 - 写库由回合执行器保证：成功/失败/已中断各一次，取消由独立任务补写；不挂 checkpointer（ADR-001）。
-- 详细决策见 [ADR-002](docs/adr-002-agent-pipeline.md)。
+- 历史原因见 git 提交与 `docs/简历故事.md`。
 
 ## 技术栈
 
@@ -245,11 +245,9 @@ docs/                    # STATUS、ROADMAP、ADR、审计与交接
 - [docs/STATUS.md](docs/STATUS.md) —— **当前事实**：能力、数字、未完成
 - [docs/PRODUCT.md](docs/PRODUCT.md) —— 产品定义：定位、证据等级、三模式、不做清单
 - [CONTEXT.md](CONTEXT.md) —— 术语表（资料、证据、产物、偏好）
-- [docs/ROADMAP.md](docs/ROADMAP.md) —— 待办台账 + 决策记录
-- [docs/adr-002-agent-pipeline.md](docs/adr-002-agent-pipeline.md) —— 当前 agent 架构决策
-- [docs/adr-001-message-persistence.md](docs/adr-001-message-persistence.md) —— 为什么不用 checkpointer
+- [docs/ROADMAP.md](docs/ROADMAP.md) —— 唯一待办台账与当前路线
+- [docs/简历故事.md](docs/简历故事.md) —— 项目故事与面试口径
 - [docs/prototype/harness-v1.html](docs/prototype/harness-v1.html) —— 界面静态原型（假数据，不接后端）
-- [docs/archive/](docs/archive/) —— 历史材料：调研、评审、走查、基线、复跑证据、旧交接
 
 ## License
 

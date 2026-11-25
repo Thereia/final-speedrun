@@ -6,8 +6,7 @@
 截图：
 
 - `theme-crisp.png` —— 冷白（默认）
-- `theme-crisp-artifact.png` —— 冷白下的题目集占位
 - `theme-ink.png` / `theme-paper.png` —— 墨夜 / 纸墨
 
 这里不参与构建、不进入测试；实现以 [../STATUS.md](../STATUS.md) 与 `harness-v1.html` 为准。
-验收截图在 `after/`（各类 verify 脚本生成）。
+验收截图由 `frontend/scripts/verify-*.mjs` 现场生成，不纳入版本库。
