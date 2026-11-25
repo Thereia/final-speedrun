@@ -1,6 +1,6 @@
 # 当前状态（唯一事实源）
 
-> 最后更新：2026-11-25，代码 `878ec02`（合表 + 端口化 + 偏好学习上线）。
+> 最后更新：2026-11-25（题目集上线 + 前端接入 vue-router；未提交，工作区状态）。
 > 本文只写「现在是什么样」；历史过程见 git 提交。
 
 ## 一句话
@@ -27,22 +27,28 @@
 | 事件 | SSE 每帧 `seq`，`done` 带 `last_seq`；新增 `tool_call` / `tool_result`；前端校验完整性 |
 | 学习模式 | A 深度理解 / B 考试专注 / C 日常解释；**目前只改变回答结构**，检索与工具相同 |
 | 偏好 | 每 6 个用户回合后台复盘一次；整份 Markdown 存 `preference_docs`（乐观锁 + 游标同事务）；每轮冻结注入 system；无 API/UI，纠错只靠对话；每本复盘游标在 `preference_review_state` |
+| 题目集 | 题库分两张表（`material_quiz` / `past_exam_quiz`，都有 `difficulty`）；做题走 `POST /api/notebooks/{id}/quizzes/{qid}/submit?quiz_type=`，提交后才回标准答案；`attempt_number` 后端自增；`GET /api/user/quiz-history` 全局统计（正确率按**每题最后一次尝试**，`?user_id=` 被忽略防越权）；`GET /api/quizzes?difficulty=&notebook_id=` 列题；生成走异步 job（`quiz_generation_job` + worker，成功逐题写 `quiz_ids`，失败写 `error_message` 且不落半成品） |
+| 做题历史页 | 前端有独立全局页 `/user/quiz-history`（统计卡片 + 难度分组 + 筛选 + 可展开的多次尝试）；入口在账户菜单「做题历史」；`vue-router` 只有两条路由：`/`（工作台）与 `/user/quiz-history` |
 | 账号 | 双 token + Redis 黑名单、改密、注销、限流、trace_id |
 
 ## 数字
 
-- 后端：默认 `pytest` **271 passed / ~7s**；`-m integration` **85 passed / ~19s**
-- 前端：34 文件 / **259 条**；`vue-tsc --noEmit` 干净
+- 后端：默认 `pytest` **271 passed / ~7s**；`-m integration` **89 passed / ~19s**（含题目集 4 条）
+- 前端：34 文件 / **259 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
+- 题目集浏览器用例：`frontend/e2e/quiz-history-verify.mjs` **13 项全过**（真实 Chromium，截图在 `frontend/e2e/shots/quiz-history/`）
+- 偏好 A/B：见 `experiment-report-preference-ab.md`（GLM-4 评分，3.0 → 9.33；口径是手写对照组，不是端到端系统效果）
 - Phase 0 审计复跑：**6/6 通过**，基线 3/6；「材料明写却答没有」0 次（基线 3 次）
 - 首字：**2.9–7.7s**（基线 28.8–40.9s）；长回答（写三道题）总耗时 30s 左右
 
 ## 明确没做
 
-- 产物管线：题目集、讲解视频都未开始；视频先走模板渲染，不做代码生成/沙箱
+- 讲解视频（先走模板渲染，不做代码生成/沙箱）
 - Docker/CI 实跑；18 次统计与引用准确率（P50/P90、失败率）
 - 证据字符预算；「本轮检索次数」入运行记录
 - 模式差异只到提示词；按模式分配工具/检索策略未做
-- job 化/后台生成；本地化形态（SQLite/去 Redis）；多租户
+- 自适应难度（C²）：题库与做题历史已就位，选题策略未写
+- 题目生成的**真实 LLM 链路未联网验证**（worker 状态流转用 stub 验过；`generate_quiz_with_verification` 本身没改）
+- 本地化形态（SQLite/去 Redis）；多租户
 
 ## 文档地图
 

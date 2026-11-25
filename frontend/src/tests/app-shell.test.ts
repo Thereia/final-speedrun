@@ -32,6 +32,8 @@ vi.mock('../api/index', () => ({
 
 import AppShell from '../views/AppShell.vue'
 import App from '../App.vue'
+import { createRouter, createMemoryHistory } from 'vue-router'
+import { routes } from '../router'
 import { useAuthStore } from '../stores/auth'
 import { usePreviewStore } from '../stores/preview'
 import type { NotebookDetail, NotebookSummary } from '../api/notebooks'
@@ -338,11 +340,20 @@ describe('右栏：资料与原文', () => {
 })
 
 describe('登录态', () => {
-  it('未登录显示登录页，没有壳', async () => {
-    localStorage.clear()
+  // App.vue 渲染 <router-view>：装真路由表（memory history）并推到 '/'，
+  // 否则工作台不挂载，测试会挂在 "Failed to resolve component: router-view"。
+  async function mountApp() {
     const pinia = createPinia()
     setActivePinia(pinia)
-    const wrapper = mount(App, { global: { plugins: [pinia] } })
+    const router = createRouter({ history: createMemoryHistory(), routes })
+    router.push('/')
+    await router.isReady()
+    return mount(App, { global: { plugins: [pinia, router] } })
+  }
+
+  it('未登录显示登录页，没有壳', async () => {
+    localStorage.clear()
+    const wrapper = await mountApp()
     await flushPromises()
 
     expect(wrapper.find('.login').exists()).toBe(true)
@@ -351,9 +362,7 @@ describe('登录态', () => {
 
   it('账户菜单里的退出会清掉凭据、本地单键并回登录页', async () => {
     localStorage.setItem('notebook_active_id', 'nb-1')
-    const pinia = createPinia()
-    setActivePinia(pinia)
-    const wrapper = mount(App, { global: { plugins: [pinia] } })
+    const wrapper = await mountApp()
     await flushPromises()
 
     await wrapper.get('.account__trigger').trigger('click')

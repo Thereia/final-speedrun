@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import ChatBox from '../components/ChatBox/index.vue'
 import NotebookList from '../components/ChatBox/NotebookList.vue'
 import ArtifactRail from '../components/ArtifactRail/index.vue'
@@ -39,6 +40,7 @@ const activeNotebookId = computed<string | null>(() => notebooksStore.currentNot
 const sideCollapsed = ref(false)
 const accountMenuOpen = ref(false)
 const isAccountOpen = ref(false)
+const router = useRouter()
 const railWidth = ref(
   readStoredWidth(RAIL_WIDTH_KEY, DEFAULT_RAIL_WIDTH, RAIL_MIN_WIDTH, RAIL_MAX_WIDTH),
 )
@@ -100,6 +102,16 @@ function removeNotebook(notebookId: string): void {
 function openAccount(): void {
   accountMenuOpen.value = false
   isAccountOpen.value = true
+}
+
+/**
+ * 做题历史是独立的全局页（不属于某个笔记本），
+ * 从账户菜单进：它统计的是「这个人」做过什么，不是「这一本」。
+ */
+function openQuizHistory(): void {
+  accountMenuOpen.value = false
+  // 单测里挂 AppShell 时不装路由，router 可能是 undefined；导航是增强不是必需
+  void router?.push('/user/quiz-history')
 }
 
 function logout(): void {
@@ -294,6 +306,7 @@ watch(
             <div class="menu-backdrop" @click="accountMenuOpen = false" />
             <div class="account__menu">
               <button type="button" class="account__item" @click="openAccount">账号设置</button>
+              <button type="button" class="account__item" @click="openQuizHistory">做题历史</button>
               <button type="button" class="account__item account__item--danger" @click="logout">
                 退出登录
               </button>

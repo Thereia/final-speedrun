@@ -44,11 +44,18 @@ vi.mock('../api/index', () => ({
 import App from '../App.vue'
 import ChatBox from '../components/ChatBox/index.vue'
 import { useAuthStore } from '../stores/auth'
+import { createRouter, createMemoryHistory } from 'vue-router'
+import { routes } from '../router'
 
-function mountApp() {
+// App.vue 现在渲染 <router-view>，测试要装真路由表（memory history）
+// 并把初始位置推到 '/'，否则工作台不会挂载。
+async function mountApp() {
   const pinia = createPinia()
   setActivePinia(pinia)
-  return mount(App, { global: { plugins: [pinia] } })
+  const router = createRouter({ history: createMemoryHistory(), routes })
+  router.push('/')
+  await router.isReady()
+  return mount(App, { global: { plugins: [pinia, router] } })
 }
 
 describe('登录后的顶栏', () => {
@@ -64,7 +71,7 @@ describe('登录后的顶栏', () => {
     localStorage.setItem('chat_session_id', 'stale-session')
     localStorage.setItem('notebook_active_id', 'nb-1')
 
-    const wrapper = mountApp()
+    const wrapper = await mountApp()
     await flushPromises()
     const auth = useAuthStore()
     expect(auth.isLoggedIn).toBe(true)

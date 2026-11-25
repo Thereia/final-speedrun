@@ -8,18 +8,15 @@
 
 ## 一、当前路线
 
-| # | 事项 | 工期 | 交付/验收 |
+| # | 事项 | 状态 | 交付/验收 |
 |---|---|---|---|
-| A | **整理现有故事** | 1.5 天 | 把首字快 92%、Phase 0 6/6 的证据固化成可讲形态（`简历故事.md` 已起步） |
-| C | **偏好学习验证** | 2 天 | A/B 实验：开/关偏好快照，比较格式遵从率、返工率；给可复现命令与数字 |
-| C² | **自适应难度** | 1.5 天 | 出题系统感知学习水平（答对升难度、答错降难度） |
-| B | **题目集功能** | 3–4 天 | 完整产物管线：题目集生成（material + past_exam 同一管线）+ 最小 UI |
+| A | 整理现有故事 | ✅ 完成 | `docs/简历故事.md`：首字快 92%、Phase 0 6/6 的口径与追问答案 |
+| C | 偏好学习验证 | ✅ 完成（口径有限） | `docs/experiment-report-preference-ab.md`：GLM-4 评分 3.0 → 9.33；**对照组是手写样本，不是端到端**，边界写在报告里 |
+| B | 题目集功能 | ✅ 完成 | 题库 + 提交/统计/权限 + 异步生成 job + 做题历史页；`backend/docs/B-quiz-module-spec.md` 为准；集成测试 4 条、浏览器用例 13 项 |
+| C² | 自适应难度 | ⏳ 下一步 | 用 `user_quiz_history` 的准确率决定下一题难度（答对升、答错降）；数据源已就位 |
 
-**总计 8–9 天**，交付三个可讲点：
-
-1. 对话系统：首字快 92%、Phase 0 6/6；
-2. 偏好学习：有 A/B 实验与可复现数字；
-3. 出题系统：自适应难度调整。
+**C² 的输入已经齐了**：`difficulty` 标注在两张题库表、每题最后一次尝试的结果在 `user_quiz_history`、
+按难度分组的统计在 `GET /api/user/quiz-history?group_by=difficulty` 已能算出来。
 
 **押后**：视频模板管线（Remotion 商业许可、TTS 成本）、SQLite 全量、云端沙箱/代码生成、询问式联网。
 
@@ -27,10 +24,10 @@
 
 ## 二、当前状态
 
-- 后端默认 `pytest` **271 passed / 7s**；`-m integration` **85 / 19s**；前端 34 文件 / **259 条**；`pnpm build` 通过。
-- 已完成：一个笔记本 = 一段对话（合表）、引用 `[n]` + 右栏原文、取消/重新生成落库、端口化（VectorStore / NotebookRepository / Cache）、偏好学习（6 轮复盘 + Markdown + 游标）。
-- 真实链路：Phase 0 6/6、首字 2.9–7.7s；真实 LLM 偏好联调通过。
-- 下一步：按 A → C → C² → B 执行，每步先给验收标准再动手。
+- 后端默认 `pytest` **271 passed / 6s**；`-m integration` **89 / 19s**；前端 34 文件 / **259 条**；`vue-tsc` 与 `pnpm build` 通过。
+- 浏览器用例：`frontend/e2e/quiz-history-verify.mjs` → 13 项全过（截图 `frontend/e2e/shots/quiz-history/`）。
+- 前端已接 `vue-router`（两条路由），主工作台与做题历史页互不影响。
+- 下一步：C² 自适应难度；之后按时间决定是否补 Docker/CI。
 
 ---
 
@@ -48,6 +45,7 @@
 
 ## 四、已知债务（不打算现在修，但必须知道）
 
+0. **题目生成的真实 LLM 链路没有联网验证**：`quiz_generation_service.generate_quiz_with_verification` 未改，worker 的状态流转用 stub 验过；第一次真跑要人工盯一次（会在失败时写 `error_message` 并置 `failed`，不落半成品题）。
 1. **`notebooks.user_id` / `files.user_id` 是用户名 `String(255)`，`users.id` 是 UUID**：两套 id 无外键，靠 username 关联；归属由显式校验保证。改成 UUID 外键要全量迁移。
 2. **迁移顺序**：005–009、011（破坏性合表）、012（偏好两表，删旧 `user_preferences`）；新库直接 `create_all`，旧库按序跑，011 前必须备份。
 3. **`init_db` 建表锁没有自动化测试**：advisory lock 的验证靠 6 进程竞态 + 4 worker 真启动；改 `init_db` 时手工重跑。

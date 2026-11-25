@@ -1,0 +1,294 @@
+"""B 阶段题目集：表结构 + 提交/统计/权限的集成测试（真实 PostgreSQL）。
+
+验收对应（docs/B-quiz-module-spec.md）：
+- 迁移后 4 张表、difficulty 列、索引、CHECK 约束都在；
+- 同一题提交 3 次，attempt_number 依次 1/2/3；
+- 统计用「每题最后一次尝试」：先错后对 → 该题算对，unique_quizzes 不重复计数；
+- 权限：别人的笔记本不能提交，/user/quiz-history 忽略 ?user_id 参数。
+
+数据库不可达时整个模块 skip。
+"""
+
+import uuid
+
+import pytest
+
+from notebook_test_utils import (
+    cleanup_user,
+    db_available,
+    execute,
+    fetch_scalar,
+    headers_for,
+    make_client,
+    make_db,
+    unique_user,
+)
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(
+        not db_available(), reason="需要真实 PostgreSQL（验证 DDL、FK、统计窗口函数）"
+    ),
+]
+
+
+async def _create_notebook(client, headers, title="题目集测试") -> str:
+    resp = await client.post("/api/notebooks", json={"title": title}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    return resp.json()["notebook_id"]
+
+
+async def _insert_quiz(db, notebook_id: str, user: str, question: str, answer: str, difficulty="medium") -> str:
+    quiz_id = uuid.uuid4()
+    await execute(
+        db,
+        """
+        INSERT INTO material_quiz (id, notebook_id, user_id, question, correct_answer, difficulty, created_at, updated_at)
+        VALUES (:id, :nb, :uid, :q, :a, :d, now(), now())
+        """,
+        {
+            "id": quiz_id,
+            "nb": uuid.UUID(notebook_id),
+            "uid": user,
+            "q": question,
+            "a": answer,
+            "d": difficulty,
+        },
+    )
+    return str(quiz_id)
+
+
+async def _submit(client, headers, notebook_id, quiz_id, answer, seconds=30, quiz_type="material_quiz"):
+    return await client.post(
+        f"/api/notebooks/{notebook_id}/quizzes/{quiz_id}/submit?quiz_type={quiz_type}",
+        json={"user_answer": answer, "time_spent_seconds": seconds},
+        headers=headers,
+    )
+
+
+@pytest.mark.asyncio
+async def test_schema_objects_exist():
+    """迁移落库后：4 张表、difficulty 列、索引、CHECK 约束都在。"""
+    async with make_db() as db:
+        tables = await fetch_scalar(
+            db,
+            """
+            SELECT COUNT(*) FROM pg_tables
+            WHERE schemaname = 'public'
+              AND tablename IN ('material_quiz', 'past_exam_quiz',
+                                'user_quiz_history', 'quiz_generation_job')
+            """,
+        )
+        assert tables == 4, f"缺少表，只有 {tables} 张"
+
+        for table in ("material_quiz", "past_exam_quiz"):
+            has_col = await fetch_scalar(
+                db,
+                """
+                SELECT COUNT(*) FROM information_schema.columns
+                WHERE table_name = :t AND column_name = 'difficulty'
+                """,
+                {"t": table},
+            )
+            assert has_col == 1, f"{table} 缺 difficulty 列"
+
+        # 二选一的 CHECK：两个 id 同时给值必须被数据库拒绝
+        bad = None
+        try:
+            await execute(
+                db,
+                """
+                INSERT INTO user_quiz_history
+                  (id, material_quiz_id, past_exam_quiz_id, user_id, notebook_id,
+                   user_answer, correct_answer, is_correct, time_spent_seconds,
+                   attempt_number, created_at)
+                VALUES (:id, :m, :m, 'x', :nb, 'a', 'b', false, 1, 1, now())
+                """,
+                {"id": uuid.uuid4(), "m": uuid.uuid4(), "nb": uuid.uuid4()},
+            )
+        except Exception as exc:  # noqa: BLE001 —— 只关心「数据库拒绝」
+            bad = exc
+        assert bad is not None, "material_quiz_id 与 past_exam_quiz_id 同时非空应被 CHECK 拒绝"
+
+
+@pytest.mark.asyncio
+async def test_attempt_number_increments_and_last_attempt_wins(monkeypatch, tmp_path):
+    """同一题做 3 次：attempt_number 1/2/3，统计只认最后一次（先错后对 → 算对）。"""
+    user = unique_user("t_quiz")
+    store = tmp_path / "store"
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, store) as (client, _nb, _fs, _stub):
+                headers = headers_for(user)
+                notebook_id = await _create_notebook(client, headers)
+                quiz_id = await _insert_quiz(db, notebook_id, user, "LL(1) 的判定条件？", "无左递归且无公共左因子")
+
+                first = await _submit(client, headers, notebook_id, quiz_id, "不知道")
+                assert first.status_code == 200, first.text
+                assert first.json()["attempt_number"] == 1
+                assert first.json()["is_correct"] is False
+
+                second = await _submit(client, headers, notebook_id, quiz_id, "还是不知道")
+                assert second.status_code == 200, second.text
+                assert second.json()["attempt_number"] == 2
+
+                third = await _submit(client, headers, notebook_id, quiz_id, "无左递归且无公共左因子")
+                assert third.status_code == 200, third.text
+                assert third.json()["attempt_number"] == 3
+                assert third.json()["is_correct"] is True
+                # 提交后才回答案；quiz 里带得出类型
+                assert third.json()["quiz"]["type"] == "material_quiz"
+                assert third.json()["correct_answer"] == "无左递归且无公共左因子"
+
+                # 数据库里真的有 3 条
+                rows = await fetch_scalar(
+                    db,
+                    "SELECT COUNT(*) FROM user_quiz_history WHERE material_quiz_id = :q",
+                    {"q": uuid.UUID(quiz_id)},
+                )
+                assert rows == 3
+
+                # 统计：3 条记录 / 1 道题 / 该题算对（最后一次对了）
+                history = await client.get("/api/user/quiz-history", headers=headers)
+                assert history.status_code == 200, history.text
+                summary = history.json()["summary"]
+                assert summary["total_attempts"] == 3
+                assert summary["unique_quizzes"] == 1
+                assert summary["total_correct"] == 1
+                assert summary["overall_accuracy"] == 1.0
+                assert summary["by_difficulty"]["medium"]["unique_quizzes"] == 1
+
+                # 历史里三条都返回，前端才有得展开
+                assert len(history.json()["history"]) == 3
+        finally:
+            await cleanup_user(db, user)
+
+
+@pytest.mark.asyncio
+async def test_generation_job_persisted_and_pollable(monkeypatch, tmp_path):
+    """创建生成任务：真落库、状态可轮询、别人的 job 读不到。
+
+    不在这里触发真实生成（会调 LLM + GLM，联网且慢），把 worker 的
+    process_pending_job 换成空实现：本用例验的是「受理与查询」这段，
+    生成逻辑由 worker 自己的分支覆盖。
+    """
+    owner = unique_user("t_quiz_j")
+    intruder = unique_user("t_quiz_ji")
+    store = tmp_path / "store"
+
+    from workers import quiz_generation_worker
+
+    async def _noop(job_id: str) -> None:  # noqa: ARG001 —— 只关心「不被调度」
+        return None
+
+    monkeypatch.setattr(quiz_generation_worker, "process_pending_job", _noop)
+
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, store) as (client, _nb, _fs, _stub):
+                owner_headers = headers_for(owner)
+                intruder_headers = headers_for(intruder)
+                notebook_id = await _create_notebook(client, owner_headers)
+
+                created = await client.post(
+                    f"/api/notebooks/{notebook_id}/quizzes/generate-job",
+                    json={
+                        "count": 3,
+                        "difficulty": "medium",
+                        "quiz_type": "material_quiz",
+                        "topic": "数据库 JOIN",
+                    },
+                    headers=owner_headers,
+                )
+                assert created.status_code == 200, created.text
+                job_id = created.json()["job_id"]
+                assert created.json()["status"] == "pending"
+
+                # 真落库了：1 行、status=pending、quiz_ids 是空数组
+                rows = await fetch_scalar(
+                    db,
+                    "SELECT COUNT(*) FROM quiz_generation_job WHERE id = :id",
+                    {"id": uuid.UUID(job_id)},
+                )
+                assert rows == 1
+                pending = await fetch_scalar(
+                    db,
+                    """
+                    SELECT COUNT(*) FROM quiz_generation_job
+                    WHERE id = :id AND status = 'pending'
+                      AND quiz_ids = '[]'::jsonb AND total_requested = 3
+                    """,
+                    {"id": uuid.UUID(job_id)},
+                )
+                assert pending == 1
+
+                # 查状态：还是 pending，进度按请求量初始化，题目列表为空
+                status = await client.get(
+                    f"/api/notebooks/{notebook_id}/quizzes/generate-job/{job_id}",
+                    headers=owner_headers,
+                )
+                assert status.status_code == 200, status.text
+                body = status.json()
+                assert body["job_id"] == job_id
+                assert body["status"] == "pending"
+                assert body["progress"] == {"total": 3, "completed": 0, "failed": 0}
+                assert body["quizzes"] == []
+                assert body["created_at"]
+                assert body["completed_at"] is None
+
+                # 别人的 job：即使知道 id 也读不到（404，不区分「存在但无权」）
+                denied = await client.get(
+                    f"/api/notebooks/{notebook_id}/quizzes/generate-job/{job_id}",
+                    headers=intruder_headers,
+                )
+                assert denied.status_code == 404, denied.text
+
+                # 不存在的 job 与不存在的笔记本同口径
+                missing = await client.get(
+                    f"/api/notebooks/{notebook_id}/quizzes/generate-job/{uuid.uuid4()}",
+                    headers=owner_headers,
+                )
+                assert missing.status_code == 404, missing.text
+        finally:
+            await cleanup_user(db, owner)
+            await cleanup_user(db, intruder)
+
+
+@pytest.mark.asyncio
+async def test_other_user_cannot_submit_or_read_history(monkeypatch, tmp_path):
+    """别人的笔记本不能提交；/user/quiz-history 忽略 ?user_id，看不到他人数据。"""
+    owner = unique_user("t_quiz_o")
+    intruder = unique_user("t_quiz_i")
+    store = tmp_path / "store"
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, store) as (client, _nb, _fs, _stub):
+                owner_headers = headers_for(owner)
+                intruder_headers = headers_for(intruder)
+
+                notebook_id = await _create_notebook(client, owner_headers)
+                quiz_id = await _insert_quiz(db, notebook_id, owner, "LR(0) 有冲突怎么办？", "用 SLR(1) 或 LR(1)")
+
+                ok = await _submit(client, owner_headers, notebook_id, quiz_id, "用 SLR(1) 或 LR(1)")
+                assert ok.status_code == 200, ok.text
+
+                denied = await _submit(client, intruder_headers, notebook_id, quiz_id, "随便")
+                assert denied.status_code in (403, 404), denied.text
+
+                # 越权读：即使显式传 owner 的 user_id 也只回自己的
+                sneaky = await client.get(
+                    f"/api/user/quiz-history?user_id={owner}", headers=intruder_headers
+                )
+                assert sneaky.status_code == 200, sneaky.text
+                assert sneaky.json()["history"] == []
+                assert sneaky.json()["summary"]["total_attempts"] == 0
+
+                # 越权列题：/quizzes?notebook_id=别人的笔记本 必须 403，不能 500
+                # （这里曾 raise 一个不存在的异常名，NameError 被兜成 500）
+                listed = await client.get(
+                    f"/api/quizzes?notebook_id={notebook_id}", headers=intruder_headers
+                )
+                assert listed.status_code == 403, listed.text
+        finally:
+            await cleanup_user(db, owner)
+            await cleanup_user(db, intruder)

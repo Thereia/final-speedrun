@@ -113,10 +113,13 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
     from services.chat_service import ChatRepository
     from services.file_service import FileService
     from services.notebook_service import NotebookService
+    from services.quiz_generation_service import QuizGenerationService
+    from services.quiz_submission_service import QuizSubmissionService
 
     from api import chat as chat_module
     from api import files as files_module
     from api import notebooks as notebooks_module
+    from api import quizzes as quizzes_module
     from main import app
 
     stub = stub or StubEmbedding()
@@ -146,6 +149,18 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
     monkeypatch.setattr(chat_module, "notebooks", notebook_service)
     monkeypatch.setattr(
         chat_module, "repository", ChatRepository(session_factory=session_factory)
+    )
+    # 题目集：提交/历史走测试库，否则会连全局引擎（连接绑在别的 event loop 上）
+    monkeypatch.setattr(
+        quizzes_module,
+        "quiz_submission_service",
+        QuizSubmissionService(session_factory=session_factory),
+    )
+    monkeypatch.setattr(
+        quizzes_module,
+        "quiz_generation_service",
+        QuizGenerationService(session_factory=session_factory),
+        raising=False,
     )
 
     # 鉴权（黑名单查询）与限流都要 Redis；测试里用内存替身

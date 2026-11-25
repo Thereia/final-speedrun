@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { watch } from 'vue'
-import AppShell from './views/AppShell.vue'
 import LoginPage from './views/LoginPage.vue'
 import { useAuthStore } from './stores/auth'
 import { ACTIVE_NOTEBOOK_KEY } from './stores/notebooks'
@@ -31,5 +30,5 @@ watch(
 
 <template>
   <LoginPage v-if="!auth.isLoggedIn" />
-  <AppShell v-else />
+  <router-view v-else />
 </template>

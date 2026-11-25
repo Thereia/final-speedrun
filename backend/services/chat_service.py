@@ -559,12 +559,16 @@ async def prepare(
     repository: ChatRepository | None = None,
     notebooks: NotebookService | None = None,
     preferences: PreferenceStore | None = None,
+    override_snapshot: str | None = None,
 ) -> PreparedTurn:
     """校验归属、加载本笔记本历史、读一次偏好快照。
 
     只剩一层归属判定：**笔记本是不是当前用户的**。查不到、不是我的，一律 404
     （不区分 403/404——分叉本身就是一条探测信道）。没有第二层 id 可校验：
     消息、运行记录、文件全都挂在同一个 notebook_id 上。
+
+    Args:
+        override_snapshot: 如提供，使用此快照而不从存储加载。用于 A/B 测试。
     """
     repo = repository or default_repository
     notebooks = notebooks or notebook_service
@@ -590,13 +594,16 @@ async def prepare(
 
     # 偏好是「纯内部状态」：每轮读一次，整轮冻结。读失败只记日志——偏好是增量的
     # 体验优化，不能让一次库抖动把对话打成 500。
-    try:
-        snapshot = await store.load(turn.user_id)
-    except Exception as exc:
-        logger.warning(
-            "preference_snapshot_failed", error=str(exc), user_id=turn.user_id
-        )
-        snapshot = ""
+    if override_snapshot is not None:
+        snapshot = override_snapshot
+    else:
+        try:
+            snapshot = await store.load(turn.user_id)
+        except Exception as exc:
+            logger.warning(
+                "preference_snapshot_failed", error=str(exc), user_id=turn.user_id
+            )
+            snapshot = ""
 
     prepared_turn = replace(turn, notebook_id=notebook_id)
     logger.info(

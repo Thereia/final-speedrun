@@ -5,7 +5,7 @@
 ## 两种库
 
 - **新库 / 清库重建**：不要跑这些脚本。启动后端时 `init_db()` 的 `create_all` 会直接按 `storage/models.py` 建好当前形状。
-- **已有数据的旧库**：从 001 起按序跑到 012。**011 之前必须备份**（例如 `CREATE DATABASE final_speedrun_backup … TEMPLATE final_speedrun`）。
+- **已有数据的旧库**：从 001 起按序跑到 014。**011 之前必须备份**（例如 `CREATE DATABASE final_speedrun_backup … TEMPLATE final_speedrun`）。
 
 ## 顺序与性质
 
@@ -15,6 +15,8 @@
 | 003–010 | 历史增量 | messages/stages、文件启停、工具列、置顶、归档、运行记录、文件分类 |
 | 011 | **破坏性** | 合表：DROP messages / generation_runs / notebook_files / chunks / files / notebooks（以及旧的 conversations），保留 users / user_preferences，由重启后的 `create_all` 重建 |
 | 012 | 幂等 | 偏好改成整份 Markdown：建 `preference_docs` / `preference_review_state`，并 DROP 旧的 `user_preferences`（该表已无写入方） |
+| 013 | 幂等 | 题目集：建 `material_quiz` / `past_exam_quiz` / `user_quiz_history` / `quiz_generation_job` 四张表与索引 |
+| 014 | 幂等 | 给 `quiz_generation_job` 加 `quiz_ids`（该任务产出的题目 id，进度接口据此回查题目） |
 
 ## 011 之后不要重跑 006/007/008
 

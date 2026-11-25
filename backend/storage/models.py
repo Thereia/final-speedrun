@@ -314,3 +314,166 @@ class GenerationRun(Base):
         default=datetime.utcnow,
         server_default=text("now()"),
     )
+
+
+# ==========================================================================
+# 题目集功能（B 阶段）
+#
+# material_quiz: 教材题库（课件推导的题目）
+# past_exam_quiz: 往年试卷（来自真实试卷）
+# user_quiz_history: 用户做题历史（记录每次尝试、attempt_number 由后端自动算）
+# quiz_generation_job: 异步题目生成任务追踪
+# ==========================================================================
+
+
+class MaterialQuiz(Base):
+    """教材题库：从课件推导生成的题目。"""
+    __tablename__ = "material_quiz"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    notebook_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id = Column(String(255), nullable=False)  # JWT 里的 username
+    question = Column(Text, nullable=False)
+    correct_answer = Column(Text, nullable=False)
+    # 选择题时是 ["A", "B", "C", "D"]；填空题时可为 NULL
+    options = Column(JSONB)
+    difficulty = Column(
+        String(10),
+        nullable=True,
+    )  # easy / medium / hard；生成时填充
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+
+    __table_args__ = (
+        Index("ix_material_quiz_notebook", "notebook_id"),
+        Index("ix_material_quiz_difficulty", "difficulty"),
+    )
+
+
+class PastExamQuiz(Base):
+    """往年试卷题库：来自真实试卷的题目。"""
+    __tablename__ = "past_exam_quiz"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    notebook_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id = Column(String(255), nullable=False)
+    question = Column(Text, nullable=False)
+    correct_answer = Column(Text, nullable=False)
+    options = Column(JSONB)
+    difficulty = Column(String(10), nullable=True)
+    exam_name = Column(String(255))  # e.g. "2023年数据库系统原理期末"
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+
+    __table_args__ = (
+        Index("ix_past_exam_quiz_notebook", "notebook_id"),
+        Index("ix_past_exam_quiz_difficulty", "difficulty"),
+    )
+
+
+class UserQuizHistory(Base):
+    """用户做题历史：记录每一次尝试（包括重复作答）。
+
+    material_quiz_id 和 past_exam_quiz_id 恰好一个非空，另一个为 NULL。
+    attempt_number 由后端自动计算，每次重做递增（不由前端传入）。
+    """
+    __tablename__ = "user_quiz_history"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    # 外键：二选一（恰好一个非空）
+    material_quiz_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("material_quiz.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    past_exam_quiz_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("past_exam_quiz.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    user_id = Column(String(255), nullable=False)
+    notebook_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    # 答题内容
+    user_answer = Column(Text, nullable=False)
+    correct_answer = Column(Text, nullable=False)
+    # 结果
+    is_correct = Column(Boolean, nullable=False)
+    # 时间数据
+    time_spent_seconds = Column(Integer, nullable=False)
+    attempt_number = Column(Integer, nullable=False)  # 第 1、2、3... 次做
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+
+    __table_args__ = (
+        # 恰好一个非空约束
+        Index("ix_user_quiz_history_user", "user_id"),
+        Index("ix_user_quiz_history_material", "material_quiz_id"),
+        Index("ix_user_quiz_history_exam", "past_exam_quiz_id"),
+        Index("ix_user_quiz_history_created", "created_at"),
+        UniqueConstraint(
+            "user_id",
+            "material_quiz_id",
+            "past_exam_quiz_id",
+            "attempt_number",
+            name="uq_user_quiz_attempt",
+        ),
+    )
+
+
+class QuizGenerationJob(Base):
+    """异步题目生成任务追踪：记录生成任务的状态与进度。"""
+    __tablename__ = "quiz_generation_job"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    notebook_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id = Column(String(255), nullable=False)
+    status = Column(
+        String(20),
+        nullable=False,
+    )  # pending / in_progress / completed / failed
+    # 请求体：{ count, difficulty, quiz_type }
+    request_body = Column(JSONB, nullable=False)
+    total_requested = Column(Integer, nullable=False)
+    total_generated = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    total_failed = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    error_message = Column(Text)
+    # 本任务产出的题目 id（按生成顺序）。题目落在两张题库表里，没有回指 job 的列，
+    # 进度接口要列出「这个任务出了哪几道」只能靠这里记一份；新建库由 create_all 建，
+    # 已有库由 migrations/014_quiz_job_links.py 补列。
+    quiz_ids = Column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+    completed_at = Column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index("ix_quiz_generation_job_notebook", "notebook_id"),
+        Index("ix_quiz_generation_job_user", "user_id"),
+    )

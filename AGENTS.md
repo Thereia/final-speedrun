@@ -8,6 +8,36 @@
 
 完成工作或改变优先级后，同步更新该文件。
 
+## 交差前必须跑验证（prove-it）
+
+说「做完了」之前，下面三条至少跑过对应的那些，并在回复里贴命令与结果：
+
+```bash
+cd backend && .venv/Scripts/python.exe -m pytest -q                 # 默认套件
+cd backend && .venv/Scripts/python.exe -m pytest -q -m integration  # 碰库的用例
+cd frontend && pnpm test && pnpm exec vue-tsc --noEmit              # 单测 + 类型
+```
+
+**改了用户看得见的界面**，还要跑真浏览器用例并留下截图：
+
+```bash
+cd frontend && BASE_URL=http://localhost:5173 node e2e/quiz-history-verify.mjs
+# 截图输出到 frontend/e2e/shots/quiz-history/
+```
+
+| 规则 | 由什么拦住 |
+|---|---|
+| 交差前跑通测试、贴结果 | `pytest` + `pnpm test`（命令见上） |
+| 界面改动要在真浏览器里过一遍 | `frontend/e2e/quiz-history-verify.mjs` + 截图 |
+| 前端依赖要用 pnpm 装 | 仓库只有 `pnpm-lock.yaml`；用 npm 装会写出 package-lock 并解析失败 |
+
+**踩过的坑（别再犯）**：
+
+- `vue-router` 必须 `^4.5`（4.0.0 无 `exports` 字段，Vite 下整站白屏，报 `exports is not defined`）。
+- Playwright 的 `page.route` 若用 glob `**/api/**`，会连 Vite 的 `/src/api/*.ts` 模块一起拦掉，页面白屏；用 `(url) => url.pathname.startsWith('/api/')` 这种谓词。
+- 本机没有 Chrome，浏览器用例用 Playwright 自带 chromium（`chromium.launch()`，不要 `channel: 'chrome'`）。
+- 服务单例在测试里必须换成测试 `session_factory`（见 `tests/notebook_test_utils.py` 的 `make_client`），否则连全局引擎那条连接绑在别的 event loop 上，报 `Event loop is closed`。
+
 ## graphify（代码知识图谱）
 
 查代码结构时先跑图谱，再 grep / 读源文件：
