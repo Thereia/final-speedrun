@@ -1,6 +1,7 @@
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
@@ -319,11 +320,96 @@ class GenerationRun(Base):
 # ==========================================================================
 # 题目集功能（B 阶段）
 #
-# material_quiz: 教材题库（课件推导的题目）
-# past_exam_quiz: 往年试卷（来自真实试卷）
+# quiz_sets:   一次出题 = 一张套卡（产物区唯一实体，状态机在此表上）
+# quizzes:     题目（material_quiz + past_exam_quiz 合并后的一张表）
 # user_quiz_history: 用户做题历史（记录每次尝试、attempt_number 由后端自动算）
-# quiz_generation_job: 异步题目生成任务追踪
+#
+# 旧表 material_quiz / past_exam_quiz / quiz_generation_job 仍留在库里（016 只做
+# 加法，删表是 017），但新代码只读写 quiz_sets / quizzes。
 # ==========================================================================
+
+
+class QuizSet(Base):
+    """试题集：一次出题产出的那张卡。
+
+    状态只有 services/quiz_set_service.py 的 transition() 一个写入点，别处不要碰
+    status 列——两个写入点正是旧 quiz_generation_job 出过的毛病。
+    """
+
+    __tablename__ = "quiz_sets"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    notebook_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id = Column(String(255), nullable=False)
+    title = Column(String(200), nullable=False)
+    # material（课件题）/ past_exam（试卷题）：原来两张表的差异收敛到这里
+    source = Column(String(20), nullable=False)
+    # 本次出题的目标难度；归档集为 NULL（旧数据没有统一目标难度，不编造）
+    difficulty = Column(String(10), nullable=True)
+    requested_count = Column(Integer, nullable=False)
+    generated_count = Column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    failed_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    # pending / running / completed / partial / failed / interrupted
+    status = Column(String(20), nullable=False)
+    # generated（LLM 出的）/ cloned（重练复制出来的）
+    origin = Column(
+        String(20), nullable=False, default="generated", server_default="generated"
+    )
+    error_message = Column(Text)
+    auto_retries_used = Column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+    started_at = Column(DateTime(timezone=True))
+    completed_at = Column(DateTime(timezone=True))
+    # 租约心跳：worker 每生成一道题就刷一次；超过 10 分钟没心跳的 running 由启动扫描
+    # 判成 interrupted（进程被杀时管线没机会写终态）
+    heartbeat_at = Column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index("ix_quiz_sets_notebook", "notebook_id"),
+        Index("ix_quiz_sets_user", "user_id"),
+        Index("ix_quiz_sets_status", "status"),
+    )
+
+
+class Quiz(Base):
+    """题目：两张旧题库合并后的一张表，`set_id` 必填（题一定属于某套）。"""
+
+    __tablename__ = "quizzes"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    set_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("quiz_sets.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    question = Column(Text, nullable=False)
+    correct_answer = Column(Text, nullable=False)
+    options = Column(JSONB)
+    difficulty = Column(String(10))
+    # 出题依据的材料片段（可空），两个数组按下标一一对应；凭常识出的题是 NULL
+    source_chunk_ids = Column(JSONB)
+    source_pages = Column(JSONB)
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+    updated_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+
+    __table_args__ = (
+        Index("ix_quizzes_set", "set_id"),
+        Index("ix_quizzes_difficulty", "difficulty"),
+    )
 
 
 class MaterialQuiz(Base):
@@ -397,13 +483,26 @@ class PastExamQuiz(Base):
 class UserQuizHistory(Base):
     """用户做题历史：记录每一次尝试（包括重复作答）。
 
-    material_quiz_id 和 past_exam_quiz_id 恰好一个非空，另一个为 NULL。
+    16 之后新行只写 `quiz_id`（单 FK）与冗余的 `set_id`（按套统计正确率不用 JOIN），
+    两个旧 FK 留空；旧行（016 回填过的）两者都有。约束是「三者至少有一个」，
+    与迁移里的 user_quiz_history_has_quiz 一致。
     attempt_number 由后端自动计算，每次重做递增（不由前端传入）。
     """
     __tablename__ = "user_quiz_history"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    # 外键：二选一（恰好一个非空）
+    # 新结构：题目与套卡的单一指向
+    quiz_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("quizzes.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    set_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("quiz_sets.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    # 旧结构：016 保留不删，017 才删
     material_quiz_id = Column(
         UUID(as_uuid=True),
         ForeignKey("material_quiz.id", ondelete="CASCADE"),
@@ -433,11 +532,29 @@ class UserQuizHistory(Base):
     )
 
     __table_args__ = (
-        # 恰好一个非空约束
+        # 三者至少一个：新行只写 quiz_id；旧行两个旧 FK 恰好一个非空；两个旧 FK
+        # 同时非空仍被拒（这是旧 quiz_id_exactly_one 的原意）
+        CheckConstraint(
+            "quiz_id IS NOT NULL"
+            " OR (material_quiz_id IS NOT NULL AND past_exam_quiz_id IS NULL)"
+            " OR (material_quiz_id IS NULL AND past_exam_quiz_id IS NOT NULL)",
+            name="user_quiz_history_has_quiz",
+        ),
         Index("ix_user_quiz_history_user", "user_id"),
+        Index("ix_user_quiz_history_quiz", "quiz_id"),
+        Index("ix_user_quiz_history_set", "set_id"),
         Index("ix_user_quiz_history_material", "material_quiz_id"),
         Index("ix_user_quiz_history_exam", "past_exam_quiz_id"),
         Index("ix_user_quiz_history_created", "created_at"),
+        # 新行的唯一性：旧唯一约束里两个旧 FK 全是 NULL 时 PG 认为互不相等，等于没有
+        Index(
+            "uq_user_quiz_history_quiz_attempt",
+            "user_id",
+            "quiz_id",
+            "attempt_number",
+            unique=True,
+            postgresql_where=text("quiz_id IS NOT NULL"),
+        ),
         UniqueConstraint(
             "user_id",
             "material_quiz_id",
