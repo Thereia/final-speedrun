@@ -28,3 +28,11 @@ graphify extract . --code-only && graphify cluster-only . --no-label
 图数据在本地 `graphify-out/`（**不入库**，随代码变动会过时）：查之前先按上面的命令重建，
 `GRAPH_REPORT.md` 只用于整体架构浏览，不要当成当前事实。
 文档/图片的语义抽取需要 LLM 后端 Key（当前环境只有智谱 key，graphify 不支持），因此不要尝试建语义图。
+
+## 长期记忆约定（OpenViking）
+
+- **唯一「当前」记忆**：`viking://user/default/memories/entities/项目/final-speedrun.md`。可变状态只写这里，用 `write` 覆盖同一个 URI，不要用 `remember` 抽取生成新的状态文件。
+- **历史事件只留指针**：第一行写 `状态：历史`，正文只写「已被 <当前 URI> 取代」，不写测试数字、不写下一步计划。
+- **仓库是事实源**：`docs/STATUS.md` 与 `docs/ROADMAP.md` 优先于记忆；记忆与仓库冲突时以仓库为准，并当轮修正记忆。
+- **路线变化的顺序**：先改 `docs/ROADMAP.md`（决策与候选），再更新当前记忆，最后把旧记忆降级或 `forget` 删除。
+- **会话开始**：先读 `docs/STATUS.md` / `docs/ROADMAP.md`；记忆只用来补上下文，不当作进度证据。
