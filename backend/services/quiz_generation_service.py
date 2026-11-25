@@ -137,6 +137,21 @@ def _render_quiz_prompt(
     )
 
 
+def _quiz_session_id(
+    notebook_id: str, difficulty: str, session_id: str | None
+) -> str:
+    """出题在网关侧的「会话」标识。
+
+    有些 OpenAI 兼容网关（如 opencode zen）按对话要求会话级请求头，缺了直接
+    400。标识必须**可复现**：同一批题要落在同一个会话里，网关才可能复用
+    上下文/缓存；用随机 uuid 等于每道题开一个新会话，白丢这份复用。
+
+    worker 会传 `quiz-{job_id}`（一个生成任务 = 一个会话）；没有 job 上下文时
+    退回笔记本 + 难度，仍是稳定串。
+    """
+    return session_id or f"quiz-{notebook_id}-{difficulty}"
+
+
 class QuizGenerationService:
     """题目生成与验证的用例编排。"""
 
@@ -151,6 +166,7 @@ class QuizGenerationService:
         user_id: str,
         topic: str | None = None,
         evidence: list[dict] | None = None,
+        session_id: str | None = None,
         max_retries: int = 3,
     ) -> dict:
         """生成一道题目，经过 GLM-4 验证，失败重试。
@@ -170,6 +186,8 @@ class QuizGenerationService:
             evidence: 出题依据的材料片段（形状见 _evidence_items）。给了就按材料
                 出题并把出处记进 source_chunk_ids / source_pages；None 表示凭常识
                 出题，与改造前行为一致
+            session_id: 提供给网关的会话标识；None 时按笔记本 + 难度推导一个稳定串
+                （见 _quiz_session_id）。端点不需要该头时 ChatClient 会忽略它
             max_retries: 最多重试次数，默认 3
 
         Returns:
@@ -191,6 +209,9 @@ class QuizGenerationService:
             if not notebook or notebook.user_id != user_id:
                 raise ValidationError(f"无权访问笔记本 {notebook_id}")
 
+            # 重试期间沿用同一个会话标识：换标识等于换会话，网关侧复用会断
+            session_id = _quiz_session_id(notebook_id, difficulty, session_id)
+
             for attempt in range(max_retries):
                 try:
                     # 1. LLM 生成题目
@@ -198,6 +219,7 @@ class QuizGenerationService:
                         difficulty=difficulty,
                         topic=topic,
                         evidence=evidence,
+                        session_id=session_id,
                         attempt=attempt + 1,
                     )
                     logger.info(
@@ -422,11 +444,13 @@ class QuizGenerationService:
         difficulty: Literal["easy", "medium", "hard"],
         topic: str | None = None,
         evidence: list[dict] | None = None,
+        session_id: str | None = None,
         attempt: int = 1,
     ) -> dict:
         """调用 LLM 生成题目。
 
         evidence 见 _evidence_items：给了就按材料出题，不给就凭常识出题。
+        session_id 见 _quiz_session_id：端点要会话头时靠它路由，None 则不带。
 
         Returns:
             {
@@ -446,6 +470,7 @@ class QuizGenerationService:
         content = await asyncio.to_thread(
             client.text,
             [{"role": "user", "content": prompt}],
+            session_id=session_id,
             temperature=_GENERATION_TEMPERATURE,
             max_tokens=_GENERATION_MAX_TOKENS,
         )
