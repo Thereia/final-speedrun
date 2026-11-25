@@ -1,0 +1,191 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+/**
+ * 试题集接口的形状测试。
+ *
+ * 后端在另一个分支并行实现，这个文件把「前端读什么、发什么」钉住：
+ * 路径、参数名、请求体字段、响应缺字段时的兜底，都在 docs/quiz-set-design.md §4 里。
+ * 后端如果换了字段名，这里会先红。
+ */
+const http = vi.hoisted(() => ({
+  get: vi.fn(),
+  post: vi.fn(),
+  patch: vi.fn(),
+  delete: vi.fn(),
+}))
+
+vi.mock('../api/index', () => ({ default: http }))
+
+import {
+  createQuizSet,
+  deleteQuizSet,
+  duplicateQuizSet,
+  fillQuizSetFailures,
+  getQuizSet,
+  listQuizSets,
+  quizTypeOf,
+  renameQuizSet,
+} from '../api/quiz-sets'
+
+/** 后端最完整的一条套卡（§2.1 全字段） */
+const RAW_SET = {
+  id: 'set-1',
+  notebook_id: 'nb-1',
+  title: '课件自测',
+  source: 'past_exam',
+  difficulty: 'hard',
+  requested_count: 5,
+  generated_count: 3,
+  failed_count: 2,
+  status: 'partial',
+  origin: 'cloned',
+  error_message: 'LLM 超时',
+  auto_retries_used: 1,
+  created_at: '2026-11-25T14:00:00Z',
+  started_at: '2026-11-25T14:00:10Z',
+  completed_at: '2026-11-25T14:03:00Z',
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+})
+
+afterEach(() => {
+  vi.resetAllMocks()
+})
+
+describe('GET /quiz-sets', () => {
+  it('按 notebook_id 拉列表，并读 { quiz_sets: [] }', async () => {
+    http.get.mockResolvedValue({ data: { quiz_sets: [RAW_SET] } })
+
+    const list = await listQuizSets('nb-1')
+
+    expect(http.get).toHaveBeenCalledWith('/quiz-sets', { params: { notebook_id: 'nb-1' } })
+    expect(list).toHaveLength(1)
+    expect(list[0]).toMatchObject({ id: 'set-1', status: 'partial', generated_count: 3 })
+  })
+
+  it('缺字段的套卡按安全值补齐（坏数据不该让整块产物区渲染不出来）', async () => {
+    http.get.mockResolvedValue({ data: { quiz_sets: [{ id: 'set-2' }] } })
+
+    const [set] = await listQuizSets('nb-1')
+
+    expect(set).toEqual({
+      id: 'set-2',
+      notebook_id: '',
+      title: '',
+      source: 'material',
+      difficulty: 'medium',
+      requested_count: 0,
+      generated_count: 0,
+      failed_count: 0,
+      status: 'failed',
+      origin: 'generated',
+      error_message: null,
+      auto_retries_used: 0,
+      created_at: '',
+      started_at: null,
+      completed_at: null,
+    })
+  })
+
+  it('裸数组也认，少一层包裹不至于整块空白', async () => {
+    http.get.mockResolvedValue({ data: [RAW_SET] })
+    expect(await listQuizSets('nb-1')).toHaveLength(1)
+  })
+})
+
+describe('POST /quiz-sets', () => {
+  it('请求体是 notebook_id / requested_count / difficulty / source', async () => {
+    http.post.mockResolvedValue({
+      data: { ...RAW_SET, status: 'pending', generated_count: 0, completed_at: null },
+    })
+
+    const created = await createQuizSet('nb-1', {
+      count: 4,
+      difficulty: 'medium',
+      source: 'material',
+    })
+
+    expect(http.post).toHaveBeenCalledWith('/quiz-sets', {
+      notebook_id: 'nb-1',
+      requested_count: 4,
+      difficulty: 'medium',
+      source: 'material',
+    })
+    // 建完就是 pending：前端立刻渲染灰卡，不等生成
+    expect(created.status).toBe('pending')
+  })
+})
+
+describe('GET /quiz-sets/{id}', () => {
+  it('读题目列表；stats 缺字段时自己算正确率，不返回 NaN', async () => {
+    http.get.mockResolvedValue({
+      data: {
+        ...RAW_SET,
+        quizzes: [
+          { id: 'q-1', question: '题干一', difficulty: 'hard', options: ['a', 'b'] },
+          // options 是空数组的脏数据要收敛成 null（填空题）
+          { id: 'q-2', question: '题干二', difficulty: null, options: [] },
+        ],
+        stats: { attempted: 2, correct: 1 },
+      },
+    })
+
+    const detail = await getQuizSet('set-1')
+
+    expect(http.get).toHaveBeenCalledWith('/quiz-sets/set-1')
+    expect(detail.quizzes).toHaveLength(2)
+    expect(detail.quizzes[0]?.options).toEqual(['a', 'b'])
+    expect(detail.quizzes[1]?.options).toBeNull()
+    expect(detail.stats).toEqual({ total: 2, attempted: 2, correct: 1, accuracy: 0.5 })
+  })
+
+  it('stats 缺失时题数退回题目列表长度，正确率给 0', async () => {
+    http.get.mockResolvedValue({
+      data: { ...RAW_SET, quizzes: [{ id: 'q-1', question: '题干', options: null }] },
+    })
+
+    const detail = await getQuizSet('set-1')
+    expect(detail.stats).toEqual({ total: 1, attempted: 0, correct: 0, accuracy: 0 })
+  })
+})
+
+describe('套卡的动作端点', () => {
+  it('改名走 PATCH /quiz-sets/{id}，只带 title', async () => {
+    http.patch.mockResolvedValue({ data: { ...RAW_SET, title: '新标题' } })
+
+    const updated = await renameQuizSet('set-1', '新标题')
+
+    expect(http.patch).toHaveBeenCalledWith('/quiz-sets/set-1', { title: '新标题' })
+    expect(updated.title).toBe('新标题')
+  })
+
+  it('补全 / 重试都走 fill-failures，重练走 duplicate，删除走 DELETE', async () => {
+    http.post.mockResolvedValue({ data: { ...RAW_SET, status: 'running' } })
+    http.delete.mockResolvedValue({ data: null })
+
+    await fillQuizSetFailures('set-1')
+    await duplicateQuizSet('set-1')
+    await deleteQuizSet('set-1')
+
+    expect(http.post).toHaveBeenNthCalledWith(1, '/quiz-sets/set-1/fill-failures')
+    expect(http.post).toHaveBeenNthCalledWith(2, '/quiz-sets/set-1/duplicate')
+    expect(http.delete).toHaveBeenCalledWith('/quiz-sets/set-1')
+  })
+
+  it('id 做 URL 编码，不把特殊字符拼进路径', async () => {
+    http.post.mockResolvedValue({ data: RAW_SET })
+
+    await duplicateQuizSet('a/b c')
+
+    expect(http.post).toHaveBeenCalledWith('/quiz-sets/a%2Fb%20c/duplicate')
+  })
+})
+
+describe('来源 → submit 的 quiz_type', () => {
+  it('课件 / 试卷分别映射成 material_quiz / past_exam_quiz', () => {
+    expect(quizTypeOf('material')).toBe('material_quiz')
+    expect(quizTypeOf('past_exam')).toBe('past_exam_quiz')
+  })
+})

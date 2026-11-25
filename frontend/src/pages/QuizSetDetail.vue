@@ -1,0 +1,345 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import { useRouter } from 'vue-router'
+import { getQuizSet, quizTypeOf, renameQuizSet } from '../api/quiz-sets'
+import type { QuizSetDetail, QuizSetStatus } from '../api/quiz-sets'
+import QuizSetQuestion from '../components/QuizSetQuestion.vue'
+import TextInputDialog from '../components/ui/TextInputDialog.vue'
+import { failureTextOf, formatSetTime, progressTextOf } from '../lib/quiz-set-cards'
+import { difficultyLabel } from '../lib/quiz-labels'
+
+/**
+ * 试题集页（`/quiz-sets/:id`）：标题（可改）+ 这套的统计 + 逐题作答。
+ *
+ * 数据只有一份：`GET /api/quiz-sets/{id}`（§5.2）。
+ * 题数 / 已做 / 正确率都来自返回里的 stats，不在前端另算——
+ * 前端算一遍就会出现「刷新前后数字不一样」。
+ */
+const props = defineProps<{ id: string }>()
+
+// 单测与独立打开时可能没装路由：返回工作台是增强，不该让整页挂掉
+const router = useRouter()
+
+const quizSet = ref<QuizSetDetail | null>(null)
+const isLoading = ref(false)
+const loadError = ref<string | null>(null)
+const actionError = ref<string | null>(null)
+const renameOpen = ref(false)
+
+/** §3：只有这两种状态能做题 */
+const ANSWERABLE: readonly QuizSetStatus[] = ['completed', 'partial']
+
+const canAnswer = computed(() => Boolean(quizSet.value && ANSWERABLE.includes(quizSet.value.status)))
+const quizType = computed(() =>
+  quizSet.value ? quizTypeOf(quizSet.value.source) : 'material_quiz',
+)
+
+/** 正确率取整到一位小数：0.667 → 66.7%，与做题历史页的写法一致 */
+const accuracyText = computed(() => {
+  const accuracy = quizSet.value?.stats.accuracy ?? 0
+  return `${(accuracy * 100).toFixed(1)}%`
+})
+
+const metaText = computed(() => {
+  const set = quizSet.value
+  if (!set) {
+    return ''
+  }
+  const when = formatSetTime(set.completed_at ?? set.created_at)
+  const parts = [`${set.generated_count} 题`, difficultyLabel(set.difficulty)]
+  if (when) {
+    parts.push(when)
+  }
+  return parts.join(' · ')
+})
+
+/** 状态不是 completed/partial 时页面显示套卡状态，而不是题目列表 */
+const statusText = computed(() => {
+  const set = quizSet.value
+  if (!set) {
+    return ''
+  }
+  if (set.status === 'pending' || set.status === 'running') {
+    return `正在生成… ${progressTextOf(set)}`
+  }
+  return set.status === 'interrupted'
+    ? failureTextOf(set)
+    : `生成失败：${failureTextOf(set)}`
+})
+
+function messageOf(error: unknown, fallback: string): string {
+  return error instanceof Error && error.message ? error.message : fallback
+}
+
+/**
+ * 拉详情。`silent` 用于答完一题后刷新统计：
+ * 不翻 isLoading，题目列表原地留着，用户不会看到整页骨架闪一下。
+ */
+async function load(options: { silent?: boolean } = {}): Promise<void> {
+  if (!options.silent) {
+    isLoading.value = true
+    loadError.value = null
+  }
+  try {
+    quizSet.value = await getQuizSet(props.id)
+  } catch (error) {
+    loadError.value = messageOf(error, '试题集加载失败')
+  } finally {
+    if (!options.silent) {
+      isLoading.value = false
+    }
+  }
+}
+
+function onAnswered(): void {
+  void load({ silent: true })
+}
+
+async function onRenameConfirm(title: string): Promise<void> {
+  renameOpen.value = false
+  actionError.value = null
+  try {
+    const updated = await renameQuizSet(props.id, title)
+    if (quizSet.value) {
+      quizSet.value = { ...quizSet.value, title: updated.title }
+    }
+  } catch (error) {
+    actionError.value = messageOf(error, '改名失败，请重试')
+  }
+}
+
+function backToWorkspace(): void {
+  void router?.push('/')
+}
+
+onMounted(() => {
+  void load()
+})
+</script>
+
+<template>
+  <div class="quiz-set-page">
+    <header class="quiz-set-page__head">
+      <button type="button" class="quiz-set-page__back" @click="backToWorkspace">
+        返回工作台
+      </button>
+      <div class="quiz-set-page__title-row">
+        <h2 class="quiz-set-page__title">{{ quizSet?.title || '试题集' }}</h2>
+        <!-- 只有「重练」复制出来的套卡需要标一下：同一批题会有两份，用户要能看出哪份是复制品 -->
+        <span v-if="quizSet?.origin === 'cloned'" class="quiz-set-page__state">重练</span>
+        <button
+          v-if="quizSet"
+          type="button"
+          class="quiz-set-page__rename"
+          data-action="rename"
+          @click="renameOpen = true"
+        >
+          改名
+        </button>
+      </div>
+      <p v-if="quizSet" class="quiz-set-page__meta">{{ metaText }}</p>
+    </header>
+
+    <p v-if="actionError" class="quiz-set-page__error" role="alert">{{ actionError }}</p>
+
+    <p v-if="isLoading" class="quiz-set-page__note">试题集加载中…</p>
+    <p v-else-if="loadError" class="quiz-set-page__error" role="alert">
+      {{ loadError }}
+      <button type="button" class="quiz-set-page__link" @click="load()">重试</button>
+    </p>
+
+    <template v-else-if="quizSet">
+      <!-- 统计：题数 / 已做 / 正确率，全部来自 GET /quiz-sets/{id} 的 stats -->
+      <div class="quiz-set-page__stats">
+        <div class="quiz-set-page__stat">
+          <span class="quiz-set-page__stat-label">题数</span>
+          <span class="quiz-set-page__stat-value" data-stat="total">
+            {{ quizSet.stats.total }}
+          </span>
+        </div>
+        <div class="quiz-set-page__stat">
+          <span class="quiz-set-page__stat-label">已做</span>
+          <span class="quiz-set-page__stat-value" data-stat="attempted">
+            {{ quizSet.stats.attempted }}
+          </span>
+        </div>
+        <div class="quiz-set-page__stat">
+          <span class="quiz-set-page__stat-label">正确率</span>
+          <span class="quiz-set-page__stat-value" data-stat="accuracy">{{ accuracyText }}</span>
+        </div>
+      </div>
+
+      <!-- 没生成完 / 失败：只报状态，不摆一个点不动的题目列表 -->
+      <div v-if="!canAnswer" class="quiz-set-page__status" role="status">
+        <p class="quiz-set-page__status-line">{{ statusText }}</p>
+        <p v-if="quizSet.status === 'partial'" class="quiz-set-page__note">
+          已生成的题可以照常做，失败的题回产物区点「补全」。
+        </p>
+      </div>
+
+      <div v-else class="quiz-set-page__questions">
+        <QuizSetQuestion
+          v-for="(question, index) in quizSet.quizzes"
+          :key="question.id"
+          :question="question"
+          :index="index + 1"
+          :notebook-id="quizSet.notebook_id"
+          :quiz-type="quizType"
+          @answered="onAnswered"
+        />
+        <p v-if="quizSet.quizzes.length === 0" class="quiz-set-page__note">
+          这套还没有题目。
+        </p>
+      </div>
+    </template>
+
+    <TextInputDialog
+      :open="renameOpen"
+      title="改试题集标题"
+      label="标题"
+      :initial="quizSet?.title ?? ''"
+      @confirm="onRenameConfirm"
+      @cancel="renameOpen = false"
+    />
+  </div>
+</template>
+
+<style scoped>
+/* 独立页（不在工作台三栏里）：居中一列，窄屏仍可读 */
+.quiz-set-page {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 20px 20px 40px;
+  overflow: auto;
+}
+
+.quiz-set-page__head {
+  margin-bottom: 16px;
+}
+
+.quiz-set-page__back {
+  margin-bottom: 12px;
+  padding: 4px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-aux);
+}
+
+.quiz-set-page__back:hover {
+  border-color: var(--color-accent);
+  color: var(--color-text);
+}
+
+.quiz-set-page__title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.quiz-set-page__title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+}
+
+.quiz-set-page__state {
+  padding: 0 6px;
+  border: 1px solid var(--color-border);
+  border-radius: 4px;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-aux);
+  line-height: 1.6;
+}
+
+.quiz-set-page__rename {
+  padding: 2px 9px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-aux);
+}
+
+.quiz-set-page__rename:hover {
+  border-color: var(--color-accent);
+  color: var(--color-text);
+}
+
+.quiz-set-page__meta {
+  margin: 6px 0 0;
+  color: var(--color-text-faint);
+  font-size: var(--font-size-aux);
+}
+
+.quiz-set-page__note {
+  margin: 0;
+  padding: 6px 0;
+  color: var(--color-text-faint);
+  font-size: var(--font-size-aux);
+}
+
+.quiz-set-page__error {
+  margin: 0 0 12px;
+  color: var(--color-danger);
+  font-size: var(--font-size-ui);
+}
+
+.quiz-set-page__link {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--color-link);
+  font-size: var(--font-size-ui);
+  text-decoration: underline;
+}
+
+.quiz-set-page__stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+.quiz-set-page__stat {
+  display: flex;
+  flex: 1 1 140px;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface);
+}
+
+.quiz-set-page__stat-label {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-aux);
+}
+
+.quiz-set-page__stat-value {
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.quiz-set-page__status {
+  padding: 14px 16px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface-2);
+}
+
+.quiz-set-page__status-line {
+  margin: 0;
+  color: var(--color-text);
+  font-size: var(--font-size-ui);
+}
+
+.quiz-set-page__questions {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+</style>

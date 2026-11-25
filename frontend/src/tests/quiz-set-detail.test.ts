@@ -1,0 +1,278 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { createMemoryHistory, createRouter } from 'vue-router'
+
+// 只替换网络函数：quizTypeOf 用真实现（详情页靠它把 source 推成 submit 的 quiz_type）
+const quizSetsApi = vi.hoisted(() => ({
+  getQuizSet: vi.fn(),
+  renameQuizSet: vi.fn(),
+}))
+const quizzesApi = vi.hoisted(() => ({ submitQuizAnswer: vi.fn() }))
+
+vi.mock('../api/quiz-sets', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../api/quiz-sets')>()),
+  ...quizSetsApi,
+}))
+vi.mock('../api/quizzes', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../api/quizzes')>()),
+  ...quizzesApi,
+}))
+
+import QuizSetDetail from '../pages/QuizSetDetail.vue'
+import { routes } from '../router'
+import type { QuizSetDetail as QuizSetDetailData } from '../api/quiz-sets'
+
+function detail(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
+  return {
+    id: 'set-1',
+    notebook_id: 'nb-1',
+    title: '课件自测 · 11-25 22:03',
+    source: 'material',
+    difficulty: 'medium',
+    requested_count: 2,
+    generated_count: 2,
+    failed_count: 0,
+    status: 'completed',
+    origin: 'generated',
+    error_message: null,
+    auto_retries_used: 0,
+    created_at: '2026-11-25T14:00:00Z',
+    started_at: '2026-11-25T14:00:00Z',
+    completed_at: '2026-11-25T14:03:00Z',
+    quizzes: [
+      {
+        id: 'q-choice',
+        question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+        difficulty: 'medium',
+        options: ['向前看符集合不同', '状态数不同'],
+      },
+      {
+        id: 'q-fill',
+        question: '写出消除左递归的通用形式',
+        difficulty: 'hard',
+        options: null,
+      },
+    ],
+    stats: { total: 2, attempted: 1, correct: 1, accuracy: 0.5 },
+    ...patch,
+  }
+}
+
+/** 页面按 props 拿 id（路由 props: true），单测直接传 getId，不碰 route 对象 */
+async function mountPage() {
+  const router = createRouter({ history: createMemoryHistory(), routes })
+  const wrapper = mount(QuizSetDetail, {
+    props: { id: 'set-1' },
+    global: { plugins: [router] },
+  })
+  await flushPromises()
+  return wrapper
+}
+
+/** 弹层 Teleport 到 body，需要用真实 DOM 找元素 */
+function el<T extends Element>(selector: string): T {
+  const node = document.querySelector<T>(selector)
+  if (!node) {
+    throw new Error(`找不到 ${selector}`)
+  }
+  return node
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  quizSetsApi.getQuizSet.mockResolvedValue(detail())
+})
+
+afterEach(() => {
+  document.body.innerHTML = ''
+})
+
+describe('试题集页：标题与统计', () => {
+  it('按 id 拉详情，渲染标题、统计（题数 / 已做 / 正确率）与题目列表', async () => {
+    const wrapper = await mountPage()
+
+    expect(quizSetsApi.getQuizSet).toHaveBeenCalledWith('set-1')
+    expect(wrapper.get('.quiz-set-page__title').text()).toBe('课件自测 · 11-25 22:03')
+
+    // 三个数字都来自返回的 stats，不是前端另算的
+    expect(wrapper.get('[data-stat="total"]').text()).toBe('2')
+    expect(wrapper.get('[data-stat="attempted"]').text()).toBe('1')
+    expect(wrapper.get('[data-stat="accuracy"]').text()).toBe('50.0%')
+
+    expect(wrapper.findAll('.quiz-set-question')).toHaveLength(2)
+  })
+
+  it('改名：确认后 PATCH，标题跟着变', async () => {
+    quizSetsApi.renameQuizSet.mockResolvedValue({
+      ...detail(),
+      title: '期末冲刺 · 正则',
+    })
+    const wrapper = await mountPage()
+
+    await wrapper.get('[data-action="rename"]').trigger('click')
+    await flushPromises()
+
+    const input = el<HTMLInputElement>('.text-input-dialog__input')
+    expect(input.value).toBe('课件自测 · 11-25 22:03')
+    input.value = '期末冲刺 · 正则'
+    input.dispatchEvent(new Event('input'))
+    await flushPromises()
+    el<HTMLButtonElement>('.text-input-dialog__button--confirm').click()
+    await flushPromises()
+
+    expect(quizSetsApi.renameQuizSet).toHaveBeenCalledWith('set-1', '期末冲刺 · 正则')
+    expect(wrapper.get('.quiz-set-page__title').text()).toBe('期末冲刺 · 正则')
+  })
+
+  it('加载失败时给原因，重试能拉回来', async () => {
+    quizSetsApi.getQuizSet.mockRejectedValueOnce(new Error('试题集不存在'))
+    const wrapper = await mountPage()
+
+    expect(wrapper.get('.quiz-set-page__error').text()).toContain('试题集不存在')
+
+    await wrapper.get('.quiz-set-page__link').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('.quiz-set-question')).toHaveLength(2)
+  })
+})
+
+describe('试题集页：逐题作答', () => {
+  it('选择题：点选项 → 提交 → 显示对错 / 标准答案 / 第几次，并刷新统计', async () => {
+    quizzesApi.submitQuizAnswer.mockResolvedValue({
+      is_correct: true,
+      correct_answer: '向前看符集合不同',
+      user_answer: '向前看符集合不同',
+      attempt_number: 2,
+      quiz: {
+        id: 'q-choice',
+        type: 'material_quiz',
+        question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+        difficulty: 'medium',
+        options: ['向前看符集合不同', '状态数不同'],
+      },
+    })
+    const wrapper = await mountPage()
+
+    const first = wrapper.findAll('.quiz-set-question')[0]!
+    const options = first.findAll('.quiz-set-question__option')
+    expect(options).toHaveLength(2)
+    await options[0]!.trigger('click')
+    await first.get('.quiz-set-question__submit').trigger('click')
+    await flushPromises()
+
+    const [notebookId, quizId, args] = quizzesApi.submitQuizAnswer.mock.calls[0] ?? []
+    expect(notebookId).toBe('nb-1')
+    expect(quizId).toBe('q-choice')
+    // 合表后题目没有类型列：quiz_type 按套卡的 source 推（这里 source=material）
+    expect(args.quizType).toBe('material_quiz')
+    expect(args.answer).toBe('向前看符集合不同')
+    expect(typeof args.timeSpentSeconds).toBe('number')
+
+    expect(first.get('.quiz-set-question__verdict').text()).toContain('答对了')
+    const facts = first.get('.quiz-set-question__facts').text()
+    expect(facts).toContain('向前看符集合不同')
+    expect(facts).toContain('第 2 次')
+
+    // 答完一题要重新拉详情，统计才有机会变（第二次调用）
+    expect(quizSetsApi.getQuizSet).toHaveBeenCalledTimes(2)
+  })
+
+  it('填空题：空答案不能提交，提交后显示标准答案与我的答案', async () => {
+    quizzesApi.submitQuizAnswer.mockResolvedValue({
+      is_correct: false,
+      correct_answer: "A -> Aa | b 改写为 A -> bA'",
+      user_answer: '不知道',
+      attempt_number: 1,
+      quiz: {
+        id: 'q-fill',
+        type: 'material_quiz',
+        question: '写出消除左递归的通用形式',
+        difficulty: 'hard',
+        options: null,
+      },
+    })
+    const wrapper = await mountPage()
+
+    const second = wrapper.findAll('.quiz-set-question')[1]!
+    const submit = second.get('.quiz-set-question__submit')
+    expect(submit.attributes('disabled')).toBeDefined()
+
+    const input = second.get<HTMLTextAreaElement>('.quiz-set-question__input')
+    await input.setValue('不知道')
+    await submit.trigger('click')
+    await flushPromises()
+
+    expect(second.get('.quiz-set-question__verdict').text()).toContain('答错了')
+    const facts = second.get('.quiz-set-question__facts').text()
+    expect(facts).toContain('不知道')
+    expect(facts).toContain("A -> bA'")
+  })
+
+  it('提交失败时只在这一题里报原因，不当作答对', async () => {
+    quizzesApi.submitQuizAnswer.mockRejectedValue(new Error('无权访问笔记本'))
+    const wrapper = await mountPage()
+
+    const second = wrapper.findAll('.quiz-set-question')[1]!
+    await second.get<HTMLTextAreaElement>('.quiz-set-question__input').setValue('先构造 NFA')
+    await second.get('.quiz-set-question__submit').trigger('click')
+    await flushPromises()
+
+    expect(second.get('.quiz-set-question__error').text()).toContain('无权访问笔记本')
+    expect(second.find('.quiz-set-question__verdict').exists()).toBe(false)
+  })
+
+  it('试卷来源的套卡提交时带 past_exam_quiz', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(detail({ source: 'past_exam' }))
+    quizzesApi.submitQuizAnswer.mockResolvedValue({
+      is_correct: true,
+      correct_answer: '向前看符集合不同',
+      user_answer: '向前看符集合不同',
+      attempt_number: 1,
+      quiz: {
+        id: 'q-choice',
+        type: 'past_exam_quiz',
+        question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+        difficulty: 'medium',
+        options: ['向前看符集合不同', '状态数不同'],
+      },
+    })
+    const wrapper = await mountPage()
+
+    const first = wrapper.findAll('.quiz-set-question')[0]!
+    await first.findAll('.quiz-set-question__option')[0]!.trigger('click')
+    await first.get('.quiz-set-question__submit').trigger('click')
+    await flushPromises()
+
+    expect(quizzesApi.submitQuizAnswer.mock.calls[0]?.[2].quizType).toBe('past_exam_quiz')
+  })
+})
+
+describe('试题集页：没生成完的状态', () => {
+  it('running 时显示生成进度，而不是题目列表', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({ status: 'running', generated_count: 1, quizzes: [], completed_at: null }),
+    )
+    const wrapper = await mountPage()
+
+    expect(wrapper.get('.quiz-set-page__status').text()).toContain('正在生成…')
+    expect(wrapper.get('.quiz-set-page__status').text()).toContain('已生成 1/2')
+    expect(wrapper.findAll('.quiz-set-question')).toHaveLength(0)
+  })
+
+  it('failed 时显示原因，不给做题入口', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({
+        status: 'failed',
+        generated_count: 0,
+        failed_count: 2,
+        quizzes: [],
+        error_message: 'JSON 被 max_tokens 截断',
+      }),
+    )
+    const wrapper = await mountPage()
+
+    expect(wrapper.get('.quiz-set-page__status').text()).toContain('JSON 被 max_tokens 截断')
+    expect(wrapper.findAll('.quiz-set-question')).toHaveLength(0)
+  })
+})
