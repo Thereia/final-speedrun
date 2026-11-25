@@ -168,28 +168,6 @@ class QuizSetService:
             await own_session.commit()
             return result.rowcount or 0
 
-    async def finish(
-        self,
-        set_id: str,
-        generated_count: int,
-        requested_count: int,
-        error_message: str | None = None,
-    ) -> str | None:
-        """管线收尾：按生成数判定三态并落库（running → completed/partial/failed）。
-
-        返回真正落地的状态；条件 UPDATE 没命中（例如套卡已被删）时返回 None。
-        """
-        terminal = quiz_set_terminal_status(generated_count, requested_count)
-        landed = await self.transition(
-            set_id,
-            (QUIZ_SET_RUNNING,),
-            terminal,
-            generated_count=generated_count,
-            error_message=error_message,
-            completed_at=datetime.now(timezone.utc),
-        )
-        return terminal if landed else None
-
     async def snapshot(self, set_id: str) -> dict:
         """worker 用：按 id 读一行，不按 user 过滤（worker 没有「当前用户」）。"""
         async with self._session() as session:
