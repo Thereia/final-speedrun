@@ -39,7 +39,7 @@ from domain import (
     QUIZ_SET_TRANSITIONS,
     quiz_set_terminal_status,
 )
-from exceptions import NotFoundException, PermissionException, ValidationError
+from exceptions import BadRequestError, NotFoundException, PermissionException
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet
 
@@ -274,13 +274,13 @@ class QuizSetService:
         if not isinstance(requested_count, int) or not (
             1 <= requested_count <= MAX_REQUESTED_COUNT
         ):
-            raise ValidationError(
+            raise BadRequestError(
                 f"requested_count 需在 1–{MAX_REQUESTED_COUNT} 之间"
             )
         if source not in SOURCE_LABELS:
-            raise ValidationError(f"无效的来源：{source}")
+            raise BadRequestError(f"无效的来源：{source}")
         if difficulty not in DIFFICULTIES:
-            raise ValidationError(f"无效的难度：{difficulty}")
+            raise BadRequestError(f"无效的难度：{difficulty}")
 
         now = datetime.now(timezone.utc)
 
@@ -357,7 +357,7 @@ class QuizSetService:
                 )
             ).scalars().all()
 
-            stats = await _set_stats(session, row.id, user_id)
+            stats = await _set_stats(session, row.id, user_id, len(quizzes))
 
         data = _summary(row)
         data["quizzes"] = [_quiz_item(quiz) for quiz in quizzes]
@@ -368,9 +368,9 @@ class QuizSetService:
         """改标题。标题是用户唯一能改的展示字段，不影响生成。"""
         cleaned = (title or "").strip()
         if not cleaned:
-            raise ValidationError("标题不能为空")
+            raise BadRequestError("标题不能为空")
         if len(cleaned) > 200:
-            raise ValidationError("标题不能超过 200 字")
+            raise BadRequestError("标题不能超过 200 字")
 
         async with self._session() as session:
             row = await self._load(session, set_id, user_id)
@@ -391,7 +391,7 @@ class QuizSetService:
             row = await self._load(session, set_id, user_id)
 
         if row.status not in (QUIZ_SET_PARTIAL, QUIZ_SET_FAILED, QUIZ_SET_INTERRUPTED):
-            raise ValidationError(f"当前状态（{row.status}）不能补全失败的题")
+            raise BadRequestError(f"当前状态（{row.status}）不能补全失败的题")
 
         return _summary(row)
 
@@ -409,7 +409,7 @@ class QuizSetService:
                 await session.execute(select(Quiz).where(Quiz.set_id == origin.id))
             ).scalars().all()
             if not quizzes:
-                raise ValidationError("这套还没有题目，无法重练")
+                raise BadRequestError("这套还没有题目，无法重练")
 
             new_id = uuid.uuid4()
             clone = QuizSet(
@@ -538,8 +538,14 @@ def _quiz_item(quiz: Quiz) -> dict:
     }
 
 
-async def _set_stats(session, set_id, user_id: str) -> dict:
-    """按套统计：每题只认最后一次尝试，正确率分母是答过的题数。"""
+async def _set_stats(session, set_id, user_id: str, quiz_count: int) -> dict:
+    """按套统计（前端详情页要的四个数）。
+
+    - total：这套有几道题
+    - attempted：答过几道题（按题去重，不是记录条数）
+    - correct：每题只认最后一次尝试，最后一次对才算对
+    - accuracy：correct / attempted，一道没答时是 0
+    """
     row = (
         await session.execute(
             text(
@@ -552,9 +558,7 @@ async def _set_stats(session, set_id, user_id: str) -> dict:
                     ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
                 )
                 SELECT
-                    (SELECT COUNT(*) FROM user_quiz_history
-                      WHERE set_id = :set_id AND user_id = :user_id) AS total_attempts,
-                    COUNT(*) AS answered,
+                    COUNT(*) AS attempted,
                     COALESCE(SUM(CASE WHEN is_correct THEN 1 ELSE 0 END), 0) AS correct
                 FROM latest
                 """
@@ -563,13 +567,13 @@ async def _set_stats(session, set_id, user_id: str) -> dict:
         )
     ).mappings().first()
 
-    answered = row["answered"] or 0
+    attempted = row["attempted"] or 0
     correct = row["correct"] or 0
     return {
-        "total_attempts": row["total_attempts"] or 0,
-        "answered": answered,
+        "total": quiz_count,
+        "attempted": attempted,
         "correct": correct,
-        "accuracy": round(correct / answered, 3) if answered else 0.0,
+        "accuracy": round(correct / attempted, 3) if attempted else 0.0,
     }
 
 

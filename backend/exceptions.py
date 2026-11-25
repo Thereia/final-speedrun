@@ -36,3 +36,14 @@ class NotFoundException(AppException):
 class ValidationError(AppException):
     def __init__(self, detail: str = "请求参数错误"):
         super().__init__(status_code=_HTTP_422, detail=detail)
+
+
+class BadRequestError(AppException):
+    """400：参数或状态不合规，且契约要求「坏请求」而不是「无法处理的实体」。
+
+    与 ValidationError（422）的区别只是状态码，分开是因为试题集接口的规格
+    （docs/quiz-set-design.md §4）明确写了 400，而其他模块沿用 422，两边都不能改。
+    """
+
+    def __init__(self, detail: str = "请求参数错误"):
+        super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)

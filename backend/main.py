@@ -11,6 +11,7 @@ from api.chat import router as chat_router
 from api.notebooks import router as notebooks_router
 from api.files import router as notebook_files_router
 from api.quizzes import router as quizzes_router
+from api.quiz_sets import router as quiz_sets_router
 from middleware.error_handler import setup_exception_handlers
 from middleware.rate_limit import RateLimitMiddleware
 from middleware.request_id import RequestIDMiddleware
@@ -106,6 +107,8 @@ app.include_router(notebooks_router, prefix="/api")
 app.include_router(notebook_files_router, prefix="/api")
 # 题目集功能（B 阶段）
 app.include_router(quizzes_router, prefix="/api")
+# 试题集（产物区唯一实体；旧的 /quizzes 与 generate-job 保留兼容）
+app.include_router(quiz_sets_router, prefix="/api")
 
 
 @app.get("/api/health")

@@ -119,6 +119,7 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
     from api import chat as chat_module
     from api import files as files_module
     from api import notebooks as notebooks_module
+    from api import quiz_sets as quiz_sets_module
     from api import quizzes as quizzes_module
     from main import app
 
@@ -156,12 +157,15 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
         "quiz_submission_service",
         QuizSubmissionService(session_factory=session_factory),
     )
-    monkeypatch.setattr(
-        quizzes_module,
-        "quiz_set_service",
-        QuizSetService(session_factory=session_factory),
-        raising=False,
-    )
+    # 两个路由模块各自 import 了 quiz_set_service 这个名字，两处都要换：
+    # 只换一处，另一处仍连全局引擎，下一条用例就会撞「Event loop is closed」
+    for module in (quizzes_module, quiz_sets_module):
+        monkeypatch.setattr(
+            module,
+            "quiz_set_service",
+            QuizSetService(session_factory=session_factory),
+            raising=False,
+        )
 
     # 鉴权（黑名单查询）与限流都要 Redis；测试里用内存替身
     from storage import redis_client as redis_module

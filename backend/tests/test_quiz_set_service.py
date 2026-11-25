@@ -35,7 +35,7 @@ from domain import (
     QUIZ_SET_PENDING,
     QUIZ_SET_RUNNING,
 )
-from exceptions import NotFoundException, PermissionException, ValidationError
+from exceptions import BadRequestError, NotFoundException, PermissionException
 from services.notebook_service import NotebookService
 from services.quiz_set_service import QuizSetService
 
@@ -294,8 +294,14 @@ async def test_duplicate_copies_quizzes_without_touching_llm(monkeypatch):
             await _record_history(db, clone_quiz_id, clone["id"], notebook_id, user)
             origin_detail = await service.detail(origin["id"], user)
             clone_detail = await service.detail(clone["id"], user)
-            assert origin_detail["stats"]["total_attempts"] == 0
-            assert clone_detail["stats"]["total_attempts"] == 1
+            assert origin_detail["stats"] == {
+                "total": 2,
+                "attempted": 0,
+                "correct": 0,
+                "accuracy": 0.0,
+            }
+            assert clone_detail["stats"]["attempted"] == 1
+            assert clone_detail["stats"]["correct"] == 1
             assert clone_detail["stats"]["accuracy"] == 1.0
         finally:
             await cleanup_user(db, user)
@@ -312,7 +318,7 @@ async def test_duplicate_refuses_empty_set():
             set_id = (
                 await _create_set(db, service, await _notebook(db, user), user)
             )["id"]
-            with pytest.raises(ValidationError):
+            with pytest.raises(BadRequestError):
                 await service.duplicate(set_id, user)
         finally:
             await cleanup_user(db, user)
@@ -336,7 +342,7 @@ async def test_fill_failures_only_accepts_retryable_states():
             pending_id = (
                 await _create_set(db, service, notebook_id, user, requested_count=2)
             )["id"]
-            with pytest.raises(ValidationError):
+            with pytest.raises(BadRequestError):
                 await service.fill_failures(pending_id, user)
 
             for state in (QUIZ_SET_PARTIAL, QUIZ_SET_FAILED, QUIZ_SET_INTERRUPTED):
@@ -357,7 +363,7 @@ async def test_fill_failures_only_accepts_retryable_states():
                 completed_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING
             )
             await service.finish(completed_id, generated_count=1, requested_count=1)
-            with pytest.raises(ValidationError):
+            with pytest.raises(BadRequestError):
                 await service.fill_failures(completed_id, user)
         finally:
             await cleanup_user(db, user)
@@ -387,7 +393,7 @@ async def test_rename_trims_and_reads_back():
                 {"id": uuid.UUID(set_id)},
             ) == "数据库期末冲刺"
 
-            with pytest.raises(ValidationError):
+            with pytest.raises(BadRequestError):
                 await service.rename(set_id, user, "   ")
         finally:
             await cleanup_user(db, user)
@@ -423,9 +429,9 @@ async def test_foreign_set_is_not_found_and_foreign_notebook_is_forbidden():
                 await _create_set(db, service, notebook_id, intruder, requested_count=1)
             with pytest.raises(NotFoundException):
                 await _create_set(db, service, str(uuid.uuid4()), owner, requested_count=1)
-            with pytest.raises(ValidationError):
+            with pytest.raises(BadRequestError):
                 await _create_set(db, service, notebook_id, owner, requested_count=0)
-            with pytest.raises(ValidationError):
+            with pytest.raises(BadRequestError):
                 await _create_set(db, service, notebook_id, owner, requested_count=51)
         finally:
             await cleanup_user(db, owner)

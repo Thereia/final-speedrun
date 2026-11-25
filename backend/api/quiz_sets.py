@@ -1,0 +1,222 @@
+"""试题集 API 路由：7 个端点（docs/quiz-set-design.md §4）。
+
+形状按前端并行分支（`quizsets-frontend`）确认过的契约来，一处都不能顺手改：
+
+```
+GET    /api/quiz-sets?notebook_id=          → { quiz_sets: [实体] }
+POST   /api/quiz-sets                       → 201 + 实体（status=pending）
+GET    /api/quiz-sets/{id}                  → 实体 + quizzes + stats
+PATCH  /api/quiz-sets/{id}                  → 实体（改标题）
+POST   /api/quiz-sets/{id}/fill-failures    → 实体（补全/重试共用）
+POST   /api/quiz-sets/{id}/duplicate        → 201 + **新建的套卡实体**
+DELETE /api/quiz-sets/{id}                  → 204
+```
+
+## 错误码从哪来
+
+状态码由服务层的异常决定，路由不自己拼：
+
+- `BadRequestError` → 400（参数越界、状态不允许），规格 §4 明确要求 400
+- `PermissionException` → 403（笔记本不是自己的）
+- `NotFoundException` → 404（笔记本或套卡不存在；别人的套卡也按不存在处理）
+- 成功创建 → 201
+
+这些异常都继承 FastAPI 的 HTTPException，`middleware/error_handler.py` 会统一渲染成
+`{code, message, trace_id}`，所以这里没有 try/except。
+
+## 生成是异步的
+
+`POST /api/quiz-sets` 落库后立刻返回 pending 实体，生成交给后台 worker：
+本接口不等 LLM。`fill-failures` 同理，只做「能不能补」的校验并排期，
+把套卡推成 running 的是 worker 那一次条件 UPDATE。
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel
+
+from auth.dependencies import get_current_user
+from services.quiz_set_service import quiz_set_service
+from workers.quiz_generation_worker import schedule_generation
+
+router = APIRouter(prefix="/quiz-sets", tags=["quiz-sets"])
+
+
+# =========================================================================
+# 请求 / 响应模型
+# =========================================================================
+
+
+class CreateQuizSetRequest(BaseModel):
+    """创建套卡：一次出题的全部入参。"""
+
+    notebook_id: str
+    requested_count: int
+    difficulty: Literal["easy", "medium", "hard"]
+    # material = 按课件出题，past_exam = 按试卷出题（原来两张题库的差异）
+    source: Literal["material", "past_exam"] = "material"
+
+
+class RenameQuizSetRequest(BaseModel):
+    """PATCH 只改标题。"""
+
+    title: str
+
+
+class QuizSetItem(BaseModel):
+    """套卡实体（规格 §2.1 的字段，卡片渲染用）。"""
+
+    id: str
+    notebook_id: str
+    title: str
+    source: str
+    difficulty: str | None = None
+    requested_count: int
+    generated_count: int
+    failed_count: int
+    status: str
+    origin: str
+    error_message: str | None = None
+    auto_retries_used: int = 0
+    created_at: str | None = None
+    started_at: str | None = None
+    completed_at: str | None = None
+
+
+class QuizSetListResponse(BaseModel):
+    """产物区的列表响应。"""
+
+    quiz_sets: list[QuizSetItem]
+
+
+class QuizSetQuizItem(BaseModel):
+    """套卡里的题目（不带 correct_answer：作答前不给答案）。"""
+
+    id: str
+    question: str
+    difficulty: str | None = None
+    options: list[str] | None = None
+
+
+class QuizSetStats(BaseModel):
+    """按套统计。"""
+
+    total: int
+    attempted: int
+    correct: int
+    accuracy: float
+
+
+class QuizSetDetail(QuizSetItem):
+    """详情：卡片字段 + 题目列表 + 统计。"""
+
+    quizzes: list[QuizSetQuizItem]
+    stats: QuizSetStats
+
+
+# =========================================================================
+# 路由
+# =========================================================================
+
+
+@router.get("", response_model=QuizSetListResponse)
+async def list_quiz_sets(
+    notebook_id: str = Query(..., description="按笔记本取套卡（产物区唯一数据源）"),
+    current_user: str = Depends(get_current_user),
+):
+    """这本笔记本的全部套卡，新的在前。
+
+    `notebook_id` 必填：产物区永远按笔记本渲染，跨笔记本的列表不属于本接口。
+    """
+    sets = await quiz_set_service.list_for_notebook(notebook_id, current_user)
+    return QuizSetListResponse(quiz_sets=[QuizSetItem(**item) for item in sets])
+
+
+@router.post("", status_code=201, response_model=QuizSetItem)
+async def create_quiz_set(
+    req: CreateQuizSetRequest,
+    current_user: str = Depends(get_current_user),
+):
+    """创建套卡并立刻返回 pending 实体；生成交给后台。
+
+    返回后实体已在库里且 `status=pending`，前端可以直接渲染灰卡再轮询列表。
+    """
+    created = await quiz_set_service.create(
+        notebook_id=req.notebook_id,
+        user_id=current_user,
+        requested_count=req.requested_count,
+        difficulty=req.difficulty,
+        source=req.source,
+    )
+    # 落库之后再排期：worker 起来第一件事就是按 id 读这张套卡
+    schedule_generation(created["id"])
+    return QuizSetItem(**created)
+
+
+@router.get("/{set_id}", response_model=QuizSetDetail)
+async def get_quiz_set(
+    set_id: str,
+    current_user: str = Depends(get_current_user),
+):
+    """套卡详情：卡片字段 + 题目列表 + 按套统计（正确率只认每题最后一次尝试）。"""
+    data = await quiz_set_service.detail(set_id, current_user)
+    quizzes = data["quizzes"]
+    stats = data["stats"]
+    fields = {key: value for key, value in data.items() if key not in ("quizzes", "stats")}
+    return QuizSetDetail(
+        **fields,
+        quizzes=[QuizSetQuizItem(**item) for item in quizzes],
+        stats=QuizSetStats(**stats),
+    )
+
+
+@router.patch("/{set_id}", response_model=QuizSetItem)
+async def rename_quiz_set(
+    set_id: str,
+    req: RenameQuizSetRequest,
+    current_user: str = Depends(get_current_user),
+):
+    """改标题。标题自动生成（如「课件自测 · 11-25 22:03」），用户可改。"""
+    return QuizSetItem(**await quiz_set_service.rename(set_id, current_user, req.title))
+
+
+@router.post("/{set_id}/fill-failures", response_model=QuizSetItem)
+async def fill_failed_quizzes(
+    set_id: str,
+    current_user: str = Depends(get_current_user),
+):
+    """补全失败的题（`partial` / `failed` / `interrupted` 可用）。
+
+    前端的「补全」与「重试」都打这个端点：规格 §4 只有这一个动作端点。
+    只补 `requested_count - generated_count` 的部分，已成功的题不重出。
+
+    返回当前实体；状态要等 worker 抢到卡才变成 running，前端按 2 秒轮询列表即可。
+    """
+    summary = await quiz_set_service.fill_failures(set_id, current_user)
+    schedule_generation(summary["id"])
+    return QuizSetItem(**summary)
+
+
+@router.post("/{set_id}/duplicate", status_code=201, response_model=QuizSetItem)
+async def duplicate_quiz_set(
+    set_id: str,
+    current_user: str = Depends(get_current_user),
+):
+    """重练：复制题目成一张新套卡（不调 LLM），返回**新建的那张**。
+
+    响应体就是新卡实体，前端直接把它插进列表；题目是新的行 id，所以两套的
+    做题历史各自独立。
+    """
+    return QuizSetItem(**await quiz_set_service.duplicate(set_id, current_user))
+
+
+@router.delete("/{set_id}", status_code=204)
+async def delete_quiz_set(
+    set_id: str,
+    current_user: str = Depends(get_current_user),
+):
+    """删套卡；题目与做题历史由外键级联删除，不留孤儿统计。"""
+    await quiz_set_service.delete(set_id, current_user)
