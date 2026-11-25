@@ -154,6 +154,16 @@ if (await submit.count()) {
   await page.screenshot({ path: `${SHOT}/06-answered.png` })
   const afterText = await page.locator('body').innerText()
   report('提交后显示对错与标准答案', /答对|答错/.test(afterText) && /标准答案/.test(afterText), afterText.slice(0, 80).replace(/\n/g, ' | '))
+
+  // 刷新后必须仍然是已答状态（这条曾漏测，用户因此反馈"答完刷新又变没答"）
+  await page.reload({ waitUntil: 'networkidle' })
+  await page.waitForTimeout(1500)
+  await page.screenshot({ path: `${SHOT}/07-reloaded.png` })
+  const formsAfterReload = await page.locator('.quiz-set-question__form').count()
+  const resultsAfterReload = await page.locator('.quiz-set-question__result').count()
+  report('刷新后已答题不再出现答题表单', formsAfterReload === 0, `form=${formsAfterReload} result=${resultsAfterReload}`)
+  const reloadedText = await page.locator('body').innerText()
+  report('刷新后仍显示对错与标准答案', /答对|答错/.test(reloadedText) && /标准答案/.test(reloadedText))
 } else {
   report('题目有提交按钮', false, '未找到 .quiz-set-question__submit')
 }
