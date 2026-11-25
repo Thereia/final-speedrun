@@ -38,23 +38,52 @@ async def _create_notebook(client, headers, title="题目集测试") -> str:
     return resp.json()["notebook_id"]
 
 
-async def _insert_quiz(db, notebook_id: str, user: str, question: str, answer: str, difficulty="medium") -> str:
+async def _insert_quiz(
+    db,
+    notebook_id: str,
+    user: str,
+    question: str,
+    answer: str,
+    difficulty="medium",
+    source="material",
+) -> str:
+    """造一道题：016 之后题目必须挂在套卡上，所以先建一张已完成的套卡再挂题。"""
+    set_id = uuid.uuid4()
     quiz_id = uuid.uuid4()
-    await execute(
-        db,
-        """
-        INSERT INTO material_quiz (id, notebook_id, user_id, question, correct_answer, difficulty, created_at, updated_at)
-        VALUES (:id, :nb, :uid, :q, :a, :d, now(), now())
-        """,
-        {
-            "id": quiz_id,
-            "nb": uuid.UUID(notebook_id),
-            "uid": user,
-            "q": question,
-            "a": answer,
-            "d": difficulty,
-        },
-    )
+    async with db() as session:
+        from sqlalchemy import text
+
+        await session.execute(
+            text(
+                """
+                INSERT INTO quiz_sets (
+                    id, notebook_id, user_id, title, source, difficulty,
+                    requested_count, generated_count, failed_count, status, origin
+                )
+                VALUES (
+                    :set_id, :nb, :uid, '测试套卡', :source, :d,
+                    1, 1, 0, 'completed', 'generated'
+                )
+                """
+            ),
+            {
+                "set_id": set_id,
+                "nb": uuid.UUID(notebook_id),
+                "uid": user,
+                "source": source,
+                "d": difficulty,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
+                VALUES (:id, :set_id, :q, :a, :d)
+                """
+            ),
+            {"id": quiz_id, "set_id": set_id, "q": question, "a": answer, "d": difficulty},
+        )
+        await session.commit()
     return str(quiz_id)
 
 
@@ -68,31 +97,51 @@ async def _submit(client, headers, notebook_id, quiz_id, answer, seconds=30, qui
 
 @pytest.mark.asyncio
 async def test_schema_objects_exist():
-    """迁移落库后：4 张表、difficulty 列、索引、CHECK 约束都在。"""
+    """016 之后：新表在、旧表与旧列也还在、历史行只能指向一道题。"""
     async with make_db() as db:
+        # 新结构
         tables = await fetch_scalar(
             db,
             """
             SELECT COUNT(*) FROM pg_tables
             WHERE schemaname = 'public'
-              AND tablename IN ('material_quiz', 'past_exam_quiz',
-                                'user_quiz_history', 'quiz_generation_job')
+              AND tablename IN ('quiz_sets', 'quizzes')
             """,
         )
-        assert tables == 4, f"缺少表，只有 {tables} 张"
+        assert tables == 2, f"缺少新表，只有 {tables} 张"
 
-        for table in ("material_quiz", "past_exam_quiz"):
+        # 016 是纯加法：旧表与旧的两列必须还在（017 才清理）
+        legacy = await fetch_scalar(
+            db,
+            """
+            SELECT COUNT(*) FROM pg_tables
+            WHERE schemaname = 'public'
+              AND tablename IN ('material_quiz', 'past_exam_quiz', 'quiz_generation_job')
+            """,
+        )
+        assert legacy == 3, "016 不许删旧表"
+
+        for column in ("quiz_id", "set_id", "material_quiz_id", "past_exam_quiz_id"):
             has_col = await fetch_scalar(
                 db,
                 """
                 SELECT COUNT(*) FROM information_schema.columns
-                WHERE table_name = :t AND column_name = 'difficulty'
+                WHERE table_name = 'user_quiz_history' AND column_name = :c
                 """,
-                {"t": table},
+                {"c": column},
             )
-            assert has_col == 1, f"{table} 缺 difficulty 列"
+            assert has_col == 1, f"user_quiz_history 缺 {column} 列"
 
-        # 二选一的 CHECK：两个 id 同时给值必须被数据库拒绝
+        has_col = await fetch_scalar(
+            db,
+            """
+            SELECT COUNT(*) FROM information_schema.columns
+            WHERE table_name = 'quizzes' AND column_name = 'set_id'
+            """,
+        )
+        assert has_col == 1, "quizzes 缺 set_id 列"
+
+        # 「三者至少有一个」：两个旧 FK 同时给值必须被数据库拒绝
         bad = None
         try:
             await execute(
@@ -143,7 +192,7 @@ async def test_attempt_number_increments_and_last_attempt_wins(monkeypatch, tmp_
                 # 数据库里真的有 3 条
                 rows = await fetch_scalar(
                     db,
-                    "SELECT COUNT(*) FROM user_quiz_history WHERE material_quiz_id = :q",
+                    "SELECT COUNT(*) FROM user_quiz_history WHERE quiz_id = :q",
                     {"q": uuid.UUID(quiz_id)},
                 )
                 assert rows == 3
@@ -160,6 +209,19 @@ async def test_attempt_number_increments_and_last_attempt_wins(monkeypatch, tmp_
 
                 # 历史里三条都返回，前端才有得展开
                 assert len(history.json()["history"]) == 3
+
+                # 旧列表接口现在读 quizzes + quiz_sets，形状不变（quiz_type 由
+                # 套卡的 source 推导），前端产物区照旧能用
+                listed = await client.get(
+                    f"/api/quizzes?notebook_id={notebook_id}&difficulty=medium",
+                    headers=headers,
+                )
+                assert listed.status_code == 200, listed.text
+                items = listed.json()["quizzes"]
+                assert [item["id"] for item in items] == [quiz_id]
+                assert items[0]["quiz_type"] == "material_quiz"
+                assert items[0]["question"] == "LL(1) 的判定条件？"
+                assert listed.json()["pagination"]["total"] == 1
         finally:
             await cleanup_user(db, user)
 

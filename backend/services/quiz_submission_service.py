@@ -1,31 +1,38 @@
 """题目提交与历史查询服务：提交答案、记录历史、计算统计。
 
-关键设计：
+## 016 之后的口径
+
+题目只有一张表 `quizzes`，归属套卡 `quiz_sets`；做题历史写 `quiz_id` 与冗余的
+`set_id`（按套统计不用 JOIN）。旧的两个 FK 列还在库里（017 才删），新行不写它们。
+
+## 关键设计
+
 1. attempt_number 由后端自动计算（不由前端传入）
 2. 统计口径按「每题的最后一次尝试」（DISTINCT ON 挑最新一条，分母是题数；
    total_attempts 仍是记录条数）——见 docs/B-quiz-module-spec.md §5.2
 3. 权限检查：/user/quiz-history 只返回当前用户的记录，忽略查询参数中的 user_id
+4. `quiz_type` 参数保留作兼容：题型不再由「落在哪张表」决定，而是套卡的 `source`
 """
 
 from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import text, func
-from sqlalchemy.orm import Session
 
 import structlog
+from sqlalchemy import text
 
 from exceptions import NotFoundException, ValidationError, PermissionException
 from storage.database import get_session
-from storage.models import (
-    MaterialQuiz,
-    PastExamQuiz,
-    UserQuizHistory,
-    Notebook,
-)
+from storage.models import Notebook, Quiz, QuizSet, UserQuizHistory
 
 logger = structlog.get_logger()
+
+# 套卡来源 → 旧响应里的题型名。前端与旧接口都按这两个词渲染，不能改。
+_LEGACY_TYPE_BY_SOURCE = {
+    "material": "material_quiz",
+    "past_exam": "past_exam_quiz",
+}
 
 
 class QuizSubmissionService:
@@ -38,7 +45,7 @@ class QuizSubmissionService:
         self,
         notebook_id: str,
         quiz_id: str,
-        quiz_type: str,  # "material_quiz" or "past_exam_quiz"
+        quiz_type: str,  # "material_quiz" or "past_exam_quiz"（兼容参数，不再决定表）
         user_id: str,
         user_answer: str,
         time_spent_seconds: int,
@@ -46,9 +53,9 @@ class QuizSubmissionService:
         """提交答案：记录历史、判断对错、自动计算 attempt_number。
 
         Args:
-            notebook_id: 笔记本 ID
-            quiz_id: 题目 ID
-            quiz_type: "material_quiz" 或 "past_exam_quiz"
+            notebook_id: 笔记本 ID（题目所属套卡必须挂在这本笔记本上）
+            quiz_id: 题目 ID（quizzes.id）
+            quiz_type: 兼容参数；题型现在由套卡的 source 决定，这里只做合法性校验
             user_id: 当前用户（来自 JWT）
             user_answer: 用户提交的答案
             time_spent_seconds: 用户花费的秒数
@@ -69,84 +76,68 @@ class QuizSubmissionService:
             }
 
         Raises:
-            NotFoundException: 笔记本、题目不存在或权限不足
+            PermissionException: 套卡不属于当前用户
+            NotFoundException: 笔记本、套卡或题目不存在
             ValidationError: 参数错误
         """
+        if quiz_type not in _LEGACY_TYPE_BY_SOURCE.values():
+            raise ValidationError(f"无效的题目类型：{quiz_type}")
+
         async with self._session() as session:
-            # 1. 检查笔记本访问权限
-            notebook = await session.get(Notebook, uuid.UUID(notebook_id))
-            if not notebook or notebook.user_id != user_id:
-                raise PermissionException(f"无权访问笔记本 {notebook_id}")
-
-            # 2. 获取题目
-            if quiz_type == "material_quiz":
-                quiz = await session.get(MaterialQuiz, uuid.UUID(quiz_id))
-                is_exam = False
-            elif quiz_type == "past_exam_quiz":
-                quiz = await session.get(PastExamQuiz, uuid.UUID(quiz_id))
-                is_exam = True
-            else:
-                raise ValidationError(f"无效的题目类型：{quiz_type}")
-
-            if not quiz:
+            quiz = await session.get(Quiz, self._parse_uuid(quiz_id, "题目不存在"))
+            if quiz is None:
                 raise NotFoundException(f"题目不存在：{quiz_id}")
 
-            # 3. 计算 attempt_number（查询该用户该题之前做过几次）
-            if is_exam:
-                max_attempt = (
-                    await session.execute(
-                        text(
-                            """
-                            SELECT COALESCE(MAX(attempt_number), 0)
-                            FROM user_quiz_history
-                            WHERE user_id = :user_id AND past_exam_quiz_id = :quiz_id
-                            """
-                        ),
-                        {"user_id": user_id, "quiz_id": quiz_id},
-                    )
-                ).scalar()
-            else:
-                max_attempt = (
-                    await session.execute(
-                        text(
-                            """
-                            SELECT COALESCE(MAX(attempt_number), 0)
-                            FROM user_quiz_history
-                            WHERE user_id = :user_id AND material_quiz_id = :quiz_id
-                            """
-                        ),
-                        {"user_id": user_id, "quiz_id": quiz_id},
-                    )
-                ).scalar()
+            quiz_set = await session.get(QuizSet, quiz.set_id)
+            if quiz_set is None:
+                raise NotFoundException(f"题目不存在：{quiz_id}")
 
-            attempt_number = max_attempt + 1
+            # 先判归属（403），再判笔记本对不对（404）：与改造前「先查笔记本权限
+            # 再看题在不在」的顺序一致，跨账号探测拿到的仍是 403。
+            if quiz_set.user_id != user_id:
+                raise PermissionException(f"无权访问笔记本 {notebook_id}")
+            if str(quiz_set.notebook_id) != str(notebook_id):
+                raise NotFoundException(f"题目不存在：{quiz_id}")
 
-            # 4. 判断答案对错（简单字符串匹配，可扩展为其他逻辑）
+            attempt_number = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT COALESCE(MAX(attempt_number), 0)
+                        FROM user_quiz_history
+                        WHERE user_id = :user_id AND quiz_id = :quiz_id
+                        """
+                    ),
+                    {"user_id": user_id, "quiz_id": quiz.id},
+                )
+            ).scalar() + 1
+
+            # 判断答案对错（简单字符串匹配，可扩展为其他逻辑）
             correct_answer = quiz.correct_answer.strip()
             user_answer_stripped = user_answer.strip()
             is_correct = user_answer_stripped.lower() == correct_answer.lower()
 
-            # 5. 插入历史记录
-            history = UserQuizHistory(
-                material_quiz_id=uuid.UUID(quiz_id) if not is_exam else None,
-                past_exam_quiz_id=uuid.UUID(quiz_id) if is_exam else None,
-                user_id=user_id,
-                notebook_id=uuid.UUID(notebook_id),
-                user_answer=user_answer,
-                correct_answer=correct_answer,
-                is_correct=is_correct,
-                time_spent_seconds=time_spent_seconds,
-                attempt_number=attempt_number,
-                created_at=datetime.now(timezone.utc),
+            session.add(
+                UserQuizHistory(
+                    quiz_id=quiz.id,
+                    set_id=quiz_set.id,
+                    user_id=user_id,
+                    notebook_id=quiz_set.notebook_id,
+                    user_answer=user_answer,
+                    correct_answer=correct_answer,
+                    is_correct=is_correct,
+                    time_spent_seconds=time_spent_seconds,
+                    attempt_number=attempt_number,
+                    created_at=datetime.now(timezone.utc),
+                )
             )
-            session.add(history)
             await session.commit()
 
             logger.info(
                 "quiz_answer_submitted",
                 user_id=user_id,
-                quiz_id=quiz_id,
-                quiz_type=quiz_type,
+                quiz_id=str(quiz.id),
+                set_id=str(quiz_set.id),
                 attempt_number=attempt_number,
                 is_correct=is_correct,
             )
@@ -157,8 +148,8 @@ class QuizSubmissionService:
                 "user_answer": user_answer,
                 "attempt_number": attempt_number,
                 "quiz": {
-                    "id": quiz_id,
-                    "type": quiz_type,
+                    "id": str(quiz.id),
+                    "type": _LEGACY_TYPE_BY_SOURCE.get(quiz_set.source, "material_quiz"),
                     "question": quiz.question,
                     "difficulty": quiz.difficulty,
                     "options": quiz.options,
@@ -231,18 +222,19 @@ class QuizSubmissionService:
                 params["notebook_id"] = uuid.UUID(notebook_id)
 
             if difficulty:
-                filter_sql += " AND COALESCE(m.difficulty, p.difficulty) = :difficulty"
+                filter_sql += " AND q.difficulty = :difficulty"
                 params["difficulty"] = difficulty
 
-            # 构建基础查询：所有历史记录（所有尝试）
+            # 所有查询都从 history 起手 JOIN quizzes / quiz_sets：
+            # 题型与题目内容在合表之后只有这一个来源
             base_query = """
-                SELECT 
+                SELECT
                     h.id,
-                    COALESCE(h.material_quiz_id::text, h.past_exam_quiz_id::text) as quiz_id,
-                    CASE WHEN h.material_quiz_id IS NOT NULL THEN 'material_quiz'
-                         ELSE 'past_exam_quiz' END as quiz_type,
-                    COALESCE(m.question, p.question) as question,
-                    COALESCE(m.difficulty, p.difficulty) as difficulty,
+                    h.quiz_id::text as quiz_id,
+                    CASE WHEN s.source = 'past_exam' THEN 'past_exam_quiz'
+                         ELSE 'material_quiz' END as quiz_type,
+                    q.question,
+                    q.difficulty,
                     h.is_correct,
                     h.user_answer,
                     h.correct_answer,
@@ -251,8 +243,8 @@ class QuizSubmissionService:
                     h.created_at,
                     h.notebook_id
                 FROM user_quiz_history h
-                LEFT JOIN material_quiz m ON h.material_quiz_id = m.id
-                LEFT JOIN past_exam_quiz p ON h.past_exam_quiz_id = p.id
+                JOIN quizzes q ON h.quiz_id = q.id
+                JOIN quiz_sets s ON q.set_id = s.id
                 WHERE h.user_id = :user_id
             """ + filter_sql
 
@@ -262,8 +254,8 @@ class QuizSubmissionService:
                 """
                 SELECT COUNT(*) AS total
                 FROM user_quiz_history h
-                LEFT JOIN material_quiz m ON h.material_quiz_id = m.id
-                LEFT JOIN past_exam_quiz p ON h.past_exam_quiz_id = p.id
+                JOIN quizzes q ON h.quiz_id = q.id
+                JOIN quiz_sets s ON q.set_id = s.id
                 WHERE h.user_id = :user_id
                 """
                 + filter_sql
@@ -280,19 +272,18 @@ class QuizSubmissionService:
             stats_query = (
                 """
                 WITH latest_attempts AS (
-                    SELECT DISTINCT ON (COALESCE(h.material_quiz_id, h.past_exam_quiz_id))
-                        COALESCE(h.material_quiz_id, h.past_exam_quiz_id) AS quiz_id,
-                        COALESCE(m.difficulty, p.difficulty) AS difficulty,
+                    SELECT DISTINCT ON (h.quiz_id)
+                        h.quiz_id AS quiz_id,
+                        q.difficulty AS difficulty,
                         h.is_correct
                     FROM user_quiz_history h
-                    LEFT JOIN material_quiz m ON h.material_quiz_id = m.id
-                    LEFT JOIN past_exam_quiz p ON h.past_exam_quiz_id = p.id
+                    JOIN quizzes q ON h.quiz_id = q.id
+                    JOIN quiz_sets s ON q.set_id = s.id
                     WHERE h.user_id = :user_id
                 """
                 + filter_sql
                 + """
-                    ORDER BY COALESCE(h.material_quiz_id, h.past_exam_quiz_id),
-                             h.created_at DESC, h.attempt_number DESC
+                    ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
                 )
                 SELECT COUNT(*) AS unique_quizzes,
                        COALESCE(SUM(CASE WHEN is_correct THEN 1 ELSE 0 END), 0) AS total_correct
@@ -315,15 +306,15 @@ class QuizSubmissionService:
                 """
                 WITH ranked_attempts AS (
                     SELECT
-                        COALESCE(m.difficulty, p.difficulty) AS difficulty,
+                        q.difficulty AS difficulty,
                         h.is_correct,
                         ROW_NUMBER() OVER (
-                            PARTITION BY COALESCE(h.material_quiz_id, h.past_exam_quiz_id)
+                            PARTITION BY h.quiz_id
                             ORDER BY h.created_at DESC, h.attempt_number DESC
                         ) AS rn
                     FROM user_quiz_history h
-                    LEFT JOIN material_quiz m ON h.material_quiz_id = m.id
-                    LEFT JOIN past_exam_quiz p ON h.past_exam_quiz_id = p.id
+                    JOIN quizzes q ON h.quiz_id = q.id
+                    JOIN quiz_sets s ON q.set_id = s.id
                     WHERE h.user_id = :user_id
                 """
                 + filter_sql
@@ -353,7 +344,7 @@ class QuizSubmissionService:
                     "unique_quizzes": unique,
                     "correct": correct,
                     # 正确率分母是题数：同一道题反复做只影响记录数，不影响正确率
-                    "accuracy": round(correct / unique, 3) if unique > 0 else 0,
+                    "accuracy": round(correct / unique, 3) if unique > 0 else 0.0,
                 }
 
             # 4. 获取完整历史列表（所有尝试，按时间 DESC）
@@ -403,7 +394,7 @@ class QuizSubmissionService:
         limit: int = 10,
         offset: int = 0,
     ) -> dict:
-        """按难度过滤题目。
+        """按难度过滤题目（旧接口的形状，数据源已换成 quizzes + quiz_sets）。
 
         Args:
             user_id: 当前用户（用于权限检查笔记本）
@@ -435,74 +426,42 @@ class QuizSubmissionService:
 
             # 如果指定了笔记本，检查权限
             if notebook_id:
-                notebook = await session.get(Notebook, uuid.UUID(notebook_id))
+                notebook = await session.get(
+                    Notebook, self._parse_uuid(notebook_id, "笔记本不存在")
+                )
                 if not notebook or notebook.user_id != user_id:
-                    # 用项目统一的 PermissionException：之前这里写成不存在的
-                    # PermissionDenied，越权时抛的是 NameError → 500
+                    # 用项目统一的 PermissionException：越权时不能 500
                     raise PermissionException(f"无权访问笔记本 {notebook_id}")
 
-            # 材料题
-            material_query = """
-                SELECT 
-                    id,
-                    question,
-                    difficulty,
-                    'material_quiz' as quiz_type,
-                    options
-                FROM material_quiz
-            """
-            material_params = {}
-
+            # 两张旧表的 UNION 已经不存在：一张 quizzes 按套卡归属筛选就够
+            where_sql = "WHERE s.user_id = :user_id"
+            params: dict = {"user_id": user_id}
             if notebook_id:
-                material_query += " WHERE notebook_id = :notebook_id"
-                material_params["notebook_id"] = uuid.UUID(notebook_id)
-
+                where_sql += " AND s.notebook_id = :notebook_id"
+                params["notebook_id"] = uuid.UUID(notebook_id)
             if difficulty:
-                if "WHERE" in material_query:
-                    material_query += " AND difficulty = :difficulty"
-                else:
-                    material_query += " WHERE difficulty = :difficulty"
-                material_params["difficulty"] = difficulty
+                where_sql += " AND q.difficulty = :difficulty"
+                params["difficulty"] = difficulty
 
-            # 试卷题
-            exam_query = """
-                SELECT 
-                    id,
-                    question,
-                    difficulty,
-                    'past_exam_quiz' as quiz_type,
-                    options
-                FROM past_exam_quiz
-            """
-            exam_params = {}
-
-            if notebook_id:
-                exam_query += " WHERE notebook_id = :notebook_id"
-                exam_params["notebook_id"] = uuid.UUID(notebook_id)
-
-            if difficulty:
-                if "WHERE" in exam_query:
-                    exam_query += " AND difficulty = :difficulty"
-                else:
-                    exam_query += " WHERE difficulty = :difficulty"
-                exam_params["difficulty"] = difficulty
-
-            # 合并两个查询（UNION ALL）
             combined_query = f"""
-                ({material_query})
-                UNION ALL
-                ({exam_query})
-                ORDER BY difficulty, id
+                SELECT
+                    q.id,
+                    q.question,
+                    q.difficulty,
+                    CASE WHEN s.source = 'past_exam' THEN 'past_exam_quiz'
+                         ELSE 'material_quiz' END as quiz_type,
+                    q.options
+                FROM quizzes q
+                JOIN quiz_sets s ON q.set_id = s.id
+                {where_sql}
+                ORDER BY q.difficulty, q.id
                 LIMIT :limit OFFSET :offset
             """
-
-            # 合并参数
-            combined_params = {**material_params, **exam_params}
-            combined_params["limit"] = limit
-            combined_params["offset"] = offset
-
-            result = await session.execute(text(combined_query), combined_params)
-            rows = result.mappings().fetchall()
+            rows = (
+                await session.execute(
+                    text(combined_query), {**params, "limit": limit, "offset": offset}
+                )
+            ).mappings().fetchall()
 
             quizzes = [
                 {
@@ -517,20 +476,27 @@ class QuizSubmissionService:
 
             # 计算总数（用于分页）
             count_query = f"""
-                SELECT COUNT(*) as total FROM (
-                    ({material_query})
-                    UNION ALL
-                    ({exam_query})
-                ) as combined
+                SELECT COUNT(*) as total
+                FROM quizzes q
+                JOIN quiz_sets s ON q.set_id = s.id
+                {where_sql}
             """
-
-            count_result = await session.execute(text(count_query), combined_params)
-            total = count_result.scalar() or 0
+            total = (
+                await session.execute(text(count_query), params)
+            ).scalar() or 0
 
             return {
                 "quizzes": quizzes,
                 "pagination": {"total": total, "limit": limit, "offset": offset},
             }
+
+    @staticmethod
+    def _parse_uuid(value: str, message: str) -> uuid.UUID:
+        """id 不是合法 UUID 时与「不存在」同义，不能让 500 泄露内部格式。"""
+        try:
+            return uuid.UUID(str(value))
+        except (ValueError, AttributeError, TypeError):
+            raise NotFoundException(message)
 
 
 # 全局单例

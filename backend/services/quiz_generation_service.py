@@ -30,11 +30,8 @@ from storage.models import Quiz, QuizSet
 
 logger = structlog.get_logger()
 
-# 一次出题最多请求多少道题：每道题都要 LLM 生成 + 校验，放开上限等于让一个
-# 请求占住 worker 很久；50 是「一个章节」的量级，够用又不至于失控。
-# 上限判定在 services/quiz_set_service.py 的 create()（接口的 400 口径在那里），
-# 这里留着这个常量只为兼容旧调用方的引用。
-JOB_MAX_COUNT = 50
+# 出题数量上限在 services/quiz_set_service.py 的 MAX_REQUESTED_COUNT（接口要 400，
+# 判定必须在服务层）；本文件只管「生成一道题」，不重复一份上限。
 
 # ----------------------------------------------------------------------
 # 出题 prompt 的词汇表与模板

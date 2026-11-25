@@ -413,7 +413,14 @@ class Quiz(Base):
 
 
 class MaterialQuiz(Base):
-    """教材题库：从课件推导生成的题目。"""
+    """教材题库（**016 起只读**）：旧数据已搬进 quizzes，这里保留只为两件事。
+
+    1. 迁移 016 的归档回填要读这两张表；新建库照旧要把它们建出来，否则迁移在
+       全新库上跑不起来；
+    2. 017 删表之前，谁想核对旧数据还能查。
+
+    新代码一律不再写它：题目写 quizzes，套卡写 quiz_sets。
+    """
     __tablename__ = "material_quiz"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -449,7 +456,7 @@ class MaterialQuiz(Base):
 
 
 class PastExamQuiz(Base):
-    """往年试卷题库：来自真实试卷的题目。"""
+    """往年试卷题库（**016 起只读**，保留理由同 MaterialQuiz）。"""
     __tablename__ = "past_exam_quiz"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -566,7 +573,11 @@ class UserQuizHistory(Base):
 
 
 class QuizGenerationJob(Base):
-    """异步题目生成任务追踪：记录生成任务的状态与进度。"""
+    """旧生成任务（**016 起只读**）：字段与生命周期已经被 quiz_sets 完全取代。
+
+    016 只做加法，所以表还在；本模型留着只为「删表之前还能读旧任务」。新代码
+    一次都不写它——状态写两处而不一致，正是当初拆掉它的原因。
+    """
     __tablename__ = "quiz_generation_job"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
