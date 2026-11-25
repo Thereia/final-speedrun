@@ -1,39 +1,55 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createPinia, setActivePinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { flushPromises, mount } from '@vue/test-utils'
 
-const quizzesApi = vi.hoisted(() => ({
-  listQuizzes: vi.fn(),
-  createGenerationJob: vi.fn(),
-  getGenerationJob: vi.fn(),
-  submitQuizAnswer: vi.fn(),
+// 只替换网络函数，quizTypeOf 之类保持真实现（详情页要用它推 quiz_type）
+const quizSetsApi = vi.hoisted(() => ({
+  listQuizSets: vi.fn(),
+  createQuizSet: vi.fn(),
+  getQuizSet: vi.fn(),
+  renameQuizSet: vi.fn(),
+  fillQuizSetFailures: vi.fn(),
+  duplicateQuizSet: vi.fn(),
+  deleteQuizSet: vi.fn(),
 }))
 
-vi.mock('../api/quizzes', () => quizzesApi)
+vi.mock('../api/quiz-sets', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../api/quiz-sets')>()),
+  ...quizSetsApi,
+}))
 
 import ArtifactRail from '../components/ArtifactRail/index.vue'
+import { routes } from '../router'
 import { useNotebooksStore } from '../stores/notebooks'
-import type { QuizItem } from '../api/quizzes'
+import type { QuizSet } from '../api/quiz-sets'
 
-const EMPTY_PAGE = { quizzes: [], pagination: { total: 0, limit: 50, offset: 0 } }
-
-function quiz(patch: Partial<QuizItem> = {}): QuizItem {
+function set(patch: Partial<QuizSet> = {}): QuizSet {
   return {
-    id: 'q-1',
-    question: '正则表达式与 DFA 的等价转换有哪几步？',
-    difficulty: 'easy',
-    quiz_type: 'material_quiz',
-    options: null,
+    id: 'set-1',
+    notebook_id: 'nb-1',
+    title: '课件自测 · 11-25 22:03',
+    source: 'material',
+    difficulty: 'medium',
+    requested_count: 3,
+    generated_count: 3,
+    failed_count: 0,
+    status: 'completed',
+    origin: 'generated',
+    error_message: null,
+    auto_retries_used: 0,
+    created_at: '2026-11-25T14:00:00Z',
+    started_at: '2026-11-25T14:00:00Z',
+    completed_at: '2026-11-25T14:03:00Z',
     ...patch,
   }
 }
 
-function page(items: QuizItem[]) {
-  return { quizzes: items, pagination: { total: items.length, limit: 50, offset: 0 } }
-}
-
-/** 装左栏产物区；笔记本 id 走 localStorage（store 初始化时读它），与真实刷新路径一致 */
+/**
+ * 装左栏产物区；笔记本 id 走 localStorage（store 初始化时读它），与真实刷新路径一致。
+ * 装上真路由表，是为了断言「打开」真的跳到 /quiz-sets/:id，而不是只看有没有报错。
+ */
 function mountRail(notebookId: string | null = 'nb-1') {
   if (notebookId) {
     localStorage.setItem('notebook_active_id', notebookId)
@@ -42,10 +58,12 @@ function mountRail(notebookId: string | null = 'nb-1') {
   }
   const pinia = createPinia()
   setActivePinia(pinia)
-  return mount(ArtifactRail, { global: { plugins: [pinia] } })
+  const router = createRouter({ history: createMemoryHistory(), routes })
+  const wrapper = mount(ArtifactRail, { global: { plugins: [pinia, router] } })
+  return { wrapper, router }
 }
 
-/** 弹层 Teleport 到 body，用真实 DOM 点击（v-model / click 都走原生事件） */
+/** 弹层 Teleport 到 body，用真实 DOM 找元素（v-model / click 都走原生事件） */
 function el<T extends Element>(selector: string): T {
   const node = document.querySelector<T>(selector)
   if (!node) {
@@ -54,20 +72,24 @@ function el<T extends Element>(selector: string): T {
   return node
 }
 
-function optionButton(group: string, label: string): HTMLButtonElement {
-  const found = Array.from(document.querySelectorAll<HTMLButtonElement>(`.${group}`)).find(
-    (node) => node.textContent?.trim() === label,
-  )
-  if (!found) {
-    throw new Error(`找不到选项「${label}」`)
-  }
-  return found
+function card(wrapper: ReturnType<typeof mountRail>['wrapper'], kind: string) {
+  return wrapper.get(`.artifact-rail__card--${kind}`)
+}
+
+/** 点某张卡上的某个动作按钮；卡片在 wrapper 里（不在 document 下），只能按组件查询 */
+async function clickAct(
+  wrapper: ReturnType<typeof mountRail>['wrapper'],
+  kind: string,
+  action: string,
+): Promise<void> {
+  await wrapper.get(`.artifact-rail__card--${kind} [data-action="${action}"]`).trigger('click')
+  await flushPromises()
 }
 
 beforeEach(() => {
   localStorage.clear()
   vi.clearAllMocks()
-  quizzesApi.listQuizzes.mockResolvedValue(EMPTY_PAGE)
+  quizSetsApi.listQuizSets.mockResolvedValue([])
   // 只伪造 setInterval：轮询由测试推进时钟，flushPromises 仍用真 setTimeout
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
 })
@@ -77,406 +99,373 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
-describe('产物区：题目列表', () => {
-  it('按当前笔记本拉题，渲染题干摘要、类型与难度，并保留视频占位', async () => {
-    quizzesApi.listQuizzes.mockResolvedValue(
-      page([
-        quiz({
-          id: 'q-choice',
-          question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
-          difficulty: 'medium',
-          quiz_type: 'past_exam_quiz',
-          options: ['向前看符集合不同', '状态数不同'],
-        }),
-        quiz({ id: 'q-fill', question: '写出消除左递归的通用形式' }),
-      ]),
-    )
+describe('产物区：四类套卡', () => {
+  it('灰卡（pending / running）显示占位标题与已生成 x/y，且不给任何操作', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([
+      set({ id: 'set-pending', status: 'pending', generated_count: 0, completed_at: null }),
+      set({ id: 'set-running', status: 'running', generated_count: 1, completed_at: null }),
+    ])
 
-    const wrapper = mountRail()
+    const { wrapper } = mountRail()
     await flushPromises()
 
-    expect(quizzesApi.listQuizzes).toHaveBeenCalledWith({ notebookId: 'nb-1', limit: 50, offset: 0 })
+    expect(quizSetsApi.listQuizSets).toHaveBeenCalledWith('nb-1')
+    const cards = wrapper.findAll('.artifact-rail__card--generating')
+    expect(cards).toHaveLength(2)
+    expect(cards[0]?.get('.artifact-rail__name-text').text()).toBe('正在生成…')
+    expect(cards[0]?.text()).toContain('已生成 0/3')
+    expect(cards[1]?.text()).toContain('已生成 1/3')
+    // 生成中不阻塞用户做别的事（§3）：没有动作按钮，主行也点不动
+    expect(wrapper.findAll('.artifact-rail__act')).toHaveLength(0)
+    expect(cards[0]?.get('button.artifact-rail__item').attributes('disabled')).toBeDefined()
+  })
 
-    const items = wrapper.findAll('button.artifact-rail__item')
-    expect(items).toHaveLength(2)
-    expect(items[0]?.get('.artifact-rail__name-text').text()).toContain('LR(1) 与 SLR(1)')
-    expect(items[0]?.text()).toContain('试卷题')
-    expect(items[0]?.text()).toContain('中等')
-    expect(items[0]?.text()).toContain('选择题')
-    expect(items[1]?.text()).toContain('填空题')
+  it('正常卡（completed）给「标题 · N 题 · 难度 · 时间」与 改名 / 重练 / 删除', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([set()])
 
-    // 视频功能没做：占位行还在，且明确不可点
-    const locked = wrapper.get('.artifact-rail__item--locked')
+    const { wrapper } = mountRail()
+    await flushPromises()
+
+    const completed = card(wrapper, 'completed')
+    expect(completed.get('.artifact-rail__name-text').text()).toBe('课件自测 · 11-25 22:03')
+    const meta = completed.get('.artifact-rail__meta').text().replace(/\s+/g, ' ')
+    expect(meta).toContain('3 题')
+    expect(meta).toContain('中等')
+    // 时间按本地时区格式化成 MM-DD HH:mm，不是原样贴 ISO
+    expect(meta).toMatch(/\d{2}-\d{2} \d{2}:\d{2}/)
+
+    const actions = wrapper.findAll('.artifact-rail__act').map((node) => node.attributes('data-action'))
+    expect(actions).toEqual(['rename', 'duplicate', 'remove'])
+  })
+
+  it('部分失败卡 = 正常卡 + 「y 道失败」+ 补全', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([
+      set({ status: 'partial', generated_count: 2, failed_count: 1, error_message: 'LLM 超时' }),
+    ])
+
+    const { wrapper } = mountRail()
+    await flushPromises()
+
+    const partial = card(wrapper, 'partial')
+    expect(partial.get('.artifact-rail__meta').text()).toContain('2 题')
+    expect(partial.get('.artifact-rail__failed-count').text()).toBe('1 道失败')
+    // 正常卡该有的动作都在，外加「补全」
+    const actions = wrapper.findAll('.artifact-rail__act').map((node) => node.attributes('data-action'))
+    expect(actions).toEqual(['fill', 'rename', 'duplicate', 'remove'])
+    // 部分失败也能打开详情做已生成的题
+    expect(partial.get('[data-action="open"]').attributes('disabled')).toBeUndefined()
+  })
+
+  it('失败卡给原因短句 + 重试；interrupted 用「上次生成中断」', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([
+      set({ id: 'set-failed', status: 'failed', generated_count: 0, error_message: '没有可用资料' }),
+      set({ id: 'set-interrupted', status: 'interrupted', generated_count: 0, error_message: null }),
+    ])
+
+    const { wrapper } = mountRail()
+    await flushPromises()
+
+    const cards = wrapper.findAll('.artifact-rail__card--failed')
+    expect(cards).toHaveLength(2)
+    expect(cards[0]?.get('.artifact-rail__meta').text()).toBe('没有可用资料')
+    expect(cards[1]?.get('.artifact-rail__meta').text()).toBe('上次生成中断')
+
+    // 失败卡不能做题（打开），能重试
+    expect(cards[0]?.find('[data-action="open"]').exists()).toBe(true)
+    expect(cards[0]?.get('[data-action="open"]').attributes('disabled')).toBeDefined()
+    expect(cards[0]?.find('[data-action="retry"]').exists()).toBe(true)
+    // 中断的只能重试 / 删除（§3 没有改名）
+    expect(cards[1]?.find('[data-action="rename"]').exists()).toBe(false)
+    expect(cards[1]?.find('[data-action="remove"]').exists()).toBe(true)
+  })
+
+  it('视频占位保留，且不可点', async () => {
+    const { wrapper } = mountRail()
+    await flushPromises()
+
+    const locked = wrapper.get('[data-artifact="video"]')
     expect(locked.attributes('aria-disabled')).toBe('true')
     expect(locked.text()).toContain('占位')
     expect(locked.element.tagName).not.toBe('BUTTON')
   })
-
-  it('题干过长时截断，不把整段塞进左栏', async () => {
-    const long = '这是一道很长的题目'.repeat(10)
-    quizzesApi.listQuizzes.mockResolvedValue(page([quiz({ question: long })]))
-
-    const wrapper = mountRail()
-    await flushPromises()
-
-    const text = wrapper.get('.artifact-rail__name-text').text()
-    expect(text.length).toBeLessThan(long.length)
-    expect(text.endsWith('…')).toBe(true)
-  })
-
-  it('没有题时给空态文案与「生成题目」按钮', async () => {
-    const wrapper = mountRail()
-    await flushPromises()
-
-    expect(wrapper.get('.artifact-rail__empty').text()).toContain('还没有题目')
-    const buttons = wrapper.findAll('.artifact-rail__generate')
-    expect(buttons.length).toBeGreaterThan(1)
-    expect(buttons.every((button) => button.attributes('disabled') === undefined)).toBe(true)
-  })
-
-  it('加载中与加载失败都有可见状态，失败能重试', async () => {
-    let reject: (error: Error) => void = () => {}
-    quizzesApi.listQuizzes.mockReturnValueOnce(
-      new Promise((_resolve, rej) => {
-        reject = rej
-      }),
-    )
-    const wrapper = mountRail()
-    await flushPromises()
-    expect(wrapper.text()).toContain('题目加载中')
-
-    reject(new Error('网络异常'))
-    await flushPromises()
-
-    expect(wrapper.get('.artifact-rail__error').text()).toContain('网络异常')
-    quizzesApi.listQuizzes.mockResolvedValue(page([quiz()]))
-    await wrapper.get('.artifact-rail__link').trigger('click')
-    await flushPromises()
-    expect(wrapper.findAll('button.artifact-rail__item')).toHaveLength(1)
-  })
-
-  it('没有当前笔记本时不发请求，只提示先选笔记本', async () => {
-    const wrapper = mountRail(null)
-    await flushPromises()
-
-    expect(quizzesApi.listQuizzes).not.toHaveBeenCalled()
-    expect(wrapper.text()).toContain('先选一个笔记本')
-    expect(wrapper.get('.artifact-rail__head .artifact-rail__generate').attributes('disabled')).toBeDefined()
-  })
 })
 
-describe('产物区：生成题目', () => {
-  async function openForm(wrapper: ReturnType<typeof mountRail>) {
+describe('产物区：生成', () => {
+  it('确认表单 → 打 POST → 立刻出现灰卡（不等列表刷新）', async () => {
+    quizSetsApi.createQuizSet.mockResolvedValue(
+      set({ id: 'set-new', status: 'pending', generated_count: 0, completed_at: null }),
+    )
+
+    const { wrapper } = mountRail()
+    await flushPromises()
+    expect(quizSetsApi.listQuizSets).toHaveBeenCalledTimes(1)
+
     await wrapper.get('.artifact-rail__head .artifact-rail__generate').trigger('click')
     await flushPromises()
-  }
-
-  it('表单默认值 → 建任务 → 轮询显示进度 → 完成后刷新列表', async () => {
-    quizzesApi.listQuizzes.mockResolvedValueOnce(EMPTY_PAGE).mockResolvedValue(page([quiz({ id: 'q-new' })]))
-    quizzesApi.createGenerationJob.mockResolvedValue({
-      job_id: 'job-1',
-      status: 'pending',
-      created_at: '2026-11-25T10:00:00Z',
-    })
-    quizzesApi.getGenerationJob
-      .mockResolvedValueOnce({
-        job_id: 'job-1',
-        status: 'in_progress',
-        progress: { total: 3, completed: 1, failed: 0 },
-        quizzes: [],
-        created_at: '2026-11-25T10:00:00Z',
-        completed_at: null,
-      })
-      .mockResolvedValueOnce({
-        job_id: 'job-1',
-        status: 'completed',
-        progress: { total: 3, completed: 3, failed: 0 },
-        quizzes: [quiz({ id: 'q-new' })],
-        created_at: '2026-11-25T10:00:00Z',
-        completed_at: '2026-11-25T10:01:00Z',
-      })
-
-    const wrapper = mountRail()
-    await flushPromises()
-    await openForm(wrapper)
 
     const count = el<HTMLInputElement>('.quiz-generate__count')
-    count.value = '3'
+    count.value = '4'
     count.dispatchEvent(new Event('input'))
     await flushPromises()
-    optionButton('quiz-generate__difficulty', '困难').click()
-    optionButton('quiz-generate__type', '试卷题').click()
+    el<HTMLButtonElement>('.quiz-generate__difficulty:nth-child(3)').click()
+    el<HTMLButtonElement>('.quiz-generate__source:nth-child(2)').click()
     await flushPromises()
     el<HTMLButtonElement>('.quiz-generate__confirm').click()
     await flushPromises()
 
-    expect(quizzesApi.createGenerationJob).toHaveBeenCalledWith('nb-1', {
-      count: 3,
+    expect(quizSetsApi.createQuizSet).toHaveBeenCalledWith('nb-1', {
+      count: 4,
       difficulty: 'hard',
-      quiz_type: 'past_exam_quiz',
+      source: 'past_exam',
     })
-    // 表单提交后关掉，进度块接手
+    // 表单收起，灰卡立刻在列表里 —— 这一条是旧实现（进度只活在前端内存）缺的
     expect(document.querySelector('.quiz-generate')).toBeNull()
-    expect(wrapper.get('.artifact-rail__job-line').text()).toContain('排队中')
-    expect(wrapper.get('.artifact-rail__job-line').text()).toContain('0/3')
-
-    vi.advanceTimersByTime(2000)
-    await flushPromises()
-    expect(quizzesApi.getGenerationJob).toHaveBeenCalledWith('nb-1', 'job-1')
-    expect(wrapper.get('.artifact-rail__job-line').text()).toContain('1/3')
-
-    vi.advanceTimersByTime(2000)
-    await flushPromises()
-    expect(wrapper.get('.artifact-rail__job-line').text()).toContain('生成完成')
-    expect(wrapper.get('.artifact-rail__job-line').text()).toContain('3/3')
-    // 完成后自动刷新列表：新题出现在产物区
-    expect(quizzesApi.listQuizzes).toHaveBeenCalledTimes(2)
-    expect(wrapper.findAll('button.artifact-rail__item')).toHaveLength(1)
-
-    // 任务已结束：再走时钟不会继续打接口
-    vi.advanceTimersByTime(6000)
-    await flushPromises()
-    expect(quizzesApi.getGenerationJob).toHaveBeenCalledTimes(2)
+    expect(quizSetsApi.listQuizSets).toHaveBeenCalledTimes(1)
+    const generated = card(wrapper, 'generating')
+    expect(generated.get('.artifact-rail__name-text').text()).toBe('正在生成…')
+    expect(generated.text()).toContain('已生成 0/3')
   })
 
-  it('status=failed 时显示失败提示，并停止轮询', async () => {
-    quizzesApi.createGenerationJob.mockResolvedValue({
-      job_id: 'job-2',
-      status: 'pending',
-      created_at: '2026-11-25T10:00:00Z',
-    })
-    quizzesApi.getGenerationJob.mockResolvedValue({
-      job_id: 'job-2',
-      status: 'failed',
-      progress: { total: 2, completed: 1, failed: 1 },
-      quizzes: [],
-      created_at: '2026-11-25T10:00:00Z',
-      completed_at: '2026-11-25T10:00:30Z',
-    })
+  it('建套卡失败时把原因摆出来，不偷偷塞一张灰卡', async () => {
+    quizSetsApi.createQuizSet.mockRejectedValue(new Error('笔记本上没有可用资料'))
 
-    const wrapper = mountRail()
+    const { wrapper } = mountRail()
     await flushPromises()
-    await openForm(wrapper)
-    el<HTMLButtonElement>('.quiz-generate__confirm').click()
+    await wrapper.get('.artifact-rail__head .artifact-rail__generate').trigger('click')
     await flushPromises()
-
-    vi.advanceTimersByTime(2000)
-    await flushPromises()
-
-    expect(wrapper.get('.artifact-rail__job-line').text()).toContain('生成失败')
-    expect(wrapper.get('.artifact-rail__error').text()).toContain('成功 1 / 共 2')
-
-    vi.advanceTimersByTime(6000)
-    await flushPromises()
-    expect(quizzesApi.getGenerationJob).toHaveBeenCalledTimes(1)
-  })
-
-  it('轮询接口报错时把原因显示出来，不留静默失败', async () => {
-    quizzesApi.createGenerationJob.mockResolvedValue({
-      job_id: 'job-3',
-      status: 'pending',
-      created_at: '2026-11-25T10:00:00Z',
-    })
-    quizzesApi.getGenerationJob.mockRejectedValue(new Error('查询任务进度失败'))
-
-    const wrapper = mountRail()
-    await flushPromises()
-    await openForm(wrapper)
-    el<HTMLButtonElement>('.quiz-generate__confirm').click()
-    await flushPromises()
-
-    vi.advanceTimersByTime(2000)
-    await flushPromises()
-
-    expect(wrapper.get('.artifact-rail__error').text()).toContain('查询任务进度失败')
-  })
-
-  it('建任务失败时不进入轮询，只显示原因', async () => {
-    quizzesApi.createGenerationJob.mockRejectedValue(new Error('笔记本上没有可用资料'))
-
-    const wrapper = mountRail()
-    await flushPromises()
-    await openForm(wrapper)
     el<HTMLButtonElement>('.quiz-generate__confirm').click()
     await flushPromises()
 
     expect(wrapper.get('.artifact-rail__error').text()).toContain('笔记本上没有可用资料')
-    vi.advanceTimersByTime(6000)
+    expect(wrapper.find('.artifact-rail__card--generating').exists()).toBe(false)
+  })
+})
+
+describe('产物区：卡片操作打对接口', () => {
+  it('打开：跳到套卡详情页', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([set()])
+    const { wrapper, router } = mountRail()
     await flushPromises()
-    expect(quizzesApi.getGenerationJob).not.toHaveBeenCalled()
+
+    await wrapper.get('.artifact-rail__card--completed [data-action="open"]').trigger('click')
+    await flushPromises()
+
+    expect(router.currentRoute.value.fullPath).toBe('/quiz-sets/set-1')
   })
 
-  it('切笔记本时停掉上一本的轮询，并改拉新本的题', async () => {
-    quizzesApi.createGenerationJob.mockResolvedValue({
-      job_id: 'job-4',
-      status: 'pending',
-      created_at: '2026-11-25T10:00:00Z',
-    })
-    quizzesApi.getGenerationJob.mockResolvedValue({
-      job_id: 'job-4',
-      status: 'in_progress',
-      progress: { total: 5, completed: 2, failed: 0 },
-      quizzes: [],
-      created_at: '2026-11-25T10:00:00Z',
-      completed_at: null,
-    })
+  it('改名：弹层按当前标题预填，确认后 PATCH 并更新卡片', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([set()])
+    quizSetsApi.renameQuizSet.mockResolvedValue(set({ title: '期末冲刺 · 第三章' }))
+    const { wrapper } = mountRail()
+    await flushPromises()
 
-    const wrapper = mountRail()
+    await clickAct(wrapper, 'completed', 'rename')
+
+    const input = el<HTMLInputElement>('.text-input-dialog__input')
+    expect(input.value).toBe('课件自测 · 11-25 22:03')
+    input.value = '期末冲刺 · 第三章'
+    input.dispatchEvent(new Event('input'))
     await flushPromises()
-    await openForm(wrapper)
-    el<HTMLButtonElement>('.quiz-generate__confirm').click()
+    el<HTMLButtonElement>('.text-input-dialog__button--confirm').click()
     await flushPromises()
+
+    expect(quizSetsApi.renameQuizSet).toHaveBeenCalledWith('set-1', '期末冲刺 · 第三章')
+    expect(wrapper.get('.artifact-rail__card--completed .artifact-rail__name-text').text()).toBe(
+      '期末冲刺 · 第三章',
+    )
+  })
+
+  it('重练：打 duplicate，新套卡插到最前', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([set()])
+    quizSetsApi.duplicateQuizSet.mockResolvedValue(
+      set({ id: 'set-clone', title: '课件自测 · 重练', origin: 'cloned' }),
+    )
+    const { wrapper } = mountRail()
+    await flushPromises()
+
+    await clickAct(wrapper, 'completed', 'duplicate')
+
+    expect(quizSetsApi.duplicateQuizSet).toHaveBeenCalledWith('set-1')
+    const cards = wrapper.findAll('.artifact-rail__card--completed')
+    expect(cards).toHaveLength(2)
+    expect(cards[0]?.text()).toContain('重练')
+  })
+
+  it('补全：打 fill-failures，卡片变回灰卡', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([
+      set({ status: 'partial', generated_count: 2, failed_count: 1 }),
+    ])
+    quizSetsApi.fillQuizSetFailures.mockResolvedValue(
+      set({ status: 'running', generated_count: 2, failed_count: 0, completed_at: null }),
+    )
+    const { wrapper } = mountRail()
+    await flushPromises()
+
+    await clickAct(wrapper, 'partial', 'fill')
+
+    expect(quizSetsApi.fillQuizSetFailures).toHaveBeenCalledWith('set-1')
+    expect(wrapper.find('.artifact-rail__card--partial').exists()).toBe(false)
+    expect(wrapper.get('.artifact-rail__card--generating').text()).toContain('已生成 2/3')
+  })
+
+  it('重试：与补全打同一个动作端点（§4 只有 fill-failures）', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([
+      set({ status: 'failed', generated_count: 0, error_message: 'JSON 被截断' }),
+    ])
+    quizSetsApi.fillQuizSetFailures.mockResolvedValue(
+      set({ status: 'running', generated_count: 0, error_message: null, completed_at: null }),
+    )
+    const { wrapper } = mountRail()
+    await flushPromises()
+
+    await clickAct(wrapper, 'failed', 'retry')
+
+    expect(quizSetsApi.fillQuizSetFailures).toHaveBeenCalledWith('set-1')
+    expect(wrapper.find('.artifact-rail__card--failed').exists()).toBe(false)
+  })
+
+  it('删除：先确认再 DELETE，成功后卡片消失', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([set()])
+    quizSetsApi.deleteQuizSet.mockResolvedValue(undefined)
+    const { wrapper } = mountRail()
+    await flushPromises()
+
+    await clickAct(wrapper, 'completed', 'remove')
+    expect(quizSetsApi.deleteQuizSet).not.toHaveBeenCalled()
+
+    el<HTMLButtonElement>('.confirm-dialog__button--danger').click()
+    await flushPromises()
+
+    expect(quizSetsApi.deleteQuizSet).toHaveBeenCalledWith('set-1')
+    expect(wrapper.find('.artifact-rail__card--completed').exists()).toBe(false)
+    expect(wrapper.text()).toContain('这个笔记本还没有试题集')
+  })
+
+  it('动作失败时留下原因，卡片状态不变', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([set()])
+    quizSetsApi.duplicateQuizSet.mockRejectedValue(new Error('无权访问该笔记本'))
+    const { wrapper } = mountRail()
+    await flushPromises()
+
+    await clickAct(wrapper, 'completed', 'duplicate')
+
+    expect(wrapper.get('.artifact-rail__error').text()).toContain('无权访问该笔记本')
+    expect(wrapper.findAll('.artifact-rail__card--completed')).toHaveLength(1)
+  })
+})
+
+describe('产物区：轮询', () => {
+  it('有灰卡时每 2 秒刷一次列表，全终结就停', async () => {
+    quizSetsApi.listQuizSets
+      .mockResolvedValueOnce([set({ status: 'running', generated_count: 1, completed_at: null })])
+      .mockResolvedValue([set({ status: 'completed' })])
+
+    const { wrapper } = mountRail()
+    await flushPromises()
+    expect(quizSetsApi.listQuizSets).toHaveBeenCalledTimes(1)
 
     vi.advanceTimersByTime(2000)
     await flushPromises()
-    expect(quizzesApi.getGenerationJob).toHaveBeenCalledTimes(1)
+    expect(quizSetsApi.listQuizSets).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('.artifact-rail__card--completed').exists()).toBe(true)
+
+    // 全终结：再走 6 秒也不该继续打接口
+    vi.advanceTimersByTime(6000)
+    await flushPromises()
+    expect(quizSetsApi.listQuizSets).toHaveBeenCalledTimes(2)
+  })
+
+  it('全终结的列表一开始就不轮询', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([set()])
+    mountRail()
+    await flushPromises()
+
+    vi.advanceTimersByTime(10000)
+    await flushPromises()
+    expect(quizSetsApi.listQuizSets).toHaveBeenCalledTimes(1)
+  })
+
+  it('切笔记本时停掉上一本的轮询，并改拉新本的套卡', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([
+      set({ id: 'set-a', status: 'running', completed_at: null }),
+    ])
+
+    const { wrapper } = mountRail()
+    await flushPromises()
+    vi.advanceTimersByTime(2000)
+    await flushPromises()
+    expect(quizSetsApi.listQuizSets).toHaveBeenCalledTimes(2)
 
     useNotebooksStore().currentNotebookId = 'nb-2'
     await flushPromises()
 
-    // 上一本的进度块不该继续挂在新笔记本名下
-    expect(wrapper.find('.artifact-rail__job').exists()).toBe(false)
-    expect(quizzesApi.listQuizzes).toHaveBeenLastCalledWith({ notebookId: 'nb-2', limit: 50, offset: 0 })
+    expect(quizSetsApi.listQuizSets).toHaveBeenLastCalledWith('nb-2')
+    const calls = quizSetsApi.listQuizSets.mock.calls.length
 
+    // 上一本的灰卡不该继续挂在新笔记本名下
+    expect(wrapper.findAll('.artifact-rail__card--generating')).toHaveLength(1)
     vi.advanceTimersByTime(6000)
     await flushPromises()
-    expect(quizzesApi.getGenerationJob).toHaveBeenCalledTimes(1)
+    // 新本的列表里也是一张 running，所以轮询还在，但打的必须是 nb-2
+    expect(quizSetsApi.listQuizSets.mock.calls.slice(calls).every((call) => call[0] === 'nb-2')).toBe(
+      true,
+    )
   })
 
   it('组件卸载后停止轮询', async () => {
-    quizzesApi.createGenerationJob.mockResolvedValue({
-      job_id: 'job-5',
-      status: 'pending',
-      created_at: '2026-11-25T10:00:00Z',
-    })
-    quizzesApi.getGenerationJob.mockResolvedValue({
-      job_id: 'job-5',
-      status: 'in_progress',
-      progress: { total: 5, completed: 1, failed: 0 },
-      quizzes: [],
-      created_at: '2026-11-25T10:00:00Z',
-      completed_at: null,
-    })
-
-    const wrapper = mountRail()
-    await flushPromises()
-    await openForm(wrapper)
-    el<HTMLButtonElement>('.quiz-generate__confirm').click()
+    quizSetsApi.listQuizSets.mockResolvedValue([
+      set({ status: 'running', completed_at: null }),
+    ])
+    const { wrapper } = mountRail()
     await flushPromises()
 
     wrapper.unmount()
     vi.advanceTimersByTime(10000)
     await flushPromises()
-    expect(quizzesApi.getGenerationJob).not.toHaveBeenCalled()
+    expect(quizSetsApi.listQuizSets).toHaveBeenCalledTimes(1)
   })
 })
 
-describe('产物区：做题', () => {
-  it('选择题：点选项提交后显示对错、标准答案、我的答案与第几次', async () => {
-    quizzesApi.listQuizzes.mockResolvedValue(
-      page([
-        quiz({
-          id: 'q-choice',
-          question: '正则表达式与 DFA 的等价转换有哪几步？',
-          options: ['先构造 NFA，再子集构造', '先最小化 DFA'],
-        }),
-      ]),
+describe('产物区：空态与失败态', () => {
+  it('没有套卡时给空态文案与生成按钮', async () => {
+    const { wrapper } = mountRail()
+    await flushPromises()
+
+    expect(wrapper.get('.artifact-rail__empty').text()).toContain('还没有试题集')
+    expect(wrapper.get('.artifact-rail__empty .artifact-rail__generate').attributes('disabled')).toBe(
+      undefined,
     )
-    quizzesApi.submitQuizAnswer.mockResolvedValue({
-      is_correct: true,
-      correct_answer: '先构造 NFA，再子集构造',
-      user_answer: '先构造 NFA，再子集构造',
-      attempt_number: 2,
-      quiz: {
-        id: 'q-choice',
-        type: 'material_quiz',
-        question: '正则表达式与 DFA 的等价转换有哪几步？',
-        difficulty: 'easy',
-        options: ['先构造 NFA，再子集构造', '先最小化 DFA'],
-      },
-    })
-
-    const wrapper = mountRail()
-    await flushPromises()
-    await wrapper.get('button.artifact-rail__item').trigger('click')
-    await flushPromises()
-
-    const options = Array.from(document.querySelectorAll<HTMLButtonElement>('.quiz-answer__option'))
-    expect(options).toHaveLength(2)
-    options[0]?.click()
-    await flushPromises()
-    el<HTMLButtonElement>('.quiz-answer__submit').click()
-    await flushPromises()
-
-    expect(quizzesApi.submitQuizAnswer).toHaveBeenCalledTimes(1)
-    const [notebookId, quizId, args] = quizzesApi.submitQuizAnswer.mock.calls[0] ?? []
-    expect(notebookId).toBe('nb-1')
-    expect(quizId).toBe('q-choice')
-    expect(args.quizType).toBe('material_quiz')
-    expect(args.answer).toBe('先构造 NFA，再子集构造')
-    expect(typeof args.timeSpentSeconds).toBe('number')
-
-    expect(el<HTMLElement>('.quiz-answer__verdict').textContent).toContain('答对了')
-    expect(wrapper.text()).not.toContain('答对了') // 结果只出现在弹层里
-    expect(el<HTMLElement>('.quiz-answer__correct').textContent).toContain('先构造 NFA')
-    expect(el<HTMLElement>('.quiz-answer__facts').textContent).toContain('第 2 次')
   })
 
-  it('填空题：给输入框，答错时显示标准答案与我的答案', async () => {
-    quizzesApi.listQuizzes.mockResolvedValue(page([quiz({ id: 'q-fill', options: null })]))
-    quizzesApi.submitQuizAnswer.mockResolvedValue({
-      is_correct: false,
-      correct_answer: "A -> Aa | b 改写为 A -> bA'",
-      user_answer: '不知道',
-      attempt_number: 1,
-      quiz: {
-        id: 'q-fill',
-        type: 'material_quiz',
-        question: '正则表达式与 DFA 的等价转换有哪几步？',
-        difficulty: 'easy',
-        options: null,
-      },
-    })
-
-    const wrapper = mountRail()
-    await flushPromises()
-    await wrapper.get('button.artifact-rail__item').trigger('click')
+  it('没有当前笔记本时不发请求，只提示先选笔记本', async () => {
+    const { wrapper } = mountRail(null)
     await flushPromises()
 
-    const submit = el<HTMLButtonElement>('.quiz-answer__submit')
-    expect(submit.disabled).toBe(true) // 空答案不能提交
-
-    const input = el<HTMLTextAreaElement>('.quiz-answer__input')
-    input.value = '不知道'
-    input.dispatchEvent(new Event('input'))
-    await flushPromises()
-    expect(submit.disabled).toBe(false)
-
-    submit.click()
-    await flushPromises()
-
-    expect(el<HTMLElement>('.quiz-answer__verdict').textContent).toContain('答错了')
-    expect(el<HTMLElement>('.quiz-answer__facts').textContent).toContain('不知道')
-    expect(el<HTMLElement>('.quiz-answer__facts').textContent).toContain("A -> bA'")
+    expect(quizSetsApi.listQuizSets).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('先选一个笔记本')
+    expect(
+      wrapper.get('.artifact-rail__head .artifact-rail__generate').attributes('disabled'),
+    ).toBeDefined()
   })
 
-  it('提交失败时在弹层里给原因，不当作答对', async () => {
-    quizzesApi.listQuizzes.mockResolvedValue(page([quiz()]))
-    quizzesApi.submitQuizAnswer.mockRejectedValue(new Error('无权访问笔记本'))
+  it('列表失败时给出原因，重试能自愈', async () => {
+    let reject: (error: Error) => void = () => {}
+    quizSetsApi.listQuizSets.mockReturnValueOnce(
+      new Promise((_resolve, rej) => {
+        reject = rej
+      }),
+    )
+    const { wrapper } = mountRail()
+    await flushPromises()
+    expect(wrapper.text()).toContain('试题集加载中')
 
-    const wrapper = mountRail()
+    reject(new Error('网络异常'))
     await flushPromises()
-    await wrapper.get('button.artifact-rail__item').trigger('click')
-    await flushPromises()
+    expect(wrapper.get('.artifact-rail__error').text()).toContain('网络异常')
 
-    const input = el<HTMLTextAreaElement>('.quiz-answer__input')
-    input.value = '先构造 NFA'
-    input.dispatchEvent(new Event('input'))
+    quizSetsApi.listQuizSets.mockResolvedValue([set()])
+    await wrapper.get('.artifact-rail__error .artifact-rail__link').trigger('click')
     await flushPromises()
-    el<HTMLButtonElement>('.quiz-answer__submit').click()
-    await flushPromises()
-
-    expect(el<HTMLElement>('.quiz-answer__error').textContent).toContain('无权访问笔记本')
-    expect(document.querySelector('.quiz-answer__verdict')).toBeNull()
+    expect(wrapper.findAll('.artifact-rail__card--completed')).toHaveLength(1)
   })
 })

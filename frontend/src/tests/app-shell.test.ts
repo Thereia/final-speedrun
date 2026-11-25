@@ -20,17 +20,25 @@ const filesApi = vi.hoisted(() => ({
   downloadFileBlob: vi.fn(),
   setNotebookFileEnabled: vi.fn(),
 }))
-// 产物区在挂载时就按当前笔记本拉题：不 mock 会打到真实 axios 实例上
+// 产物区在挂载时就按当前笔记本拉试题集：不 mock 会打到真实 axios 实例上
+const quizSetsApi = vi.hoisted(() => ({
+  listQuizSets: vi.fn(),
+  createQuizSet: vi.fn(),
+  getQuizSet: vi.fn(),
+  renameQuizSet: vi.fn(),
+  fillQuizSetFailures: vi.fn(),
+  duplicateQuizSet: vi.fn(),
+  deleteQuizSet: vi.fn(),
+  quizTypeOf: (source: string) => (source === 'past_exam' ? 'past_exam_quiz' : 'material_quiz'),
+}))
 const quizzesApi = vi.hoisted(() => ({
-  listQuizzes: vi.fn(),
-  createGenerationJob: vi.fn(),
-  getGenerationJob: vi.fn(),
   submitQuizAnswer: vi.fn(),
 }))
 
 vi.mock('../api/notebooks', () => api)
 vi.mock('../api/chat', () => chatApi)
 vi.mock('../api/files', () => filesApi)
+vi.mock('../api/quiz-sets', () => quizSetsApi)
 vi.mock('../api/quizzes', () => quizzesApi)
 vi.mock('../api/index', () => ({
   default: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() },
@@ -92,10 +100,7 @@ beforeEach(() => {
   )
   api.deleteNotebook.mockResolvedValue(undefined)
   chatApi.loadNotebookMessages.mockResolvedValue([])
-  quizzesApi.listQuizzes.mockResolvedValue({
-    quizzes: [],
-    pagination: { total: 0, limit: 50, offset: 0 },
-  })
+  quizSetsApi.listQuizSets.mockResolvedValue([])
 })
 
 afterEach(() => {
@@ -411,30 +416,37 @@ describe('单页壳：原型对齐（产物 / 资料统计 / 主题）', () => {
     },
   ]
 
-  it('左栏「产物」区跟当前笔记本拉题，视频仍是明确占位', async () => {
-    quizzesApi.listQuizzes.mockResolvedValue({
-      quizzes: [
-        {
-          id: 'q-1',
-          question: 'LR(1) 与 SLR(1) 的区别？',
-          difficulty: 'medium',
-          quiz_type: 'material_quiz',
-          options: ['向前看符不同', '状态数不同'],
-        },
-      ],
-      pagination: { total: 1, limit: 50, offset: 0 },
-    })
+  it('左栏「产物」区跟当前笔记本拉试题集，视频仍是明确占位', async () => {
+    quizSetsApi.listQuizSets.mockResolvedValue([
+      {
+        id: 'set-1',
+        notebook_id: 'nb-1',
+        title: '课件自测 · 11-25 22:03',
+        source: 'material',
+        difficulty: 'medium',
+        requested_count: 1,
+        generated_count: 1,
+        failed_count: 0,
+        status: 'completed',
+        origin: 'generated',
+        error_message: null,
+        auto_retries_used: 0,
+        created_at: '2026-11-25T14:03:00Z',
+        started_at: '2026-11-25T14:03:00Z',
+        completed_at: '2026-11-25T14:05:00Z',
+      },
+    ])
     const wrapper = mountShell()
     await flushPromises()
 
-    // 进入的笔记本是 nb-1：产物区按它的 id 拉题，不是写死的数据
-    expect(quizzesApi.listQuizzes).toHaveBeenCalledWith({ notebookId: 'nb-1', limit: 50, offset: 0 })
-    const items = wrapper.findAll('button.artifact-rail__item')
-    expect(items).toHaveLength(1)
-    expect(items[0]?.text()).toContain('LR(1) 与 SLR(1)')
+    // 进入的笔记本是 nb-1：产物区按它的 id 拉套卡，不是写死的数据
+    expect(quizSetsApi.listQuizSets).toHaveBeenCalledWith('nb-1')
+    const cards = wrapper.findAll('.artifact-rail__card--completed')
+    expect(cards).toHaveLength(1)
+    expect(cards[0]?.text()).toContain('课件自测')
 
     // 视频功能没做：占位行保留，且不可点
-    const locked = wrapper.get('.artifact-rail__item--locked')
+    const locked = wrapper.get('[data-artifact="video"]')
     expect(locked.attributes('aria-disabled')).toBe('true')
     expect(locked.text()).toContain('占位')
     expect(locked.element.tagName).not.toBe('BUTTON')
