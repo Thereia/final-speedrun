@@ -280,7 +280,7 @@ class QuizGenerationWorker:
         """轮询待跑与「失败但还能自动重试」的套卡。"""
         while self.running:
             try:
-                for set_id in await self._sets.claimable_ids():
+                for set_id in await self._sets.claimable_ids(AUTO_RETRY_LIMIT):
                     if not self.running:
                         break
                     await self.process_quiz_set(set_id)

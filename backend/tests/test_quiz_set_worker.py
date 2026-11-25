@@ -14,6 +14,8 @@ LLM 全在进程内替掉（`_StubGeneration`），一条网络请求都不发�
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -288,6 +290,51 @@ async def test_terminal_set_is_not_claimed():
 
             assert stub.calls == []
             assert await _status(db, set_id) == QUIZ_SET_COMPLETED
+        finally:
+            await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
+# 常驻轮询器
+# --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_resident_poller_claims_pending_sets():
+    """常驻轮询器真的会捡起 pending 套卡（不是只有直调 process_quiz_set 才动）。
+
+    这条用例存在的理由：`poll_pending_sets` 曾经调 `claimable_ids()` 少传一个参数，
+    每条用例直调 process_quiz_set 都过，只有真的把 start() 跑起来才暴露——
+    worker 会每轮打一条 poll_error 然后什么都不做。
+    """
+    user = unique_user("t_qw_poll_run")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=2
+            )
+            stub = _StubGeneration(db)
+            worker = QuizGenerationWorker(
+                session_factory=db, sets=sets, generation=stub, poll_interval=0.05
+            )
+
+            task = asyncio.create_task(worker.start())
+            try:
+                for _ in range(100):
+                    await asyncio.sleep(0.05)
+                    if await _status(db, set_id) == QUIZ_SET_COMPLETED:
+                        break
+            finally:
+                worker.stop()
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+            assert await _status(db, set_id) == QUIZ_SET_COMPLETED
+            assert await _quiz_count(db, set_id) == 2
+            assert len(stub.calls) == 2
         finally:
             await cleanup_user(db, user)
 
