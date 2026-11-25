@@ -82,9 +82,13 @@ class _Reviewer:
         self.error = error
         self.calls: list[dict] = []
 
-    def review(self, current_markdown, window_messages):
+    def review(self, current_markdown, window_messages, *, session_id=None):
         self.calls.append(
-            {"current": current_markdown, "window": list(window_messages)}
+            {
+                "current": current_markdown,
+                "window": list(window_messages),
+                "session_id": session_id,
+            }
         )
         if self.error is not None:
             raise self.error
@@ -145,6 +149,8 @@ async def test_six_user_messages_trigger_exactly_one_review():
     await _run(scheduler, notebook="nb-1")
 
     assert len(reviewer.calls) == 1
+    # provider 需要会话级请求头；复盘必须带按笔记本稳定的 session_id
+    assert reviewer.calls[0]["session_id"] == "prefs-review:nb-1"
     assert len(store.commits) == 1
     assert store.commits[0]["notebook_id"] == "nb-1"
     assert store.commits[0]["content"] == "- 新偏好"
@@ -243,4 +249,6 @@ async def test_same_notebook_reviews_once_under_concurrency():
     await asyncio.gather(first, second)
 
     assert len(reviewer.calls) == 1
+    # provider 需要会话级请求头；复盘必须带按笔记本稳定的 session_id
+    assert reviewer.calls[0]["session_id"] == "prefs-review:nb-concurrent"
     assert len(store.commits) == 1

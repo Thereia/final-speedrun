@@ -69,8 +69,18 @@ class PreferenceReviewer:
             self._llm = get_chat_client()
         return self._llm
 
-    def review(self, current_markdown: str, window_messages) -> str | None:
-        """调一次模型；非法输出 / 超时 / 异常一律返回 None（这一轮不写库）。"""
+    def review(
+        self,
+        current_markdown: str,
+        window_messages,
+        *,
+        session_id: str | None = None,
+    ) -> str | None:
+        """调一次模型；非法输出 / 超时 / 异常一律返回 None（这一轮不写库）。
+
+        session_id 必须传：有的 provider（本项目当前用的 opencode-go）要求会话级
+        请求头，缺失会直接 400；复盘不走主对话，所以给它一个按笔记本稳定的 id。
+        """
         current = current_markdown or ""
         messages = [
             {"role": "system", "content": REVIEW_RULES},
@@ -84,7 +94,7 @@ class PreferenceReviewer:
         ]
 
         try:
-            response = self.llm.json(messages)
+            response = self.llm.json(messages, session_id=session_id)
         except Exception as exc:  # 超时 / 非法 JSON / 上游 5xx 都走这里
             logger.warning("prefs_review_failed", error=str(exc))
             return None

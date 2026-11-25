@@ -22,7 +22,7 @@ class _Reviewer:
         self.result = result
         self.calls: list[dict] = []
 
-    def review(self, current_markdown, window_messages):
+    def review(self, current_markdown, window_messages, *, session_id=None):
         self.calls.append({"current": current_markdown, "window": list(window_messages)})
         return self.result
 

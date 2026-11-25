@@ -207,7 +207,10 @@ class ReviewScheduler:
         current = await self._store.load(user_id)
         # 复盘是一次阻塞的模型调用：扔线程池，别卡事件循环
         reviewed = await asyncio.to_thread(
-            self._reviewer.review, current, window
+            self._reviewer.review,
+            current,
+            window,
+            session_id=f"prefs-review:{notebook_id}",
         )
         if reviewed is None:
             return
