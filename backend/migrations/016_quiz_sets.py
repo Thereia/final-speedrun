@@ -168,8 +168,10 @@ SOURCE_BY_TABLE = {"material_quiz": "material", "past_exam_quiz": "past_exam"}
 class MigrationReport:
     executed: bool
     created: list[str] = field(default_factory=list)
+    # 处理了几本归档集（每本笔记本、每个来源各一份）
     archive_sets: int = 0
-    quizzes_moved: int = 0
+    # 有多少题行指向了归档集（重复执行时会再次全部命中，数据不变）
+    quizzes_linked: int = 0
     history_linked: int = 0
 
 
@@ -179,9 +181,14 @@ def _archive_set_id(notebook_id, source: str) -> uuid.UUID:
 
 
 async def _archive_legacy_quizzes(session) -> tuple[int, int]:
-    """把两张旧表的行搬进 quizzes，并各挂到一本归档集上。返回 (集数, 题数)。"""
-    sets_made = 0
-    moved = 0
+    """把两张旧表的行搬进 quizzes，并各挂到一本归档集上。
+
+    按 (笔记本, 来源表) 分组：source 住在套卡上，所以一本笔记本的课件题与试卷题
+    必须分两张集。user_id 取组内最小值，只用于归属展示（套卡的归属本来就由
+    notebook_id 决定；同一本笔记本出现两个 user_id 是脏数据，不该因此多造一套）。
+    """
+    sets_touched = 0
+    linked = 0
 
     for table in LEGACY_SOURCES:
         source = SOURCE_BY_TABLE[table]
@@ -189,10 +196,10 @@ async def _archive_legacy_quizzes(session) -> tuple[int, int]:
             await session.execute(
                 text(
                     f"""
-                    SELECT notebook_id, user_id, COUNT(*) AS n,
+                    SELECT notebook_id, MIN(user_id) AS user_id, COUNT(*) AS n,
                            MIN(created_at) AS first_at, MAX(created_at) AS last_at
                     FROM {table}
-                    GROUP BY notebook_id, user_id
+                    GROUP BY notebook_id
                     """
                 )
             )
@@ -200,8 +207,9 @@ async def _archive_legacy_quizzes(session) -> tuple[int, int]:
 
         for group in groups:
             set_id = _archive_set_id(group["notebook_id"], source)
-            # 计数口径：档案里的题全部是「已生成」，没有失败
-            inserted = await session.execute(
+            # 计数口径：档案里的题全部是「已生成」，没有失败。
+            # DO UPDATE 让重复执行（含早先跑错一次的库）收敛到正确计数。
+            await session.execute(
                 text(
                     """
                     INSERT INTO quiz_sets (
@@ -213,7 +221,10 @@ async def _archive_legacy_quizzes(session) -> tuple[int, int]:
                         :id, :nb, :uid, :title, :source, NULL,
                         :n, :n, 0, 'completed', 'generated', :created_at, :completed_at
                     )
-                    ON CONFLICT (id) DO NOTHING
+                    ON CONFLICT (id) DO UPDATE SET
+                        user_id = EXCLUDED.user_id,
+                        requested_count = EXCLUDED.requested_count,
+                        generated_count = EXCLUDED.generated_count
                     """
                 ),
                 {
@@ -227,10 +238,13 @@ async def _archive_legacy_quizzes(session) -> tuple[int, int]:
                     "completed_at": group["last_at"],
                 },
             )
-            sets_made += inserted.rowcount or 0
+            sets_touched += 1
 
-            # 题 id 原样搬：uuid 全局唯一，重复执行靠主键冲突挡住
-            copied = await session.execute(
+            # 题 id 原样搬：uuid 全局唯一，重复执行靠主键收敛。
+            # WHERE notebook_id 不能省：不带就是每组建一份全表，结果 14 道题全挤进
+            # 第一本归档集（实测踩过）。ON CONFLICT DO UPDATE 顺带把早先跑错的
+            # set_id 改正过来，所以这支迁移既能重复执行，也能修自己的历史。
+            result = await session.execute(
                 text(
                     f"""
                     INSERT INTO quizzes (
@@ -240,26 +254,33 @@ async def _archive_legacy_quizzes(session) -> tuple[int, int]:
                     SELECT id, :set_id, question, correct_answer, options, difficulty,
                            source_chunk_ids, source_pages, created_at, updated_at
                     FROM {table}
-                    ON CONFLICT (id) DO NOTHING
+                    WHERE notebook_id = :nb
+                    ON CONFLICT (id) DO UPDATE SET set_id = EXCLUDED.set_id
                     """
                 ),
-                {"set_id": set_id},
+                {"set_id": set_id, "nb": group["notebook_id"]},
             )
-            moved += copied.rowcount or 0
+            linked += result.rowcount or 0
 
-    return sets_made, moved
+    return sets_touched, linked
 
 
 async def _link_history(session) -> int:
-    """按旧的两个 FK 回填 quiz_id / set_id；只碰还没回填过的行。"""
+    """按旧的两个 FK 回填 quiz_id / set_id，并把不一致的行改正。
+
+    条件写成「不一致就改」而不是「只碰 quiz_id 为空的行」：早先跑错一次的库里，
+    历史行已经挂上了 quiz_id 但 set_id 指向错的归档集，只认 NULL 就永远修不回来。
+    已挂的行以 quiz_id 为准（COALESCE 的第一项），所以不会把新行改回旧表口径。
+    """
     result = await session.execute(
         text(
             """
             UPDATE user_quiz_history AS h
             SET quiz_id = q.id, set_id = q.set_id
             FROM quizzes AS q
-            WHERE h.quiz_id IS NULL
-              AND q.id = COALESCE(h.material_quiz_id, h.past_exam_quiz_id)
+            WHERE q.id = COALESCE(h.quiz_id, h.material_quiz_id, h.past_exam_quiz_id)
+              AND (h.quiz_id IS DISTINCT FROM q.id
+                   OR h.set_id IS DISTINCT FROM q.set_id)
             """
         )
     )
@@ -287,7 +308,7 @@ async def apply(session_factory=get_session) -> MigrationReport:
         for statement in INDEX_STATEMENTS:
             await session.execute(text(statement))
 
-        report.archive_sets, report.quizzes_moved = await _archive_legacy_quizzes(
+        report.archive_sets, report.quizzes_linked = await _archive_legacy_quizzes(
             session
         )
         report.history_linked = await _link_history(session)
