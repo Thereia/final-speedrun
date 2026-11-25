@@ -44,6 +44,14 @@ from workers.quiz_generation_worker import schedule_generation
 
 router = APIRouter(prefix="/quiz-sets", tags=["quiz-sets"])
 
+# 错误码由服务层异常决定（见文件头的「错误码从哪来」）。这里再写进 OpenAPI，
+# 前端按文档生成类型时才能看到 400/403/404，而不是只看见 422。
+_ERROR_RESPONSES = {
+    400: {"description": "参数越界或当前状态不允许"},
+    403: {"description": "笔记本不属于当前用户"},
+    404: {"description": "笔记本或试题集不存在（含他人的试题集）"},
+}
+
 
 # =========================================================================
 # 请求 / 响应模型
@@ -122,7 +130,7 @@ class QuizSetDetail(QuizSetItem):
 # =========================================================================
 
 
-@router.get("", response_model=QuizSetListResponse)
+@router.get("", response_model=QuizSetListResponse, responses=_ERROR_RESPONSES)
 async def list_quiz_sets(
     notebook_id: str = Query(..., description="按笔记本取套卡（产物区唯一数据源）"),
     current_user: str = Depends(get_current_user),
@@ -135,7 +143,7 @@ async def list_quiz_sets(
     return QuizSetListResponse(quiz_sets=[QuizSetItem(**item) for item in sets])
 
 
-@router.post("", status_code=201, response_model=QuizSetItem)
+@router.post("", status_code=201, response_model=QuizSetItem, responses=_ERROR_RESPONSES)
 async def create_quiz_set(
     req: CreateQuizSetRequest,
     current_user: str = Depends(get_current_user),
@@ -156,7 +164,7 @@ async def create_quiz_set(
     return QuizSetItem(**created)
 
 
-@router.get("/{set_id}", response_model=QuizSetDetail)
+@router.get("/{set_id}", response_model=QuizSetDetail, responses=_ERROR_RESPONSES)
 async def get_quiz_set(
     set_id: str,
     current_user: str = Depends(get_current_user),
@@ -173,7 +181,7 @@ async def get_quiz_set(
     )
 
 
-@router.patch("/{set_id}", response_model=QuizSetItem)
+@router.patch("/{set_id}", response_model=QuizSetItem, responses=_ERROR_RESPONSES)
 async def rename_quiz_set(
     set_id: str,
     req: RenameQuizSetRequest,
@@ -183,7 +191,7 @@ async def rename_quiz_set(
     return QuizSetItem(**await quiz_set_service.rename(set_id, current_user, req.title))
 
 
-@router.post("/{set_id}/fill-failures", response_model=QuizSetItem)
+@router.post("/{set_id}/fill-failures", response_model=QuizSetItem, responses=_ERROR_RESPONSES)
 async def fill_failed_quizzes(
     set_id: str,
     current_user: str = Depends(get_current_user),
@@ -200,7 +208,7 @@ async def fill_failed_quizzes(
     return QuizSetItem(**summary)
 
 
-@router.post("/{set_id}/duplicate", status_code=201, response_model=QuizSetItem)
+@router.post("/{set_id}/duplicate", status_code=201, response_model=QuizSetItem, responses=_ERROR_RESPONSES)
 async def duplicate_quiz_set(
     set_id: str,
     current_user: str = Depends(get_current_user),
@@ -213,7 +221,7 @@ async def duplicate_quiz_set(
     return QuizSetItem(**await quiz_set_service.duplicate(set_id, current_user))
 
 
-@router.delete("/{set_id}", status_code=204)
+@router.delete("/{set_id}", status_code=204, responses=_ERROR_RESPONSES)
 async def delete_quiz_set(
     set_id: str,
     current_user: str = Depends(get_current_user),
