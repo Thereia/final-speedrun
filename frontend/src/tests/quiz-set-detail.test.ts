@@ -21,7 +21,7 @@ vi.mock('../api/quizzes', async (importOriginal) => ({
 
 import QuizSetDetail from '../pages/QuizSetDetail.vue'
 import { routes } from '../router'
-import type { QuizSetDetail as QuizSetDetailData } from '../api/quiz-sets'
+import type { QuizSetAttempt, QuizSetDetail as QuizSetDetailData } from '../api/quiz-sets'
 
 function detail(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
   return {
@@ -46,15 +46,29 @@ function detail(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
         question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
         difficulty: 'medium',
         options: ['向前看符集合不同', '状态数不同'],
+        latest_attempt: null,
       },
       {
         id: 'q-fill',
         question: '写出消除左递归的通用形式',
         difficulty: 'hard',
         options: null,
+        latest_attempt: null,
       },
     ],
     stats: { total: 2, attempted: 1, correct: 1, accuracy: 0.5 },
+    ...patch,
+  }
+}
+
+/** 详情里带回的「最新一次作答」：刷新后靠它恢复已答状态 */
+function attempt(patch: Partial<QuizSetAttempt> = {}): QuizSetAttempt {
+  return {
+    user_answer: '向前看符集合不同',
+    correct_answer: '向前看符集合不同',
+    is_correct: true,
+    attempt_number: 2,
+    created_at: '2026-11-25T14:05:00Z',
     ...patch,
   }
 }
@@ -245,6 +259,93 @@ describe('试题集页：逐题作答', () => {
     await flushPromises()
 
     expect(quizzesApi.submitQuizAnswer.mock.calls[0]?.[2].quizType).toBe('past_exam_quiz')
+  })
+})
+
+describe('试题集页：刷新后仍是已答状态', () => {
+  it('详情里带 latest_attempt 的题直接显示结果面板，不出现答题表单', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({
+        quizzes: [
+          {
+            id: 'q-choice',
+            question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+            difficulty: 'medium',
+            options: ['向前看符集合不同', '状态数不同'],
+            latest_attempt: attempt(),
+          },
+          {
+            id: 'q-fill',
+            question: '写出消除左递归的通用形式',
+            difficulty: 'hard',
+            options: null,
+            latest_attempt: null,
+          },
+        ],
+      }),
+    )
+    const wrapper = await mountPage()
+
+    const questions = wrapper.findAll('.quiz-set-question')
+    const answered = questions[0]!
+    const untouched = questions[1]!
+
+    // 答过的题：没有表单，直接是上次的结果（对错 / 标准答案 / 我的答案 / 第几次）
+    expect(answered.find('.quiz-set-question__form').exists()).toBe(false)
+    expect(answered.get('.quiz-set-question__verdict').text()).toContain('答对了')
+    const facts = answered.get('.quiz-set-question__facts').text()
+    expect(facts).toContain('向前看符集合不同')
+    expect(facts).toContain('第 2 次')
+
+    // 没答过的题：照旧是表单
+    expect(untouched.find('.quiz-set-question__form').exists()).toBe(true)
+    expect(untouched.find('.quiz-set-question__verdict').exists()).toBe(false)
+  })
+
+  it('「再答一次」退回表单，提交后用新结果覆盖（次数继续累加）', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({
+        quizzes: [
+          {
+            id: 'q-choice',
+            question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+            difficulty: 'medium',
+            options: ['向前看符集合不同', '状态数不同'],
+            latest_attempt: attempt(),
+          },
+        ],
+      }),
+    )
+    quizzesApi.submitQuizAnswer.mockResolvedValue({
+      is_correct: false,
+      correct_answer: '向前看符集合不同',
+      user_answer: '状态数不同',
+      attempt_number: 3,
+      quiz: {
+        id: 'q-choice',
+        type: 'material_quiz',
+        question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+        difficulty: 'medium',
+        options: ['向前看符集合不同', '状态数不同'],
+      },
+    })
+    const wrapper = await mountPage()
+
+    const first = wrapper.findAll('.quiz-set-question')[0]!
+    await first.get('.quiz-set-question__again').trigger('click')
+
+    expect(first.find('.quiz-set-question__result').exists()).toBe(false)
+    expect(first.find('.quiz-set-question__form').exists()).toBe(true)
+    // 表单是空的：上次选的选项不残留
+    expect(first.get('.quiz-set-question__submit').attributes('disabled')).toBeDefined()
+
+    await first.findAll('.quiz-set-question__option')[1]!.trigger('click')
+    await first.get('.quiz-set-question__submit').trigger('click')
+    await flushPromises()
+
+    expect(quizzesApi.submitQuizAnswer.mock.calls[0]?.[2].answer).toBe('状态数不同')
+    expect(first.get('.quiz-set-question__verdict').text()).toContain('答错了')
+    expect(first.get('.quiz-set-question__facts').text()).toContain('第 3 次')
   })
 })
 

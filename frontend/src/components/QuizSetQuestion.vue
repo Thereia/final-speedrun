@@ -11,6 +11,9 @@ import { difficultyLabel } from '../lib/quiz-labels'
  * 状态留在组件自己身上（答案、是否在提交、上次结果），所以「再答一次」只是清自己，
  * 题目列表的其他题不受影响。统计刷新交给父页面（它才有整份详情）。
  *
+ * 上次结果的**初值来自详情带回的 `question.latest_attempt`**：不这样刷新页面就
+ * 会退回答题表单（先前只在内存里，刷新即丢），库里明明有记录。之后由提交返回覆盖。
+ *
  * `quizType` 由父页面按套卡的 source 推出来：合表后题目没有类型列，
  * 老 submit 接口的 `quiz_type` 参数仍要传（§4：保留兼容）。
  */
@@ -24,10 +27,20 @@ const props = defineProps<{
 
 const emit = defineEmits<{ answered: [] }>()
 
+/** 结果面板要的几个字段：提交返回与详情里的 latest_attempt 是同一批值 */
+type AnswerView = Pick<
+  SubmitAnswerResult,
+  'is_correct' | 'correct_answer' | 'user_answer' | 'attempt_number'
+>
+
 const answer = ref('')
 const submitting = ref(false)
 const error = ref<string | null>(null)
-const result = ref<SubmitAnswerResult | null>(null)
+/**
+ * 只在挂载时读一次 latest_attempt：题目对象在父页面静默刷新时会换新实例，
+ * 若跟着 prop 变化走，「再答一次」刚回到表单就会被上一次的结果顶掉。
+ */
+const result = ref<AnswerView | null>(props.question.latest_attempt)
 
 /** 开始作答时刻：后端要 time_spent_seconds，只能在前端按时间差算 */
 let startedAt = Date.now()

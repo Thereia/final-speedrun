@@ -141,6 +141,43 @@ describe('GET /quiz-sets/{id}', () => {
     expect(detail.stats).toEqual({ total: 2, attempted: 2, correct: 1, accuracy: 0.5 })
   })
 
+  it('每题带 latest_attempt：答过的读出来，没答过/脏数据都是 null', async () => {
+    http.get.mockResolvedValue({
+      data: {
+        ...RAW_SET,
+        quizzes: [
+          {
+            id: 'q-1',
+            question: '题干一',
+            options: ['a', 'b'],
+            latest_attempt: {
+              user_answer: 'a',
+              correct_answer: 'a',
+              is_correct: true,
+              attempt_number: 2,
+              created_at: '2026-11-25T14:05:00Z',
+            },
+          },
+          { id: 'q-2', question: '题干二', options: null, latest_attempt: null },
+          // 形状不对的记录不能算「答过」：否则页面会渲染出一个空的结果面板
+          { id: 'q-3', question: '题干三', options: null, latest_attempt: 'oops' },
+        ],
+      },
+    })
+
+    const detail = await getQuizSet('set-1')
+
+    expect(detail.quizzes[0]?.latest_attempt).toEqual({
+      user_answer: 'a',
+      correct_answer: 'a',
+      is_correct: true,
+      attempt_number: 2,
+      created_at: '2026-11-25T14:05:00Z',
+    })
+    expect(detail.quizzes[1]?.latest_attempt).toBeNull()
+    expect(detail.quizzes[2]?.latest_attempt).toBeNull()
+  })
+
   it('stats 缺失时题数退回题目列表长度，正确率给 0', async () => {
     http.get.mockResolvedValue({
       data: { ...RAW_SET, quizzes: [{ id: 'q-1', question: '题干', options: null }] },

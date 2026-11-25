@@ -345,6 +345,8 @@ class QuizSetService:
         """套卡详情：卡片字段 + 题目列表 + 按套统计。
 
         题目列表不带 correct_answer：作答前不给答案，与旧列表接口一致。
+        每题的 `latest_attempt` 带该用户最后一次作答（答过才回显标准答案），
+        前端刷新页面靠它恢复「已答」状态。
         """
         async with self._session() as session:
             row = await self._load(session, set_id, user_id)
@@ -357,10 +359,12 @@ class QuizSetService:
                 )
             ).scalars().all()
 
+            # 一次捞全这套的最后一次作答，再按 quiz_id 映射：逐题查就是 N+1
+            latest = await _latest_attempts(session, row.id, user_id)
             stats = await _set_stats(session, row.id, user_id, len(quizzes))
 
         data = _summary(row)
-        data["quizzes"] = [_quiz_item(quiz) for quiz in quizzes]
+        data["quizzes"] = [_quiz_item(quiz, latest.get(str(quiz.id))) for quiz in quizzes]
         data["stats"] = stats
         return data
 
@@ -528,13 +532,59 @@ def _summary(row: QuizSet) -> dict:
     }
 
 
-def _quiz_item(quiz: Quiz) -> dict:
-    """题目对外形状：不给 correct_answer（作答前不给答案）。"""
+def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
+    """题目对外形状：不带 correct_answer（作答前不给答案）。
+
+    `latest_attempt` 是该用户在这道题上的最后一次作答，没答过是 None；标准答案
+    只藏在这条记录里，答过之后才回显。前端拿它区分「答过」与「没答过」。
+    """
     return {
         "id": str(quiz.id),
         "question": quiz.question,
         "difficulty": quiz.difficulty,
         "options": quiz.options,
+        "latest_attempt": latest_attempt,
+    }
+
+
+async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:
+    """这套卡里每题的最后一次作答，按 quiz_id 索引。
+
+    一条 DISTINCT ON 捞全这套（一次最多 50 题），不按题循环查——否则详情接口
+    的查询数随题数线性增长。排序口径与 `_set_stats` 一致：created_at 相同时
+    用 attempt_number 兜底，保证「最后一次」是确定的那一条。
+    """
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT DISTINCT ON (h.quiz_id)
+                    h.quiz_id::text AS quiz_id,
+                    h.user_answer,
+                    h.correct_answer,
+                    h.is_correct,
+                    h.attempt_number,
+                    h.created_at
+                FROM user_quiz_history h
+                WHERE h.set_id = :set_id AND h.user_id = :user_id
+                ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
+                """
+            ),
+            {"set_id": set_id, "user_id": user_id},
+        )
+    ).mappings().all()
+
+    return {
+        row["quiz_id"]: {
+            "user_answer": row["user_answer"],
+            "correct_answer": row["correct_answer"],
+            "is_correct": row["is_correct"],
+            "attempt_number": row["attempt_number"],
+            # created_at 是 NOT NULL 列（旧行也由 016 回填过），这里不设防御分支：
+            # 响应模型里它是 str，不能悄悄变成 null
+            "created_at": row["created_at"].isoformat(),
+        }
+        for row in rows
     }
 
 

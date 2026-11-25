@@ -30,8 +30,8 @@
 
 ## 二、当前状态
 
-- 后端默认 `pytest` **285 passed / 7s**；`-m integration` **115 / 25s**；前端 38 文件 / **308 条**；`vue-tsc` 与 `pnpm build` 通过。
-- 浏览器用例：`quiz-history-verify`（13）、`quiz-sets-verify`（25，契约 mock）、`quiz-sets-real`（**真后端 + 真 LLM**，12）。
+- 后端默认 `pytest` **285 passed / 7s**；`-m integration` **116 / 25s**；前端 38 文件 / **311 条**；`vue-tsc` 与 `pnpm build` 通过。
+- 浏览器用例：`quiz-history-verify`（13）、`quiz-sets-verify`（29，契约 mock，含「刷新后仍是已答」）、`quiz-sets-real`（**真后端 + 真 LLM**，12）。
 - 真链路：UI 点生成 → **8.5s** 灰卡变完成卡 → 进详情页答题 → 统计更新；API `easy × 2` 12.1s 出 2/2。
 - 数据：016 已在共享库执行（6 本归档集 / 14 道旧题 / 21 条历史全部挂上 `quiz_id`+`set_id`），旧表旧列一行没删。
 - 下一步：C² 自适应难度；出题口径与难度策略等用户拍板后再动。

@@ -100,13 +100,32 @@ class QuizSetListResponse(BaseModel):
     quiz_sets: list[QuizSetItem]
 
 
+class QuizSetLatestAttempt(BaseModel):
+    """该用户在这道题上的最后一次作答。
+
+    `correct_answer` 在这条记录里回显是允许的：提交接口答完就把标准答案返回了，
+    已作答的题再藏一遍只会让刷新后的页面显示不出标准答案。
+    """
+
+    user_answer: str
+    correct_answer: str
+    is_correct: bool
+    attempt_number: int
+    created_at: str
+
+
 class QuizSetQuizItem(BaseModel):
-    """套卡里的题目（不带 correct_answer：作答前不给答案）。"""
+    """套卡里的题目（不带 correct_answer：作答前不给答案）。
+
+    `latest_attempt` 是「这题答过没有」的唯一依据（null 即没答过）。页面刷新后
+    靠它恢复结果面板，不再依赖前端内存里的上一次提交结果。
+    """
 
     id: str
     question: str
     difficulty: str | None = None
     options: list[str] | None = None
+    latest_attempt: QuizSetLatestAttempt | None = None
 
 
 class QuizSetStats(BaseModel):

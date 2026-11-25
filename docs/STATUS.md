@@ -31,7 +31,7 @@
 | 试题集状态机 | `pending → running → completed / partial / failed`，`running` 超租约（10 分钟没心跳）由启动扫描判 `interrupted`；`failed / partial / interrupted` 都能被用户重试。**三态判定写死**：`generated==requested`→completed、`0<x<requested`→partial、`0`→failed。状态只有一个写入点（`domain.py` 的条件 UPDATE），worker 里不再散落 `status=` |
 | 试题集接口 | `GET/POST /api/quiz-sets`、`GET/PATCH/DELETE /api/quiz-sets/{id}`、`POST …/fill-failures`（补缺额，partial/failed/interrupted 可用）、`POST …/duplicate`（重练：复制题目成新套，不调 LLM）。创建立刻返回 `pending` 实体，生成交给常驻轮询器；`failed` 自动重试 1 次（立刻，只补缺额） |
 | 产物区 | 只渲染套卡：灰卡（生成中，带 `已生成 x/y`）/ 完成卡 / 部分失败卡（带「y 道失败」+「补全」）/ 失败卡（原因 + 重试）+ 视频占位。列表 2 秒轮询，全终结即停。点卡进 `/quiz-sets/:id` |
-| 试题集页 | `/quiz-sets/:id`：标题可改、按套统计（题数/已做/正确率）、逐题作答（选择点选项、填空输入），提交后显示对错/标准答案/第几次 |
+| 试题集页 | `/quiz-sets/:id`：标题可改、按套统计（题数/已做/正确率）、逐题作答（选择点选项、填空输入），提交后显示对错/标准答案/第几次。**详情按题带回 `latest_attempt`**（该用户最后一次作答，没答过是 `null`），所以刷新后答过的题仍是已答状态，「再答一次」才回答题表单 |
 | 出题层接缝 | prompt 是模块级模板；`_generate_quiz_by_llm(difficulty, topic, evidence=None)` 的 `evidence` 是「输入材料」的唯一入口（None 时与旧行为逐字等价，有快照测试钉住）；模型调用走 `get_chat_client()` / `create_zhipu_client()`，不再有硬编码 key；出题请求带 `x-opencode-session`（`quiz-{job_id}`），否则网关注回 400 |
 | 产物区 | 左栏「产物」已从写死占位换成真实题目列表：拉 `GET /api/quizzes`、生成按钮 + 2s 轮询进度、点题做题并显示对错/标准答案/第几次；空态/加载/失败重试都有；视频那一条仍是占位 |
 | 做题历史页 | 前端有独立全局页 `/user/quiz-history`（统计卡片 + 难度分组 + 筛选 + 可展开的多次尝试）；入口在账户菜单「做题历史」；`vue-router` 只有两条路由：`/`（工作台）与 `/user/quiz-history` |
@@ -40,10 +40,10 @@
 ## 数字
 
 - 后端：默认 `pytest` **285 passed / ~7s**；`-m integration` **115 passed / ~25s**
-- 前端：38 文件 / **308 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
+- 前端：38 文件 / **311 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
 - 浏览器用例：
   - `frontend/e2e/quiz-history-verify.mjs` 13 项（做题历史页）
-  - `frontend/e2e/quiz-sets-verify.mjs` 25 项（试题集，契约 mock 验全部卡片分支）
+  - `frontend/e2e/quiz-sets-verify.mjs` 29 项（试题集，契约 mock 验全部卡片分支 + 刷新后仍是已答）
   - **`frontend/e2e/quiz-sets-real.mjs` 12 项（真后端 + 真 LLM，零 mock）**
 - 真链路实测（2026-11-25 晚，`.env` 指向 opencode zen 网关）：
   - UI「点生成 × 1 道 easy」：**8.5s** 灰卡 → 完成卡 → 进详情页答题 → 统计变「已做 1 / 0.0%」

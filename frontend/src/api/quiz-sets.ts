@@ -47,12 +47,30 @@ export interface QuizSet {
   completed_at: string | null
 }
 
+/**
+ * 这道题的最后一次作答（详情按题带回）。
+ *
+ * `null` 就是「没答过」——刷新页面后前端只凭这一条区分已答与未答，
+ * 不再依赖组件内存里的上一次提交结果。
+ */
+export interface QuizSetAttempt {
+  /** 我当时写的答案 */
+  user_answer: string
+  /** 标准答案：提交接口答完就返回它，所以已作答的题不再藏 */
+  correct_answer: string
+  is_correct: boolean
+  /** 第几次答这题（同题重做会累加） */
+  attempt_number: number
+  created_at: string
+}
+
 /** §2.2 题目：合表后只剩题干 / 答案 / 选项 / 难度（来源跟套卡走，不再逐题记） */
 export interface QuizSetQuestion {
   id: string
   question: string
   difficulty: QuizDifficulty | null
   options: string[] | null
+  latest_attempt: QuizSetAttempt | null
 }
 
 /** 按套统计：详情页顶部三格（题数 / 已做 / 正确率） */
@@ -128,12 +146,31 @@ function toQuizSet(raw: Partial<QuizSet> & { id: string }): QuizSet {
   }
 }
 
+/**
+ * 作答记录是外部数据（库里的历史行）：形状不对就当没答过。
+ * 退回答题表单比拿半个对象渲染出「第 undefined 次」要好。
+ */
+function toAttempt(raw: unknown): QuizSetAttempt | null {
+  if (!raw || typeof raw !== 'object') {
+    return null
+  }
+  const value = raw as Partial<QuizSetAttempt>
+  return {
+    user_answer: typeof value.user_answer === 'string' ? value.user_answer : '',
+    correct_answer: typeof value.correct_answer === 'string' ? value.correct_answer : '',
+    is_correct: value.is_correct === true,
+    attempt_number: toCount(value.attempt_number),
+    created_at: typeof value.created_at === 'string' ? value.created_at : '',
+  }
+}
+
 function toQuestion(raw: Partial<QuizSetQuestion> & { id: string }): QuizSetQuestion {
   return {
     id: raw.id,
     question: raw.question ?? '',
     difficulty: raw.difficulty ?? null,
     options: Array.isArray(raw.options) && raw.options.length > 0 ? raw.options : null,
+    latest_attempt: toAttempt(raw.latest_attempt),
   }
 }
 
