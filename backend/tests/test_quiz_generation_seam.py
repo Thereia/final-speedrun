@@ -33,6 +33,7 @@ from notebook_test_utils import (
 )
 from services import quiz_generation_service as module
 from services.notebook_service import NotebookService
+from services.quiz_set_service import QuizSetService
 
 # 改造前 _generate_quiz_by_llm 里内联的 prompt（difficulty=medium，无 topic）。
 # 逐字抄录，不做任何「顺手修一下」的改动。
@@ -249,7 +250,11 @@ async def test_no_session_header_when_caller_passes_none(monkeypatch):
 @requires_db
 @pytest.mark.asyncio
 async def test_evidence_round_trips_to_source_columns(monkeypatch):
-    """evidence=None → 出处列为 NULL；给了两条片段 → 页码与来源标识落库。"""
+    """evidence=None → 出处列为 NULL；给了两条片段 → 页码与来源标识落库。
+
+    016 之后题目只落 `quizzes`（按套卡归属），两张旧题库不再写；这里顺带验证
+    套卡来源不再是「题目落在哪张表」决定的，source 记在套卡上。
+    """
     user = unique_user("t_quiz_seam")
     sent: list[dict] = []
     headers: list[dict] = []
@@ -261,6 +266,22 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
             notebook_id = (await notebooks.create(user_id=user, title="出题接缝"))[
                 "notebook_id"
             ]
+            sets = QuizSetService(session_factory=db)
+
+            async def _new_set(source: str) -> str:
+                created = await sets.create(
+                    notebook_id=notebook_id,
+                    user_id=user,
+                    requested_count=1,
+                    difficulty="medium",
+                    source=source,
+                )
+                await sets.transition(created["id"], ("pending",), "running")
+                return created["id"]
+
+            material_set = await _new_set("material")
+            exam_set = await _new_set("past_exam")
+
             monkeypatch.setattr(
                 module,
                 "get_chat_client",
@@ -269,22 +290,19 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
             monkeypatch.setattr(module, "create_zhipu_client", lambda: zhipu)
             service = module.QuizGenerationService(session_factory=db)
 
-            async def _generate(**kwargs) -> dict:
-                return await service.generate_quiz_with_verification(
-                    difficulty="medium",
-                    quiz_type=kwargs.pop("quiz_type", "material_quiz"),
-                    notebook_id=notebook_id,
-                    user_id=user,
-                    **kwargs,
-                )
-
-            plain = await _generate()
-            grounded = await _generate(evidence=EVIDENCE)
-            exam = await _generate(quiz_type="past_exam_quiz", evidence=EVIDENCE)
+            plain = await service.generate_quiz_with_verification(
+                set_id=material_set, difficulty="medium"
+            )
+            grounded = await service.generate_quiz_with_verification(
+                set_id=material_set, difficulty="medium", evidence=EVIDENCE
+            )
+            exam = await service.generate_quiz_with_verification(
+                set_id=exam_set, difficulty="medium", evidence=EVIDENCE
+            )
 
             assert plain["question"].startswith("时间片轮转")
-            assert grounded["question"].startswith("时间片轮转")
-            assert exam["quiz_type"] == "past_exam_quiz"
+            assert plain["set_id"] == material_set
+            assert exam["set_id"] == exam_set
 
             # 三次都发出去了 prompt，且只有后两次带材料
             assert len(sent) == 3
@@ -292,13 +310,17 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
             assert "参考片段" in sent[1]["messages"][0]["content"]
             assert "参考片段" in sent[2]["messages"][0]["content"]
 
-            # 没给 session_id 时按笔记本 + 难度推导，且三次同一个标识（可复用）
-            expected_session = f"quiz-{notebook_id}-medium"
-            assert [h["x-opencode-session"] for h in headers] == [expected_session] * 3
+            # 没给 session_id 时按套卡 + 难度推导，同一套的两次同一个标识（可复用）
+            expected_session = f"quiz-{material_set}-medium"
+            assert [h["x-opencode-session"] for h in headers] == [
+                expected_session,
+                expected_session,
+                f"quiz-{exam_set}-medium",
+            ]
 
             rows = await fetch_all(
                 db,
-                "SELECT id, source_chunk_ids, source_pages FROM material_quiz "
+                "SELECT id, set_id, source_chunk_ids, source_pages FROM quizzes "
                 "WHERE id = ANY(:ids)",
                 {"ids": [uuid.UUID(plain["id"]), uuid.UUID(grounded["id"])]},
             )
@@ -310,14 +332,16 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
 
             assert by_id[grounded["id"]]["source_pages"] == [3, 7]
             assert by_id[grounded["id"]]["source_chunk_ids"] == ["file-1", "file-1"]
+            assert by_id[grounded["id"]]["set_id"] == uuid.UUID(material_set)
 
-            # 两张题库表走同一份字段：真题表也记来源，不能只记教材表
+            # 试卷来源只是套卡上的 source，题目行形状与课件题完全一样
             exam_rows = await fetch_all(
                 db,
-                "SELECT source_chunk_ids, source_pages FROM past_exam_quiz "
+                "SELECT set_id, source_chunk_ids, source_pages FROM quizzes "
                 "WHERE id = :id",
                 {"id": uuid.UUID(exam["id"])},
             )
+            assert exam_rows[0]["set_id"] == uuid.UUID(exam_set)
             assert exam_rows[0]["source_pages"] == [3, 7]
             assert exam_rows[0]["source_chunk_ids"] == ["file-1", "file-1"]
         finally:

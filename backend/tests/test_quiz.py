@@ -165,12 +165,13 @@ async def test_attempt_number_increments_and_last_attempt_wins(monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
-async def test_generation_job_persisted_and_pollable(monkeypatch, tmp_path):
-    """创建生成任务：真落库、状态可轮询、别人的 job 读不到。
+async def test_deprecated_generation_job_forwards_to_quiz_sets(monkeypatch, tmp_path):
+    """弃用的生成任务端点：内部转发成一张 pending 套卡，响应形状不变。
 
+    job_id 现在就是套卡 id；状态按旧词表映射；别人的卡读不到。
     不在这里触发真实生成（会调 LLM + GLM，联网且慢），把 worker 的
-    process_pending_job 换成空实现：本用例验的是「受理与查询」这段，
-    生成逻辑由 worker 自己的分支覆盖。
+    process_quiz_set 换成空实现：本用例验的是「受理与查询」这段，
+    生成逻辑由 worker 自己的用例覆盖。
     """
     owner = unique_user("t_quiz_j")
     intruder = unique_user("t_quiz_ji")
@@ -178,10 +179,10 @@ async def test_generation_job_persisted_and_pollable(monkeypatch, tmp_path):
 
     from workers import quiz_generation_worker
 
-    async def _noop(job_id: str) -> None:  # noqa: ARG001 —— 只关心「不被调度」
+    async def _noop(set_id: str) -> None:  # noqa: ARG001 —— 只关心「不被调度」
         return None
 
-    monkeypatch.setattr(quiz_generation_worker, "process_pending_job", _noop)
+    monkeypatch.setattr(quiz_generation_worker, "process_quiz_set", _noop)
 
     async with make_db() as db:
         try:
@@ -195,8 +196,7 @@ async def test_generation_job_persisted_and_pollable(monkeypatch, tmp_path):
                     json={
                         "count": 3,
                         "difficulty": "medium",
-                        "quiz_type": "material_quiz",
-                        "topic": "数据库 JOIN",
+                        "quiz_type": "past_exam_quiz",
                     },
                     headers=owner_headers,
                 )
@@ -204,19 +204,20 @@ async def test_generation_job_persisted_and_pollable(monkeypatch, tmp_path):
                 job_id = created.json()["job_id"]
                 assert created.json()["status"] == "pending"
 
-                # 真落库了：1 行、status=pending、quiz_ids 是空数组
+                # 真落库了：落在 quiz_sets 上（旧 quiz_generation_job 不再被写）
                 rows = await fetch_scalar(
                     db,
-                    "SELECT COUNT(*) FROM quiz_generation_job WHERE id = :id",
+                    "SELECT COUNT(*) FROM quiz_sets WHERE id = :id",
                     {"id": uuid.UUID(job_id)},
                 )
                 assert rows == 1
                 pending = await fetch_scalar(
                     db,
                     """
-                    SELECT COUNT(*) FROM quiz_generation_job
+                    SELECT COUNT(*) FROM quiz_sets
                     WHERE id = :id AND status = 'pending'
-                      AND quiz_ids = '[]'::jsonb AND total_requested = 3
+                      AND requested_count = 3 AND generated_count = 0
+                      AND source = 'past_exam' AND difficulty = 'medium'
                     """,
                     {"id": uuid.UUID(job_id)},
                 )
@@ -236,7 +237,7 @@ async def test_generation_job_persisted_and_pollable(monkeypatch, tmp_path):
                 assert body["created_at"]
                 assert body["completed_at"] is None
 
-                # 别人的 job：即使知道 id 也读不到（404，不区分「存在但无权」）
+                # 别人的卡：即使知道 id 也读不到（404，不区分「存在但无权」）
                 denied = await client.get(
                     f"/api/notebooks/{notebook_id}/quizzes/generate-job/{job_id}",
                     headers=intruder_headers,

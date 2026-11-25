@@ -113,7 +113,7 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
     from services.chat_service import ChatRepository
     from services.file_service import FileService
     from services.notebook_service import NotebookService
-    from services.quiz_generation_service import QuizGenerationService
+    from services.quiz_set_service import QuizSetService
     from services.quiz_submission_service import QuizSubmissionService
 
     from api import chat as chat_module
@@ -150,7 +150,7 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
     monkeypatch.setattr(
         chat_module, "repository", ChatRepository(session_factory=session_factory)
     )
-    # 题目集：提交/历史走测试库，否则会连全局引擎（连接绑在别的 event loop 上）
+    # 题目集：提交/历史/套卡都走测试库，否则会连全局引擎（连接绑在别的 event loop 上）
     monkeypatch.setattr(
         quizzes_module,
         "quiz_submission_service",
@@ -158,8 +158,8 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
     )
     monkeypatch.setattr(
         quizzes_module,
-        "quiz_generation_service",
-        QuizGenerationService(session_factory=session_factory),
+        "quiz_set_service",
+        QuizSetService(session_factory=session_factory),
         raising=False,
     )
 

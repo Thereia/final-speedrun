@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal, Sequence
 
 import structlog
@@ -174,16 +174,75 @@ class QuizSetService:
         generated_count: int,
         requested_count: int,
         error_message: str | None = None,
-    ) -> bool:
-        """管线收尾：按生成数判定三态并落库（running → completed/partial/failed）。"""
-        return await self.transition(
+    ) -> str | None:
+        """管线收尾：按生成数判定三态并落库（running → completed/partial/failed）。
+
+        返回真正落地的状态；条件 UPDATE 没命中（例如套卡已被删）时返回 None。
+        """
+        terminal = quiz_set_terminal_status(generated_count, requested_count)
+        landed = await self.transition(
             set_id,
             (QUIZ_SET_RUNNING,),
-            quiz_set_terminal_status(generated_count, requested_count),
+            terminal,
             generated_count=generated_count,
             error_message=error_message,
             completed_at=datetime.now(timezone.utc),
         )
+        return terminal if landed else None
+
+    async def snapshot(self, set_id: str) -> dict:
+        """worker 用：按 id 读一行，不按 user 过滤（worker 没有「当前用户」）。"""
+        async with self._session() as session:
+            row = await session.get(QuizSet, self._parse_uuid(set_id, "试题集不存在"))
+            if row is None:
+                raise NotFoundException("试题集不存在")
+            return _summary(row)
+
+    async def claimable_ids(self, auto_retry_limit: int) -> list[str]:
+        """worker 每轮要看哪些套卡：待跑的，以及「失败但自动重试还没用完」的。
+
+        已经 failed 且重试额度用完的不再自动起跑——那是用户点「重试」的事。
+        """
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id FROM quiz_sets
+                        WHERE status = :pending
+                           OR (status = :failed AND auto_retries_used < :limit)
+                        ORDER BY created_at
+                        """
+                    ),
+                    {
+                        "pending": QUIZ_SET_PENDING,
+                        "failed": QUIZ_SET_FAILED,
+                        "limit": auto_retry_limit,
+                    },
+                )
+            ).scalars().all()
+        return [str(row) for row in rows]
+
+    async def stale_running_ids(self, lease_seconds: int) -> list[str]:
+        """心跳（没有心跳就看开始时间/创建时间）早于租约的 running 套卡。
+
+        只看确实超租约的行：没超的可能是另一个进程正在跑，动它就是抢别人的活。
+        """
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=lease_seconds)
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id FROM quiz_sets
+                        WHERE status = :running
+                          AND COALESCE(heartbeat_at, started_at, created_at) < :cutoff
+                        """
+                    ),
+                    {"running": QUIZ_SET_RUNNING, "cutoff": cutoff},
+                )
+            ).scalars().all()
+        return [str(row) for row in rows]
 
     async def finish(self, set_id: str, generated_count: int, requested_count: int,
                      error_message: str | None = None) -> bool:

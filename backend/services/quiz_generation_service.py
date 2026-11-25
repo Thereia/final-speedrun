@@ -7,8 +7,8 @@
 4. 重试逻辑：最多 3 次
 5. 失败不落库半成品，返回 500 + 明确错误日志
 6. 两个模型端点都走 config 的工厂，不在这里拼第二套 HTTP 通道
-7. 异步任务（generate-job）的落库与进度读取也在这里：job 是生成流程的
-   状态载体，和「生成一道题」属于同一个用例边界
+7. 每道题落进 `quizzes`，`set_id` 必填：一次出题 = 一张套卡，套卡的状态与计数
+   归 services/quiz_set_service.py，本文件只管「生成一道题并写进套卡」
 """
 
 from __future__ import annotations
@@ -24,19 +24,16 @@ import structlog
 from sqlalchemy import select
 
 from config import create_zhipu_client, get_chat_client
-from exceptions import NotFoundException, PermissionException, ValidationError
+from exceptions import NotFoundException, ValidationError
 from storage.database import get_session
-from storage.models import (
-    MaterialQuiz,
-    PastExamQuiz,
-    Notebook,
-    QuizGenerationJob,
-)
+from storage.models import Quiz, QuizSet
 
 logger = structlog.get_logger()
 
-# 一次任务最多请求多少道题：每道题都要 LLM 生成 + 校验，放开上限等于让一个
+# 一次出题最多请求多少道题：每道题都要 LLM 生成 + 校验，放开上限等于让一个
 # 请求占住 worker 很久；50 是「一个章节」的量级，够用又不至于失控。
+# 上限判定在 services/quiz_set_service.py 的 create()（接口的 400 口径在那里），
+# 这里留着这个常量只为兼容旧调用方的引用。
 JOB_MAX_COUNT = 50
 
 # ----------------------------------------------------------------------
@@ -138,7 +135,7 @@ def _render_quiz_prompt(
 
 
 def _quiz_session_id(
-    notebook_id: str, difficulty: str, session_id: str | None
+    set_id: str, difficulty: str, session_id: str | None
 ) -> str:
     """出题在网关侧的「会话」标识。
 
@@ -146,10 +143,10 @@ def _quiz_session_id(
     400。标识必须**可复现**：同一批题要落在同一个会话里，网关才可能复用
     上下文/缓存；用随机 uuid 等于每道题开一个新会话，白丢这份复用。
 
-    worker 会传 `quiz-{job_id}`（一个生成任务 = 一个会话）；没有 job 上下文时
-    退回笔记本 + 难度，仍是稳定串。
+    worker 会传 `quiz-{set_id}`（一张套卡 = 一个会话）；没有套卡上下文时
+    退回「套卡 id + 难度」，仍是稳定串。
     """
-    return session_id or f"quiz-{notebook_id}-{difficulty}"
+    return session_id or f"quiz-{set_id}-{difficulty}"
 
 
 class QuizGenerationService:
@@ -160,57 +157,54 @@ class QuizGenerationService:
 
     async def generate_quiz_with_verification(
         self,
+        set_id: str,
         difficulty: Literal["easy", "medium", "hard"],
-        quiz_type: Literal["material_quiz", "past_exam_quiz"],
-        notebook_id: str,
-        user_id: str,
         topic: str | None = None,
         evidence: list[dict] | None = None,
         session_id: str | None = None,
         max_retries: int = 3,
     ) -> dict:
-        """生成一道题目，经过 GLM-4 验证，失败重试。
+        """生成一道题目挂到套卡上，经过 GLM-4 验证，失败重试。
 
         流程：
         1. LLM 生成题目（带难度约束）
         2. GLM-4 验证难度是否符合
-        3. 若符合，存库；否则重试（最多 3 次）
-        4. 3 次都失败或任何步骤 LLM 调用失败，抛异常（由 worker 捕获）
+        3. 若符合，存进 quizzes；否则重试（最多 3 次）
+        4. 3 次都失败或任何步骤 LLM 调用失败，抛异常（由 worker 捕获并记成失败题）
 
         Args:
-            difficulty: 目标难度（easy / medium / hard）
-            quiz_type: 题目类型（material_quiz / past_exam_quiz）
-            notebook_id: 所属笔记本
-            user_id: 创建者
+            set_id: 题目归属的套卡。套卡必须在库里（worker 抢到 running 才会有）
+            difficulty: 目标难度（easy / medium / hard），来自套卡
             topic: 题目主题（可选，用于 LLM 生成提示）
             evidence: 出题依据的材料片段（形状见 _evidence_items）。给了就按材料
                 出题并把出处记进 source_chunk_ids / source_pages；None 表示凭常识
                 出题，与改造前行为一致
-            session_id: 提供给网关的会话标识；None 时按笔记本 + 难度推导一个稳定串
+            session_id: 提供给网关的会话标识；None 时按套卡 + 难度推导一个稳定串
                 （见 _quiz_session_id）。端点不需要该头时 ChatClient 会忽略它
             max_retries: 最多重试次数，默认 3
 
         Returns:
             {
                 "id": str,
+                "set_id": str,
                 "question": str,
                 "correct_answer": str,
                 "difficulty": str,
-                "options": list or None,
-                "quiz_type": str
+                "options": list or None
             }
 
         Raises:
+            NotFoundException: 套卡不存在
             ValidationError: 生成失败或验证失败
         """
+        quiz_set_id = self._parse_uuid(set_id, "试题集不存在")
+
         async with self._session() as session:
-            # 验证笔记本存在
-            notebook = await session.get(Notebook, uuid.UUID(notebook_id))
-            if not notebook or notebook.user_id != user_id:
-                raise ValidationError(f"无权访问笔记本 {notebook_id}")
+            if await session.get(QuizSet, quiz_set_id) is None:
+                raise NotFoundException("试题集不存在")
 
             # 重试期间沿用同一个会话标识：换标识等于换会话，网关侧复用会断
-            session_id = _quiz_session_id(notebook_id, difficulty, session_id)
+            session_id = _quiz_session_id(set_id, difficulty, session_id)
 
             for attempt in range(max_retries):
                 try:
@@ -254,10 +248,8 @@ class QuizGenerationService:
 
                     # 3. 验证通过，存库
                     quiz = await self._save_quiz(
+                        set_id=quiz_set_id,
                         difficulty=difficulty,
-                        quiz_type=quiz_type,
-                        notebook_id=notebook_id,
-                        user_id=user_id,
                         question=generated["question"],
                         correct_answer=generated.get("correct_answer", ""),
                         options=generated.get("options"),
@@ -267,8 +259,8 @@ class QuizGenerationService:
                     logger.info(
                         "quiz_persisted",
                         quiz_id=quiz["id"],
+                        set_id=str(quiz_set_id),
                         difficulty=difficulty,
-                        quiz_type=quiz_type,
                     )
 
                     return quiz
@@ -292,10 +284,6 @@ class QuizGenerationService:
                 f"生成题目失败：{max_retries} 次重试后仍未通过验证"
             )
 
-    # ------------------------------------------------------------------
-    # 异步生成任务（quiz_generation_job）
-    # ------------------------------------------------------------------
-
     @staticmethod
     def _parse_uuid(value: str, message: str) -> uuid.UUID:
         """id 不是合法 UUID 时与「不存在」同义，不能让 500 泄露内部格式。"""
@@ -303,141 +291,6 @@ class QuizGenerationService:
             return uuid.UUID(str(value))
         except (ValueError, AttributeError, TypeError):
             raise NotFoundException(message)
-
-    async def create_generation_job(
-        self,
-        notebook_id: str,
-        user_id: str,
-        count: int,
-        difficulty: Literal["easy", "medium", "hard"],
-        quiz_type: Literal["material_quiz", "past_exam_quiz"],
-        topic: str | None = None,
-    ) -> dict:
-        """落一条待处理的生成任务，交给调用方调度 worker。
-
-        这里只负责「任务已受理」：真正调 LLM 很慢（每题最多 6 次调用），
-        必须由后台任务跑，接口才能立刻返回 job_id 给前端轮询。
-        """
-        if count < 1 or count > JOB_MAX_COUNT:
-            raise ValidationError(f"一次生成数量需在 1–{JOB_MAX_COUNT} 之间")
-
-        async with self._session() as session:
-            nid = self._parse_uuid(notebook_id, "笔记本不存在")
-            notebook = await session.get(Notebook, nid)
-            if notebook is None:
-                raise NotFoundException("笔记本不存在")
-            # 越权与不存在分开报：创建任务要明确告诉用户「你没有这个笔记本的权限」，
-            # 否则前端只能猜是 id 写错了还是无权（查询接口另按 404 处理，见下）。
-            if notebook.user_id != user_id:
-                raise PermissionException(f"无权访问笔记本 {notebook_id}")
-
-            job_id = uuid.uuid4()
-            created_at = datetime.now(timezone.utc)
-            job = QuizGenerationJob(
-                id=job_id,
-                notebook_id=nid,
-                user_id=user_id,
-                status="pending",
-                # 请求体原样存一份：worker 换个进程跑，不能再依赖这次请求的入参
-                request_body={
-                    "count": count,
-                    "difficulty": difficulty,
-                    "quiz_type": quiz_type,
-                    "topic": topic,
-                },
-                total_requested=count,
-                total_generated=0,
-                total_failed=0,
-                quiz_ids=[],
-                created_at=created_at,
-            )
-            session.add(job)
-            await session.commit()
-
-        logger.info(
-            "quiz_generation_job_created",
-            job_id=str(job_id),
-            notebook_id=notebook_id,
-            count=count,
-            difficulty=difficulty,
-            quiz_type=quiz_type,
-        )
-        return {
-            "job_id": str(job_id),
-            "status": "pending",
-            "created_at": created_at.isoformat(),
-        }
-
-    async def get_generation_job(
-        self,
-        notebook_id: str,
-        job_id: str,
-        user_id: str,
-    ) -> dict:
-        """读任务进度，并把已生成的题目一起带出来（前端完成时直接展示）。
-
-        job 归属只按 job 自己的 notebook_id / user_id 判定：两者对不上就给 404。
-        任务 id 是用户私有产物，区分「存在但无权」只会把别人的 job id 变成探测目标。
-        """
-        async with self._session() as session:
-            nid = self._parse_uuid(notebook_id, "笔记本不存在")
-            jid = self._parse_uuid(job_id, "生成任务不存在")
-            job = await session.get(QuizGenerationJob, jid)
-            if job is None or job.notebook_id != nid or job.user_id != user_id:
-                raise NotFoundException("生成任务不存在")
-
-            quizzes = await self._load_job_quizzes(session, job.quiz_ids or [])
-
-            return {
-                "job_id": str(job.id),
-                "status": job.status,
-                "progress": {
-                    "total": job.total_requested,
-                    "completed": job.total_generated,
-                    "failed": job.total_failed,
-                },
-                "quizzes": quizzes,
-                "created_at": job.created_at.isoformat() if job.created_at else None,
-                "completed_at": (
-                    job.completed_at.isoformat() if job.completed_at else None
-                ),
-            }
-
-    @staticmethod
-    async def _load_job_quizzes(session, quiz_ids) -> list[dict]:
-        """按 quiz_ids 的顺序还原题目内容。
-
-        题目存在两张表里，而 JSONB 里没有记「哪张表」；id 用 UUID 天生唯一，
-        所以两张表各查一遍、按 id 合并即可。被删掉的题直接跳过（给前端空列表，
-        而不是让整个进度接口 404）。
-        """
-        ordered: list[uuid.UUID] = []
-        for raw in quiz_ids:
-            try:
-                ordered.append(uuid.UUID(str(raw)))
-            except (ValueError, AttributeError, TypeError):
-                continue
-        if not ordered:
-            return []
-
-        found: dict[uuid.UUID, dict] = {}
-        for model, type_name in (
-            (MaterialQuiz, "material_quiz"),
-            (PastExamQuiz, "past_exam_quiz"),
-        ):
-            rows = (
-                await session.execute(select(model).where(model.id.in_(ordered)))
-            ).scalars().all()
-            for row in rows:
-                found[row.id] = {
-                    "id": str(row.id),
-                    "question": row.question,
-                    "difficulty": row.difficulty,
-                    "quiz_type": type_name,
-                    "options": row.options,
-                }
-
-        return [found[qid] for qid in ordered if qid in found]
 
     async def _generate_quiz_by_llm(
         self,
@@ -537,20 +390,15 @@ class QuizGenerationService:
 
     async def _save_quiz(
         self,
+        set_id: uuid.UUID,
         difficulty: str,
-        quiz_type: str,
-        notebook_id: str,
-        user_id: str,
         question: str,
         correct_answer: str,
         options: list[str] | None,
         session,
         evidence: list[dict] | None = None,
     ) -> dict:
-        """存库，并记下这道题引用了哪些材料片段。
-
-        两张表的字段除表名外完全一样，所以只写一份 kwargs：加列时不会出现
-        「material_quiz 记了来源、past_exam_quiz 忘了」。
+        """把这一道题写进套卡，并记下它引用了哪些材料片段。
 
         source_chunk_ids 与 source_pages 都按 evidence 的顺序，**同一下标就是
         同一段材料**，所以两个数组都不做过滤（缺文件 id 的片段在对应位置留 null，
@@ -564,35 +412,29 @@ class QuizGenerationService:
         source_ids = [item["file_id"] for item in items] or None
         source_pages = [item["page_number"] for item in items] or None
 
-        fields = dict(
-            id=quiz_id,
-            notebook_id=uuid.UUID(notebook_id),
-            user_id=user_id,
-            question=question,
-            correct_answer=correct_answer,
-            options=options,
-            difficulty=difficulty,
-            created_at=now,
-            updated_at=now,
-            source_chunk_ids=source_ids,
-            source_pages=source_pages,
+        session.add(
+            Quiz(
+                id=quiz_id,
+                set_id=set_id,
+                question=question,
+                correct_answer=correct_answer,
+                options=options,
+                difficulty=difficulty,
+                created_at=now,
+                updated_at=now,
+                source_chunk_ids=source_ids,
+                source_pages=source_pages,
+            )
         )
-        quiz = (
-            MaterialQuiz(**fields)
-            if quiz_type == "material_quiz"
-            else PastExamQuiz(**fields)
-        )
-
-        session.add(quiz)
         await session.commit()
 
         return {
             "id": str(quiz_id),
+            "set_id": str(set_id),
             "question": question,
             "correct_answer": correct_answer,
             "difficulty": difficulty,
             "options": options,
-            "quiz_type": quiz_type,
         }
 
 

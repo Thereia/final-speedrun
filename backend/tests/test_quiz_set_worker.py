@@ -1,0 +1,405 @@
+"""出题 worker：三态收尾、补缺额、自动重试、启动扫描（真实 PostgreSQL）。
+
+LLM 全在进程内替掉（`_StubGeneration`），一条网络请求都不发。替身真写
+`quizzes` 行，所以「缺额补全」与「已成功的题不重出」是在真表上验的。
+
+钉住的行为：
+
+1. 一部分题失败 → `partial`，失败的题数如实记账，成功的题留在库里；
+2. 一道都没成 → `failed`，并且立刻自动重试一次（最多一次，计数封顶后就停）；
+3. 补全只补 `requested - generated`，已成功的题行一个字段都不变；
+4. 终态套卡不再被抢（重复排期是无操作）；
+5. 启动扫描只把「超租约的 running」判成 interrupted，没超租约的不动。
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from notebook_test_utils import (
+    cleanup_user,
+    db_available,
+    fetch_all,
+    fetch_scalar,
+    make_db,
+    requires_db,
+    unique_user,
+)
+from domain import (
+    QUIZ_SET_COMPLETED,
+    QUIZ_SET_FAILED,
+    QUIZ_SET_INTERRUPTED,
+    QUIZ_SET_PARTIAL,
+    QUIZ_SET_PENDING,
+    QUIZ_SET_RUNNING,
+)
+from services.notebook_service import NotebookService
+from services.quiz_set_service import QuizSetService
+from workers.quiz_generation_worker import QuizGenerationWorker
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(
+        not db_available(), reason="需要真实 PostgreSQL（状态机与计数要看真约束）"
+    ),
+]
+
+
+class _StubGeneration:
+    """替身出题服务：按剧本成功/失败，成功时真的往 quizzes 写一行。
+
+    调用顺序即剧本顺序：`fail_calls` 里的序号（从 1 起）抛异常，模拟
+    「LLM 返回不是有效 JSON」这类单题失败。
+    """
+
+    def __init__(self, session_factory, fail_calls: set[int] | None = None) -> None:
+        self._session = session_factory
+        self.fail_calls = fail_calls or set()
+        self.calls: list[dict] = []
+
+    async def generate_quiz_with_verification(
+        self, set_id: str, difficulty: str, session_id: str | None = None, **_: object
+    ) -> dict:
+        self.calls.append(
+            {"set_id": set_id, "difficulty": difficulty, "session_id": session_id}
+        )
+        if len(self.calls) in self.fail_calls:
+            raise RuntimeError("LLM 返回不是有效 JSON（被截断）")
+
+        quiz_id = uuid.uuid4()
+        async with self._session() as session:
+            from sqlalchemy import text
+
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
+                    VALUES (:id, :set_id, :q, '答案', :d)
+                    """
+                ),
+                {
+                    "id": quiz_id,
+                    "set_id": uuid.UUID(set_id),
+                    "q": f"第 {len(self.calls)} 次生成出来的题",
+                    "d": difficulty,
+                },
+            )
+            await session.commit()
+
+        return {
+            "id": str(quiz_id),
+            "set_id": set_id,
+            "question": f"第 {len(self.calls)} 次生成出来的题",
+            "correct_answer": "答案",
+            "difficulty": difficulty,
+            "options": None,
+        }
+
+
+async def _notebook(db, user: str) -> str:
+    return (
+        await NotebookService(session_factory=db).create(
+            user_id=user, title="出题 worker"
+        )
+    )["notebook_id"]
+
+
+async def _set(db, sets: QuizSetService, notebook_id: str, user: str, **kwargs) -> str:
+    created = await sets.create(
+        notebook_id=notebook_id,
+        user_id=user,
+        requested_count=kwargs.pop("requested_count", 1),
+        difficulty=kwargs.pop("difficulty", "medium"),
+        **kwargs,
+    )
+    return created["id"]
+
+
+async def _status(db, set_id: str) -> str:
+    return await fetch_scalar(
+        db, "SELECT status FROM quiz_sets WHERE id = :id", {"id": uuid.UUID(set_id)}
+    )
+
+
+async def _quiz_count(db, set_id: str) -> int:
+    return await fetch_scalar(
+        db, "SELECT COUNT(*) FROM quizzes WHERE set_id = :id", {"id": uuid.UUID(set_id)}
+    )
+
+
+# --------------------------------------------------------------------------
+# 三态收尾
+# --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_worker_ends_partial_when_some_quizzes_fail():
+    """2 成 1 败 → partial：成功的题留在库里，失败数如实记账。"""
+    user = unique_user("t_qw_partial")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=3
+            )
+            stub = _StubGeneration(db, fail_calls={2})
+            worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
+
+            await worker.process_quiz_set(set_id)
+
+            assert await _status(db, set_id) == QUIZ_SET_PARTIAL
+            row = (
+                await fetch_all(
+                    db,
+                    "SELECT generated_count, failed_count, error_message, "
+                    "auto_retries_used, started_at, heartbeat_at "
+                    "FROM quiz_sets WHERE id = :id",
+                    {"id": uuid.UUID(set_id)},
+                )
+            )[0]
+            assert (row["generated_count"], row["failed_count"]) == (2, 1)
+            assert "道题生成失败" in row["error_message"]
+            # partial 不自动重试：用户决定要不要补
+            assert row["auto_retries_used"] == 0
+            assert await _quiz_count(db, set_id) == 2
+            assert row["started_at"] is not None
+            assert row["heartbeat_at"] is not None
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_worker_ends_failed_and_auto_retries_exactly_once():
+    """全败 → failed，立刻自动重试一次；额度用完后轮询器不再起跑它。"""
+    user = unique_user("t_qw_failed")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=1
+            )
+            stub = _StubGeneration(db, fail_calls={1, 2, 3})
+            worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
+
+            await worker.process_quiz_set(set_id)
+
+            assert await _status(db, set_id) == QUIZ_SET_FAILED
+            # 首跑 1 次 + 自动重试 1 次 = 2 次调用
+            assert len(stub.calls) == 2
+            row = (
+                await fetch_all(
+                    db,
+                    "SELECT generated_count, failed_count, auto_retries_used "
+                    "FROM quiz_sets WHERE id = :id",
+                    {"id": uuid.UUID(set_id)},
+                )
+            )[0]
+            assert row["generated_count"] == 0
+            assert row["failed_count"] == 2
+            assert row["auto_retries_used"] == 1
+            assert await _quiz_count(db, set_id) == 0
+
+            # 额度封顶：轮询器不再自动起跑它（剩下只能等用户点重试）
+            assert set_id not in set(await sets.claimable_ids(auto_retry_limit=1))
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_worker_only_fills_the_deficit():
+    """补全只补缺额：已成功的题不重出，题行内容不变。"""
+    user = unique_user("t_qw_fill")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            notebook_id = await _notebook(db, user)
+            set_id = await _set(db, sets, notebook_id, user, requested_count=3)
+            await sets.transition(set_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+
+            # 先造一道「已经成功」的题，并把套卡落成 1/3 的 partial
+            kept_id = uuid.uuid4()
+            from sqlalchemy import text
+
+            async with db() as session:
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
+                        VALUES (:id, :set_id, '已经出好的题', '答案', 'medium')
+                        """
+                    ),
+                    {"id": kept_id, "set_id": uuid.UUID(set_id)},
+                )
+                await session.commit()
+            await sets.finish(set_id, generated_count=1, requested_count=3,
+                              error_message="第 2/3 道题生成失败")
+            assert await _status(db, set_id) == QUIZ_SET_PARTIAL
+
+            stub = _StubGeneration(db)
+            worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
+            await worker.process_quiz_set(set_id)
+
+            # 只补 2 道，不是 3 道
+            assert len(stub.calls) == 2
+            assert await _status(db, set_id) == QUIZ_SET_COMPLETED
+            rows = await fetch_all(
+                db,
+                "SELECT id, question FROM quizzes WHERE set_id = :id ORDER BY question",
+                {"id": uuid.UUID(set_id)},
+            )
+            assert await _quiz_count(db, set_id) == 3
+            assert str(kept_id) in {str(r["id"]) for r in rows}
+            assert "已经出好的题" in {r["question"] for r in rows}
+            assert (
+                await fetch_scalar(
+                    db,
+                    "SELECT generated_count FROM quiz_sets WHERE id = :id",
+                    {"id": uuid.UUID(set_id)},
+                )
+                == 3
+            )
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_terminal_set_is_not_claimed():
+    """completed 的套卡不会被抢：重复排期是无操作，不多烧一次 LLM。"""
+    user = unique_user("t_qw_done")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=1
+            )
+            await sets.transition(set_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+            await sets.finish(set_id, generated_count=1, requested_count=1)
+
+            stub = _StubGeneration(db)
+            worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
+            await worker.process_quiz_set(set_id)
+
+            assert stub.calls == []
+            assert await _status(db, set_id) == QUIZ_SET_COMPLETED
+        finally:
+            await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
+# 启动扫描
+# --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_startup_scan_interrupts_only_stale_running_sets():
+    """超租约的 running → interrupted（带原因）；没超租约的原样不动。"""
+    user = unique_user("t_qw_scan")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            notebook_id = await _notebook(db, user)
+
+            stale_id = await _set(db, sets, notebook_id, user, requested_count=2)
+            fresh_id = await _set(db, sets, notebook_id, user, requested_count=2)
+            # 心跳早但 started_at 更早的那张：仍按心跳判（心跳就是「还活着」的证据）
+            beating_id = await _set(db, sets, notebook_id, user, requested_count=2)
+
+            for set_id in (stale_id, fresh_id, beating_id):
+                await sets.transition(set_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+
+            from sqlalchemy import text
+
+            now = datetime.now(timezone.utc)
+            async with db() as session:
+                await session.execute(
+                    text(
+                        "UPDATE quiz_sets SET heartbeat_at = :t WHERE id = :id"
+                    ),
+                    {"t": now - timedelta(minutes=11), "id": uuid.UUID(stale_id)},
+                )
+                await session.execute(
+                    text(
+                        "UPDATE quiz_sets SET heartbeat_at = :t WHERE id = :id"
+                    ),
+                    {"t": now, "id": uuid.UUID(fresh_id)},
+                )
+                await session.execute(
+                    text(
+                        "UPDATE quiz_sets SET started_at = :started, "
+                        "heartbeat_at = :beat WHERE id = :id"
+                    ),
+                    {
+                        "started": now - timedelta(minutes=30),
+                        "beat": now - timedelta(seconds=30),
+                        "id": uuid.UUID(beating_id),
+                    },
+                )
+                await session.commit()
+
+            worker = QuizGenerationWorker(
+                session_factory=db,
+                sets=sets,
+                generation=_StubGeneration(db),
+                lease_seconds=600,
+            )
+            recovered = await worker.recover_stale_sets()
+
+            assert recovered == 1
+            assert await _status(db, stale_id) == QUIZ_SET_INTERRUPTED
+            assert await fetch_scalar(
+                db,
+                "SELECT error_message FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(stale_id)},
+            ) == "上次生成中断"
+            assert await _status(db, fresh_id) == QUIZ_SET_RUNNING
+            assert await _status(db, beating_id) == QUIZ_SET_RUNNING
+
+            # 被判中断的那张可以被用户重试：interrupted → running 是表里的合法边
+            assert await sets.transition(
+                stale_id, (QUIZ_SET_INTERRUPTED,), QUIZ_SET_RUNNING
+            )
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_poll_scope_covers_pending_and_retryable_failed_only():
+    """轮询范围：待跑的 + 失败但自动重试没用完的；partial / 终态不自动起跑。"""
+    user = unique_user("t_qw_poll")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            notebook_id = await _notebook(db, user)
+
+            pending_id = await _set(db, sets, notebook_id, user, requested_count=1)
+
+            retryable_id = await _set(db, sets, notebook_id, user, requested_count=1)
+            await sets.transition(retryable_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+            await sets.finish(retryable_id, generated_count=0, requested_count=1)
+
+            exhausted_id = await _set(db, sets, notebook_id, user, requested_count=1)
+            await sets.transition(exhausted_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+            await sets.update_fields(exhausted_id, auto_retries_used=1)
+            await sets.finish(exhausted_id, generated_count=0, requested_count=1)
+
+            partial_id = await _set(db, sets, notebook_id, user, requested_count=2)
+            await sets.transition(partial_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+            await sets.finish(partial_id, generated_count=1, requested_count=2)
+
+            claimable = set(await sets.claimable_ids(auto_retry_limit=1))
+
+            assert pending_id in claimable
+            assert retryable_id in claimable
+            assert exhausted_id not in claimable
+            assert partial_id not in claimable
+        finally:
+            await cleanup_user(db, user)

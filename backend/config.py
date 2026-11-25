@@ -69,6 +69,13 @@ class Settings(BaseSettings):
     app_env: str = "development"
     log_level: str = "INFO"
 
+    # 出题 worker：常驻轮询器由 main.py 的 lifespan 拉起。
+    # 默认开；测试、一次性脚本、只读调试实例用 QUIZ_WORKER_ENABLED=false 关掉，
+    # 否则进程一起来就会去抢 pending 套卡（测试库里不该发生这种后台写）。
+    quiz_worker_enabled: bool = True
+    # 轮询间隔（秒）：出题一道要十几秒，5 秒的粒度足够，也不至于空转太多
+    quiz_worker_poll_interval_s: float = 5
+
 
 @lru_cache()
 def get_settings() -> Settings:

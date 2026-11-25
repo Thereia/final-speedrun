@@ -1,21 +1,22 @@
-"""题目集 API 路由：5 个端点。
+"""题目集 API 路由：5 个端点（其中两个生成任务端点已弃用）。
 
 路由设计：
 - POST /notebooks/{notebook_id}/quizzes/{quiz_id}/submit：提交答案
 - GET /user/quiz-history：查看做题历史（全局，当前用户）
 - GET /quizzes?difficulty=medium：按难度过滤题目
-- POST /notebooks/{notebook_id}/quizzes/generate-job：创建异步生成任务
-- GET /notebooks/{notebook_id}/quizzes/generate-job/{job_id}：查询生成进度
+- POST /notebooks/{notebook_id}/quizzes/generate-job：**已弃用**，转发到 /api/quiz-sets
+- GET /notebooks/{notebook_id}/quizzes/generate-job/{job_id}：**已弃用**，读套卡
 
 权限检查：
 - /user/quiz-history：忽略 user_id 参数，只返回当前用户
 - /submit：检查笔记本访问权限
 - /generate-job：检查笔记本访问权限
+
+试题集的新接口在 api/quiz_sets.py。本文件保留旧路径只为兼容在用前端。
 """
 
 from __future__ import annotations
 
-import asyncio
 from typing import Literal
 
 import structlog
@@ -28,8 +29,9 @@ from exceptions import (
     ValidationError,
     PermissionException,
 )
-from services.quiz_generation_service import quiz_generation_service
+from services.quiz_set_service import quiz_set_service
 from services.quiz_submission_service import quiz_submission_service
+from workers.quiz_generation_worker import schedule_generation
 
 logger = structlog.get_logger()
 
@@ -247,7 +249,7 @@ async def list_quizzes(
 
 
 class GenerateJobRequest(BaseModel):
-    """创建生成任务的请求体。"""
+    """创建生成任务的请求体（**已弃用**，改用 POST /api/quiz-sets）。"""
     count: int  # 要生成多少道题
     difficulty: Literal["easy", "medium", "hard"]
     quiz_type: Literal["material_quiz", "past_exam_quiz"]
@@ -255,87 +257,74 @@ class GenerateJobRequest(BaseModel):
 
 
 class GenerateJobResponse(BaseModel):
-    """创建生成任务的响应。"""
+    """创建生成任务的响应（**已弃用**）。"""
     job_id: str
     status: str
     created_at: str
 
 
-# asyncio 只对任务持弱引用：不自己留一份，正在跑的生成任务可能在 GC 时被回收，
-# 表现为「job 一直 pending」。done 回调负责清理，避免集合无限增长。
-_background_jobs: set[asyncio.Task] = set()
+# 旧 quiz_type ↔ 新 source 的对应：两张旧表的差异在 016 之后收敛到套卡上的 source
+_SOURCE_BY_LEGACY_TYPE = {
+    "material_quiz": "material",
+    "past_exam_quiz": "past_exam",
+}
+_LEGACY_TYPE_BY_SOURCE = {v: k for k, v in _SOURCE_BY_LEGACY_TYPE.items()}
+
+# 旧状态词表只有 4 个值，新状态机有 6 个。前端的轮询循环只在 completed / failed
+# 上收工，回一个它不认识的词会让它一直转到 5 分钟超时，所以这里做一次映射：
+# - partial → completed：这套题「生成结束了」，成功的那几道要展示出来；
+#   progress.failed 仍如实报失败数，前端自己会显示「成功 x / 共 y」
+# - interrupted → failed：旧词表没有「中断」，对前端就是一个失败的任务
+_LEGACY_STATUS = {
+    "pending": "pending",
+    "running": "in_progress",
+    "completed": "completed",
+    "partial": "completed",
+    "failed": "failed",
+    "interrupted": "failed",
+}
 
 
-def _schedule_generation_job(job_id: str) -> None:
-    """把真实生成排到后台；请求立刻返回 job_id 给前端轮询。
-
-    生成要调 LLM（最多 6 次/题），同步等会把请求拖到分钟级。这里按函数名动态取
-    worker 的 ``process_pending_job``，测试里可以整体换成空实现而不触发联网。
-    """
-    from workers import quiz_generation_worker
-
-    try:
-        task = asyncio.create_task(quiz_generation_worker.process_pending_job(job_id))
-    except RuntimeError:
-        # 没有事件循环（同步脚本里直接调本函数）→ 只能由调用方手动跑
-        # process_pending_job(job_id)，任务仍留在 pending，可被轮询 worker 拾取
-        logger.warning("quiz_generation_job_not_scheduled", job_id=job_id)
-        return
-
-    _background_jobs.add(task)
-
-    def _done(finished: asyncio.Task) -> None:
-        _background_jobs.discard(finished)
-        # 后台任务的异常不会有人 await，必须在这里落日志，否则只会看到
-        # "Task exception was never retrieved" 而不知道是哪个 job 挂了
-        if not finished.cancelled() and finished.exception() is not None:
-            logger.error(
-                "quiz_generation_job_crashed",
-                job_id=job_id,
-                error=str(finished.exception()),
-            )
-
-    task.add_done_callback(_done)
-
-
-@router.post("/notebooks/{notebook_id}/quizzes/generate-job", response_model=GenerateJobResponse)
+@router.post(
+    "/notebooks/{notebook_id}/quizzes/generate-job",
+    response_model=GenerateJobResponse,
+    deprecated=True,
+)
 async def create_generation_job(
     notebook_id: str,
     req: GenerateJobRequest,
     current_user: str = Depends(get_current_user),
 ):
-    """创建异步题目生成任务。
+    """**已弃用**：请改用 `POST /api/quiz-sets`。
 
-    请求体：
-    {
-        "count": 10,
-        "difficulty": "medium",
-        "quiz_type": "material_quiz",
-        "topic": "数据库 JOIN（可选）"
-    }
-
-    返回：
-    {
-        "job_id": "job-uuid",
-        "status": "pending",
-        "created_at": "2026-11-25T10:00:00Z"
-    }
-
-    权限检查：
-    - 检查当前用户是否有权访问该笔记本（不存在 404、越权 403）
+    内部直接转发到新语义：创建一张 pending 套卡并返回它的 id 当 job_id，生成交给
+    后台 worker。之所以转发而不是回 410，是因为前端产物区目前仍在轮询这两个端点
+    （`GET .../generate-job/{job_id}`），410 会把在用的界面直接打挂；转发让新旧
+    前端都能跑，弃用信息由 OpenAPI 的 deprecated 标记与本文档承担。
     """
-    try:
-        job = await quiz_generation_service.create_generation_job(
+    if req.topic:
+        # 套卡实体里没有 topic（规格 §2.1 的字段表），旧请求带的主题只能丢
+        logger.warning(
+            "legacy_generate_job_topic_ignored",
             notebook_id=notebook_id,
-            user_id=current_user,
-            count=req.count,
-            difficulty=req.difficulty,
-            quiz_type=req.quiz_type,
             topic=req.topic,
         )
-        # 落库之后再调度：worker 起来第一件事就是按 id 查这条记录
-        _schedule_generation_job(job["job_id"])
-        return GenerateJobResponse(**job)
+
+    try:
+        created = await quiz_set_service.create(
+            notebook_id=notebook_id,
+            user_id=current_user,
+            requested_count=req.count,
+            difficulty=req.difficulty,
+            source=_SOURCE_BY_LEGACY_TYPE[req.quiz_type],
+        )
+        # 落库之后再排期：worker 起来第一件事就是按 id 读这张套卡
+        schedule_generation(created["id"])
+        return GenerateJobResponse(
+            job_id=created["id"],
+            status="pending",
+            created_at=created["created_at"],
+        )
     except PermissionException as e:
         raise HTTPException(status_code=403, detail=str(e))
     except NotFoundException as e:
@@ -355,55 +344,56 @@ class JobProgress(BaseModel):
 
 
 class GenerateJobStatusResponse(BaseModel):
-    """查询生成任务进度的响应。"""
+    """查询生成任务进度的响应（**已弃用**）。"""
     job_id: str
-    status: str  # pending / in_progress / completed / failed
+    status: str  # pending / in_progress / completed / failed（旧词表）
     progress: JobProgress
     quizzes: list[QuizItem]
     created_at: str
     completed_at: str | None
 
 
-@router.get("/notebooks/{notebook_id}/quizzes/generate-job/{job_id}", response_model=GenerateJobStatusResponse)
+@router.get(
+    "/notebooks/{notebook_id}/quizzes/generate-job/{job_id}",
+    response_model=GenerateJobStatusResponse,
+    deprecated=True,
+)
 async def get_generation_job_status(
     notebook_id: str,
     job_id: str,
     current_user: str = Depends(get_current_user),
 ):
-    """查询异步题目生成任务的进度。
+    """**已弃用**：请改用 `GET /api/quiz-sets/{id}`。
 
-    返回：
-    {
-        "job_id": "job-uuid",
-        "status": "in_progress",
-        "progress": {
-            "total": 10,
-            "completed": 7,
-            "failed": 0
-        },
-        "quizzes": [
-            {
-                "id": "quiz-uuid",
-                "question": "...",
-                "difficulty": "medium",
-                "quiz_type": "material_quiz",
-                "options": null
-            }
-        ],
-        "created_at": "2026-11-25T10:00:00Z",
-        "completed_at": null
-    }
-
-    权限检查：
-    - job 不属于该笔记本、或不属于当前用户 → 404（不区分「存在但无权」）
+    这里把套卡按旧响应形状渲染：job_id 就是套卡 id，progress 取套卡计数，
+    status 按 `_LEGACY_STATUS` 映射回旧词表（映射理由见那张表上方）。
+    job 不属于该笔记本、或不属于当前用户 → 404（不区分「存在但无权」）。
     """
     try:
-        job = await quiz_generation_service.get_generation_job(
-            notebook_id=notebook_id,
-            job_id=job_id,
-            user_id=current_user,
+        data = await quiz_set_service.detail(job_id, current_user)
+        if data["notebook_id"] != notebook_id:
+            raise NotFoundException("生成任务不存在")
+        return GenerateJobStatusResponse(
+            job_id=data["id"],
+            status=_LEGACY_STATUS.get(data["status"], data["status"]),
+            progress=JobProgress(
+                total=data["requested_count"],
+                completed=data["generated_count"],
+                failed=data["failed_count"],
+            ),
+            quizzes=[
+                QuizItem(
+                    id=quiz["id"],
+                    question=quiz["question"],
+                    difficulty=quiz["difficulty"],
+                    quiz_type=_LEGACY_TYPE_BY_SOURCE.get(data["source"], "material_quiz"),
+                    options=quiz["options"],
+                )
+                for quiz in data["quizzes"]
+            ],
+            created_at=data["created_at"],
+            completed_at=data["completed_at"],
         )
-        return GenerateJobStatusResponse(**job)
     except NotFoundException as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:

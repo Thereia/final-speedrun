@@ -1,6 +1,9 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from contextlib import asynccontextmanager
+import asyncio
+import contextlib
+from config import get_settings
 from storage.database import init_db, close_db
 from storage.redis_client import init_redis, close_redis
 from api.auth import router as auth_router
@@ -40,8 +43,29 @@ async def lifespan(app: FastAPI):
             logger.info("orphan_files_swept_on_startup", count=swept)
     except Exception as exc:  # 清扫失败不能拖垮启动
         logger.warning("orphan_file_sweep_unavailable", error=str(exc))
+    # 出题 worker：先扫超租约的 running 再进轮询。进程被杀时管线来不及写终态，
+    # 只有启动时的这一次扫描能把它判成 interrupted（规格 §3）。
+    # 起不来（连不上库、开关关着）只记一条日志，不影响接口本身可用。
+    worker_task = None
+    settings = get_settings()
+    if settings.quiz_worker_enabled:
+        try:
+            from workers.quiz_generation_worker import QuizGenerationWorker
+
+            worker = QuizGenerationWorker(
+                poll_interval=settings.quiz_worker_poll_interval_s
+            )
+            worker_task = asyncio.create_task(worker.start())
+        except Exception as exc:  # pragma: no cover - 装配失败才走到
+            logger.warning("quiz_worker_unavailable", error=str(exc))
+    else:
+        logger.info("quiz_worker_disabled")
     yield
     logger.info("application_shutdown")
+    if worker_task is not None:
+        worker_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await worker_task
     # 取消触发的「已中断」写库是独立任务，退出前等它落地
     from agent.runner import drain_background_writes
 
