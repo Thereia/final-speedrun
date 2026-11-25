@@ -1,0 +1,518 @@
+"""试题集用例：建、列、详情、改名、补全、重练、删除 + 状态机唯一写入点。
+
+## 为什么状态只有一个写入点
+
+`transition()` 是唯一能改 `status` 的地方，它做两件事：先按 domain.py 的迁移表
+判定这次迁移合不合法，再用**条件 UPDATE**（`WHERE status = ANY(允许的前态)`）落地。
+判定与写库在同一条语句里，两个调用方同时想推同一张卡时只有一个会成功，另一个
+拿到 False 而不是把状态写坏。旧的 quiz_generation_job 就是各处 `session.add(status=…)`
+各改各的，才出现「库里状态和日志对不上」。
+
+`update_fields()` 只写非状态字段（计数、心跳、标题），传 status 进去会直接报错，
+所以「绕过 transition 改状态」这条路在代码层就断了。
+
+## 错误码口径
+
+- 按 **notebook_id** 定位的接口（创建、列表）：笔记本不存在 404，不是自己的 403。
+  这和旧 `GET /api/quizzes?notebook_id=` 的行为一致。
+- 按 **set_id** 定位的接口（详情、改名、补全、重练、删除）：别人的套卡一律 404。
+  套卡 id 是用户私有产物，区分「存在但无权」只会把它变成探测目标（同
+  `api/notebooks.py` 与旧 generate-job 进度接口的做法）。
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Literal, Sequence
+
+import structlog
+from sqlalchemy import select, text
+
+from domain import (
+    QUIZ_SET_COMPLETED,
+    QUIZ_SET_FAILED,
+    QUIZ_SET_INTERRUPTED,
+    QUIZ_SET_PARTIAL,
+    QUIZ_SET_PENDING,
+    QUIZ_SET_RUNNING,
+    QUIZ_SET_TRANSITIONS,
+    quiz_set_terminal_status,
+)
+from exceptions import NotFoundException, PermissionException, ValidationError
+from storage.database import get_session
+from storage.models import Notebook, Quiz, QuizSet
+
+logger = structlog.get_logger()
+
+# 一次出题的数量上限：每道题都要 LLM 生成 + 校验，50 是「一个章节」的量级
+MAX_REQUESTED_COUNT = 50
+
+DIFFICULTIES = ("easy", "medium", "hard")
+
+# source → 卡片标题的前缀。「按 2023 期末卷仿写」这类语义由 title 表达（规格 §2.2）
+SOURCE_LABELS = {"material": "课件自测", "past_exam": "试卷自测"}
+
+# 允许通过 update_fields 写的列：白名单而不是过滤黑名单，避免调用方拼出任意列名
+_WRITABLE_FIELDS = frozenset(
+    {
+        "title",
+        "difficulty",
+        "source",
+        "requested_count",
+        "generated_count",
+        "failed_count",
+        "error_message",
+        "auto_retries_used",
+        "started_at",
+        "completed_at",
+        "heartbeat_at",
+    }
+)
+
+
+class QuizSetService:
+    """试题集的用例编排。所有 SQL 都走本文件，接口与 worker 只调这里。"""
+
+    def __init__(self, session_factory=get_session) -> None:
+        self._session = session_factory
+
+    # ------------------------------------------------------------------
+    # 状态机
+    # ------------------------------------------------------------------
+
+    async def transition(
+        self,
+        set_id: str,
+        allowed_from: Sequence[str],
+        to: str,
+        **fields,
+    ) -> bool:
+        """把套卡从 `allowed_from` 中的某个状态迁到 `to`；返回是否迁移成功。
+
+        `allowed_from` 只是「我接受这些前态」，不合法迁移仍按 domain 的迁移表拒绝：
+        否则调用方传 allowed_from=("completed",), to="running" 就能绕过状态机。
+        """
+        from_states = tuple(allowed_from)
+        if any(
+            (from_state, to) not in QUIZ_SET_TRANSITIONS for from_state in from_states
+        ):
+            logger.warning(
+                "quiz_set_transition_rejected",
+                set_id=str(set_id),
+                allowed_from=list(from_states),
+                to=to,
+            )
+            return False
+
+        changed = await self._write(
+            set_id, fields, status=to, allowed_from=from_states
+        )
+        if changed:
+            logger.info(
+                "quiz_set_transition",
+                set_id=str(set_id),
+                allowed_from=list(from_states),
+                to=to,
+            )
+        return changed
+
+    async def update_fields(self, set_id: str, **fields) -> None:
+        """改非状态字段（计数、心跳、标题）。状态只能走 transition。"""
+        await self._write(set_id, fields)
+
+    async def _write(
+        self,
+        set_id: str,
+        fields: dict,
+        *,
+        status: str | None = None,
+        allowed_from: Sequence[str] | None = None,
+        session=None,
+    ) -> int:
+        """一条 UPDATE 落地；返回受影响行数（0 表示条件没命中）。
+
+        `session` 传进来时用调用方的事务（调用方自己 commit），否则自己开一个会话
+        并提交：计数与心跳是单语句写入，不需要与别的写组成事务。
+        """
+        if status is None and "status" in fields:
+            raise ValueError("状态只能通过 transition() 修改")
+
+        assignments: list[str] = []
+        params: dict = {"set_id": self._parse_uuid(set_id, "试题集不存在")}
+
+        if status is not None:
+            assignments.append("status = :new_status")
+            params["new_status"] = status
+
+        for key, value in fields.items():
+            if key not in _WRITABLE_FIELDS:
+                raise ValueError(f"不允许改写的列：{key}")
+            assignments.append(f"{key} = :{key}")
+            params[key] = value
+
+        if not assignments:
+            return 0
+
+        sql = f"UPDATE quiz_sets SET {', '.join(assignments)} WHERE id = :set_id"
+        if allowed_from:
+            sql += " AND status = ANY(:allowed_from)"
+            params["allowed_from"] = list(allowed_from)
+
+        if session is not None:
+            result = await session.execute(text(sql), params)
+            return result.rowcount or 0
+
+        async with self._session() as own_session:
+            result = await own_session.execute(text(sql), params)
+            await own_session.commit()
+            return result.rowcount or 0
+
+    async def finish(
+        self,
+        set_id: str,
+        generated_count: int,
+        requested_count: int,
+        error_message: str | None = None,
+    ) -> bool:
+        """管线收尾：按生成数判定三态并落库（running → completed/partial/failed）。"""
+        return await self.transition(
+            set_id,
+            (QUIZ_SET_RUNNING,),
+            quiz_set_terminal_status(generated_count, requested_count),
+            generated_count=generated_count,
+            error_message=error_message,
+            completed_at=datetime.now(timezone.utc),
+        )
+
+    async def finish(self, set_id: str, generated_count: int, requested_count: int,
+                     error_message: str | None = None) -> bool:
+        """管线收尾：按生成数判定三态并落库（running → completed/partial/failed）。"""
+        return await self.transition(
+            set_id,
+            (QUIZ_SET_RUNNING,),
+            quiz_set_terminal_status(generated_count, requested_count),
+            generated_count=generated_count,
+            error_message=error_message,
+            completed_at=datetime.now(timezone.utc),
+        )
+
+    # ------------------------------------------------------------------
+    # 用例
+    # ------------------------------------------------------------------
+
+    async def create(
+        self,
+        *,
+        notebook_id: str,
+        user_id: str,
+        requested_count: int,
+        difficulty: Literal["easy", "medium", "hard"],
+        source: Literal["material", "past_exam"] = "material",
+        title: str | None = None,
+    ) -> dict:
+        """落一条 pending 套卡并立刻返回；生成交给后台（规格 §4）。"""
+        if not isinstance(requested_count, int) or not (
+            1 <= requested_count <= MAX_REQUESTED_COUNT
+        ):
+            raise ValidationError(
+                f"requested_count 需在 1–{MAX_REQUESTED_COUNT} 之间"
+            )
+        if source not in SOURCE_LABELS:
+            raise ValidationError(f"无效的来源：{source}")
+        if difficulty not in DIFFICULTIES:
+            raise ValidationError(f"无效的难度：{difficulty}")
+
+        now = datetime.now(timezone.utc)
+
+        async with self._session() as session:
+            nid = self._parse_uuid(notebook_id, "笔记本不存在")
+            notebook = await session.get(Notebook, nid)
+            if notebook is None:
+                raise NotFoundException("笔记本不存在")
+            if notebook.user_id != user_id:
+                raise PermissionException(f"无权访问笔记本 {notebook_id}")
+
+            row = QuizSet(
+                id=uuid.uuid4(),
+                notebook_id=nid,
+                user_id=user_id,
+                title=title or _default_title(source, now),
+                source=source,
+                difficulty=difficulty,
+                requested_count=requested_count,
+                generated_count=0,
+                failed_count=0,
+                status=QUIZ_SET_PENDING,
+                origin="generated",
+                auto_retries_used=0,
+                created_at=now,
+            )
+            session.add(row)
+            await session.commit()
+            summary = _summary(row)
+
+        logger.info(
+            "quiz_set_created",
+            set_id=summary["id"],
+            notebook_id=notebook_id,
+            requested_count=requested_count,
+            difficulty=difficulty,
+            source=source,
+        )
+        return summary
+
+    async def list_for_notebook(self, notebook_id: str, user_id: str) -> list[dict]:
+        """产物区的唯一数据源：这本笔记本的全部套卡，新的在前。"""
+        async with self._session() as session:
+            nid = self._parse_uuid(notebook_id, "笔记本不存在")
+            notebook = await session.get(Notebook, nid)
+            if notebook is None:
+                raise NotFoundException("笔记本不存在")
+            if notebook.user_id != user_id:
+                raise PermissionException(f"无权访问笔记本 {notebook_id}")
+
+            rows = (
+                await session.execute(
+                    select(QuizSet)
+                    .where(QuizSet.notebook_id == nid)
+                    .order_by(QuizSet.created_at.desc())
+                )
+            ).scalars().all()
+
+        return [_summary(row) for row in rows]
+
+    async def detail(self, set_id: str, user_id: str) -> dict:
+        """套卡详情：卡片字段 + 题目列表 + 按套统计。
+
+        题目列表不带 correct_answer：作答前不给答案，与旧列表接口一致。
+        """
+        async with self._session() as session:
+            row = await self._load(session, set_id, user_id)
+
+            quizzes = (
+                await session.execute(
+                    select(Quiz)
+                    .where(Quiz.set_id == row.id)
+                    .order_by(Quiz.created_at, Quiz.id)
+                )
+            ).scalars().all()
+
+            stats = await _set_stats(session, row.id, user_id)
+
+        data = _summary(row)
+        data["quizzes"] = [_quiz_item(quiz) for quiz in quizzes]
+        data["stats"] = stats
+        return data
+
+    async def rename(self, set_id: str, user_id: str, title: str) -> dict:
+        """改标题。标题是用户唯一能改的展示字段，不影响生成。"""
+        cleaned = (title or "").strip()
+        if not cleaned:
+            raise ValidationError("标题不能为空")
+        if len(cleaned) > 200:
+            raise ValidationError("标题不能超过 200 字")
+
+        async with self._session() as session:
+            row = await self._load(session, set_id, user_id)
+            await self._write(set_id, {"title": cleaned}, session=session)
+            await session.commit()
+            # 会话是 expire_on_commit=False，commit 后对象仍是旧值，读回来再拼响应
+            await session.refresh(row)
+
+        return _summary(row)
+
+    async def fill_failures(self, set_id: str, user_id: str) -> dict:
+        """补全失败的题：只接受 partial / failed / interrupted。
+
+        这里只做「能不能补」的校验，不写状态：真正把套卡推成 running 的是 worker
+        接手时那一次条件 UPDATE，所以连点两次「补全」不会跑出两个生成。
+        """
+        async with self._session() as session:
+            row = await self._load(session, set_id, user_id)
+
+        if row.status not in (QUIZ_SET_PARTIAL, QUIZ_SET_FAILED, QUIZ_SET_INTERRUPTED):
+            raise ValidationError(f"当前状态（{row.status}）不能补全失败的题")
+
+        return _summary(row)
+
+    async def duplicate(self, set_id: str, user_id: str) -> dict:
+        """重练：复制题目成一张新套卡，不调 LLM，历史各自独立。
+
+        题行是**新 id** 的副本，所以两套的做题历史天然分开（history 按 quiz_id 计）；
+        新套直接 completed，没有生成过程。
+        """
+        now = datetime.now(timezone.utc)
+
+        async with self._session() as session:
+            origin = await self._load(session, set_id, user_id)
+            quizzes = (
+                await session.execute(select(Quiz).where(Quiz.set_id == origin.id))
+            ).scalars().all()
+            if not quizzes:
+                raise ValidationError("这套还没有题目，无法重练")
+
+            new_id = uuid.uuid4()
+            clone = QuizSet(
+                id=new_id,
+                notebook_id=origin.notebook_id,
+                user_id=user_id,
+                title=_cloned_title(origin.title),
+                source=origin.source,
+                difficulty=origin.difficulty,
+                requested_count=len(quizzes),
+                generated_count=len(quizzes),
+                failed_count=0,
+                status=QUIZ_SET_COMPLETED,
+                origin="cloned",
+                auto_retries_used=0,
+                created_at=now,
+                completed_at=now,
+            )
+            session.add(clone)
+            # 两个模型之间没有 relationship，工作单元不知道「题依赖套卡」的先后；
+            # 先 flush 一次，保证 quizzes 的 INSERT 落在 quiz_sets 之后
+            await session.flush()
+
+            for quiz in quizzes:
+                session.add(
+                    Quiz(
+                        id=uuid.uuid4(),
+                        set_id=new_id,
+                        question=quiz.question,
+                        correct_answer=quiz.correct_answer,
+                        options=quiz.options,
+                        difficulty=quiz.difficulty,
+                        source_chunk_ids=quiz.source_chunk_ids,
+                        source_pages=quiz.source_pages,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+
+            await session.commit()
+
+        summary = _summary(clone)
+
+        logger.info(
+            "quiz_set_duplicated",
+            source_set_id=str(origin.id),
+            new_set_id=summary["id"],
+            quizzes=len(quizzes),
+        )
+        return summary
+
+    async def delete(self, set_id: str, user_id: str) -> None:
+        """删套卡：题目与做题历史由外键级联删除（不留孤儿统计）。"""
+        async with self._session() as session:
+            row = await self._load(session, set_id, user_id)
+            await session.delete(row)
+            await session.commit()
+
+        logger.info("quiz_set_deleted", set_id=str(set_id))
+
+    # ------------------------------------------------------------------
+    # 内部
+    # ------------------------------------------------------------------
+
+    async def _load(self, session, set_id: str, user_id: str) -> QuizSet:
+        """按 id 取套卡并校验归属；不是自己的按「不存在」处理。"""
+        sid = self._parse_uuid(set_id, "试题集不存在")
+        row = await session.get(QuizSet, sid)
+        if row is None or row.user_id != user_id:
+            raise NotFoundException("试题集不存在")
+        return row
+
+    @staticmethod
+    def _parse_uuid(value: str, message: str) -> uuid.UUID:
+        """id 不是合法 UUID 时与「不存在」同义，不能让 500 泄露内部格式。"""
+        try:
+            return uuid.UUID(str(value))
+        except (ValueError, AttributeError, TypeError):
+            raise NotFoundException(message)
+
+
+def _default_title(source: str, now: datetime) -> str:
+    """自动标题：「课件自测 · 11-25 22:03」。
+
+    时间取本机时区而不是 UTC：这是给人看的标签，和卡片上显示的「MM-DD HH:mm」
+    是同一个时刻；库里的 created_at 仍然是 UTC 基准。
+    """
+    local = now.astimezone()
+    return f"{SOURCE_LABELS.get(source, '自测')} · {local:%m-%d %H:%M}"
+
+
+def _cloned_title(title: str) -> str:
+    """重练标题：加后缀但不越过 200 字上限（列宽是 varchar(200)）。"""
+    suffix = "（重练）"
+    return title[: 200 - len(suffix)] + suffix
+
+
+def _summary(row: QuizSet) -> dict:
+    """套卡的对外形状（列表与详情共用，前端只认这一份）。"""
+    return {
+        "id": str(row.id),
+        "notebook_id": str(row.notebook_id),
+        "title": row.title,
+        "source": row.source,
+        "difficulty": row.difficulty,
+        "requested_count": row.requested_count,
+        "generated_count": row.generated_count,
+        "failed_count": row.failed_count,
+        "status": row.status,
+        "origin": row.origin,
+        "error_message": row.error_message,
+        "auto_retries_used": row.auto_retries_used,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+        "started_at": row.started_at.isoformat() if row.started_at else None,
+        "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+    }
+
+
+def _quiz_item(quiz: Quiz) -> dict:
+    """题目对外形状：不给 correct_answer（作答前不给答案）。"""
+    return {
+        "id": str(quiz.id),
+        "question": quiz.question,
+        "difficulty": quiz.difficulty,
+        "options": quiz.options,
+    }
+
+
+async def _set_stats(session, set_id, user_id: str) -> dict:
+    """按套统计：每题只认最后一次尝试，正确率分母是答过的题数。"""
+    row = (
+        await session.execute(
+            text(
+                """
+                WITH latest AS (
+                    SELECT DISTINCT ON (h.quiz_id)
+                        h.quiz_id, h.is_correct
+                    FROM user_quiz_history h
+                    WHERE h.set_id = :set_id AND h.user_id = :user_id
+                    ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
+                )
+                SELECT
+                    (SELECT COUNT(*) FROM user_quiz_history
+                      WHERE set_id = :set_id AND user_id = :user_id) AS total_attempts,
+                    COUNT(*) AS answered,
+                    COALESCE(SUM(CASE WHEN is_correct THEN 1 ELSE 0 END), 0) AS correct
+                FROM latest
+                """
+            ),
+            {"set_id": set_id, "user_id": user_id},
+        )
+    ).mappings().first()
+
+    answered = row["answered"] or 0
+    correct = row["correct"] or 0
+    return {
+        "total_attempts": row["total_attempts"] or 0,
+        "answered": answered,
+        "correct": correct,
+        "accuracy": round(correct / answered, 3) if answered else 0.0,
+    }
+
+
+# 全局单例
+quiz_set_service = QuizSetService()

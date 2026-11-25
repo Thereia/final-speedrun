@@ -16,3 +16,63 @@ FILE_CATEGORY_EXAM = "exam"
 RUN_STATUS_COMPLETED = "completed"
 RUN_STATUS_FAILED = "failed"
 RUN_STATUS_INTERRUPTED = "interrupted"
+
+# ----- 试题集状态机（docs/quiz-set-design.md §3） --------------------------
+#
+# 词表与「允许的迁移」放在这里，和接口、worker 共用一份：迁移表写在服务里的话，
+# 判定与写库就会分成两处，改一处忘一处就是旧 quiz_generation_job 的老毛病。
+QUIZ_SET_PENDING = "pending"
+QUIZ_SET_RUNNING = "running"
+QUIZ_SET_COMPLETED = "completed"
+QUIZ_SET_PARTIAL = "partial"
+QUIZ_SET_FAILED = "failed"
+QUIZ_SET_INTERRUPTED = "interrupted"
+
+QUIZ_SET_STATUSES = (
+    QUIZ_SET_PENDING,
+    QUIZ_SET_RUNNING,
+    QUIZ_SET_COMPLETED,
+    QUIZ_SET_PARTIAL,
+    QUIZ_SET_FAILED,
+    QUIZ_SET_INTERRUPTED,
+)
+
+# 规格 §3 的迁移表，逐条照抄。表外的组合一律拒绝（transition 返回 False）。
+QUIZ_SET_TRANSITIONS = frozenset(
+    {
+        (QUIZ_SET_PENDING, QUIZ_SET_RUNNING),
+        (QUIZ_SET_RUNNING, QUIZ_SET_COMPLETED),
+        (QUIZ_SET_RUNNING, QUIZ_SET_PARTIAL),
+        (QUIZ_SET_RUNNING, QUIZ_SET_FAILED),
+        (QUIZ_SET_RUNNING, QUIZ_SET_INTERRUPTED),
+        (QUIZ_SET_FAILED, QUIZ_SET_RUNNING),
+        (QUIZ_SET_PARTIAL, QUIZ_SET_RUNNING),
+        (QUIZ_SET_INTERRUPTED, QUIZ_SET_RUNNING),
+    }
+)
+
+# worker 接手时可以起的全部前态：接口/自动重试只负责排期，真正把状态推成 running
+# 的永远是 worker 那一次条件 UPDATE，重复排期就自然变成空操作。
+QUIZ_SET_CLAIMABLE = (
+    QUIZ_SET_PENDING,
+    QUIZ_SET_FAILED,
+    QUIZ_SET_PARTIAL,
+    QUIZ_SET_INTERRUPTED,
+)
+
+
+def quiz_set_terminal_status(generated_count: int, requested_count: int) -> str:
+    """按生成数判定收尾三态（规格 §3 写死的口径）。
+
+    - generated == requested → completed
+    - 0 < generated < requested → partial
+    - generated == 0 → failed
+
+    写成 >= 而不是 ==：requested_count 恒 >= 1，两者在正常数据上等价，而万一日后
+    出现超额计数，落在 completed 比落进一个表里没有的第四态可控。
+    """
+    if generated_count >= requested_count:
+        return QUIZ_SET_COMPLETED
+    if generated_count > 0:
+        return QUIZ_SET_PARTIAL
+    return QUIZ_SET_FAILED
