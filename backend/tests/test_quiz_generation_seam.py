@@ -105,20 +105,28 @@ def _completion(content: str) -> dict:
     }
 
 
-def _chat_client(sent: list[dict]) -> ChatClient:
+def _chat_client(
+    sent: list[dict],
+    headers: list[dict] | None = None,
+    session_header: str | None = None,
+) -> ChatClient:
     """真 ChatClient + MockTransport：只换网络层，请求体照旧由它自己拼。
 
-    sent 收集每次请求的完整 body，用例据此断言 prompt 与采样参数。
+    sent 收集每次请求的完整 body，用例据此断言 prompt 与采样参数；headers
+    收集请求头，用来断言会话级头的值（端点要它才不 400）。
     """
 
     def handler(request: httpx.Request) -> httpx.Response:
         sent.append(json.loads(request.content))
+        if headers is not None:
+            headers.append(dict(request.headers))
         return httpx.Response(200, json=_completion(QUIZ_JSON))
 
     return ChatClient(
         base_url="https://llm.invalid/v1",
         api_key="test-key",
         model="test-model",
+        session_header=session_header,
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
 
@@ -179,6 +187,61 @@ async def test_prompt_with_evidence_numbers_the_snippets(monkeypatch):
 
 
 # --------------------------------------------------------------------------
+# 3. 会话标识：网关要 x-opencode-session，缺了直接 400
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_quiz_session_id_prefers_caller_and_stays_reproducible():
+    """调用方给的（worker 的 job_id）优先；没给时退回笔记本 + 难度，不用随机数。
+
+    同一批题必须落在同一个会话里，否则网关侧的上下文复用白丢。
+    """
+    assert module._quiz_session_id("nb-1", "easy", "quiz-job-42") == "quiz-job-42"
+    assert module._quiz_session_id("nb-1", "easy", None) == "quiz-nb-1-easy"
+    # 同样入参两次调用必须一致（uuid4 会在这里挂掉）
+    assert module._quiz_session_id("nb-1", "easy", None) == module._quiz_session_id(
+        "nb-1", "easy", None
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_generation_sends_the_session_header(monkeypatch):
+    """出题请求真的带上会话头——这是 opencode zen 那类网关不 400 的前提。"""
+    sent: list[dict] = []
+    headers: list[dict] = []
+    monkeypatch.setattr(
+        module,
+        "get_chat_client",
+        lambda: _chat_client(sent, headers, session_header="x-opencode-session"),
+    )
+
+    await module.QuizGenerationService()._generate_quiz_by_llm(
+        difficulty="easy", session_id="quiz-job-42"
+    )
+
+    assert headers[0]["x-opencode-session"] == "quiz-job-42"
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_no_session_header_when_caller_passes_none(monkeypatch):
+    """session_id=None 时行为与改造前一致：不带任何会话头（不需要它的端点）。"""
+    sent: list[dict] = []
+    headers: list[dict] = []
+    monkeypatch.setattr(
+        module,
+        "get_chat_client",
+        lambda: _chat_client(sent, headers, session_header="x-opencode-session"),
+    )
+
+    await module.QuizGenerationService()._generate_quiz_by_llm(difficulty="easy")
+
+    assert "x-opencode-session" not in headers[0]
+
+
+# --------------------------------------------------------------------------
 # 3. 落库：两条路径的出处列
 # --------------------------------------------------------------------------
 
@@ -189,6 +252,7 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
     """evidence=None → 出处列为 NULL；给了两条片段 → 页码与来源标识落库。"""
     user = unique_user("t_quiz_seam")
     sent: list[dict] = []
+    headers: list[dict] = []
     zhipu = _FakeZhipu("medium")
 
     async with make_db() as db:
@@ -197,7 +261,11 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
             notebook_id = (await notebooks.create(user_id=user, title="出题接缝"))[
                 "notebook_id"
             ]
-            monkeypatch.setattr(module, "get_chat_client", lambda: _chat_client(sent))
+            monkeypatch.setattr(
+                module,
+                "get_chat_client",
+                lambda: _chat_client(sent, headers, session_header="x-opencode-session"),
+            )
             monkeypatch.setattr(module, "create_zhipu_client", lambda: zhipu)
             service = module.QuizGenerationService(session_factory=db)
 
@@ -223,6 +291,10 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
             assert "参考片段" not in sent[0]["messages"][0]["content"]
             assert "参考片段" in sent[1]["messages"][0]["content"]
             assert "参考片段" in sent[2]["messages"][0]["content"]
+
+            # 没给 session_id 时按笔记本 + 难度推导，且三次同一个标识（可复用）
+            expected_session = f"quiz-{notebook_id}-medium"
+            assert [h["x-opencode-session"] for h in headers] == [expected_session] * 3
 
             rows = await fetch_all(
                 db,

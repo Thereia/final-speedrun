@@ -115,6 +115,9 @@ class QuizGenerationWorker:
                             user_id=job.user_id,
                             topic=topic,
                             evidence=evidence,
+                            # 一个生成任务 = 网关侧一个会话：同一批题共用一个
+                            # 标识，网关才可能复用上下文；换 job_id 就是换会话
+                            session_id=f"quiz-{job_id}",
                             max_retries=3,
                         )
                     except Exception as e:
