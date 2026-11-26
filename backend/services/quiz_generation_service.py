@@ -58,11 +58,33 @@ from exceptions import (
     UpstreamError,
     ValidationError,
 )
+from services.answer_text import normalize_question
 from services.quiz_set_service import LeaseLost
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet, QuizSetKnowledgePoint
 
 logger = structlog.get_logger()
+
+
+class DuplicateQuizError(Exception):
+    """这道题干与这套里已有的题重复了（归一化后全等）。
+
+    为什么不继续「返回已有那一题的行」：调用方无法区分「插进去了」与「重复了」，而这两
+    件事的下一步动作相反（一个收工、一个重问）。合并成一个返回值，就是把这个判断藏进
+    调用方的猜——改前正是这么做的：槽位空着、`generated_count` 却 +1、`failed_count` 不
+    增，卡片显示 `partial` 而没有任何原因。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        question: str = "",
+        existing_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.question = question
+        self.existing_id = existing_id
 
 # 出题数量上限在 services/quiz_set_service.py 的 MAX_REQUESTED_COUNT（接口要 400，
 # 判定必须在服务层）；本文件只管「生成一道题」，不重复一份上限。
@@ -82,7 +104,7 @@ _DEFAULT_TOPIC = "数据库系统"
 # 要求段的条数随题型变，所以「接地要求」的编号由调用方算好传进来（`grounding_start`），
 # 不再用 `len(lines)+3` 那种猜。
 _QUIZ_PROMPT_TEMPLATE = """生成一道 {topic_hint} 题目。
-{knowledge_point_block}{evidence_block}{avoid_block}
+{knowledge_point_block}{evidence_block}{blocked_block}{avoid_block}
 要求：
 {requirement_block}{grounding_requirement}{example_block}现在生成题目（只返回 JSON，不要任何解释）："""
 
@@ -365,6 +387,40 @@ def _render_knowledge_point_block(knowledge_point: dict | None) -> str:
     return f"\n本题只考这一个知识点：{chapter} / {point}\n"
 
 
+def _render_blocked_block(blocked_question: str | None) -> str:
+    """上一版撞了重复：把**那道题**单独摆出来，要求换考法。
+
+    为什么独立于 avoid 块、而且放在它**前面**：avoid 块只带最近 20 道，撞车的那道题
+    很可能已经被后面的题挤出 20 名之外——那时模型看到的只有「别再重复」和一堆新题，
+    根本不知道是哪一道挡住了它。
+    """
+    question = (blocked_question or "").strip()
+    if not question:
+        return ""
+    return (
+        "\n上一版生成的题目与这套里已有的题重复了："
+        f"{question}。这一道必须换一个考法（换问法、换侧面、换干扰项），"
+        "不得与下面任何一道相同。\n"
+    )
+
+
+def _duplicate_question(
+    question: str | None, known_questions: list[str] | None
+) -> str | None:
+    """这道题干是不是这一套里已经有的（归一化后全等）。命中时返回已有的那道。
+
+    主判据在内存里：`_save_quiz` 的 SQL 查重只能按原文相等（除非加表达式索引，本单不
+    加），而模型换个空格、换个题号前缀就能绕过它。两条路收敛到同一个异常，行为一致。
+    """
+    normalized = normalize_question(question)
+    if not normalized:
+        return None
+    for other in known_questions or []:
+        if other and normalize_question(other) == normalized:
+            return other
+    return None
+
+
 def _render_avoid_block(avoid_questions: list[str] | None) -> str:
     """已经出过的题干：让模型换角度，而不是把同一道题换个说法再出一遍。
 
@@ -445,6 +501,7 @@ def _render_quiz_prompt(
     avoid_questions: list[str] | None = None,
     quiz_type: str = "single_choice",
     source: str = "material",
+    blocked_question: str | None = None,
 ) -> str:
     """渲染出题 prompt。纯函数：同样的入参永远得到同一段文字。
 
@@ -457,6 +514,7 @@ def _render_quiz_prompt(
         topic_hint=_render_topic_hint(topic, knowledge_point, items, source),
         knowledge_point_block=_render_knowledge_point_block(knowledge_point),
         evidence_block=_render_evidence_block(items),
+        blocked_block=_render_blocked_block(blocked_question),
         avoid_block=_render_avoid_block(avoid_questions),
         requirement_block=requirement,
         grounding_requirement=_render_grounding_requirement(
@@ -1985,6 +2043,8 @@ class QuizGenerationService:
         avoid_questions: list[str] | None = None,
         quiz_type: str = "single_choice",
         source: str = "material",
+        blocked_question: str | None = None,
+        duplicate_retries: int = 1,
         *,
         slot: int,
         lease_token: int,
@@ -2018,6 +2078,8 @@ class QuizGenerationService:
             max_retries: 最多尝试几次，默认 3
             knowledge_point: 这道题要考的知识点（§4 一题一点）；None 表示不限定
             avoid_questions: 这套里已经出过的题干，prompt 里用来防重复
+            blocked_question: 上一版撞了重复的那道题干（重问时作为「换考法」的靶子）
+            duplicate_retries: 撞重复后还能重问几次（默认 1：只重问一次）
             slot: 这道题写进套卡的哪一位（`0 … requested_count-1`）
             lease_token: 这次认领的令牌；写入被它挡住说明卡已经不归我了
 
@@ -2062,10 +2124,19 @@ class QuizGenerationService:
                     avoid_questions=avoid_questions,
                     quiz_type=quiz_type,
                     source=source,
+                    blocked_question=blocked_question,
                     step_deadline_at=step_deadline_at,
                 )
                 # 落库前定型：模型给了什么不算，**这套允许什么**才算（§6.5）
                 generated = _coerce_quiz_type(generated, quiz_type)
+                # 内存里先比一遍整套题干：省一次 INSERT 往返，也省一次锁
+                if _duplicate_question(
+                    generated.get("question"), avoid_questions
+                ) is not None:
+                    raise DuplicateQuizError(
+                        "这道题与这套里已有的题重复了",
+                        question=str(generated.get("question") or ""),
+                    )
                 logger.info(
                     "quiz_generated",
                     attempt=attempt + 1,
@@ -2101,6 +2172,26 @@ class QuizGenerationService:
 
                 return quiz
 
+            except DuplicateQuizError as exc:
+                # **必须排在最前**：它也是 Exception，落到最后那支就会被当成「生成失败」
+                # 重试三次、最后包成 ValidationError，卡片上就看不到「重复」这个原因了。
+                if duplicate_retries > 0:
+                    duplicate_retries -= 1
+                    blocked_question = exc.question
+                    logger.warning(
+                        "quiz_duplicate_requestion",
+                        set_id=str(quiz_set_id),
+                        slot=slot,
+                        question_len=len(blocked_question or ""),
+                    )
+                    # 同一次调用的 step_deadline_at 继续用：重问不是新的一次出题，
+                    # 不该再买一份预算
+                    continue
+                raise DuplicateQuizError(
+                    "与这套里已有的题目重复，重问一次仍未通过",
+                    question=exc.question,
+                    existing_id=exc.existing_id,
+                ) from exc
             except (NotFoundException, LeaseLost):
                 # 套卡在生成途中被删了：重试三次只会白烧三次额度，直接把 404 交出去。
                 # 丢租约同理，而且更严格：R2 §6.3 要的是「立刻停、不重试」，被下面的
@@ -2129,6 +2220,7 @@ class QuizGenerationService:
         avoid_questions: list[str] | None = None,
         quiz_type: str = "single_choice",
         source: str = "material",
+        blocked_question: str | None = None,
         step_deadline_at: float | None = None,
     ) -> dict:
         """调用 LLM 生成题目。
@@ -2154,6 +2246,7 @@ class QuizGenerationService:
             avoid_questions=avoid_questions,
             quiz_type=quiz_type,
             source=source,
+            blocked_question=blocked_question,
         )
 
         # 端点 / 模型 / 私有请求头全部来自配置，与问答链路共用同一个客户端：
@@ -2312,14 +2405,23 @@ class QuizGenerationService:
                 .first()
             )
             if existing is not None:
-                # 同一道题的**内容**已经有行了（并发排期 / 软约束失效）：不插入，
-                # 返回已有的。它与「撞槽」「丢租约」是三件不同的事（§5.5）。
+                # 同一道题的**内容**已经有行了（并发排期 / 软约束失效）：抛异常，让调用
+                # 方去重问。它与「撞槽」（返回 None）「丢租约」（抛 LeaseLost）是三件不
+                # 同的事，合并成一个返回值就是把判断藏进调用方的猜。
+                #
+                # 这条 SQL 查重只能按原文相等（加表达式索引不在本单范围），所以真正的
+                # 主判据在内存里（`_duplicate_question`）；这里是竞态兜底，两条路收敛到
+                # 同一个异常。
                 logger.info(
-                    "quiz_duplicate_skipped",
+                    "quiz_duplicate_detected",
                     set_id=str(set_id),
                     quiz_id=str(existing.id),
                 )
-                return _quiz_row(existing)
+                raise DuplicateQuizError(
+                    "这道题与这套里已有的题重复了（原文相等）",
+                    question=question,
+                    existing_id=str(existing.id),
+                )
 
             written = (await session.execute(insert_sql, params)).mappings().first()
             await session.commit()
