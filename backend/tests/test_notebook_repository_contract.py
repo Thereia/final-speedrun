@@ -86,6 +86,9 @@ async def test_list_for_user_sorts_pinned_then_recent_activity(db):
                 title=None,
                 is_pinned=True,
                 is_archived=None,
+                # 时间由调用方给（主机钟），与 create 用同一个 base：
+                # 这条用例验排序，时间戳只要在同一把尺子上就行
+                now=base,
             )
             # 最近活动只看 last_message_at；没聊过才回落 updated_at。
             # 置顶那条刻意设成活动最旧：去掉 is_pinned DESC 后它必然掉到最后，

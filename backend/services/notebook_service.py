@@ -202,12 +202,19 @@ class NotebookService:
     ) -> dict:
         """改标题 / 置顶 / 归档状态（只改传入的字段），返回更新后的摘要。
 
-        三态语义（NULL = 保持原值、false 是有效值）与 UTC 时间口径的 SQL 细节
-        见 storage/notebook_repository.py；这里只做标题校验与 404 映射。
+        三态语义（NULL = 保持原值、false 是有效值）与 SQL 细节见
+        storage/notebook_repository.py；这里只做标题校验、404 映射，并把「现在几点」
+        从这一侧传下去——不再让 SQL 自己去读数据库服务器的钟。
+
+        时间必须在这里取（Python `utcnow()`）而不是在 SQL 里取，理由见
+        repository.update 的说明：updated_at 会和 last_message_at 进同一个排序键比较，
+        而后者一直是本机 Python 写的。
         """
         notebook = await self.require_notebook(notebook_id, user_id)
         nid = uuid.UUID(notebook["notebook_id"])
         normalized_title = self._normalize_title(title) if title is not None else None
+        # 与 create() 同一个时间源（datetime.utcnow），别再换一把尺子
+        now = datetime.utcnow()
 
         async with self._session() as session:
             row = await self.repository.update(
@@ -217,6 +224,7 @@ class NotebookService:
                 title=normalized_title,
                 is_pinned=is_pinned,
                 is_archived=is_archived,
+                now=now,
             )
 
         # 归属判定之后行被并发删掉：结果与「本来就没有」一致

@@ -21,6 +21,10 @@ from storage.queries import chunk_count_sql
 # 列表排序口径（唯一一处）：置顶优先，其次「最近消息时间」，没聊过的回落到
 # updated_at（上传/改名会把 updated_at 顶起来，所以新建的空笔记本也排得上去）。
 # 聊天只写 last_message_at，不写 updated_at；两者别混。
+#
+# 这两个时间戳必须在**同一个钟**上：它们被 COALESCE 放进同一个排序键里比较，
+# 所以写它们的 SQL 一律用调用方传进来的 Python 时间（见 update / TOUCH_NOTEBOOK_SQL），
+# 不用 SQL 的 now()（那读的是数据库服务器的钟）。
 LIST_ORDER = "n.is_pinned DESC, COALESCE(n.last_message_at, n.updated_at) DESC"
 
 
@@ -133,6 +137,7 @@ class NotebookRepository:
         title: str | None,
         is_pinned: bool | None,
         is_archived: bool | None,
+        now: datetime,
     ) -> dict | None:
         """局部更新标题 / 置顶 / 归档，返回更新后的行；并发删除时返回 None。
 
@@ -141,9 +146,13 @@ class NotebookRepository:
         语义正好是「保持原值」。所以用 CASE 区分三态：没传保持、true 写当前时间、
         false 写 NULL。CAST 不能省：asyncpg 无法推断 NULL 参数的类型。
 
-        时间用 now() AT TIME ZONE 'UTC' 而不是裸 now()：now() 是 timestamptz，直接
-        存进 timestamp 列会按服务器 TimeZone 换算（本机是 +08），与 created_at
-        （Python utcnow）差一个时区。这里固定成 UTC 的 naive 时间，同表同一把尺子。
+        时间**由调用方传入**（`datetime.utcnow()`，主机钟），不用 SQL 的 `now()`
+        （库钟）。原因不是口味：`created_at`、创建时的 `updated_at`、
+        `last_message_at`、`TOUCH_NOTEBOOK_SQL` 都是这台主机上的 Python 写的，
+        而列表排序键 `COALESCE(last_message_at, updated_at)` 把两个时间戳放在一起
+        比大小。只要其中一列改用库钟，「后发生的改名排在先发生的聊天前面」这条
+        语义就变成由两个钟的快慢决定——2026-11-26 实测本机比库快 0.48s，刚改名的
+        那本真的排到了聊过天的后面。同一个排序键，必须只有一个钟。
 
         改标题同时把 updated_at 顶到当前时间（重命名是一次主动编辑）；置顶 / 归档
         不算编辑，不动 updated_at，否则一次「归档」会把排序口径里的回落时间改掉。
@@ -155,10 +164,10 @@ class NotebookRepository:
                     "SET title = COALESCE(CAST(:title AS varchar), title), "
                     "    updated_at = CASE WHEN CAST(:title AS varchar) IS NULL "
                     "        THEN updated_at "
-                    "        ELSE now() AT TIME ZONE 'UTC' END, "
+                    "        ELSE :now END, "
                     "    is_pinned = COALESCE(CAST(:is_pinned AS boolean), is_pinned), "
                     "    archived_at = CASE CAST(:is_archived AS boolean) "
-                    "        WHEN true THEN now() AT TIME ZONE 'UTC' "
+                    "        WHEN true THEN :now "
                     "        WHEN false THEN NULL "
                     "        ELSE archived_at "
                     "    END "
@@ -171,6 +180,7 @@ class NotebookRepository:
                     "title": title,
                     "is_pinned": is_pinned,
                     "is_archived": is_archived,
+                    "now": now,
                     "nid": notebook_id,
                     "user_id": user_id,
                 },

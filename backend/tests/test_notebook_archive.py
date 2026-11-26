@@ -324,6 +324,58 @@ async def test_list_order_puts_chat_and_edit_time_ahead_of_creation(monkeypatch)
 
 @requires_db
 @pytest.mark.asyncio
+async def test_rename_sorts_above_an_earlier_chat_turn(monkeypatch):
+    """后发生的改名必须压过先发生的聊天——排序键只有一个钟。
+
+    排序键是 `COALESCE(last_message_at, updated_at)`：聊天写左边、改名写右边，
+    两个刻度必须来自**同一个钟**，否则「谁更新」这件事就由两个钟的快慢决定，
+    而不是由事件发生的先后决定。
+
+    改前 updated_at / archived_at 走库钟（SQL 的 `now() AT TIME ZONE 'UTC'`），
+    而 last_message_at、created_at 走主机钟（Python `utcnow()`）。本机比库快
+    约 0.5 秒时，刚改名的反而排在先聊过天的后面（2026-11-26 实测）。
+    """
+    async with _env(monkeypatch) as (client, notebooks, repo, user, db):
+        chatted = await _notebook(notebooks, user, "先聊天")
+        touched = await _notebook(notebooks, user, "后改名")
+        await _turn(repo, chatted, "先聊一句")
+
+        resp = await _patch(client, touched, {"title": "后改名（已改）"}, user)
+        assert resp.status_code == 200, resp.text
+
+        rows = await _list(client, user)
+        assert [row["notebook_id"] for row in rows] == [touched, chatted], (
+            "后发生的改名没压过先发生的聊天，列表成了 "
+            f"{[row['notebook_id'] for row in rows]}"
+        )
+
+        # 直接比排序键本身：失败时一眼看出是哪个时间戳在捣鬼
+        renamed_at = await fetch_scalar(
+            db,
+            "SELECT updated_at FROM notebooks WHERE id = :nid",
+            {"nid": uuid.UUID(touched)},
+        )
+        chatted_at = await fetch_scalar(
+            db,
+            "SELECT last_message_at FROM notebooks WHERE id = :nid",
+            {"nid": uuid.UUID(chatted)},
+        )
+        assert renamed_at > chatted_at, (
+            f"改名时间 {renamed_at} 没有晚于聊天时间 {chatted_at}：排序键跨了两个钟"
+        )
+
+        # archived_at 是同一次修复里的另一个列：归档不该把顺序打乱，也不该写空
+        archived = await _patch(client, touched, {"is_archived": True}, user)
+        assert archived.status_code == 200, archived.text
+        assert [row["notebook_id"] for row in await _list(client, user)] == [
+            touched,
+            chatted,
+        ]
+        assert await _archived_at(db, touched) is not None
+
+
+@requires_db
+@pytest.mark.asyncio
 async def test_chat_does_not_bump_updated_at(monkeypatch):
     """硬约束：聊天只写 last_message_at，updated_at 只有上传/改名才动。
 
