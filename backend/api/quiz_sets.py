@@ -39,6 +39,7 @@ from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
 from auth.dependencies import get_current_user
+from services.quiz_generation_service import quiz_generation_service
 from services.quiz_set_service import quiz_set_service
 from workers.quiz_generation_worker import schedule_generation
 
@@ -47,7 +48,7 @@ router = APIRouter(prefix="/quiz-sets", tags=["quiz-sets"])
 # 错误码由服务层异常决定（见文件头的「错误码从哪来」）。这里再写进 OpenAPI，
 # 前端按文档生成类型时才能看到 400/403/404，而不是只看见 422。
 _ERROR_RESPONSES = {
-    400: {"description": "参数越界或当前状态不允许"},
+    400: {"description": "参数越界、当前状态不允许、资料不合法或没有可出题的资料"},
     403: {"description": "笔记本不属于当前用户"},
     404: {"description": "笔记本或试题集不存在（含他人的试题集）"},
 }
@@ -66,6 +67,12 @@ class CreateQuizSetRequest(BaseModel):
     difficulty: Literal["easy", "medium", "hard"]
     # material = 按课件出题，past_exam = 按试卷出题（原来两张题库的差异）
     source: Literal["material", "past_exam"] = "material"
+    # 这次出题用哪几份资料。省略/空 = 这本笔记本里全部可用的课件。
+    # 它和右栏的 notebook_files.is_enabled 是两套开关：那个管问答检索范围
+    # （全局），这个只管这一次出题（docs/quiz-gen-from-materials.md §2.1）
+    file_ids: list[str] | None = None
+    # 可选方向（如「第 3 章 LR 分析」）：只影响「优先覆盖哪个知识点」
+    topic: str | None = None
 
 
 class RenameQuizSetRequest(BaseModel):
@@ -119,6 +126,7 @@ class QuizSetQuizItem(BaseModel):
 
     `latest_attempt` 是「这题答过没有」的唯一依据（null 即没答过）。页面刷新后
     靠它恢复结果面板，不再依赖前端内存里的上一次提交结果。
+    `knowledge_point_id` 指向本响应里的 `knowledge_points`，老题是 null。
     """
 
     id: str
@@ -126,6 +134,17 @@ class QuizSetQuizItem(BaseModel):
     difficulty: str | None = None
     options: list[str] | None = None
     latest_attempt: QuizSetLatestAttempt | None = None
+    knowledge_point_id: str | None = None
+
+
+class QuizSetKnowledgePointItem(BaseModel):
+    """这套覆盖的一个知识点（章节 + 短语，不给页码角标）。"""
+
+    id: str
+    file_id: str
+    page: int | None = None
+    chapter: str
+    point: str
 
 
 class QuizSetStats(BaseModel):
@@ -138,10 +157,11 @@ class QuizSetStats(BaseModel):
 
 
 class QuizSetDetail(QuizSetItem):
-    """详情：卡片字段 + 题目列表 + 统计。"""
+    """详情：卡片字段 + 题目列表 + 统计 + 这套覆盖的知识点。"""
 
     quizzes: list[QuizSetQuizItem]
     stats: QuizSetStats
+    knowledge_points: list[QuizSetKnowledgePointItem] = []
 
 
 # =========================================================================
@@ -170,13 +190,25 @@ async def create_quiz_set(
     """创建套卡并立刻返回 pending 实体；生成交给后台。
 
     返回后实体已在库里且 `status=pending`，前端可以直接渲染灰卡再轮询列表。
+
+    `file_ids` 的合法性（越权/未启用/没向量/类别不符 → 400）在**落库之前**校验，
+    校验通过后解析出的「这次真正要用的文件」才写进套卡：出题范围是这张卡的属性，
+    worker 只认库里的那一份，不认请求。
     """
+    resolved_file_ids = await quiz_generation_service.validate_file_ids(
+        notebook_id=req.notebook_id,
+        user_id=current_user,
+        source=req.source,
+        file_ids=req.file_ids,
+    )
     created = await quiz_set_service.create(
         notebook_id=req.notebook_id,
         user_id=current_user,
         requested_count=req.requested_count,
         difficulty=req.difficulty,
         source=req.source,
+        file_ids=resolved_file_ids,
+        topic=req.topic,
     )
     # 落库之后再排期：worker 起来第一件事就是按 id 读这张套卡
     schedule_generation(created["id"])
@@ -188,15 +220,27 @@ async def get_quiz_set(
     set_id: str,
     current_user: str = Depends(get_current_user),
 ):
-    """套卡详情：卡片字段 + 题目列表 + 按套统计（正确率只认每题最后一次尝试）。"""
+    """套卡详情：卡片字段 + 题目列表 + 按套统计 + 这套覆盖的知识点。
+
+    正确率只认每题最后一次尝试；`knowledge_points` 是这张卡从勾选资料里提炼出的
+    知识点清单（凭常识出的老卡没有知识点，返回空数组）。
+    """
     data = await quiz_set_service.detail(set_id, current_user)
     quizzes = data["quizzes"]
     stats = data["stats"]
-    fields = {key: value for key, value in data.items() if key not in ("quizzes", "stats")}
+    knowledge_points = data.get("knowledge_points") or []
+    fields = {
+        key: value
+        for key, value in data.items()
+        if key not in ("quizzes", "stats", "knowledge_points")
+    }
     return QuizSetDetail(
         **fields,
         quizzes=[QuizSetQuizItem(**item) for item in quizzes],
         stats=QuizSetStats(**stats),
+        knowledge_points=[
+            QuizSetKnowledgePointItem(**item) for item in knowledge_points
+        ],
     )
 
 

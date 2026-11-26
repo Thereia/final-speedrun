@@ -126,9 +126,31 @@ class ChatClient:
     ) -> str:
         """调用 LLM 返回纯文本。
 
-        temperature / max_tokens 由调用方按用途给（例如出题要 0.7 / 1000，
+        temperature / max_tokens 由调用方按用途给（例如出题要 0.7 / 2000，
         问答走端点默认值）：这两个是采样参数，不该在这里定死成一套，
         否则换了用途就只能绕过本类自己拼 HTTP。
+        """
+        content, _finish_reason = self.text_with_finish_reason(
+            messages,
+            session_id=session_id,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        return content
+
+    def text_with_finish_reason(
+        self,
+        messages: list,
+        *,
+        session_id: str | None = None,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> tuple[str, str | None]:
+        """同 text()，但同时返回 finish_reason。
+
+        出题要判断「回答被 max_tokens 截断」（finish_reason == 'length'）：只有拿到
+        这个字段才能把截断率单独记一条日志，否则截断和「模型就是不返回 JSON」
+        在调用方看来一模一样。
         """
         sampling: dict[str, Any] = {}
         if temperature is not None:
@@ -141,7 +163,8 @@ class ChatClient:
             extra_headers=self._session_headers(session_id),
             **sampling,
         )
-        return response.choices[0].message.content
+        choice = response.choices[0]
+        return choice.message.content, getattr(choice, "finish_reason", None)
 
     def stream(
         self, messages: list, *, session_id: str | None = None

@@ -1,14 +1,30 @@
-"""题目生成服务：LLM 生成题目 + GLM-4 二次校验 + 重试逻辑。
+"""题目生成服务：按勾选资料出题 + LLM 生成题目 + GLM-4 二次校验 + 重试逻辑。
 
-关键设计：
-1. LLM 生成题目（带难度约束）；prompt 是模块级模板，改文案只动文件开头
-2. 出题可以按材料出题：evidence 给片段，不给就凭常识（行为与改造前一致）
-3. GLM-4 二次校验难度是否符合要求
-4. 重试逻辑：最多 3 次
-5. 失败不落库半成品，返回 500 + 明确错误日志
-6. 两个模型端点都走 config 的工厂，不在这里拼第二套 HTTP 通道
-7. 每道题落进 `quizzes`，`set_id` 必填：一次出题 = 一张套卡，套卡的状态与计数
-   归 services/quiz_set_service.py，本文件只管「生成一道题并写进套卡」
+## 一次「按资料出题」的完整链（docs/quiz-gen-from-materials.md）
+
+1. **校验**：`validate_file_ids()` 在接口落库前跑，把越权/未启用/没向量/类别不符的
+   文件挡在 400（§2.2）。它返回「这次真正要用的文件 id」，接口把它写进
+   `quiz_sets.source_file_ids`
+2. **抽样**：`sample_chunks()` 一条 SQL 按页码分层取样（§3.1），PDF 覆盖 min..max
+   页，DOCX 退回按 chunk_index 等距
+3. **提炼**：`prepare_quiz_sources()` 把样本交给模型提炼知识点（§3.2），落进
+   `quiz_set_knowledge_points`；同一张套卡重跑时复用已有知识点，不重复烧额度
+4. **分配**：一题一个知识点轮流取，同一个点最多 2 题（§4）；分配不写库，是
+   「这份计划 + 已出题计数」算出来的
+5. **生成**：prompt 带知识点 + 支撑片段（带页码）+ 难度 + 已出题题干（防重复），
+   `max_tokens=2000`，末尾要求只返回 JSON；截断单独记日志
+
+## 没勾资料时
+
+`evidence=None` 且没有知识点 → prompt 与「凭常识出题」那条路径一致（老套卡、直接
+建卡的调用方、测试替身都走这条），行为只在两处按规格改过：`max_tokens` 1000→2000、
+prompt 末尾要求只返回 JSON（§4）。两者都由快照测试钉住。
+
+## 为什么知识点是「按套卡」而不是「每道题重新提炼」
+
+一题一调用一次提炼 = 题数倍的 token，而且同一张套卡里的题会挂在不同措辞的同一个
+概念上。一张套卡只提炼一次，题与知识点按 `quizzes.knowledge_point_id` 关联；
+`question_count` / `accuracy` 都是读时算的派生值，不进表（§3.3）。
 """
 
 from __future__ import annotations
@@ -17,16 +33,22 @@ import asyncio
 import json
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import text
 
 from config import create_zhipu_client, get_chat_client
-from exceptions import NotFoundException, ValidationError
+from domain import FILE_CATEGORY_EXAM, FILE_CATEGORY_MATERIAL
+from exceptions import (
+    BadRequestError,
+    NotFoundException,
+    PermissionException,
+    ValidationError,
+)
 from storage.database import get_session
-from storage.models import Quiz, QuizSet
+from storage.models import Notebook, Quiz, QuizSet, QuizSetKnowledgePoint
 
 logger = structlog.get_logger()
 
@@ -37,7 +59,6 @@ logger = structlog.get_logger()
 # 出题 prompt 的词汇表与模板
 #
 # 改文案、换材料来源、换模型端点，都只动本文件开头这一块，不碰下面的流程代码。
-# evidence_block / evidence_requirement 为空串时渲染结果与改造前逐字一致。
 # ----------------------------------------------------------------------
 
 _DIFFICULTY_DESCRIPTIONS = {
@@ -49,8 +70,14 @@ _DIFFICULTY_DESCRIPTIONS = {
 # 没给主题时的兜底值。它是 prompt 的一部分（模型据此选题材），不是空串。
 _DEFAULT_TOPIC = "数据库系统"
 
+# 各块为空时渲染结果与改造前只差两处「按规格改过的」：材料里不再要求给来源编号
+# （§4 明确不要角标），末尾要求只返回 JSON。
+#
+# `{example_block}` 是那段 JSON 示例：凭常识出题时它是唯一的题材提示，有用；
+# 按知识点出题时不带——那个示例写的是「关系数据库 1NF」，放进操作系统/编译原理
+# 的题里只会把模型往数据库上带。
 _QUIZ_PROMPT_TEMPLATE = """生成一道 {difficulty_desc} 的 {topic_hint} 题目。
-{evidence_block}
+{knowledge_point_block}{evidence_block}{avoid_block}
 要求：
 1. 题目是选择题或填空题
 2. 返回 JSON 格式，必须包含以下字段：
@@ -58,36 +85,109 @@ _QUIZ_PROMPT_TEMPLATE = """生成一道 {difficulty_desc} 的 {topic_hint} 题�
    - correct_answer: 标准答案
    - options: 选项列表（如果是选择题）或 null（如果是填空题）
    - explanation: 解答过程或为什么这是正确答案
-{evidence_requirement}
+{grounding_requirement}{example_block}现在生成题目（只返回 JSON，不要任何解释）："""
+
+# 凭常识出题时那段示例（与改造前逐字一致，末尾的空行就是模板里「示例」后面那一行）
+_QUIZ_EXAMPLE_BLOCK = """
 示例：
-{{
+{
   "question": "关系数据库中，第一范式（1NF）要求...",
   "correct_answer": "属性值必须是原子的，不能再分割",
   "options": ["A) 属性值必须是原子的", "B) 任何字段都不能为空", "C) 所有字段都是主键", "D) 表必须有外键"],
   "explanation": "1NF 的定义就是要求所有属性值都是原子的..."
-}}
+}
 
-现在生成题目（返回纯 JSON，无额外文字）："""
+"""
 
-# 有材料时才追加的要求：答案要说得清依据哪一段（片段在 prompt 里是 [1] [2] ...，
-# 答案里写同一个编号即可对上）
-_EVIDENCE_REQUIREMENT = (
-    "3. 题目必须基于以上片段，correct_answer 要给出来源编号（如 [1]）"
-)
+# 知识点提炼 prompt（§3.2 的草稿 + 两条可选引导：出题方向、学生最近在学什么）。
+# 「必须出自片段、不许造词」是硬约束：纯关键词枚举会漏掉「讲了但没写进标题」的概念，
+# 而放开自由发挥就等于又回到凭常识出题。
+_EXTRACTION_PROMPT_TEMPLATE = """你在帮老师根据课件出题。下面是同一门课的课件片段。
+{topic_hint}{session_hint}
+{excerpts}
+
+请提取这些片段里**明确讲到**的知识点，返回 JSON：
+{{"knowledge_points": [
+  {{"file_id": "...", "page": 3, "chapter": "语法分析", "point": "LL(1) 判定条件"}}
+]}}
+
+约束：
+1. point 是一个短语（不超过 15 字），必须是片段里真实出现的概念，不要造新名词
+2. 每个片段最多提炼 2 个知识点；片段没有明确概念就跳过它
+3. chapter 用文件名或片段里的章节标题，判断不出来就给 "未标注"
+4. 只返回 JSON，不要解释"""
 
 # 难度校验用哪个模型：这是端点上的模型名，换校验模型只改这里
 _GLM_VERIFY_MODEL = "glm-4"
 
-# 沿用改造前的 0.7 / 1000：解耦不改出题行为，换端点时这两个数仍由调用处显式给出
+# 沿用改造前的 temperature 0.7；max_tokens 由 1000 提到 2000（§4：截断率要降下来）
 _GENERATION_TEMPERATURE = 0.7
-_GENERATION_MAX_TOKENS = 1000
+_GENERATION_MAX_TOKENS = 2000
+
+# 提炼是「抄片段里的概念」，温度压低、输出短，省额度也更稳
+_EXTRACTION_TEMPERATURE = 0.3
+_EXTRACTION_MAX_TOKENS = 1000
+
+# 每个文件取几段（§3.1 的 N）。默认 5：够覆盖一章，又不至于让提炼 prompt 爆掉
+SAMPLED_SEGMENTS = 5
+
+# 同一个知识点最多出几道题（§8 已定）
+MAX_QUIZZES_PER_POINT = 2
+
+# 每个片段/页最多提炼几个知识点（§3.2 的约束 2）。与上一条同为 2 但不是同一条规则：
+# 上面限的是「一个知识点出几题」，这里限的是「一页吐几个概念」
+POINTS_PER_EXCERPT = 2
+
+# 一个知识点往 prompt 里塞几段支撑片段：再多也读不出新信息，只会挤掉题干
+EVIDENCE_PER_POINT = 2
+
+# 防重复用的已出题干最多带几道（只带最近的：再多就把支撑片段挤没了）
+_MAX_AVOID_QUESTIONS = 20
+
+# 片段进提炼 prompt 时每段最多留多少字：整段塞进去会让「每片段最多 2 个概念」
+# 这条约束被长段落淹没
+_EXCERPT_CHARS = 800
+
+# 会话上下文（§3.4）：只看最近这么多条消息，只回填最有用的那一小截
+_CONTEXT_MESSAGES = 20
+_CONTEXT_QUESTIONS = 3
+_CONTEXT_PART_CHARS = 120
+
+# 「考点分析 / 讲解 / 类比 / 对比」四类工具：学生用过它们，说明正在啃哪一章
+_CONTEXT_TOOL_NAMES = (
+    "exam_point_analyzer",
+    "knowledge_explainer",
+    "analogy_generator",
+    "comparison_generator",
+)
+
+# 纯问候 / 纯确认：它们不携带「在学什么」的信息，进上下文只会污染方向
+_GREETING_MAX_CHARS = 6
+_GREETINGS = frozenset(
+    {
+        "你好", "您好", "在吗", "hi", "hello", "hey",
+        "谢谢", "多谢", "感谢", "谢谢老师", "好的", "好", "嗯", "嗯嗯",
+        "继续", "行", "可以", "ok", "okay", "明白", "收到", "对", "是的",
+    }
+)
+
+_SOURCE_CATEGORIES = {
+    "material": FILE_CATEGORY_MATERIAL,
+    "past_exam": FILE_CATEGORY_EXAM,
+}
+
+
+# ----------------------------------------------------------------------
+# 纯函数：证据形状 / prompt 渲染 / JSON 解析 / 知识点归一 / 轮流出题计划
+# ----------------------------------------------------------------------
 
 
 def _evidence_items(evidence: list[dict] | None) -> list[dict]:
     """把检索结果规整成出题这一层认的形状（唯一一处做字段归一）。
 
-    契约是 ingestion.search() 的行：text / doc_title / page_number / file_id。
-    真实检索行里正文列叫 content，所以两个键都接；其余字段按原样取，缺就是 None。
+    契约是 ingestion.search() 的行：text / doc_title / page_number / file_id，
+    抽样行还多一个 chunk_id。真实检索行里正文列叫 content，所以两个键都接；
+    其余字段按原样取，缺就是 None。
     """
     items: list[dict] = []
     for row in evidence or []:
@@ -97,13 +197,18 @@ def _evidence_items(evidence: list[dict] | None) -> list[dict]:
                 "doc_title": row.get("doc_title"),
                 "page_number": row.get("page_number"),
                 "file_id": row.get("file_id"),
+                "chunk_id": row.get("chunk_id"),
             }
         )
     return items
 
 
 def _render_evidence_block(items: list[dict]) -> str:
-    """片段列表 → prompt 里的一段编号材料；没有材料时返回空串（prompt 不加料）。"""
+    """片段列表 → prompt 里的一段编号材料；没有材料时返回空串（prompt 不加料）。
+
+    编号只活在 prompt 里：它是给模型看的「这几段是不同位置」，不是让答案去引用
+    的角标——题干与答案里出现 [1] 这类编号是用户明确不要的（§4）。
+    """
     if not items:
         return ""
     lines = []
@@ -115,20 +220,328 @@ def _render_evidence_block(items: list[dict]) -> str:
     return "\n参考片段：\n" + "\n".join(lines) + "\n"
 
 
+def _render_knowledge_point_block(knowledge_point: dict | None) -> str:
+    """本题要考的知识点；没有知识点时返回空串。"""
+    if not knowledge_point:
+        return ""
+    chapter = knowledge_point.get("chapter") or "未标注"
+    point = knowledge_point.get("point") or ""
+    return f"\n本题只考这一个知识点：{chapter} / {point}\n"
+
+
+def _render_avoid_block(avoid_questions: list[str] | None) -> str:
+    """已经出过的题干：让模型换角度，而不是把同一道题换个说法再出一遍。
+
+    只带最近 `_MAX_AVOID_QUESTIONS` 道：一套最多 50 题，全塞进去会把支撑片段和
+    知识点挤到 prompt 的角落里，「防重复」反倒盖过「按资料出题」。
+    """
+    questions = [q for q in (avoid_questions or []) if q][-_MAX_AVOID_QUESTIONS:]
+    if not questions:
+        return ""
+    lines = "\n".join(f"- {question}" for question in questions)
+    return f"\n这套题里已经出过的题目（不要重复，换个角度）：\n{lines}\n"
+
+
+def _render_grounding_requirement(
+    items: list[dict], knowledge_point: dict | None
+) -> str:
+    """材料/知识点在场时追加的要求。
+
+    以前这里是「correct_answer 要给出来源编号（如 [1]）」——用户在 2026-11-26 明确
+    不要题干和答案里出现角标，所以改成反向要求：不许写编号，也不许写「根据片段」。
+    """
+    lines: list[str] = []
+    if knowledge_point:
+        lines.append(
+            f"{len(lines) + 3}. 题目必须直接考「{knowledge_point.get('point')}」这个知识点，不要扩展到别的知识点"
+        )
+    if items:
+        lines.append(
+            f"{len(lines) + 3}. 题干与答案里不要出现来源编号（不要写 [1] 这类角标），也不要写「根据片段」"
+        )
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def _render_topic_hint(topic: str | None, knowledge_point: dict | None) -> str:
+    """开头那句「生成一道 … 的 ?? 题目」里的 ??。
+
+    按知识点出题时用知识点所在章节（「的 语法分析 题目」）；没有知识点时才用
+    调用方给的方向，最后才落到兜底的「数据库系统」——否则一门操作系统的课件
+    会被写成「的 数据库系统 题目」。
+    """
+    if knowledge_point:
+        chapter = (knowledge_point.get("chapter") or "").strip()
+        return chapter if chapter and chapter != "未标注" else "课件"
+    return f"主题：{topic}" if topic else _DEFAULT_TOPIC
+
+
 def _render_quiz_prompt(
     *,
     difficulty: Literal["easy", "medium", "hard"],
     topic: str | None,
     evidence: list[dict] | None,
+    knowledge_point: dict | None = None,
+    avoid_questions: list[str] | None = None,
 ) -> str:
     """渲染出题 prompt。纯函数：同样的入参永远得到同一段文字。"""
     items = _evidence_items(evidence)
     return _QUIZ_PROMPT_TEMPLATE.format(
         difficulty_desc=_DIFFICULTY_DESCRIPTIONS[difficulty],
-        topic_hint=f"主题：{topic}" if topic else _DEFAULT_TOPIC,
+        topic_hint=_render_topic_hint(topic, knowledge_point),
+        knowledge_point_block=_render_knowledge_point_block(knowledge_point),
         evidence_block=_render_evidence_block(items),
-        evidence_requirement=f"{_EVIDENCE_REQUIREMENT}\n" if items else "",
+        avoid_block=_render_avoid_block(avoid_questions),
+        grounding_requirement=_render_grounding_requirement(items, knowledge_point),
+        example_block="" if knowledge_point else _QUIZ_EXAMPLE_BLOCK,
     )
+
+
+def _excerpt(row: dict) -> str:
+    """片段进提炼 prompt 的一小段正文（超长截断，末尾留省略号）。"""
+    content = (row.get("content") or "").strip()
+    if len(content) <= _EXCERPT_CHARS:
+        return content
+    return content[:_EXCERPT_CHARS] + "…"
+
+
+def _render_extraction_prompt(
+    chunks: list[dict],
+    *,
+    topic: str | None = None,
+    session_context: str | None = None,
+) -> str:
+    """渲染知识点提炼 prompt（§3.2 的草稿 + 方向/上下文引导）。"""
+    excerpts = []
+    for number, chunk in enumerate(chunks, start=1):
+        title = chunk.get("doc_title") or "资料"
+        page = chunk.get("page_number")
+        where = (
+            f"《{title}》第 {page} 页" if page is not None else f"《{title}》"
+        )
+        excerpts.append(f"[片段 {number}] {where}\n{_excerpt(chunk)}")
+
+    topic_hint = (
+        f"\n这次出题的方向是「{topic}」，优先提炼与它相关的知识点。\n" if topic else ""
+    )
+    # 学生最近在学什么只用来决定「优先覆盖哪个知识点」，不进题目 prompt（§3.4）
+    session_hint = (
+        f"\n学生最近在学：{session_context}。优先提炼这方面的知识点。\n"
+        if session_context
+        else ""
+    )
+    return _EXTRACTION_PROMPT_TEMPLATE.format(
+        topic_hint=topic_hint,
+        session_hint=session_hint,
+        excerpts="\n\n".join(excerpts),
+    )
+
+
+def _parse_json_payload(
+    content: str,
+    *,
+    stage: str,
+    finish_reason: str | None = None,
+    attempt: int = 1,
+) -> dict:
+    """解析模型返回的 JSON，并把「被截断」这件事单独记一条日志。
+
+    截断率是要统计的数字（§4：先量，再决定要不要拆两次调用）。三种情况分开记：
+
+    - `finish_reason == 'length'`：官方口径的截断
+    - JSON 解析失败且尾部不是 `}`：旁证——输出没写完，多数也是被截断
+    - 其它解析失败：模型就是没按 JSON 回
+    """
+    text_body = content or ""
+    if finish_reason == "length":
+        logger.warning(
+            "quiz_generation_truncated",
+            stage=stage,
+            finish_reason=finish_reason,
+            content_len=len(text_body),
+            tail=text_body[-20:],
+        )
+
+    try:
+        return json.loads(text_body)
+    except (json.JSONDecodeError, TypeError):
+        pass
+
+    # 模型常把 JSON 包在解释文字或 ```json 里：先从文本里捞第一个对象
+    match = re.search(r"\{.*\}", text_body, re.DOTALL)
+    if match:
+        try:
+            return json.loads(match.group())
+        except json.JSONDecodeError:
+            pass
+
+    if not text_body.rstrip().endswith("}"):
+        logger.warning(
+            "quiz_json_incomplete",
+            stage=stage,
+            finish_reason=finish_reason,
+            content_len=len(text_body),
+            tail=text_body[-20:],
+        )
+    raise ValidationError(
+        f"LLM 返回不是有效 JSON（{stage} attempt {attempt}）：{text_body[:100]}"
+    )
+
+
+def _normalize_points(
+    payload: dict,
+    chunks: list[dict],
+) -> list[dict]:
+    """模型给的知识点 → 可落库的行；不合格的全部丢掉。
+
+    模型会编 file_id、编页码、一个片段吐五个概念。这里逐条收口：
+
+    - `file_id` 必须在本次样本里；编不出来就给不出去，落库时 file_id 是 NOT NULL
+    - DOCX 的片段没有页，`page` 强制 NULL（不要造一个页码出来）
+    - `point` / `chapter` 按列宽截断，空 point 丢掉
+    - 同一文件同一页最多 2 个（§3.2 的硬约束），同 (文件, 短语) 去重
+    """
+    by_id = {str(chunk["file_id"]): chunk for chunk in chunks}
+    paged_files = {
+        str(chunk["file_id"]) for chunk in chunks if chunk.get("page_number") is not None
+    }
+
+    kept: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    per_where: dict[tuple[str, object], int] = {}
+
+    for raw in payload.get("knowledge_points") or []:
+        if not isinstance(raw, dict):
+            continue
+        point = str(raw.get("point") or "").strip()
+        if not point:
+            continue
+        file_id = str(raw.get("file_id") or "").strip()
+        if file_id not in by_id:
+            continue
+
+        page = raw.get("page")
+        if file_id not in paged_files:
+            page = None
+        else:
+            try:
+                page = int(page)
+            except (TypeError, ValueError):
+                page = None
+
+        chapter = str(raw.get("chapter") or "").strip() or "未标注"
+        point = point[:200]
+        chapter = chapter[:200]
+
+        where = (file_id, page)
+        if per_where.get(where, 0) >= POINTS_PER_EXCERPT:
+            continue
+        if (file_id, point) in seen:
+            continue
+
+        seen.add((file_id, point))
+        per_where[where] = per_where.get(where, 0) + 1
+        kept.append(
+            {"file_id": file_id, "page": page, "chapter": chapter, "point": point}
+        )
+
+    return kept
+
+
+def _support_evidence(point: dict, chunks: list[dict]) -> list[dict]:
+    """给知识点挑支撑片段：同文件同页优先，其次同文件任意一段。
+
+    抽样阶段已经把「每页一段」取回来了，所以这里只是内存里筛，不再发 SQL——
+    每道题都去查一次库，题数一多就是 N+1。
+    """
+    file_id = str(point.get("file_id"))
+    page = point.get("page")
+    same_file = [chunk for chunk in chunks if str(chunk["file_id"]) == file_id]
+    same_page = [chunk for chunk in same_file if chunk.get("page_number") == page]
+    picked = same_page or same_file
+    return picked[:EVIDENCE_PER_POINT]
+
+
+def _plan_quiz_sources(
+    points: list[dict],
+    used: dict[str, int],
+    count: int,
+    per_point_limit: int = MAX_QUIZZES_PER_POINT,
+) -> list[dict]:
+    """轮流分配知识点：先给每个点 1 题，再给还能用的点第 2 题（§4）。
+
+    `used` 是这张套卡里每个知识点**已经**出了几题。每一轮都从「出得最少的点」
+    开始：新卡时大家都是 0，退化成按提炼顺序轮流；补缺额时则是接着上次的进度排，
+    不会因为重跑一次就把前几个点出到第 2 遍。
+
+    知识点不够时少出题，而不是把同一个点出第三次——§8 已定。
+    """
+    taken = dict(used)
+    plan: list[dict] = []
+
+    while len(plan) < count:
+        candidates = sorted(
+            enumerate(points),
+            key=lambda pair: (taken.get(str(pair[1]["id"]), 0), pair[0]),
+        )
+        progressed = False
+        for _position, point in candidates:
+            if len(plan) >= count:
+                break
+            point_id = str(point["id"])
+            if taken.get(point_id, 0) >= per_point_limit:
+                continue
+            plan.append(point)
+            taken[point_id] = taken.get(point_id, 0) + 1
+            progressed = True
+        if not progressed:
+            break
+
+    return plan
+
+
+def _is_meaningful(text_body: str | None) -> bool:
+    """这句提问带不带「在学什么」的信息（纯问候/纯确认不算）。
+
+    判据只有两条：去掉标点空白后命中问候表，或者短到两个字以内（「嗯」「啊」
+    这类），都当作没有信息量。
+    """
+    cleaned = re.sub(r"[\s，。！？、,.!?~～…]+", "", text_body or "")
+    if not cleaned:
+        return False
+    if cleaned.lower() in _GREETINGS:
+        return False
+    return len(cleaned) > 2
+
+
+def _pick_session_context(rows: list[dict]) -> str | None:
+    """按优先级从最近的消息里取一小段「学生在学什么」（§3.4）。
+
+    rows 是**新→旧**。优先取最近一次考点分析/讲解/类比/对比工具那一轮的问与答；
+    否则取最近 K 条有效提问；都没有就返回 None（按资料覆盖出题，不硬凑上下文）。
+    """
+    for index, row in enumerate(rows):
+        tools = row.get("selected_tools") or []
+        if not any(name in tools for name in _CONTEXT_TOOL_NAMES):
+            continue
+        answer = (row.get("content") or "").strip()
+        question = next(
+            (
+                (other.get("content") or "").strip()
+                for other in rows[index + 1 :]
+                if other.get("role") == "user" and _is_meaningful(other.get("content"))
+            ),
+            "",
+        )
+        parts = [part[:_CONTEXT_PART_CHARS] for part in (question, answer) if part]
+        if parts:
+            return " / ".join(parts)
+
+    questions = [
+        (row.get("content") or "").strip()[:_CONTEXT_PART_CHARS]
+        for row in rows
+        if row.get("role") == "user" and _is_meaningful(row.get("content"))
+    ][:_CONTEXT_QUESTIONS]
+    return "；".join(questions) or None
 
 
 def _quiz_session_id(
@@ -152,6 +565,419 @@ class QuizGenerationService:
     def __init__(self, session_factory=get_session) -> None:
         self._session = session_factory
 
+    @staticmethod
+    def _parse_uuid(value: str, message: str) -> uuid.UUID:
+        """id 不是合法 UUID 时与「不存在」同义，不能让 500 泄露内部格式。"""
+        try:
+            return uuid.UUID(str(value))
+        except (ValueError, AttributeError, TypeError):
+            raise NotFoundException(message)
+
+    # ------------------------------------------------------------------
+    # 1. 入参校验（接口层在落库前调用）
+    # ------------------------------------------------------------------
+
+    async def validate_file_ids(
+        self,
+        *,
+        notebook_id: str,
+        user_id: str,
+        source: str,
+        file_ids: list[str] | None,
+    ) -> list[str] | None:
+        """校验并解析「这次出题用哪几份文件」（§2.2）。
+
+        每个 file_id 必须同时满足：属于该笔记本、笔记本是当前用户的、`is_enabled`、
+        `category` 与来源相符；课件还要求 `chunks.embedding` 至少有一行非空（没向量化
+        的课件出不了题）。任何一个不满足 → 400，只报个数不回显 id（否则接口就成了
+        「这个 id 存不存在」的探测面）。
+
+        **向量那一条只对课件生效**：试卷/作业按页存原文、不切块也不向量化
+        （`chunk_count` 恒为 0 是既有设计），拿 embedding 去卡试卷等于让试卷出题
+        永远 400。前端也按这条分支决定「哪些文件置灰」。
+
+        Returns:
+            这次真正要用的文件 id 列表；None 表示不按资料出题
+
+        Raises:
+            NotFoundException: 笔记本不存在
+            PermissionException: 笔记本不是当前用户的
+            BadRequestError: 文件不合法，或没有可出题的课件
+        """
+        if source not in _SOURCE_CATEGORIES:
+            raise BadRequestError(f"无效的来源：{source}")
+
+        category = _SOURCE_CATEGORIES[source]
+        # 向量是课件特有的前置条件：试卷按页存原文、不向量化（§2.1 两条完全不同的
+        # 流程），拿 embedding 去卡试卷等于让试卷出题永远 400。
+        need_embedding = source == "material"
+
+        async with self._session() as session:
+            nid = self._parse_uuid(notebook_id, "笔记本不存在")
+            notebook = await session.get(Notebook, nid)
+            if notebook is None:
+                raise NotFoundException("笔记本不存在")
+            if notebook.user_id != user_id:
+                raise PermissionException(f"无权访问笔记本 {notebook_id}")
+
+            allowed = await self._allowed_file_ids(
+                session,
+                notebook_id=nid,
+                user_id=user_id,
+                category=category,
+                need_embedding=need_embedding,
+            )
+
+        # 去重但保持用户给的顺序：抽样与落库都按这个顺序，行为可复现
+        wanted = list(dict.fromkeys(str(file_id) for file_id in (file_ids or [])))
+
+        if not wanted:
+            if source == "material" and not allowed:
+                raise BadRequestError("这个笔记本没有可出题的课件")
+            # 缺省 = 该笔记本、该来源下全部可用文件。试卷没有可用的就是 None：
+            # 试卷流程还没接知识点（§7 读卷→仿写留到以后），不因为「没试卷」把
+            # 已经有 201 行为的调用方变成 400。
+            return allowed or None
+
+        allowed_set = set(allowed)
+        invalid = [file_id for file_id in wanted if file_id not in allowed_set]
+        if invalid:
+            # 只报个数、不回显 id：回显等于给了一个「这个 id 存不存在」的探测面
+            raise BadRequestError(
+                f"有 {len(invalid)} 份资料不能用来出题（未启用、没有向量或类型不符）"
+            )
+
+        return wanted
+
+    async def _allowed_file_ids(
+        self,
+        session,
+        *,
+        notebook_id: uuid.UUID,
+        user_id: str,
+        category: str,
+        need_embedding: bool,
+    ) -> list[str]:
+        """这本笔记本里「可以用来出题」的文件 id（一条 SQL，按展示名排序）。"""
+        rows = (
+            await session.execute(
+                text(
+                    """
+                    SELECT f.id::text AS file_id
+                    FROM notebook_files nf
+                    JOIN files f ON f.id = nf.file_id
+                    JOIN notebooks n ON n.id = nf.notebook_id AND n.user_id = :user_id
+                    WHERE nf.notebook_id = :notebook_id
+                      AND nf.is_enabled
+                      AND f.user_id = :user_id
+                      AND f.category = :category
+                      AND (
+                            CAST(:need_embedding AS boolean) = false
+                         OR EXISTS (
+                                SELECT 1 FROM chunks c
+                                WHERE c.file_id = f.id AND c.embedding IS NOT NULL
+                            )
+                      )
+                    ORDER BY COALESCE(nf.display_name, f.original_filename)
+                    """
+                ),
+                {
+                    "notebook_id": notebook_id,
+                    "user_id": user_id,
+                    "category": category,
+                    "need_embedding": need_embedding,
+                },
+            )
+        ).scalars().all()
+        return [str(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # 2. 抽样（按页码分层）
+    # ------------------------------------------------------------------
+
+    async def sample_chunks(
+        self,
+        *,
+        notebook_id: str,
+        user_id: str,
+        file_ids: list[str],
+        segments: int = SAMPLED_SEGMENTS,
+    ) -> list[dict]:
+        """一条 SQL 把每个文件按页码分层，每层取一段（§3.1）。
+
+        分层而不是 `ORDER BY chunk_index LIMIT N`：后者只会把开头几页取满，
+        后面几章的知识点永远提炼不出来（用户要的是「这一章讲了什么」）。
+
+        - PDF（有 `page_number`）：在该文件 min..max 页上等分 `segments` 段，
+          每段取 chunk_index 最靠前的那一段
+        - DOCX（`page_number IS NULL`）：退回按 chunk_index 等距取
+
+        同一笔记本、同一用户、只取启用且已向量化的片段——与检索端口同一口径。
+        """
+        sql = """
+            WITH mine AS (
+                SELECT c.id AS chunk_id,
+                       c.file_id,
+                       c.chunk_index,
+                       c.page_number,
+                       c.content,
+                       COALESCE(nf.display_name, f.original_filename) AS doc_title
+                FROM chunks c
+                JOIN files f ON f.id = c.file_id
+                JOIN notebook_files nf ON nf.file_id = c.file_id
+                     AND nf.notebook_id = :notebook_id
+                JOIN notebooks n ON n.id = nf.notebook_id AND n.user_id = :user_id
+                WHERE nf.notebook_id = :notebook_id
+                  AND nf.is_enabled
+                  AND f.user_id = :user_id
+                  AND c.embedding IS NOT NULL
+                  AND c.file_id = ANY(CAST(:file_ids AS uuid[]))
+            ),
+            spread AS (
+                SELECT m.*,
+                       MIN(m.page_number) OVER (PARTITION BY m.file_id) AS min_page,
+                       MAX(m.page_number) OVER (PARTITION BY m.file_id) AS max_page,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY m.file_id
+                           ORDER BY m.page_number NULLS LAST, m.chunk_index
+                       ) AS rn,
+                       COUNT(*) OVER (PARTITION BY m.file_id) AS total
+                FROM mine m
+            ),
+            bucketed AS (
+                SELECT s.*,
+                       CASE
+                         WHEN s.page_number IS NOT NULL THEN
+                           floor(
+                               ((s.page_number - s.min_page) * CAST(:segments AS integer))::numeric
+                               / GREATEST(s.max_page - s.min_page + 1, 1)
+                           )
+                         ELSE
+                           floor(
+                               ((s.rn - 1) * CAST(:segments AS integer))::numeric
+                               / GREATEST(s.total, 1)
+                           )
+                       END AS segment
+                FROM spread s
+            )
+            SELECT DISTINCT ON (file_id, segment)
+                   chunk_id, file_id, doc_title, page_number, chunk_index, content
+            FROM bucketed
+            ORDER BY file_id, segment, page_number NULLS LAST, chunk_index
+        """
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(sql),
+                    {
+                        "notebook_id": uuid.UUID(str(notebook_id)),
+                        "user_id": user_id,
+                        "file_ids": list(file_ids),
+                        "segments": int(segments),
+                    },
+                )
+            ).mappings().all()
+        return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------
+    # 3. 知识点：提炼、落库、复用
+    # ------------------------------------------------------------------
+
+    async def prepare_quiz_sources(
+        self,
+        *,
+        set_id: str,
+        notebook_id: str,
+        user_id: str,
+        file_ids: list[str],
+        count: int,
+        topic: str | None = None,
+    ) -> list[dict]:
+        """一套卡开跑前的资料上下文：抽样 → 知识点 → 出题计划。
+
+        Returns:
+            `[{"knowledge_point": {...}, "evidence": [...]}, ...]`，第 i 项就是第 i 道
+            题的出题依据。长度可能小于 `count`（知识点不够时按 §8 少出题，不硬造）
+        """
+        chunks = await self.sample_chunks(
+            notebook_id=notebook_id, user_id=user_id, file_ids=file_ids
+        )
+        if not chunks:
+            raise ValidationError("勾选的资料里没有可用的片段（可能还没向量化）")
+
+        points = await self._load_points(set_id)
+        if not points:
+            # 上下文只喂给提炼（决定优先覆盖哪个知识点），不进题目 prompt（§3.4）
+            context = await self.session_context(notebook_id)
+            extracted = await self._extract_knowledge_points(
+                chunks=chunks,
+                session_id=f"quiz-{set_id}",
+                topic=topic,
+                session_context=context,
+            )
+            if not extracted:
+                raise ValidationError("没能从勾选的资料里提炼出知识点")
+            points = await self._save_points(set_id, extracted)
+
+        used = await self._point_usage(set_id)
+        plan = _plan_quiz_sources(points, used, count)
+        if len(plan) < count:
+            logger.warning(
+                "quiz_sources_shortfall",
+                set_id=str(set_id),
+                points=len(points),
+                planned=len(plan),
+                requested=count,
+            )
+        return [
+            {"knowledge_point": point, "evidence": _support_evidence(point, chunks)}
+            for point in plan
+        ]
+
+    async def session_context(self, notebook_id: str) -> str | None:
+        """这本笔记本里「学生最近在学什么」（§3.4，新→旧的最近若干条）。"""
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT role, content, selected_tools
+                        FROM messages
+                        WHERE notebook_id = :notebook_id
+                          AND status = :status
+                        ORDER BY created_at DESC, id DESC
+                        LIMIT :limit
+                        """
+                    ),
+                    {
+                        "notebook_id": uuid.UUID(str(notebook_id)),
+                        "status": "ok",
+                        "limit": _CONTEXT_MESSAGES,
+                    },
+                )
+            ).mappings().all()
+        return _pick_session_context([dict(row) for row in rows])
+
+    async def _extract_knowledge_points(
+        self,
+        *,
+        chunks: list[dict],
+        session_id: str | None,
+        topic: str | None,
+        session_context: str | None,
+    ) -> list[dict]:
+        """让模型从样本里提炼知识点，并收口成可落库的行（§3.2）。"""
+        prompt = _render_extraction_prompt(
+            chunks, topic=topic, session_context=session_context
+        )
+        client = get_chat_client()
+        content, finish_reason = await asyncio.to_thread(
+            client.text_with_finish_reason,
+            [{"role": "user", "content": prompt}],
+            session_id=session_id,
+            temperature=_EXTRACTION_TEMPERATURE,
+            max_tokens=_EXTRACTION_MAX_TOKENS,
+        )
+        payload = _parse_json_payload(
+            content, stage="knowledge_points", finish_reason=finish_reason
+        )
+        if not isinstance(payload, dict):
+            # 模型偶尔回一个数组（只看 {"knowledge_points": [...]} 的内部那层）
+            payload = {"knowledge_points": payload}
+        points = _normalize_points(payload, chunks)
+        logger.info(
+            "quiz_knowledge_points_extracted",
+            chunks=len(chunks),
+            points=len(points),
+        )
+        return points
+
+    async def _load_points(self, set_id: str) -> list[dict]:
+        """这张套卡已经提炼过的知识点（按提炼顺序）。"""
+        try:
+            sid = uuid.UUID(str(set_id))
+        except (ValueError, AttributeError, TypeError):
+            return []
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id, file_id, page, chapter, point
+                        FROM quiz_set_knowledge_points
+                        WHERE set_id = :set_id
+                        ORDER BY created_at, id
+                        """
+                    ),
+                    {"set_id": sid},
+                )
+            ).mappings().all()
+        return [
+            {
+                "id": str(row["id"]),
+                "file_id": str(row["file_id"]),
+                "page": row["page"],
+                "chapter": row["chapter"],
+                "point": row["point"],
+            }
+            for row in rows
+        ]
+
+    async def _save_points(self, set_id: str, points: list[dict]) -> list[dict]:
+        """把提炼结果写进 `quiz_set_knowledge_points`，返回带 id 的行。
+
+        `created_at` 按提炼顺序在微秒上错开：一批行同一刻插入时，`ORDER BY
+        created_at, id` 只能靠随机 uuid 决胜负，详情页的知识点顺序就每次刷新都变。
+        换成「提炼顺序」既确定又是人读得懂的（按课件讲的顺序讲知识点）。
+        """
+        sid = uuid.UUID(str(set_id))
+        now = datetime.now(timezone.utc)
+        saved: list[dict] = []
+        async with self._session() as session:
+            for position, point in enumerate(points):
+                point_id = uuid.uuid4()
+                session.add(
+                    QuizSetKnowledgePoint(
+                        id=point_id,
+                        set_id=sid,
+                        file_id=uuid.UUID(str(point["file_id"])),
+                        page=point["page"],
+                        chapter=point["chapter"],
+                        point=point["point"],
+                        created_at=now + timedelta(microseconds=position),
+                    )
+                )
+                saved.append({**point, "id": str(point_id)})
+            await session.commit()
+        logger.info("quiz_knowledge_points_saved", set_id=str(set_id), count=len(saved))
+        return saved
+
+    async def _point_usage(self, set_id: str) -> dict[str, int]:
+        """这张套卡里每个知识点已经出了几道题（补缺额时要接着排）。"""
+        try:
+            sid = uuid.UUID(str(set_id))
+        except (ValueError, AttributeError, TypeError):
+            return {}
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT knowledge_point_id::text AS point_id, COUNT(*) AS total
+                        FROM quizzes
+                        WHERE set_id = :set_id AND knowledge_point_id IS NOT NULL
+                        GROUP BY knowledge_point_id
+                        """
+                    ),
+                    {"set_id": sid},
+                )
+            ).mappings().all()
+        return {row["point_id"]: int(row["total"]) for row in rows}
+
+    # ------------------------------------------------------------------
+    # 4. 生成一道题
+    # ------------------------------------------------------------------
+
     async def generate_quiz_with_verification(
         self,
         set_id: str,
@@ -160,11 +986,13 @@ class QuizGenerationService:
         evidence: list[dict] | None = None,
         session_id: str | None = None,
         max_retries: int = 3,
+        knowledge_point: dict | None = None,
+        avoid_questions: list[str] | None = None,
     ) -> dict:
         """生成一道题目挂到套卡上，经过 GLM-4 验证，失败重试。
 
         流程：
-        1. LLM 生成题目（带难度约束）
+        1. LLM 生成题目（带难度约束；有知识点/材料时按它们出）
         2. GLM-4 验证难度是否符合
         3. 若符合，存进 quizzes；否则重试（最多 3 次）
         4. 3 次都失败或任何步骤 LLM 调用失败，抛异常（由 worker 捕获并记成失败题）
@@ -173,12 +1001,13 @@ class QuizGenerationService:
             set_id: 题目归属的套卡。套卡必须在库里（worker 抢到 running 才会有）
             difficulty: 目标难度（easy / medium / hard），来自套卡
             topic: 题目主题（可选，用于 LLM 生成提示）
-            evidence: 出题依据的材料片段（形状见 _evidence_items）。给了就按材料
-                出题并把出处记进 source_chunk_ids / source_pages；None 表示凭常识
+            evidence: 出题依据的材料片段（形状见 _evidence_items）。None 表示凭常识
                 出题，与改造前行为一致
             session_id: 提供给网关的会话标识；None 时按套卡 + 难度推导一个稳定串
                 （见 _quiz_session_id）。端点不需要该头时 ChatClient 会忽略它
             max_retries: 最多重试次数，默认 3
+            knowledge_point: 这道题要考的知识点（§4 一题一点）；None 表示不限定
+            avoid_questions: 这套里已经出过的题干，prompt 里用来防重复
 
         Returns:
             {
@@ -212,6 +1041,8 @@ class QuizGenerationService:
                         evidence=evidence,
                         session_id=session_id,
                         attempt=attempt + 1,
+                        knowledge_point=knowledge_point,
+                        avoid_questions=avoid_questions,
                     )
                     logger.info(
                         "quiz_generated",
@@ -252,12 +1083,14 @@ class QuizGenerationService:
                         options=generated.get("options"),
                         session=session,
                         evidence=evidence,
+                        knowledge_point=knowledge_point,
                     )
                     logger.info(
                         "quiz_persisted",
                         quiz_id=quiz["id"],
                         set_id=str(quiz_set_id),
                         difficulty=difficulty,
+                        knowledge_point_id=quiz.get("knowledge_point_id"),
                     )
 
                     return quiz
@@ -281,14 +1114,6 @@ class QuizGenerationService:
                 f"生成题目失败：{max_retries} 次重试后仍未通过验证"
             )
 
-    @staticmethod
-    def _parse_uuid(value: str, message: str) -> uuid.UUID:
-        """id 不是合法 UUID 时与「不存在」同义，不能让 500 泄露内部格式。"""
-        try:
-            return uuid.UUID(str(value))
-        except (ValueError, AttributeError, TypeError):
-            raise NotFoundException(message)
-
     async def _generate_quiz_by_llm(
         self,
         difficulty: Literal["easy", "medium", "hard"],
@@ -296,10 +1121,13 @@ class QuizGenerationService:
         evidence: list[dict] | None = None,
         session_id: str | None = None,
         attempt: int = 1,
+        knowledge_point: dict | None = None,
+        avoid_questions: list[str] | None = None,
     ) -> dict:
         """调用 LLM 生成题目。
 
         evidence 见 _evidence_items：给了就按材料出题，不给就凭常识出题。
+        knowledge_point 给了就是「这一题只考它」；avoid_questions 用来防重复。
         session_id 见 _quiz_session_id：端点要会话头时靠它路由，None 则不带。
 
         Returns:
@@ -311,34 +1139,29 @@ class QuizGenerationService:
             }
         """
         prompt = _render_quiz_prompt(
-            difficulty=difficulty, topic=topic, evidence=evidence
+            difficulty=difficulty,
+            topic=topic,
+            evidence=evidence,
+            knowledge_point=knowledge_point,
+            avoid_questions=avoid_questions,
         )
 
         # 端点 / 模型 / 私有请求头全部来自配置，与问答链路共用同一个客户端：
         # 换模型只改 Settings，不在出题这里维护第二套地址与密钥。
         client = get_chat_client()
-        content = await asyncio.to_thread(
-            client.text,
+        content, finish_reason = await asyncio.to_thread(
+            client.text_with_finish_reason,
             [{"role": "user", "content": prompt}],
             session_id=session_id,
             temperature=_GENERATION_TEMPERATURE,
             max_tokens=_GENERATION_MAX_TOKENS,
         )
-
-        # 模型常把 JSON 包在解释文字或 ```json 里：先直连解析，失败再从文本里
-        # 捞第一个对象，两条都失败才算「不是 JSON」。
-        try:
-            return json.loads(content)
-        except json.JSONDecodeError:
-            match = re.search(r"\{.*\}", content, re.DOTALL)
-            if match:
-                try:
-                    return json.loads(match.group())
-                except json.JSONDecodeError:
-                    pass
-            raise ValidationError(
-                f"LLM 返回不是有效 JSON（attempt {attempt}）：{content[:100]}"
-            )
+        return _parse_json_payload(
+            content,
+            stage="quiz",
+            finish_reason=finish_reason,
+            attempt=attempt,
+        )
 
     async def _verify_difficulty_by_glm(
         self,
@@ -394,20 +1217,34 @@ class QuizGenerationService:
         options: list[str] | None,
         session,
         evidence: list[dict] | None = None,
+        knowledge_point: dict | None = None,
     ) -> dict:
-        """把这一道题写进套卡，并记下它引用了哪些材料片段。
+        """把这一道题写进套卡，并记下它引用了哪些材料片段与哪个知识点。
 
         source_chunk_ids 与 source_pages 都按 evidence 的顺序，**同一下标就是
         同一段材料**，所以两个数组都不做过滤（缺文件 id 的片段在对应位置留 null，
         否则页码会整体错位）。evidence 为 None 时两列都写 NULL：凭常识出的题
         没有出处，NULL 比空数组诚实。
+
+        `source_chunk_ids` 优先写真正的 chunk id（抽样行带 chunk_id），取不到才退回
+        文件 id：老的调用方只给 file_id，那时这一列的含义与改造前一致。
         """
         quiz_id = uuid.uuid4()
         now = datetime.now(timezone.utc)
 
         items = _evidence_items(evidence)
-        source_ids = [item["file_id"] for item in items] or None
+        # JSONB 只吃 JSON 能表示的值：chunk/file id 是 UUID 对象，这里统一成字符串
+        source_ids = [
+            str(item["chunk_id"] or item["file_id"]) if (item["chunk_id"] or item["file_id"]) else None
+            for item in items
+        ] or None
         source_pages = [item["page_number"] for item in items] or None
+
+        point_file_id = (knowledge_point or {}).get("file_id")
+        first_file_id = next((item["file_id"] for item in items if item["file_id"]), None)
+        source_file_id = point_file_id or first_file_id
+
+        point_id = (knowledge_point or {}).get("id")
 
         session.add(
             Quiz(
@@ -421,6 +1258,8 @@ class QuizGenerationService:
                 updated_at=now,
                 source_chunk_ids=source_ids,
                 source_pages=source_pages,
+                source_file_id=_optional_uuid(source_file_id),
+                knowledge_point_id=_optional_uuid(point_id),
             )
         )
         await session.commit()
@@ -432,7 +1271,18 @@ class QuizGenerationService:
             "correct_answer": correct_answer,
             "difficulty": difficulty,
             "options": options,
+            "knowledge_point_id": str(point_id) if point_id else None,
         }
+
+
+def _optional_uuid(value: object) -> uuid.UUID | None:
+    """能转成 UUID 就转，转不了就给 None（不让一个坏 id 把整道题写废）。"""
+    if value in (None, ""):
+        return None
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, AttributeError, TypeError):
+        return None
 
 
 # 全局单例

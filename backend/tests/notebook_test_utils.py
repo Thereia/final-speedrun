@@ -113,6 +113,7 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
     from services.chat_service import ChatRepository
     from services.file_service import FileService
     from services.notebook_service import NotebookService
+    from services.quiz_generation_service import QuizGenerationService
     from services.quiz_set_service import QuizSetService
     from services.quiz_submission_service import QuizSubmissionService
 
@@ -166,6 +167,13 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
             QuizSetService(session_factory=session_factory),
             raising=False,
         )
+    # 出题接口在落库前要校验 file_ids（查 notebook_files / chunks），同样得走测试库
+    monkeypatch.setattr(
+        quiz_sets_module,
+        "quiz_generation_service",
+        QuizGenerationService(session_factory=session_factory),
+        raising=False,
+    )
 
     # 鉴权（黑名单查询）与限流都要 Redis；测试里用内存替身
     from storage import redis_client as redis_module

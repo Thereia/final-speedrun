@@ -348,6 +348,12 @@ class QuizSet(Base):
     title = Column(String(200), nullable=False)
     # material（课件题）/ past_exam（试卷题）：原来两张表的差异收敛到这里
     source = Column(String(20), nullable=False)
+    # 这次出题勾选了哪几份文件（进队列时定下，worker 靠它决定抽样范围）。
+    # NULL = 没走「按资料出题」（老套卡、直接建卡的调用方）；空数组没有意义，
+    # 接口层已经把它解成「全部已启用课件」或 400，不会写出 []。
+    source_file_ids = Column(JSONB)
+    # 用户给的出题方向（如「第 3 章 LR 分析」）。生成在另一个进程里跑，必须落库
+    topic = Column(String(200))
     # 本次出题的目标难度；归档集为 NULL（旧数据没有统一目标难度，不编造）
     difficulty = Column(String(10), nullable=True)
     requested_count = Column(Integer, nullable=False)
@@ -399,6 +405,18 @@ class Quiz(Base):
     # 出题依据的材料片段（可空），两个数组按下标一一对应；凭常识出的题是 NULL
     source_chunk_ids = Column(JSONB)
     source_pages = Column(JSONB)
+    # 这一题出自哪份文件、考的是哪个知识点。知识点行按套卡存
+    # （quiz_set_knowledge_points），文件或知识点被删时只丢指向，题目留下。
+    source_file_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("files.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    knowledge_point_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("quiz_set_knowledge_points.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     created_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
     )
@@ -410,6 +428,37 @@ class Quiz(Base):
         Index("ix_quizzes_set", "set_id"),
         Index("ix_quizzes_difficulty", "difficulty"),
     )
+
+
+class QuizSetKnowledgePoint(Base):
+    """一张套卡从勾选资料里提炼出的知识点（一题一点，同一个点最多 2 题）。
+
+    只存提炼结果本身：`question_count` / `accuracy` 是派生值（每做一道题就变），
+    写进表里必然陈旧，读时按 `GROUP BY knowledge_point_id` 算（设计文档 §3.3）。
+    """
+
+    __tablename__ = "quiz_set_knowledge_points"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    set_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("quiz_sets.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    file_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("files.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    # 页码只在 PDF 有意义；DOCX 没有页，恒为 NULL
+    page = Column(Integer)
+    chapter = Column(String(200), nullable=False, default="未标注")
+    point = Column(String(200), nullable=False)
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+
+    __table_args__ = (Index("ix_quiz_set_knowledge_points_set", "set_id"),)
 
 
 class MaterialQuiz(Base):

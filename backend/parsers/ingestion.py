@@ -159,12 +159,15 @@ class FileIngestionService:
         notebook_id: str,
         user_id: str,
         limit: int = 5,
+        file_ids: list[str] | None = None,
     ) -> list[dict]:
         """在指定笔记本内做向量检索。
 
         返回的每一行都带 doc_title（本笔记本内的展示名，没有则回落原始文件名）、
         score（余弦相似度，1 - 距离）、file_id 与 page_number（DOCX 是 NULL），
         直接就是 sources 帧需要的形状——前端靠后两个字段做「原文定位」。
+
+        `file_ids` 给了就只在这些文件里检索（出题时用户勾选的资料）；None 不限定。
         """
         query_vector = self.embedding_service.embed_text(query)
         return await self.vector_store.search(
@@ -172,11 +175,19 @@ class FileIngestionService:
             notebook_id=notebook_id,
             user_id=user_id,
             limit=limit,
+            file_ids=file_ids,
         )
 
-    async def list_exam_files(self, notebook_id: str, user_id: str) -> list[dict]:
+    async def list_exam_files(
+        self,
+        notebook_id: str,
+        user_id: str,
+        file_ids: list[str] | None = None,
+    ) -> list[dict]:
         """本笔记本里可用于 read_document 的试卷/作业列表（只列启用的）。"""
-        return await self.vector_store.list_exam_files(notebook_id, user_id)
+        return await self.vector_store.list_exam_files(
+            notebook_id, user_id, file_ids=file_ids
+        )
 
     async def read_document(
         self,

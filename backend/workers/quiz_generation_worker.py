@@ -19,6 +19,15 @@ worker 是唯一把套卡推成 `running` 的角色：接手时用一次条件 U
   用户点「重试」走的是同一条迁移，也计一次——自动路径靠这个数封顶，
   用户路径不受它限制（fill-failures 只看状态）
 
+## 按勾选的资料出题（docs/quiz-gen-from-materials.md §3–§4）
+
+套卡上有 `source_file_ids`（接口校验后落库的那几份文件）时，跑题目前先做一次
+资料准备：抽样 → 提炼知识点并落库 → 按「一题一点、同点最多 2 题」排出计划。
+计划是内存里的列表，不落库：它由「知识点 + 已出题计数」算出来，重跑一次就重算
+一次（补缺额时接着上次的计数排，不会把前几个点出到第三遍）。
+
+没勾资料的套卡（老卡、直接建卡的调用方）保持改造前的凭常识出题路径。
+
 ## 租约与启动扫描
 
 `heartbeat_at` 每生成一道题刷一次。进程被杀时管线没机会写终态，套卡就永远停在
@@ -37,6 +46,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -52,7 +62,10 @@ from domain import (
     QUIZ_SET_INTERRUPTED,
     QUIZ_SET_RUNNING,
 )
-from services.quiz_generation_service import quiz_generation_service
+from services.quiz_generation_service import (
+    MAX_QUIZZES_PER_POINT,
+    quiz_generation_service,
+)
 from services.quiz_set_service import quiz_set_service
 from storage.database import get_session
 
@@ -155,7 +168,15 @@ class QuizGenerationWorker:
         return claimed
 
     async def _run_pipeline(self, set_id: str) -> None:
-        """只生成缺额，逐题落库并刷计数；某题失败继续下一题。"""
+        """只生成缺额，逐题落库并刷计数；某题失败继续下一题。
+
+        勾过资料的套卡（`source_file_ids` 非空且来源是课件）先做一次资料准备：
+        抽样 → 提炼知识点 → 排出一题一个知识点的计划。计划算出来的第 i 项就是
+        第 i 道题的出题依据；计划比缺额短时少出题（同一知识点最多 2 题，§8），
+        收尾时按实际生成数落成 partial 并带上原因。
+
+        没勾资料的套卡（老卡、直接建卡的调用方）保持改造前的凭常识出题。
+        """
         try:
             snapshot = await self._snapshot(set_id)
             if snapshot is None:
@@ -175,16 +196,34 @@ class QuizGenerationWorker:
                 missing=missing,
             )
 
-            for _ in range(missing):
+            # 先算计划再进循环：每道题都去提炼一次知识点等于把额度烧在重复劳动上
+            sources = await self._prepare_sources(set_id, snapshot, missing)
+            if sources is not None and len(sources) < missing:
+                missing = len(sources)
+                last_error = (
+                    f"课件里只提炼出 {len(sources)} 个可出题的知识点"
+                    f"（每个知识点最多 {MAX_QUIZZES_PER_POINT} 题），本次只出 {missing} 道"
+                )
+
+            # 防重复的题干只有「按资料出题」才用得上：凭常识出题那条路径的 prompt
+            # 保持改造前的形状，不为它多查一次库
+            asked: list[str] = await self._asked_questions(set_id) if sources else []
+
+            for index in range(missing):
                 await self._sets.update_fields(
                     set_id, heartbeat_at=datetime.now(timezone.utc)
                 )
+                source = sources[index] if sources else None
                 try:
-                    await self._generation.generate_quiz_with_verification(
+                    quiz = await self._generation.generate_quiz_with_verification(
                         set_id=set_id,
                         difficulty=snapshot["difficulty"] or "medium",
                         # 一套题 = 网关侧一个会话：同一批共用标识，网关才可能复用上下文
                         session_id=f"quiz-{set_id}",
+                        # 有知识点就有支撑片段；没有就是凭常识出题（evidence=None）
+                        knowledge_point=source["knowledge_point"] if source else None,
+                        evidence=source["evidence"] if source else None,
+                        avoid_questions=asked,
                     )
                 except Exception as exc:  # noqa: BLE001 —— 单题失败不该中止整批
                     failed += 1
@@ -208,6 +247,10 @@ class QuizGenerationWorker:
                     continue
 
                 generated += 1
+                question = (quiz or {}).get("question")
+                if question:
+                    # 已生成的题干进下一题的 prompt：同一批题不能换个说法再出一遍
+                    asked.append(question)
                 await self._sets.update_fields(
                     set_id,
                     generated_count=generated,
@@ -231,6 +274,46 @@ class QuizGenerationWorker:
                 "quiz_set_pipeline_crashed", set_id=str(set_id), error=str(exc)
             )
             await self._fail_quietly(set_id, exc)
+
+    async def _prepare_sources(
+        self, set_id: str, snapshot: dict, missing: int
+    ) -> list[dict] | None:
+        """勾过资料的套卡 → 出题计划；否则返回 None（凭常识出题）。"""
+        file_ids = snapshot.get("source_file_ids") or []
+        if snapshot.get("source") != "material" or not file_ids:
+            return None
+
+        # 出题服务可能被替换成只实现 generate_* 的替身（测试、定制部署）：
+        # 没有资料准备能力时退回凭常识出题，别把整张卡判死
+        prepare = getattr(self._generation, "prepare_quiz_sources", None)
+        if prepare is None:
+            logger.warning("quiz_sources_unavailable", set_id=str(set_id))
+            return None
+
+        return await prepare(
+            set_id=set_id,
+            notebook_id=snapshot["notebook_id"],
+            user_id=snapshot["user_id"],
+            file_ids=list(file_ids),
+            count=missing,
+            topic=snapshot.get("topic"),
+        )
+
+    async def _asked_questions(self, set_id: str) -> list[str]:
+        """这套已经出过的题干（补缺额时也要带上，否则补出来的可能是重复题）。"""
+        from sqlalchemy import text
+
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT question FROM quizzes WHERE set_id = :set_id "
+                        "ORDER BY created_at, id"
+                    ),
+                    {"set_id": uuid.UUID(str(set_id))},
+                )
+            ).scalars().all()
+        return [row for row in rows if row]
 
     async def _fail_quietly(self, set_id: str, error: object) -> None:
         """兜底：把还在 running 的套卡记成 failed。失败也不抛，worker 不能因此停摆。"""

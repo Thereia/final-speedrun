@@ -3,12 +3,13 @@
 这一层要能被单独换掉（改文案 / 换材料来源 / 换模型端点都在一处），所以这里钉的
 是**接口**而不是实现：
 
-1. evidence=None 时渲染出的 prompt 与改造前逐字一致——LEGACY_PROMPT 是改造前
-   函数里那段内联 f-string 的快照，改文案时同步更新它；它一变就说明「凭常识
-   出题」的行为被动了。
-2. evidence 非空时片段带编号进 prompt，并要求答案给出处编号。
+1. 没有 evidence 也没有知识点时渲染出的 prompt 是「凭常识出题」那条路径，用
+   快照钉住——改文案时同步更新它；它一变就说明老路径被动了。2026-11-26 按规格
+   §4 有意改过两处：`max_tokens` 1000→2000、末尾要求只返回 JSON。
+2. evidence 非空时片段带编号进 prompt（编号只给模型看位置），并要求题干与答案里
+   **不许**出现来源角标——用户在 2026-11-26 明确不要 `[1]` 这类角标。
 3. 两条路径都走到底（生成 → 校验 → 落库），并断言 source_pages /
-   source_chunk_ids：给了材料就有出处，没给就是 NULL。
+   source_chunk_ids / source_file_id：给了材料就有出处，没给就是 NULL。
 
 LLM 全部在本进程里替掉：问答客户端换成真 ChatClient + httpx.MockTransport（只换
 网络层），智谱校验换成假客户端。不联网、不真调模型。
@@ -35,9 +36,9 @@ from services import quiz_generation_service as module
 from services.notebook_service import NotebookService
 from services.quiz_set_service import QuizSetService
 
-# 改造前 _generate_quiz_by_llm 里内联的 prompt（difficulty=medium，无 topic）。
-# 逐字抄录，不做任何「顺手修一下」的改动。
-LEGACY_PROMPT = """生成一道 中等（需要多步推理或组合概念，5-10 分钟） 的 数据库系统 题目。
+# 「凭常识出题」这条路径的 prompt 快照（difficulty=medium，无 topic/知识点/材料）。
+# 逐字抄录当前模板，不做任何「顺手修一下」的改动。
+PLAIN_PROMPT = """生成一道 中等（需要多步推理或组合概念，5-10 分钟） 的 数据库系统 题目。
 
 要求：
 1. 题目是选择题或填空题
@@ -55,7 +56,7 @@ LEGACY_PROMPT = """生成一道 中等（需要多步推理或组合概念，5-1
   "explanation": "1NF 的定义就是要求所有属性值都是原子的..."
 }
 
-现在生成题目（返回纯 JSON，无额外文字）："""
+现在生成题目（只返回 JSON，不要任何解释）："""
 
 QUIZ_JSON = json.dumps(
     {
@@ -154,8 +155,8 @@ class _FakeZhipu:
 
 @pytest.mark.unit
 @pytest.mark.asyncio
-async def test_prompt_without_evidence_is_unchanged(monkeypatch):
-    """evidence=None：prompt 与改造前逐字一致，采样参数也没变。"""
+async def test_prompt_without_evidence_is_stable(monkeypatch):
+    """没有材料也没有知识点：prompt 与快照一致，采样参数是 0.7 / 2000（§4）。"""
     sent: list[dict] = []
     monkeypatch.setattr(module, "get_chat_client", lambda: _chat_client(sent))
 
@@ -164,15 +165,16 @@ async def test_prompt_without_evidence_is_unchanged(monkeypatch):
     )
 
     assert quiz["question"].startswith("时间片轮转")
-    assert sent[0]["messages"] == [{"role": "user", "content": LEGACY_PROMPT}]
+    assert sent[0]["messages"] == [{"role": "user", "content": PLAIN_PROMPT}]
     assert sent[0]["temperature"] == 0.7
-    assert sent[0]["max_tokens"] == 1000
+    # §4：1000 提到 2000，题干与解析被 max_tokens 截断的情况才会少
+    assert sent[0]["max_tokens"] == 2000
 
 
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_prompt_with_evidence_numbers_the_snippets(monkeypatch):
-    """evidence 非空：片段带编号进 prompt，并要求答案给出处编号。"""
+    """evidence 非空：片段带页码进 prompt，且明确不许在题干答案里写来源角标。"""
     sent: list[dict] = []
     monkeypatch.setattr(module, "get_chat_client", lambda: _chat_client(sent))
 
@@ -183,8 +185,10 @@ async def test_prompt_with_evidence_numbers_the_snippets(monkeypatch):
     prompt = sent[0]["messages"][0]["content"]
     assert "[1] 操作系统讲义 第 3 页：时间片轮转把 CPU 交给就绪队列队首" in prompt
     assert "[2] 操作系统讲义 第 7 页：死锁的四个必要条件" in prompt
-    assert "correct_answer 要给出来源编号" in prompt
-    assert prompt.endswith("现在生成题目（返回纯 JSON，无额外文字）：")
+    # §4 用户明确不要角标：prompt 反向要求，不许再让模型把 [1] 写进答案
+    assert "不要出现来源编号" in prompt
+    assert "要给出来源编号" not in prompt
+    assert prompt.endswith("现在生成题目（只返回 JSON，不要任何解释）：")
 
 
 # --------------------------------------------------------------------------

@@ -169,12 +169,21 @@ class QuizSetService:
             return result.rowcount or 0
 
     async def snapshot(self, set_id: str) -> dict:
-        """worker 用：按 id 读一行，不按 user 过滤（worker 没有「当前用户」）。"""
+        """worker 用：按 id 读一行，不按 user 过滤（worker 没有「当前用户」）。
+
+        比对外实体多几项 worker 才需要的字段（归属、来源、勾选的资料、方向）：
+        worker 只有这一行可用，出题范围与方向都必须随它一起拿到。
+        """
         async with self._session() as session:
             row = await session.get(QuizSet, self._parse_uuid(set_id, "试题集不存在"))
             if row is None:
                 raise NotFoundException("试题集不存在")
-            return _summary(row)
+            return {
+                **_summary(row),
+                "user_id": row.user_id,
+                "source_file_ids": row.source_file_ids,
+                "topic": row.topic,
+            }
 
     async def claimable_ids(self, auto_retry_limit: int) -> list[str]:
         """worker 每轮要看哪些套卡：待跑的，以及「失败但自动重试还没用完」的。
@@ -247,8 +256,16 @@ class QuizSetService:
         difficulty: Literal["easy", "medium", "hard"],
         source: Literal["material", "past_exam"] = "material",
         title: str | None = None,
+        file_ids: list[str] | None = None,
+        topic: str | None = None,
     ) -> dict:
-        """落一条 pending 套卡并立刻返回；生成交给后台（规格 §4）。"""
+        """落一条 pending 套卡并立刻返回；生成交给后台（规格 §4）。
+
+        `file_ids` 是接口已经校验并解析过的「这次用哪几份资料」（见
+        `services/quiz_generation_service.validate_file_ids`），这里只负责落库：
+        达 worker 的路上没有别的载体，`source_file_ids` 就是出题范围本身。
+        `topic` 同理——生成在另一个进程里跑，方向只有落库才能传过去。
+        """
         if not isinstance(requested_count, int) or not (
             1 <= requested_count <= MAX_REQUESTED_COUNT
         ):
@@ -259,6 +276,9 @@ class QuizSetService:
             raise BadRequestError(f"无效的来源：{source}")
         if difficulty not in DIFFICULTIES:
             raise BadRequestError(f"无效的难度：{difficulty}")
+        cleaned_topic = (topic or "").strip()
+        if len(cleaned_topic) > 200:
+            raise BadRequestError("方向不能超过 200 字")
 
         now = datetime.now(timezone.utc)
 
@@ -284,6 +304,8 @@ class QuizSetService:
                 origin="generated",
                 auto_retries_used=0,
                 created_at=now,
+                source_file_ids=[str(file_id) for file_id in file_ids] if file_ids else None,
+                topic=cleaned_topic or None,
             )
             session.add(row)
             await session.commit()
@@ -296,6 +318,7 @@ class QuizSetService:
             requested_count=requested_count,
             difficulty=difficulty,
             source=source,
+            files=len(file_ids or []),
         )
         return summary
 
@@ -320,11 +343,13 @@ class QuizSetService:
         return [_summary(row) for row in rows]
 
     async def detail(self, set_id: str, user_id: str) -> dict:
-        """套卡详情：卡片字段 + 题目列表 + 按套统计。
+        """套卡详情：卡片字段 + 题目列表 + 按套统计 + 这套覆盖的知识点。
 
         题目列表不带 correct_answer：作答前不给答案，与旧列表接口一致。
         每题的 `latest_attempt` 带该用户最后一次作答（答过才回显标准答案），
-        前端刷新页面靠它恢复「已答」状态。
+        前端刷新页面靠它恢复「已答」状态。每题还带 `knowledge_point_id`——它是
+        「这道题考哪个知识点」的唯一指向，知识点清单单独给一份（名字只在清单里
+        出现一次，不用每题重复一遍 chapter / point）。
         """
         async with self._session() as session:
             row = await self._load(session, set_id, user_id)
@@ -339,11 +364,13 @@ class QuizSetService:
 
             # 一次捞全这套的最后一次作答，再按 quiz_id 映射：逐题查就是 N+1
             latest = await _latest_attempts(session, row.id, user_id)
+            points = await _knowledge_points(session, row.id)
 
         data = _summary(row)
         data["quizzes"] = [_quiz_item(quiz, latest.get(str(quiz.id))) for quiz in quizzes]
         # 统计是同一份题目列表的投影，不另发 SQL：两套口径迟早会互相打脸
         data["stats"] = _set_stats(data["quizzes"])
+        data["knowledge_points"] = points
         return data
 
     async def rename(self, set_id: str, user_id: str, title: str) -> dict:
@@ -515,6 +542,8 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
 
     `latest_attempt` 是该用户在这道题上的最后一次作答，没答过是 None；标准答案
     只藏在这条记录里，答过之后才回显。前端拿它区分「答过」与「没答过」。
+
+    `knowledge_point_id` 指向详情里的 `knowledge_points`，凭常识出的老题是 null。
     """
     return {
         "id": str(quiz.id),
@@ -522,7 +551,38 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
         "difficulty": quiz.difficulty,
         "options": quiz.options,
         "latest_attempt": latest_attempt,
+        "knowledge_point_id": (
+            str(quiz.knowledge_point_id) if quiz.knowledge_point_id else None
+        ),
     }
+
+
+async def _knowledge_points(session, set_id) -> list[dict]:
+    """这套覆盖的知识点（提炼顺序）。派生值（出题数、正确率）不在这里算：
+    前端要的话按 `knowledge_point_id` 从题目列表数就是了，口径只留一处。"""
+    rows = (
+        await session.execute(
+            text(
+                """
+                SELECT id, file_id, page, chapter, point
+                FROM quiz_set_knowledge_points
+                WHERE set_id = :set_id
+                ORDER BY created_at, id
+                """
+            ),
+            {"set_id": set_id},
+        )
+    ).mappings().all()
+    return [
+        {
+            "id": str(row["id"]),
+            "file_id": str(row["file_id"]),
+            "page": row["page"],
+            "chapter": row["chapter"],
+            "point": row["point"],
+        }
+        for row in rows
+    ]
 
 
 async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:

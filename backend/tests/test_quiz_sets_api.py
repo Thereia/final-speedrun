@@ -23,6 +23,7 @@ import pytest
 from notebook_test_utils import (
     cleanup_user,
     db_available,
+    docx_bytes,
     fetch_scalar,
     headers_for,
     make_client,
@@ -51,10 +52,30 @@ def no_worker(monkeypatch):
     return _noop
 
 
-async def _create_notebook(client, headers, title="试题集接口") -> str:
+async def _create_notebook(client, headers, title="试题集接口", material=True) -> str:
+    """建笔记本并（默认）传一份课件。
+
+    课件是「按资料出题」的前置条件：没有可出题的课件时创建套卡会 400（§2.2），
+    所以除「没有资料」那条用例外，这里一律先传一份真的 docx（embedding 已 stub）。
+    """
     resp = await client.post("/api/notebooks", json={"title": title}, headers=headers)
     assert resp.status_code == 200, resp.text
-    return resp.json()["notebook_id"]
+    notebook_id = resp.json()["notebook_id"]
+    if material:
+        uploaded = await client.post(
+            f"/api/notebooks/{notebook_id}/files",
+            headers=headers,
+            data={"category": "material"},
+            files={
+                "file": (
+                    "操作系统.docx",
+                    docx_bytes(),
+                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                )
+            },
+        )
+        assert uploaded.status_code == 200, uploaded.text
+    return notebook_id
 
 
 async def _create_set(client, headers, notebook_id: str, **overrides) -> dict:
@@ -229,6 +250,11 @@ async def test_detail_returns_quizzes_and_stats(no_worker, monkeypatch, tmp_path
                     "correct": 0,
                     "accuracy": 0.0,
                 }
+                # 没有按资料出题的卡没有知识点：返回空数组而不是缺字段
+                assert body["knowledge_points"] == []
+                assert all(
+                    quiz["knowledge_point_id"] is None for quiz in body["quizzes"]
+                )
 
                 # 别人的套卡：404（不区分「存在但无权」）
                 denied = await client.get(
