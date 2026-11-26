@@ -45,7 +45,7 @@
 
 ## 二、当前状态
 
-- 后端默认 `pytest` **442 passed / ~14s**；`-m integration` **200 / ~64s**；前端 40 文件 / **337 条**；`vue-tsc` 与 `pnpm build` 通过。
+- 后端默认 `pytest` **442 passed / ~14s**；`-m integration` **203 / ~57s**；前端 40 文件 / **337 条**；`vue-tsc` 与 `pnpm build` 通过。
 - 浏览器用例：`quiz-history-verify`（13）、`quiz-sets-verify`（29，契约 mock）、`quiz-gen-materials-verify`（17）、`quiz-sets-real`（**真后端 + 真 LLM**，12）、`s2-page-images-verify`（4，契约 mock，页头「第 N 页 · 2 张图」）。
 - 真链路：UI 点生成 → **8.5s** 灰卡变完成卡 → 进详情页答题 → 统计更新；API `easy × 2` 12.1s 出 2/2。
 - 数据：迁移 020 已在共享库执行（8 套卡 / 24 道题全部拿到 `slot`，不变量 SQL 0 行），旧表旧列一行没删。
