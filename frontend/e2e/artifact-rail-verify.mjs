@@ -363,7 +363,7 @@ report('关闭后弹层消失', (await page.locator('.quiz-answer').count()) ===
 await page.locator('.artifact-rail__head .artifact-rail__generate').click()
 await page.waitForSelector('.quiz-generate', { timeout: 5000 })
 await page.locator('.quiz-generate__count').fill('3')
-await page.locator('.quiz-generate__difficulty', { hasText: '困难' }).click()
+// 难度下拉已经删掉（Q1 §5）：这里只剩数量与来源
 await page.waitForTimeout(200)
 await page.screenshot({ path: `${SHOT_DIR}/04-generate-form.png`, fullPage: true })
 
