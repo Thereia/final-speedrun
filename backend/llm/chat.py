@@ -123,18 +123,26 @@ class ChatClient:
         session_id: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        deadline_at: float | None = None,
+        stage: str = "chat",
     ) -> str:
         """调用 LLM 返回纯文本。
 
         temperature / max_tokens 由调用方按用途给（例如出题要 0.7 / 2000，
         问答走端点默认值）：这两个是采样参数，不该在这里定死成一套，
         否则换了用途就只能绕过本类自己拼 HTTP。
+
+        deadline_at 是**调用方**给的绝对预算（`time.monotonic()` 域）：
+        只有调用方知道「这次是用户在等还是后台在跑」。本单（R1.5 的 c1）
+        只先把参数接下来，行为改造在下一次提交。
         """
         content, _finish_reason = self.text_with_finish_reason(
             messages,
             session_id=session_id,
             temperature=temperature,
             max_tokens=max_tokens,
+            deadline_at=deadline_at,
+            stage=stage,
         )
         return content
 
@@ -145,6 +153,8 @@ class ChatClient:
         session_id: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
+        deadline_at: float | None = None,
+        stage: str = "chat",
     ) -> tuple[str, str | None]:
         """同 text()，但同时返回 finish_reason。
 
@@ -201,6 +211,9 @@ class ChatClient:
         tools: list[dict],
         *,
         session_id: str | None = None,
+        deadline_at: float | None = None,
+        first_token_deadline_at: float | None = None,
+        stage: str = "chat",
     ) -> Iterator[tuple[str, object]]:
         """边流式出字、边收集工具调用。
 
@@ -245,7 +258,12 @@ class ChatClient:
             yield "tool_calls", [calls[i] for i in sorted(calls)]
 
     def json(
-        self, messages: list | str, *, session_id: str | None = None
+        self,
+        messages: list | str,
+        *,
+        session_id: str | None = None,
+        deadline_at: float | None = None,
+        stage: str = "chat",
     ) -> dict[str, Any]:
         """调用 LLM 并要求返回 JSON 对象，直接解析成 dict。"""
         if isinstance(messages, str):

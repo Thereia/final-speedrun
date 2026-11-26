@@ -23,13 +23,20 @@ NTP 回拨会让「还剩 5 分钟」突然变成一个负数，或者反过来�
 业务层只可能看到 `UpstreamError`（503）或 `DeadlineExceeded`（504），都是
 `AppException`；SDK 的异常族（openai / 智谱 / httpx）一律在这里转掉，并用
 `raise ... from exc` 保住原始栈。
+
+## 观测
+
+`set_listener()` 装一个回调，每次尝试发一条 `{kind, stage, attempt, duration_ms,
+outcome, retried, deadline_remaining_ms}`。有了 `duration_ms`，「210s 够不够」
+才不是靠猜的（docs/spec-r15-unified-model-calls.md §4 末段的回填表）。
+观测点不做任何业务判断，坏了也不许影响调用本身。
 """
 
 from __future__ import annotations
 
 import random
 import time
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, NoReturn, TypeVar
 
 import httpx
 import structlog
@@ -57,6 +64,52 @@ BACKOFF_JITTER_S = 0.3
 # 分类结果只有两种：值得再试一次，和不值得
 RETRY = "retry"
 FATAL = "fatal"
+
+# 观测记录的两档粒度。
+# attempt：一次「同一个请求再发一次」的尝试，预算与退避都是按它算的；
+# span：一次跨了多次尝试的整段调用（流式、批量），只有调用方自己知道它从哪开始。
+KIND_ATTEMPT = "attempt"
+KIND_SPAN = "span"
+
+# 观测点：默认不装。装了以后每次尝试 / 每段调用都发一条记录。
+_listener: Callable[[dict[str, Any]], None] | None = None
+
+
+def set_listener(fn: Callable[[dict[str, Any]], None] | None) -> None:
+    """安装（或卸载）观测点；传 None 表示不要了。
+
+    回调里不许做业务判断（不许改返回值、不许抛）——它只该把记录写进日志/指标。
+    `_emit` 仍然会兜一层异常，观测点坏掉不能反过来把模型调用搞挂。
+    """
+    global _listener
+    _listener = fn
+
+
+def observe_span(
+    *,
+    stage: str,
+    started_at: float,
+    outcome: str,
+    attempts: int = 1,
+    deadline_at: float | None = None,
+) -> None:
+    """发一条「整段调用」记录：只有跨多次尝试的调用方需要调它。
+
+    单次请求的方法不用调——`call_with_policy` 每次尝试已经发过一条，两者会重复。
+    流式与批量是例外：policy 只看得到「开流 + 首字」或「一批」，看不到整段，
+    而「单次流 210s 够不够」「整批 embedding 120s 够不够」问的正是整段。
+    """
+    _emit(
+        {
+            "kind": KIND_SPAN,
+            "stage": stage,
+            "attempt": attempts,
+            "duration_ms": round((time.monotonic() - started_at) * 1000, 1),
+            "outcome": outcome,
+            "retried": attempts > 1,
+            "deadline_remaining_ms": _remaining_ms(deadline_at),
+        }
+    )
 
 # 连接层与超时类异常：与状态码无关，一律值得再试。
 # 两个 SDK 各有一套同名异常且都不继承 httpx，所以只能逐个点名；
@@ -122,11 +175,20 @@ def call_with_policy(
     for attempt in range(1, MAX_ATTEMPTS + 1):
         _require_time_left(deadline_at, stage=stage, attempt=attempt, cause=last_exc)
 
+        started_at = time.monotonic()
         try:
             result = fn(*args, **kwargs)
         except Exception as exc:  # noqa: BLE001 —— 要不要重试由 classify() 说了算
             last_exc = exc
             if classify(exc) == FATAL:
+                _record_attempt(
+                    stage=stage,
+                    attempt=attempt,
+                    started_at=started_at,
+                    outcome="fatal",
+                    retried=False,
+                    deadline_at=deadline_at,
+                )
                 logger.error(
                     "upstream_call_failed",
                     stage=stage,
@@ -135,13 +197,37 @@ def call_with_policy(
                     error=str(exc)[:200],
                 )
                 raise UpstreamError(_message(stage, exc, attempt)) from exc
+            _record_attempt(
+                stage=stage,
+                attempt=attempt,
+                started_at=started_at,
+                outcome="error",
+                retried=attempt < MAX_ATTEMPTS,
+                deadline_at=deadline_at,
+            )
         else:
             try:
                 if validate is not None:
                     validate(result)
             except Exception as exc:  # noqa: BLE001 —— 形状不对 = 上游回了半截
                 last_exc = exc
+                _record_attempt(
+                    stage=stage,
+                    attempt=attempt,
+                    started_at=started_at,
+                    outcome="invalid",
+                    retried=attempt < MAX_ATTEMPTS,
+                    deadline_at=deadline_at,
+                )
             else:
+                _record_attempt(
+                    stage=stage,
+                    attempt=attempt,
+                    started_at=started_at,
+                    outcome="ok",
+                    retried=False,
+                    deadline_at=deadline_at,
+                )
                 return result
 
         logger.warning(
@@ -156,9 +242,65 @@ def call_with_policy(
     raise UpstreamError(_message(stage, last_exc, MAX_ATTEMPTS)) from last_exc
 
 
+def translate(exc: BaseException, *, stage: str, attempts: int = 1) -> NoReturn:
+    """把 SDK 异常翻成业务异常，**不重试**。
+
+    只给「没有第二次机会」的地方用：流式首字已经吐给用户之后，重放会在界面上
+    出现两遍同一句话。重试语义在 `call_with_policy` 里，这里只是翻译 + 记账。
+    """
+    logger.error(
+        "upstream_call_failed",
+        stage=stage,
+        attempt=attempts,
+        retryable=classify(exc) == RETRY,
+        error=str(exc)[:200],
+    )
+    raise UpstreamError(_message(stage, exc, attempts)) from exc
+
+
 # ----------------------------------------------------------------------
 # 内部
 # ----------------------------------------------------------------------
+
+
+def _record_attempt(
+    *,
+    stage: str,
+    attempt: int,
+    started_at: float,
+    outcome: str,
+    retried: bool,
+    deadline_at: float | None,
+) -> None:
+    """一次尝试的记录：花了多久、成没成、还会不会再试、还剩多少预算。"""
+    _emit(
+        {
+            "kind": KIND_ATTEMPT,
+            "stage": stage,
+            "attempt": attempt,
+            "duration_ms": round((time.monotonic() - started_at) * 1000, 1),
+            "outcome": outcome,
+            "retried": retried,
+            "deadline_remaining_ms": _remaining_ms(deadline_at),
+        }
+    )
+
+
+def _emit(record: dict[str, Any]) -> None:
+    """把一条记录交给观测点；没人装、观测点坏了，都只是少一条日志。"""
+    listener = _listener
+    if listener is None:
+        return
+    try:
+        listener(record)
+    except Exception as exc:  # noqa: BLE001 —— 观测不许反过来打断调用
+        logger.warning("model_call_listener_failed", error=str(exc)[:200])
+
+
+def _remaining_ms(deadline_at: float | None) -> float | None:
+    """还剩多少毫秒（没给预算就是 None），供观测记录用。"""
+    remaining = _remaining(deadline_at)
+    return None if remaining is None else round(remaining * 1000, 1)
 
 
 def _status_code(exc: BaseException) -> int | None:

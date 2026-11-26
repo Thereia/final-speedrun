@@ -172,7 +172,42 @@ def test_embed_batch_short_return_is_reported_with_counts(monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# 2. 入库：短返 = 任务失败 + 不写文件（改前红）
+# 2. 观测：每次尝试一条、整批一条（预算数字的实测来源）
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_embedding_calls_are_observed(monkeypatch):
+    """检索 1 次 + 入库 2 批：每批一条 attempt 记录，整批再加一条 span 记录。
+
+    span 存在的原因：policy 的粒度是「一批」，「整批 120s 够不够」问的是累计耗时，
+    只有一个看得到整批起止点的地方能给出这个数。
+    """
+    from llm import policy
+
+    _patch_backoff(monkeypatch)
+    records: list[dict] = []
+    policy.set_listener(records.append)
+    try:
+        service, api = _service(monkeypatch, [None])
+        service.embed_text("检索词")
+        # BATCH_SIZE = 25：50 段正好两批
+        service.embed_batch([f"第 {index} 段" for index in range(50)])
+    finally:
+        policy.set_listener(None)
+
+    assert len(api.calls) == 3, "检索 1 次 + 入库 2 批"
+    attempts = [r for r in records if r["kind"] == policy.KIND_ATTEMPT]
+    spans = [r for r in records if r["kind"] == policy.KIND_SPAN]
+    assert len(attempts) == 3
+    assert [r["stage"] for r in attempts] == ["embedding"] * 3
+    assert len(spans) == 1
+    assert spans[0]["attempt"] == 2, "整批记录要写清跨了几批"
+    assert all(r["duration_ms"] >= 0 for r in records)
+
+
+# --------------------------------------------------------------------------
+# 3. 入库：短返 = 任务失败 + 不写文件（改前红）
 # --------------------------------------------------------------------------
 
 
@@ -242,9 +277,8 @@ async def test_embed_batch_short_return_fails_and_writes_nothing(monkeypatch, tm
 
 
 # --------------------------------------------------------------------------
-# 3. 检索不阻塞事件循环（改前红）
+# 4. 检索不阻塞事件循环（改前红）
 # --------------------------------------------------------------------------
-
 
 @pytest.mark.unit
 @pytest.mark.asyncio

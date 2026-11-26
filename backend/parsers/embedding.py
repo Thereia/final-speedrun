@@ -15,7 +15,7 @@ import httpx
 import structlog
 
 from config import create_zhipu_client
-from llm.policy import call_with_policy
+from llm.policy import call_with_policy, observe_span
 
 logger = structlog.get_logger()
 
@@ -67,6 +67,9 @@ class EmbeddingService:
 
         每批一次调用、一次重试预算；整批共用一个 deadline（`EMBED_BUDGET_S * 批数`），
         免得一批卡住就把后面所有批次的预算吃光。
+
+        整批的耗时另发一条 span 记录：policy 只看得到「一批」，「120s 够不够」
+        问的是整批（docs/spec-r15-unified-model-calls.md §4 末段）。
         """
         all_embeddings: List[List[float]] = []
         batches = [
@@ -74,6 +77,7 @@ class EmbeddingService:
             for i in range(0, len(texts), self.BATCH_SIZE)
         ]
         deadline_at = time.monotonic() + EMBED_BUDGET_S * max(len(batches), 1)
+        started_at = time.monotonic()
 
         for batch_index, batch in enumerate(batches):
             response = call_with_policy(
@@ -97,6 +101,13 @@ class EmbeddingService:
                 total=len(texts),
             )
 
+        observe_span(
+            stage="embedding",
+            started_at=started_at,
+            outcome="ok",
+            attempts=len(batches),
+            deadline_at=deadline_at,
+        )
         return all_embeddings
 
 

@@ -656,11 +656,12 @@ class QuizGenerationService:
         预算一次给够（32000，见 `_LLM_MAX_TOKENS`），这里不玩「翻倍」那一套：
         重试的唯一理由是网关偶发（正文为空、回了一半就断），不是钱不够。
 
-        每次调用都记一条 `quiz_llm_call`（stage / 预算 / finish_reason / 正文长度）：
-        没有这几个数字，「又截断了」只能靠猜。
+        每次调用都记一条 `quiz_llm_call`（stage / 预算 / finish_reason / 正文长度 /
+        耗时）：没有这几个数字，「又截断了」「是不是慢网关」只能靠猜。
         """
         client = get_chat_client()
         for attempt in (1, 2):
+            started_at = time.monotonic()
             content, finish_reason = await asyncio.to_thread(
                 client.text_with_finish_reason,
                 [{"role": "user", "content": prompt}],
@@ -675,6 +676,8 @@ class QuizGenerationService:
                 max_tokens=budget,
                 finish_reason=finish_reason,
                 content_len=len(content or ""),
+                # 一次调用花了多久：单题「150s / 540s」这两个预算的实测来源
+                duration_ms=round((time.monotonic() - started_at) * 1000, 1),
             )
             try:
                 return _parse_json_payload(

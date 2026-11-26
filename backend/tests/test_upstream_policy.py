@@ -247,6 +247,74 @@ def test_remaining_budget_is_rechecked_before_every_attempt(monkeypatch, sleeps)
 
 
 # --------------------------------------------------------------------------
+# 观测点：每次尝试一条记录（预算数字的唯一实测来源）
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def records():
+    """装一个观测点收集记录，用完摘掉（别把别的用例的调用也记进来）。"""
+    collected: list[dict] = []
+    policy.set_listener(collected.append)
+    try:
+        yield collected
+    finally:
+        policy.set_listener(None)
+
+
+def test_listener_sees_every_attempt_and_does_not_change_the_result(records, sleeps):
+    """429 两次后成功：三条 attempt 记录，且返回值与不装观测点时一模一样。"""
+    calls: list[int] = []
+
+    def fn():
+        calls.append(1)
+        if len(calls) < 3:
+            raise _status_error(429)
+        return "ok"
+
+    result = policy.call_with_policy(
+        fn, deadline_at=time.monotonic() + 5, stage="embedding"
+    )
+
+    assert result == "ok"
+    attempts = [r for r in records if r["kind"] == policy.KIND_ATTEMPT]
+    assert [r["attempt"] for r in attempts] == [1, 2, 3]
+    assert [r["outcome"] for r in attempts] == ["error", "error", "ok"]
+    assert [r["retried"] for r in attempts] == [True, True, False]
+    for record in attempts:
+        assert record["stage"] == "embedding"
+        # 时长与剩余预算是「210s / 150s / 120s 该给多少」的实测依据
+        assert record["duration_ms"] >= 0
+        assert record["deadline_remaining_ms"] > 0
+
+
+def test_listener_sees_the_fatal_attempt(records, sleeps):
+    """不可重试的错误也记一条：否则「一次 4xx 直接失败」在数据里是不存在的。"""
+
+    def fn():
+        raise _status_error(400)
+
+    with pytest.raises(UpstreamError):
+        policy.call_with_policy(fn, deadline_at=None, stage="chat")
+
+    assert [r["outcome"] for r in records] == ["fatal"]
+    assert records[0]["retried"] is False
+
+
+def test_a_broken_listener_never_breaks_the_call():
+    """观测点自己抛异常：调用照常返回，只是少一条日志。"""
+
+    def boom(_record):
+        raise RuntimeError("观测点坏了")
+
+    policy.set_listener(boom)
+    try:
+        assert policy.call_with_policy(lambda: "ok", deadline_at=None, stage="test") == "ok"
+    finally:
+        policy.set_listener(None)
+
+
+# --------------------------------------------------------------------------
 # 调用方：难度校验（GLM）也走同一套边界
 # --------------------------------------------------------------------------
 
