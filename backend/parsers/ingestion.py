@@ -9,10 +9,11 @@ from domain import FILE_CATEGORY_EXAM, FILE_CATEGORY_MATERIAL
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+import asyncio
 import uuid
 import structlog
 
-from exceptions import ValidationError
+from exceptions import UpstreamError, ValidationError
 
 logger = structlog.get_logger()
 
@@ -100,12 +101,21 @@ class FileIngestionService:
             ) from exc
 
         texts = [chunk.content for chunk in parsed.chunks]
-        # 试卷不向量化：省掉一次 embed_batch（大文件可能几十段）
+        # 试卷不向量化：省掉一次 embed_batch（大文件可能几十段）。
+        # 课件走 to_thread：embedding 是**同步** SDK 调用，直接在协程里跑会把整个
+        # 事件循环按住（对话流式输出、别的请求一起等），一条慢请求就是全站卡住。
         embeddings = (
             [None] * len(texts)
             if category == FILE_CATEGORY_EXAM
-            else self.embedding_service.embed_batch(texts)
+            else await asyncio.to_thread(self.embedding_service.embed_batch, texts)
         )
+        # 双保险：embedding 服务自己已断言过条数，这里再断言一次是因为下面那个
+        # zip() 少返就**静默丢尾块**——文件照入库、chunk_count 还是全量，用户以为
+        # 存进去了，检索却永远少最后几页。
+        if len(embeddings) != len(texts):
+            raise UpstreamError(
+                f"向量条数与切片数不一致：{len(embeddings)} 条向量 vs {len(texts)} 段正文"
+            )
 
         async with self._session() as session:
             session.add(
@@ -169,7 +179,10 @@ class FileIngestionService:
 
         `file_ids` 给了就只在这些文件里检索（出题时用户勾选的资料）；None 不限定。
         """
-        query_vector = self.embedding_service.embed_text(query)
+        # 同样是同步 SDK 调用：塞进线程，别让一次检索把事件循环按住
+        query_vector = await asyncio.to_thread(
+            self.embedding_service.embed_text, query
+        )
         return await self.vector_store.search(
             query_vector,
             notebook_id=notebook_id,

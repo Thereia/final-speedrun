@@ -115,7 +115,7 @@ def get_chat_client() -> "ChatClient":
 
 
 
-def create_zhipu_client() -> ZhipuAI:
+def create_zhipu_client(timeout: httpx.Timeout | None = None) -> ZhipuAI:
     """创建 ZhipuAI 客户端，并禁用 httpx 读取系统代理配置。
 
     httpx 默认 trust_env=True，构造 Client 时会调用 urllib.request.getproxies()
@@ -123,8 +123,13 @@ def create_zhipu_client() -> ZhipuAI:
     字面量 [::1]，httpx 的 URLPattern 会把它误解析成端口号，直接抛
     httpx.InvalidURL: Invalid port ':1]'。传 trust_env=False 的 Client 后，
     httpx 完全不读环境代理，规避该问题（智谱 API 为国内直连，无需代理）。
+
+    Args:
+        timeout: 单独的超时。不传就是 SDK 默认量级（连接 8s、读写 300s）。
+            embedding 传短超时：它是同步调用、跑在线程池里，一条 300s 的慢请求
+            会长期占住一个线程（见 parsers/embedding.py 的 EMBED_TIMEOUT）。
     """
     return ZhipuAI(
         api_key=get_settings().zhipu_api_key,
-        http_client=httpx.Client(trust_env=False, timeout=ZHIPU_TIMEOUT),
+        http_client=httpx.Client(trust_env=False, timeout=timeout or ZHIPU_TIMEOUT),
     )
