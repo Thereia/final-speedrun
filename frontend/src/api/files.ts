@@ -95,3 +95,31 @@ export async function setNotebookFileEnabled(
 ): Promise<void> {
   await http.patch(`/notebooks/${notebookId}/files/${fileId}`, { enabled })
 }
+
+/** 某一页有几张图（页号 1 起） */
+export interface FilePageImageCount {
+  page_number: number
+  count: number
+}
+
+/**
+ * 这份 PDF 哪些页有图、各几张（S2）。
+ *
+ * `scanned=false` 表示这份文件**没抽过图**（S2 之前入库的老文件）：原文预览那里
+ * 什么都不显示——「没抽过」不许演成「0 张图」。只提供「有图」这个事实，不给图片
+ * 字节：图是给将来的多模态用的，不是给现在的 UI 用的。
+ */
+export interface FilePageImages {
+  scanned: boolean
+  pages: FilePageImageCount[]
+}
+
+export async function fetchFilePageImages(
+  notebookId: string,
+  fileId: string,
+): Promise<FilePageImages> {
+  const { data } = await http.get<FilePageImages>(
+    `/notebooks/${encodeURIComponent(notebookId)}/files/${encodeURIComponent(fileId)}/page-images`,
+  )
+  return data
+}
