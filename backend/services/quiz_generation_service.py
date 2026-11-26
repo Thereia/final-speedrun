@@ -102,31 +102,44 @@ _QUIZ_EXAMPLE_BLOCK = """
 # 知识点提炼 prompt（§3.2 的草稿 + 两条可选引导：出题方向、学生最近在学什么）。
 # 「必须出自片段、不许造词」是硬约束：纯关键词枚举会漏掉「讲了但没写进标题」的概念，
 # 而放开自由发挥就等于又回到凭常识出题。
+#
+# 为什么让模型回 `fragment` 编号而不是 `file_id`：真实链路上模型只见过片段正文，
+# 从没见过文件 UUID（prompt 里的 `"..."` 是占位符），回显 file_id 只能靠编——实测
+# 就是这么把 5 个知识点全丢光的。小整数是它答得住的东西。
 _EXTRACTION_PROMPT_TEMPLATE = """你在帮老师根据课件出题。下面是同一门课的课件片段。
 {topic_hint}{session_hint}
 {excerpts}
 
 请提取这些片段里**明确讲到**的知识点，返回 JSON：
 {{"knowledge_points": [
-  {{"file_id": "...", "page": 3, "chapter": "语法分析", "point": "LL(1) 判定条件"}}
+  {{"fragment": 1, "chapter": "语法分析", "point": "LL(1) 判定条件"}}
 ]}}
 
 约束：
 1. point 是一个短语（不超过 15 字），必须是片段里真实出现的概念，不要造新名词
 2. 每个片段最多提炼 2 个知识点；片段没有明确概念就跳过它
 3. chapter 用文件名或片段里的章节标题，判断不出来就给 "未标注"
-4. 只返回 JSON，不要解释"""
+4. fragment 是上面 [片段 N] 的编号，只能取 1 到 {fragment_count}，不要自己编
+5. 只返回 JSON，不要解释"""
 
 # 难度校验用哪个模型：这是端点上的模型名，换校验模型只改这里
 _GLM_VERIFY_MODEL = "glm-4"
 
-# 沿用改造前的 temperature 0.7；max_tokens 由 1000 提到 2000（§4：截断率要降下来）
+# 沿用改造前的 temperature 0.7
 _GENERATION_TEMPERATURE = 0.7
-_GENERATION_MAX_TOKENS = 2000
 
-# 提炼是「抄片段里的概念」，温度压低、输出短，省额度也更稳
+# 提炼是「抄片段里的概念」，温度压低，输出短，省额度也更稳
 _EXTRACTION_TEMPERATURE = 0.3
-_EXTRACTION_MAX_TOKENS = 1000
+
+# 一次 LLM 调用的 budget（思考 + 正文共享）。
+#
+# 本机网关是推理型模型：`max_tokens` 不是「正文上限」，而是「思考 + 正文」的总
+# 预算，思考长度不设上限。2000 在真实链路上被思考吃光过（实测 content_len=0、
+# finish_reason=length、知识点一个都没提炼出来）。
+#
+# 用户 2026-11-26 明确：别为几分钱卡预算。一次给够 32000，`_ask_json` 里那条
+# 「重试一次」是为了兜网关偶发，不是为了省钱。
+_LLM_MAX_TOKENS = 32000
 
 # 每个文件取几段（§3.1 的 N）。默认 5：够覆盖一章，又不至于让提炼 prompt 爆掉
 SAMPLED_SEGMENTS = 5
@@ -144,9 +157,12 @@ EVIDENCE_PER_POINT = 2
 # 防重复用的已出题干最多带几道（只带最近的：再多就把支撑片段挤没了）
 _MAX_AVOID_QUESTIONS = 20
 
-# 片段进提炼 prompt 时每段最多留多少字：整段塞进去会让「每片段最多 2 个概念」
-# 这条约束被长段落淹没
-_EXCERPT_CHARS = 800
+# 片段进 prompt 时每段最多留多少字（提炼与出题两个阶段共用）。
+#
+# 只裁「塞进 prompt 的字数」，不动抽样：抽样要的是页码覆盖面，prompt 要的是
+# 「够模型认出概念的那一段话」。给到 1500：课件里的表格、公式、推导常被切在
+# 句中，裁太狠会留下半句没意义的文本（500 字那版就是这么坑的）。
+_EXCERPT_CHARS = 1500
 
 # 会话上下文（§3.4）：只看最近这么多条消息，只回填最有用的那一小截
 _CONTEXT_MESSAGES = 20
@@ -203,11 +219,24 @@ def _evidence_items(evidence: list[dict] | None) -> list[dict]:
     return items
 
 
+def _trim(text_body: str | None, limit: int = _EXCERPT_CHARS) -> str:
+    """把要进 prompt 的正文裁到上限，超出加省略号。
+
+    裁剪只发生在「渲染 prompt」这一步：数据库里的 chunk 全文不动，抽样也不动，
+    所以页码覆盖与来源追溯到原始片段都不受影响。
+    """
+    content = (text_body or "").strip()
+    if len(content) <= limit:
+        return content
+    return content[:limit] + "…"
+
+
 def _render_evidence_block(items: list[dict]) -> str:
     """片段列表 → prompt 里的一段编号材料；没有材料时返回空串（prompt 不加料）。
 
     编号只活在 prompt 里：它是给模型看的「这几段是不同位置」，不是让答案去引用
     的角标——题干与答案里出现 [1] 这类编号是用户明确不要的（§4）。
+    正文按 `_EXCERPT_CHARS` 裁剪：整页课件塞进去，推理模型的思考会把预算吃光。
     """
     if not items:
         return ""
@@ -216,7 +245,7 @@ def _render_evidence_block(items: list[dict]) -> str:
         page = item["page_number"]
         title = item["doc_title"] or "资料"
         where = f"{title} 第 {page} 页" if page is not None else title
-        lines.append(f"[{number}] {where}：{item['text']}")
+        lines.append(f"[{number}] {where}：{_trim(item['text'])}")
     return "\n参考片段：\n" + "\n".join(lines) + "\n"
 
 
@@ -249,6 +278,9 @@ def _render_grounding_requirement(
 
     以前这里是「correct_answer 要给出来源编号（如 [1]）」——用户在 2026-11-26 明确
     不要题干和答案里出现角标，所以改成反向要求：不许写编号，也不许写「根据片段」。
+
+    只有片段、没有知识点时（降级路径）再加一条「必须基于片段」：真实链路上少了
+    这条，模型会拿片段当摆设、按兜底主题（数据库）出题，题目跟课件毫无关系。
     """
     lines: list[str] = []
     if knowledge_point:
@@ -259,20 +291,32 @@ def _render_grounding_requirement(
         lines.append(
             f"{len(lines) + 3}. 题干与答案里不要出现来源编号（不要写 [1] 这类角标），也不要写「根据片段」"
         )
+        if not knowledge_point:
+            lines.append(
+                f"{len(lines) + 3}. 题目必须落在上面片段讲到的内容上，不要用课件之外的知识凑题"
+            )
     return "\n".join(lines) + "\n" if lines else ""
 
 
-def _render_topic_hint(topic: str | None, knowledge_point: dict | None) -> str:
+def _render_topic_hint(
+    topic: str | None, knowledge_point: dict | None, items: list[dict]
+) -> str:
     """开头那句「生成一道 … 的 ?? 题目」里的 ??。
 
-    按知识点出题时用知识点所在章节（「的 语法分析 题目」）；没有知识点时才用
-    调用方给的方向，最后才落到兜底的「数据库系统」——否则一门操作系统的课件
-    会被写成「的 数据库系统 题目」。
+    优先级：知识点所在章节 → 调用方给的方向 → 「课件片段」（有片段没知识点，
+    即降级路径）→ 兜底的「数据库系统」（凭常识出题）。
+
+    有片段时绝不能落回「数据库系统」：真实链路上就是这样给编译原理的课件出了一道
+    「关系数据库中主键约束」的题。
     """
     if knowledge_point:
         chapter = (knowledge_point.get("chapter") or "").strip()
         return chapter if chapter and chapter != "未标注" else "课件"
-    return f"主题：{topic}" if topic else _DEFAULT_TOPIC
+    if topic:
+        return f"主题：{topic}"
+    if items:
+        return "课件片段"
+    return _DEFAULT_TOPIC
 
 
 def _render_quiz_prompt(
@@ -287,7 +331,7 @@ def _render_quiz_prompt(
     items = _evidence_items(evidence)
     return _QUIZ_PROMPT_TEMPLATE.format(
         difficulty_desc=_DIFFICULTY_DESCRIPTIONS[difficulty],
-        topic_hint=_render_topic_hint(topic, knowledge_point),
+        topic_hint=_render_topic_hint(topic, knowledge_point, items),
         knowledge_point_block=_render_knowledge_point_block(knowledge_point),
         evidence_block=_render_evidence_block(items),
         avoid_block=_render_avoid_block(avoid_questions),
@@ -297,11 +341,8 @@ def _render_quiz_prompt(
 
 
 def _excerpt(row: dict) -> str:
-    """片段进提炼 prompt 的一小段正文（超长截断，末尾留省略号）。"""
-    content = (row.get("content") or "").strip()
-    if len(content) <= _EXCERPT_CHARS:
-        return content
-    return content[:_EXCERPT_CHARS] + "…"
+    """片段进提炼 prompt 的那一小段正文（超长截断，末尾留省略号）。"""
+    return _trim(row.get("content"))
 
 
 def _render_extraction_prompt(
@@ -333,6 +374,7 @@ def _render_extraction_prompt(
         topic_hint=topic_hint,
         session_hint=session_hint,
         excerpts="\n\n".join(excerpts),
+        fragment_count=len(chunks),
     )
 
 
@@ -387,23 +429,35 @@ def _parse_json_payload(
     )
 
 
+def _page_from_raw(value: object) -> int | None:
+    """模型给的页码：能转成整数就用，不能就当没给。"""
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
 def _normalize_points(
     payload: dict,
     chunks: list[dict],
 ) -> list[dict]:
     """模型给的知识点 → 可落库的行；不合格的全部丢掉。
 
-    模型会编 file_id、编页码、一个片段吐五个概念。这里逐条收口：
+    定位知识点用的是 **fragment 编号**（`[片段 N]` 里的 N），文件与页码由服务端
+    从那一行片段里取：
 
-    - `file_id` 必须在本次样本里；编不出来就给不出去，落库时 file_id 是 NOT NULL
-    - DOCX 的片段没有页，`page` 强制 NULL（不要造一个页码出来）
+    - 模型只见过片段正文，没见过文件 UUID；让它回显 file_id 只能靠编（真实链路
+      上就把 5 个知识点全丢光了）。小整数它答得住。
+    - `file_id` + `page` 仍接受（别处来的人工输入可用），但同样必须落在样本里。
+    - 按片段定位时页码以**片段自己的页**为准（模型写错页码不该把知识点挂错页）；
+      DOCX 没有页，`page` 恒 NULL。
     - `point` / `chapter` 按列宽截断，空 point 丢掉
     - 同一文件同一页最多 2 个（§3.2 的硬约束），同 (文件, 短语) 去重
     """
-    by_id = {str(chunk["file_id"]): chunk for chunk in chunks}
-    paged_files = {
-        str(chunk["file_id"]) for chunk in chunks if chunk.get("page_number") is not None
+    by_fragment = {
+        number: chunk for number, chunk in enumerate(chunks, start=1)
     }
+    by_file = {str(chunk["file_id"]): chunk for chunk in chunks}
 
     kept: list[dict] = []
     seen: set[tuple[str, str]] = set()
@@ -415,19 +469,26 @@ def _normalize_points(
         point = str(raw.get("point") or "").strip()
         if not point:
             continue
-        file_id = str(raw.get("file_id") or "").strip()
-        if file_id not in by_id:
-            continue
 
-        page = raw.get("page")
-        if file_id not in paged_files:
-            page = None
+        chunk = None
+        page = None
+        try:
+            fragment = int(raw.get("fragment"))
+        except (TypeError, ValueError):
+            fragment = None
+        if fragment is not None:
+            # 按片段定位：页码以片段自己的页为准（模型写错页码不该挂错页）
+            chunk = by_fragment.get(fragment)
+            if chunk is not None:
+                page = chunk.get("page_number")
         else:
-            try:
-                page = int(page)
-            except (TypeError, ValueError):
-                page = None
-
+            # 老的 file_id + page 寻址：页码信调用方，缺了才用片段的页
+            chunk = by_file.get(str(raw.get("file_id") or "").strip())
+            if chunk is not None:
+                page = _page_from_raw(raw.get("page")) or chunk.get("page_number")
+        if chunk is None:
+            continue
+        file_id = str(chunk["file_id"])
         chapter = str(raw.get("chapter") or "").strip() or "未标注"
         point = point[:200]
         chapter = chapter[:200]
@@ -572,6 +633,56 @@ class QuizGenerationService:
             return uuid.UUID(str(value))
         except (ValueError, AttributeError, TypeError):
             raise NotFoundException(message)
+
+    async def _ask_json(
+        self,
+        prompt: str,
+        *,
+        stage: str,
+        session_id: str | None,
+        temperature: float,
+        budget: int = _LLM_MAX_TOKENS,
+    ) -> dict:
+        """调一次模型并解析 JSON；不成的话**同一个预算再试一次**，然后交给上层降级。
+
+        预算一次给够（32000，见 `_LLM_MAX_TOKENS`），这里不玩「翻倍」那一套：
+        重试的唯一理由是网关偶发（正文为空、回了一半就断），不是钱不够。
+
+        每次调用都记一条 `quiz_llm_call`（stage / 预算 / finish_reason / 正文长度）：
+        没有这几个数字，「又截断了」只能靠猜。
+        """
+        client = get_chat_client()
+        for attempt in (1, 2):
+            content, finish_reason = await asyncio.to_thread(
+                client.text_with_finish_reason,
+                [{"role": "user", "content": prompt}],
+                session_id=session_id,
+                temperature=temperature,
+                max_tokens=budget,
+            )
+            logger.info(
+                "quiz_llm_call",
+                stage=stage,
+                attempt=attempt,
+                max_tokens=budget,
+                finish_reason=finish_reason,
+                content_len=len(content or ""),
+            )
+            try:
+                return _parse_json_payload(
+                    content, stage=stage, finish_reason=finish_reason
+                )
+            except ValidationError:
+                if attempt == 2:
+                    raise
+                logger.warning(
+                    "quiz_llm_retry",
+                    stage=stage,
+                    attempt=attempt,
+                    max_tokens=budget,
+                    finish_reason=finish_reason,
+                    content_len=len(content or ""),
+                )
 
     # ------------------------------------------------------------------
     # 1. 入参校验（接口层在落库前调用）
@@ -792,32 +903,63 @@ class QuizGenerationService:
         file_ids: list[str],
         count: int,
         topic: str | None = None,
-    ) -> list[dict]:
+    ) -> dict:
         """一套卡开跑前的资料上下文：抽样 → 知识点 → 出题计划。
 
+        知识点提炼失败（模型把预算全花在思考上、回不了 JSON、或一个概念都没提炼
+        出来）**不抛异常**：降级成「按抽样片段直接出题」，题目没有知识点指向，
+        用户至少能拿到题 —— 一张卡出 0 道是最差的结果。
+
         Returns:
-            `[{"knowledge_point": {...}, "evidence": [...]}, ...]`，第 i 项就是第 i 道
-            题的出题依据。长度可能小于 `count`（知识点不够时按 §8 少出题，不硬造）
+            `{"sources": [{knowledge_point|None, evidence}, ...], "note": str|None}`。
+            `sources` 第 i 项就是第 i 道题的出题依据，长度可能小于 `count`
+            （知识点不够时按 §8 少出题，不硬造）；`note` 是降级说明，没有降级就是 None
         """
         chunks = await self.sample_chunks(
             notebook_id=notebook_id, user_id=user_id, file_ids=file_ids
         )
         if not chunks:
+            # 连片段都没有：这已经不是「降级」的问题，是勾选的资料根本没切块/没向量
             raise ValidationError("勾选的资料里没有可用的片段（可能还没向量化）")
 
         points = await self._load_points(set_id)
+        note: str | None = None
         if not points:
             # 上下文只喂给提炼（决定优先覆盖哪个知识点），不进题目 prompt（§3.4）
             context = await self.session_context(notebook_id)
-            extracted = await self._extract_knowledge_points(
-                chunks=chunks,
-                session_id=f"quiz-{set_id}",
-                topic=topic,
-                session_context=context,
-            )
-            if not extracted:
-                raise ValidationError("没能从勾选的资料里提炼出知识点")
-            points = await self._save_points(set_id, extracted)
+            try:
+                extracted = await self._extract_knowledge_points(
+                    chunks=chunks,
+                    session_id=f"quiz-{set_id}",
+                    topic=topic,
+                    session_context=context,
+                )
+            except ValidationError as exc:
+                logger.error(
+                    "quiz_knowledge_points_failed",
+                    set_id=str(set_id),
+                    error=str(exc),
+                )
+                extracted = []
+            if extracted:
+                points = await self._save_points(set_id, extracted)
+            else:
+                note = "知识点提炼失败，已降级"
+                logger.warning(
+                    "quiz_knowledge_points_degraded",
+                    set_id=str(set_id),
+                    chunks=len(chunks),
+                )
+                return {
+                    "sources": [
+                        {
+                            "knowledge_point": None,
+                            "evidence": [chunks[index % len(chunks)]],
+                        }
+                        for index in range(count)
+                    ],
+                    "note": note,
+                }
 
         used = await self._point_usage(set_id)
         plan = _plan_quiz_sources(points, used, count)
@@ -829,10 +971,13 @@ class QuizGenerationService:
                 planned=len(plan),
                 requested=count,
             )
-        return [
-            {"knowledge_point": point, "evidence": _support_evidence(point, chunks)}
-            for point in plan
-        ]
+        return {
+            "sources": [
+                {"knowledge_point": point, "evidence": _support_evidence(point, chunks)}
+                for point in plan
+            ],
+            "note": None,
+        }
 
     async def session_context(self, notebook_id: str) -> str | None:
         """这本笔记本里「学生最近在学什么」（§3.4，新→旧的最近若干条）。"""
@@ -870,24 +1015,21 @@ class QuizGenerationService:
         prompt = _render_extraction_prompt(
             chunks, topic=topic, session_context=session_context
         )
-        client = get_chat_client()
-        content, finish_reason = await asyncio.to_thread(
-            client.text_with_finish_reason,
-            [{"role": "user", "content": prompt}],
+        payload = await self._ask_json(
+            prompt,
+            stage="knowledge_points",
             session_id=session_id,
             temperature=_EXTRACTION_TEMPERATURE,
-            max_tokens=_EXTRACTION_MAX_TOKENS,
-        )
-        payload = _parse_json_payload(
-            content, stage="knowledge_points", finish_reason=finish_reason
         )
         if not isinstance(payload, dict):
             # 模型偶尔回一个数组（只看 {"knowledge_points": [...]} 的内部那层）
             payload = {"knowledge_points": payload}
         points = _normalize_points(payload, chunks)
+        raw = payload.get("knowledge_points")
         logger.info(
             "quiz_knowledge_points_extracted",
             chunks=len(chunks),
+            returned=len(raw) if isinstance(raw, list) else None,
             points=len(points),
         )
         return points
@@ -1040,7 +1182,6 @@ class QuizGenerationService:
                         topic=topic,
                         evidence=evidence,
                         session_id=session_id,
-                        attempt=attempt + 1,
                         knowledge_point=knowledge_point,
                         avoid_questions=avoid_questions,
                     )
@@ -1120,7 +1261,6 @@ class QuizGenerationService:
         topic: str | None = None,
         evidence: list[dict] | None = None,
         session_id: str | None = None,
-        attempt: int = 1,
         knowledge_point: dict | None = None,
         avoid_questions: list[str] | None = None,
     ) -> dict:
@@ -1148,19 +1288,11 @@ class QuizGenerationService:
 
         # 端点 / 模型 / 私有请求头全部来自配置，与问答链路共用同一个客户端：
         # 换模型只改 Settings，不在出题这里维护第二套地址与密钥。
-        client = get_chat_client()
-        content, finish_reason = await asyncio.to_thread(
-            client.text_with_finish_reason,
-            [{"role": "user", "content": prompt}],
+        return await self._ask_json(
+            prompt,
+            stage="quiz",
             session_id=session_id,
             temperature=_GENERATION_TEMPERATURE,
-            max_tokens=_GENERATION_MAX_TOKENS,
-        )
-        return _parse_json_payload(
-            content,
-            stage="quiz",
-            finish_reason=finish_reason,
-            attempt=attempt,
         )
 
     async def _verify_difficulty_by_glm(

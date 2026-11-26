@@ -26,6 +26,11 @@ worker 是唯一把套卡推成 `running` 的角色：接手时用一次条件 U
 计划是内存里的列表，不落库：它由「知识点 + 已出题计数」算出来，重跑一次就重算
 一次（补缺额时接着上次的计数排，不会把前几个点出到第三遍）。
 
+知识点提炼失败（推理型网关把预算全花在思考上、回不了 JSON）时**降级**：跳过
+知识点，按抽样片段直接出题（题目 `knowledge_point_id` 为 NULL），并把
+「知识点提炼失败，已降级」写进 `error_message`。一张卡出 0 道是最差的结果，
+所以这里宁可少一层结构也不让整批崩。
+
 没勾资料的套卡（老卡、直接建卡的调用方）保持改造前的凭常识出题路径。
 
 ## 租约与启动扫描
@@ -197,7 +202,9 @@ class QuizGenerationWorker:
             )
 
             # 先算计划再进循环：每道题都去提炼一次知识点等于把额度烧在重复劳动上
-            sources = await self._prepare_sources(set_id, snapshot, missing)
+            prepared = await self._prepare_sources(set_id, snapshot, missing)
+            sources = prepared["sources"] if prepared else None
+            note = prepared["note"] if prepared else None
             if sources is not None and len(sources) < missing:
                 missing = len(sources)
                 last_error = (
@@ -267,7 +274,12 @@ class QuizGenerationWorker:
                 set_id,
                 generated_count=generated,
                 requested_count=requested,
-                error_message=None if generated >= requested else last_error,
+                # 降级说明即便题都出成了也要写进去：用户得知道「这套没有知识点」
+                error_message=(
+                    note
+                    if generated >= requested
+                    else f"{note}；{last_error}" if note else last_error
+                ),
             )
         except Exception as exc:  # noqa: BLE001 —— 收尾异常也要给套卡一个终态
             logger.error(
@@ -277,8 +289,11 @@ class QuizGenerationWorker:
 
     async def _prepare_sources(
         self, set_id: str, snapshot: dict, missing: int
-    ) -> list[dict] | None:
-        """勾过资料的套卡 → 出题计划；否则返回 None（凭常识出题）。"""
+    ) -> dict | None:
+        """勾过资料的套卡 → 出题计划（`{"sources", "note"}`）；否则 None（凭常识出题）。
+
+        `note` 非空表示知识点提炼失败、已降级为按片段出题（题目没有知识点指向）。
+        """
         file_ids = snapshot.get("source_file_ids") or []
         if snapshot.get("source") != "material" or not file_ids:
             return None

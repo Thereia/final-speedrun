@@ -167,8 +167,8 @@ async def test_prompt_without_evidence_is_stable(monkeypatch):
     assert quiz["question"].startswith("时间片轮转")
     assert sent[0]["messages"] == [{"role": "user", "content": PLAIN_PROMPT}]
     assert sent[0]["temperature"] == 0.7
-    # §4：1000 提到 2000，题干与解析被 max_tokens 截断的情况才会少
-    assert sent[0]["max_tokens"] == 2000
+    # 推理型网关的 max_tokens 是「思考 + 正文」共享预算：一次给够，不精打细算
+    assert sent[0]["max_tokens"] == 32000
 
 
 @pytest.mark.unit
