@@ -42,7 +42,7 @@ from datetime import datetime, timezone
 from typing import Literal, Sequence
 
 import structlog
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from domain import (
     QUIZ_SET_CLAIMABLE,
@@ -257,8 +257,9 @@ class QuizSetService:
             row = await session.get(QuizSet, self._parse_uuid(set_id, "试题集不存在"))
             if row is None:
                 raise NotFoundException("试题集不存在")
+            counts = await _counts(session, [row.id])
             return {
-                **_summary(row),
+                **_summary(row, counts.get(row.id, 0)),
                 "user_id": row.user_id,
                 "source_file_ids": row.source_file_ids,
                 "topic": row.topic,
@@ -485,6 +486,9 @@ class QuizSetService:
 
         过期判据不写 `lease_expires_at IS NOT NULL`：NULL 一律当「无限久以前」，
         否则升级前在跑的 running 行既不会被收尾也不会被回收，一个字节都不动。
+
+        `generated_count` 顺手刷成 `COUNT(*)`：判 `interrupted` 也是终态，而列留在
+        库里就一定有人直接 `SELECT` 它（§4.8）。它只是缓存，判据一律用 `COUNT`。
         """
         return (
             await self._execute(
@@ -493,6 +497,8 @@ class QuizSetService:
                    SET status = CASE WHEN lease_reclaims + 1 >= :limit
                                      THEN 'interrupted' ELSE 'pending' END,
                        lease_reclaims = lease_reclaims + 1,
+                       generated_count = (SELECT count(*) FROM quizzes q
+                                           WHERE q.set_id = quiz_sets.id),
                        next_visible_at = CASE WHEN lease_reclaims + 1 >= :limit
                                               THEN next_visible_at
                                               ELSE now() + make_interval(secs => ((:lease_seconds * (lease_reclaims + 1)) / 2)::int) END,
@@ -518,10 +524,10 @@ class QuizSetService:
         判据是 `count(*)` 不是 `generated_count` 列：列会撒谎（它在题落库之后才
         写），产物行不会。顺便把列修正成真值。
 
-        **这个判据在 R3 之前是过宽的**：R2 没有 `UNIQUE(set_id, slot)`，查重只按
-        `(set_id, question)` 判，题干换个说法就能再进一行，于是 requested=5 的卡
-        可能真有 6 行、`6 >= 5` 成立。接受这个过渡态——它比「永远 running」好，
-        多出来的那行不会丢；`n == requested` 才收尾会让 6 行的卡永远收不了尾。
+        **R3 之后行数有上界**：`UNIQUE(set_id, slot)` 让每个位置最多一行、位置只有
+        `0…requested-1`，所以 `COUNT(quizzes) <= requested_count` 永远成立，`n >=
+        requested` 与 `n == requested` 等价。R3 之前这条判据是过宽的（题干换个说法
+        就能再进一行），那时只能靠 `>=` 把多出来的行收进来。
         """
         return (
             await self._execute(
@@ -635,29 +641,71 @@ class QuizSetService:
     async def finish(
         self,
         set_id: str,
-        generated_count: int,
-        requested_count: int,
-        error_message: str | None = None,
         *,
         lease_token: int,
+        error_message: str | None = None,
     ) -> bool:
-        """管线收尾：按生成数判定三态并落库（running → completed/partial/failed）。
+        """管线收尾：按**产物行数**判定三态并落库（running → completed/partial/failed）。
+
+        状态不再由调用方传数决定（改前是 `finish(set_id, generated_count=…,
+        requested_count=…)`，调用方算错就写一个撒谎的终态）。一次读 + 一次条件写，
+        同一个事务。
+
+        第二个决定：**不把三态判定搬进 SQL 的 `CASE`**。`domain.quiz_set_terminal_status`
+        是这条规则唯一的定义；搬进 SQL 就有两份，必然漂移。收敛那边之所以在 SQL 里
+        写，是因为它要一条语句原子处理一批卡；`finish` 只处理一张。
+
+        **读与写之间计数不会变，而这依赖本单自己的产物行守卫。** 此刻的持有者是我，
+        而唯一能给这套卡插题目的路径是 `_save_quiz`，它的 `WHERE` 要求令牌等于当前
+        值。别的令牌插不进来。**谁删掉产物行的租约条件，这条推导同时失效**（用例
+        `test_stale_token_cannot_write_a_quiz_row` 是它的回归锁）。
 
         `lease_token` 必填且没有默认值：默认值等于留一个「忘了传 = 无条件写」的洞。
-        返回 False 表示这次收尾被条件挡住（卡已经不是我的了）——调用方只记日志，
-        不再重试：重试注定 0 行，收敛循环会接手这张卡。
+        返回 False 表示这次收尾被条件挡住（卡已经不是我的了），调用方只记日志，不再
+        重试：重试注定 0 行，收敛循环会接手这张卡。
 
         `completed_at` 由 SQL 的 now() 求值（只给前端展示，不参与租约判据）。
         """
-        return await self.transition(
-            set_id,
-            (QUIZ_SET_RUNNING,),
-            quiz_set_terminal_status(generated_count, requested_count),
-            generated_count=generated_count,
-            error_message=error_message,
-            completed_at=SQL_NOW,
-            lease_token=lease_token,
-        )
+        sid = self._parse_uuid(set_id, "试题集不存在")
+        async with self._session() as session:
+            row = (
+                (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT requested_count,
+                                   (SELECT count(*) FROM quizzes q
+                                     WHERE q.set_id = s.id) AS generated
+                              FROM quiz_sets s
+                             WHERE s.id = :set_id
+                            """
+                        ),
+                        {"set_id": sid},
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if row is None:
+                # 卡被删了，与「条件没命中」同义：调用方只记一条 finish_rejected
+                return False
+            generated = int(row["generated"])
+            requested = int(row["requested_count"])
+            changed = await self._write(
+                set_id,
+                {
+                    # 列是缓存：终态这一次把它刷成真值（§4.8）
+                    "generated_count": generated,
+                    "error_message": error_message,
+                    "completed_at": SQL_NOW,
+                },
+                status=quiz_set_terminal_status(generated, requested),
+                allowed_from=(QUIZ_SET_RUNNING,),
+                lease_token=lease_token,
+                session=session,
+            )
+            await session.commit()
+        return bool(changed)
 
     # ------------------------------------------------------------------
     # 用例
@@ -728,7 +776,8 @@ class QuizSetService:
             )
             session.add(row)
             await session.commit()
-            summary = _summary(row)
+            # 新卡一行题都没有，不需要查库
+            summary = _summary(row, 0)
 
         logger.info(
             "quiz_set_created",
@@ -759,7 +808,10 @@ class QuizSetService:
                 )
             ).scalars().all()
 
-        return [_summary(row) for row in rows]
+            # 一条 GROUP BY 拿到全部套卡的题数：逐套 count(*) 就是 N+1
+            counts = await _counts(session, [row.id for row in rows])
+
+        return [_summary(row, counts.get(row.id, 0)) for row in rows]
 
     async def detail(self, set_id: str, user_id: str) -> dict:
         """套卡详情：卡片字段 + 题目列表 + 按套统计 + 这套覆盖的知识点。
@@ -785,7 +837,8 @@ class QuizSetService:
             latest = await _latest_attempts(session, row.id, user_id)
             points = await _knowledge_points(session, row.id)
 
-        data = _summary(row)
+        # 题数就是这份题目列表的长度：零额外查询，也就没有第二个口径
+        data = _summary(row, len(quizzes))
         data["quizzes"] = [_quiz_item(quiz, latest.get(str(quiz.id))) for quiz in quizzes]
         # 统计是同一份题目列表的投影，不另发 SQL：两套口径迟早会互相打脸
         data["stats"] = _set_stats(data["quizzes"])
@@ -806,8 +859,9 @@ class QuizSetService:
             await session.commit()
             # 会话是 expire_on_commit=False，commit 后对象仍是旧值，读回来再拼响应
             await session.refresh(row)
+            generated = (await _counts(session, [row.id])).get(row.id, 0)
 
-        return _summary(row)
+        return _summary(row, generated)
 
     async def fill_failures(self, set_id: str, user_id: str) -> dict:
         """补全失败的题：只接受 partial / failed / interrupted。
@@ -825,7 +879,8 @@ class QuizSetService:
             row = await self._load(session, set_id, user_id)
 
             if row.status == QUIZ_SET_RUNNING:
-                return _summary(row)
+                counts = await _counts(session, [row.id])
+                return _summary(row, counts.get(row.id, 0))
 
             if row.status not in _FILLABLE_STATUSES:
                 raise BadRequestError(f"当前状态（{row.status}）不能补全失败的题")
@@ -836,8 +891,9 @@ class QuizSetService:
             await session.commit()
             # 会话是 expire_on_commit=False：commit 后对象仍是旧值，读回来再拼响应
             await session.refresh(row)
+            generated = (await _counts(session, [row.id])).get(row.id, 0)
 
-        return _summary(row)
+        return _summary(row, generated)
 
     async def duplicate(self, set_id: str, user_id: str) -> dict:
         """重练：复制题目成一张新套卡，不调 LLM，历史各自独立。
@@ -899,7 +955,7 @@ class QuizSetService:
 
             await session.commit()
 
-        summary = _summary(clone)
+        summary = _summary(clone, len(quizzes))
 
         logger.info(
             "quiz_set_duplicated",
@@ -970,8 +1026,14 @@ def _cloned_title(title: str) -> str:
     return title[: 200 - len(suffix)] + suffix
 
 
-def _summary(row: QuizSet) -> dict:
-    """套卡的对外形状（列表与详情共用，前端只认这一份）。"""
+def _summary(row: QuizSet, generated: int) -> dict:
+    """套卡的对外形状（列表与详情共用，前端只认这一份）。
+
+    `generated` 由调用方给（`COUNT(quizzes)`），**不从行上读 `generated_count`**：
+    那一列是缓存，它在题落库之后才写，崩溃窗口里是陈旧的；I1 管的就是「读路径不许
+    信列」。`failed_count` 仍读列——R3 之后它不是派生值，它是「这一次跑失败了几道」
+    这个事件计数（缺额由卡片上的 `已生成 x/y` 与 `error_message` 表达）。
+    """
     return {
         "id": str(row.id),
         "notebook_id": str(row.notebook_id),
@@ -979,7 +1041,7 @@ def _summary(row: QuizSet) -> dict:
         "source": row.source,
         "difficulty": row.difficulty,
         "requested_count": row.requested_count,
-        "generated_count": row.generated_count,
+        "generated_count": int(generated),
         "failed_count": row.failed_count,
         "status": row.status,
         "origin": row.origin,
@@ -989,6 +1051,23 @@ def _summary(row: QuizSet) -> dict:
         "started_at": row.started_at.isoformat() if row.started_at else None,
         "completed_at": row.completed_at.isoformat() if row.completed_at else None,
     }
+
+
+async def _counts(session, set_ids: Sequence) -> dict:
+    """一批套卡各有多少道题（一条 `GROUP BY`，不是逐套 `count(*)`）。
+
+    列表页是唯一的批量读路径：逐套计数就是 N+1，评审 §B 已裁定「一条 GROUP BY 同时
+    拿到一致与不 N+1」。没有题的套卡不会出现在结果里，调用方用 `.get(id, 0)`。
+    """
+    ids = list(set_ids)
+    if not ids:
+        return {}
+    rows = await session.execute(
+        select(Quiz.set_id, func.count())
+        .where(Quiz.set_id.in_(ids))
+        .group_by(Quiz.set_id)
+    )
+    return {row[0]: int(row[1]) for row in rows}
 
 
 def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:

@@ -91,7 +91,7 @@ from services.quiz_generation_service import (
     MAX_QUIZZES_PER_POINT,
     quiz_generation_service,
 )
-from services.quiz_set_service import LeaseLost, SQL_NOW, quiz_set_service
+from services.quiz_set_service import LeaseLost, quiz_set_service
 from storage.database import get_session
 
 logger = structlog.get_logger()
@@ -412,10 +412,10 @@ class QuizGenerationWorker:
                 )
 
             stage = "finish"
+            # 终态由 `COUNT(quizzes)` 推导（§4.6）：这里只给「为什么不全」的说明，
+            # 不再把本地计数当判据传进去——那种写法一旦算错就写出一个撒谎的终态。
             finished = await self._sets.finish(
                 set_id,
-                generated_count=generated,
-                requested_count=requested,
                 # 降级说明即便题都出成了也要写进去：用户得知道「这套没有知识点」
                 error_message=(
                     note
@@ -493,19 +493,20 @@ class QuizGenerationWorker:
         return [row for row in rows if row]
 
     async def _fail_quietly(self, set_id: str, token: int, error: object) -> None:
-        """兜底：把还在 running 的套卡记成 failed。失败也不抛，worker 不能因此停摆。
+        """兜底：把还在 running 的套卡按**产物行数**落成终态。失败也不抛，worker 不能因此停摆。
+
+        走的仍是 `finish()` 那条推导（§4.4），不是写死 `failed`：`_fail_quietly` 是
+        管线异常的唯一兜底路径，而「题全写完、死在收尾前」正是 audit #5 那个窗口。
+        有产物落 `partial`（诚实，且不进自动重试——`_claim_auto_retry` 只认 `failed`），
+        0 产物落 `failed`（保留自动重试一次）。写死 `failed` 的后果是：一张其实有 3 道
+        题的卡被自动重试从头跑，而那时空位只有 2 个，白烧一轮。
 
         终态写入同样带令牌：卡已经被别人接手时，这次兜底也应该被挡住（记一条
         `quiz_set_fail_rejected`），否则会替新持有者写一个假终态。
         """
         try:
-            written = await self._sets.transition(
-                set_id,
-                (QUIZ_SET_RUNNING,),
-                QUIZ_SET_FAILED,
-                error_message=_brief(error),
-                completed_at=SQL_NOW,
-                lease_token=token,
+            written = await self._sets.finish(
+                set_id, error_message=_brief(error), lease_token=token
             )
             if not written:
                 logger.warning(

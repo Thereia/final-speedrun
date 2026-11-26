@@ -24,6 +24,7 @@ from notebook_test_utils import (
     cleanup_user,
     db_available,
     docx_bytes,
+    execute,
     fetch_scalar,
     headers_for,
     make_client,
@@ -577,10 +578,17 @@ async def test_fill_failures_accepts_retryable_states_only(
                         lease_seconds=60,
                         auto_retry_limit=1,
                     )
+                    # 终态按产物行数判（R3）：partial 要真有题，failed 才是一道没有
+                    if generated:
+                        await execute(
+                            db,
+                            "INSERT INTO quizzes (id, set_id, slot, question, "
+                            "correct_answer, difficulty) VALUES "
+                            "(:id, :set_id, 0, '半套里的题', '答案', 'medium')",
+                            {"id": uuid.uuid4(), "set_id": uuid.UUID(created["id"])},
+                        )
                     await sets.finish(
                         created["id"],
-                        generated_count=generated,
-                        requested_count=created["requested_count"],
                         error_message="上次生成中断" if state == "interrupted" else None,
                         lease_token=claim["lease_token"],
                     )
@@ -600,9 +608,15 @@ async def test_fill_failures_accepts_retryable_states_only(
                     done["id"], owner="test:1:aaaaaaaa", lease_seconds=60,
                     auto_retry_limit=1,
                 )
+                await execute(
+                    db,
+                    "INSERT INTO quizzes (id, set_id, slot, question, "
+                    "correct_answer, difficulty) VALUES "
+                    "(:id, :set_id, 0, '唯一的一题', '答案', 'medium')",
+                    {"id": uuid.uuid4(), "set_id": uuid.UUID(done["id"])},
+                )
                 await sets.finish(
-                    done["id"], generated_count=1, requested_count=1,
-                    lease_token=done_claim["lease_token"],
+                    done["id"], lease_token=done_claim["lease_token"]
                 )
                 resp = await client.post(
                     f"/api/quiz-sets/{done['id']}/fill-failures", headers=headers

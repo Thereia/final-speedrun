@@ -13,10 +13,11 @@ import asyncio
 import importlib.util
 import sys
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from domain import (
     QUIZ_SET_COMPLETED,
@@ -498,6 +499,183 @@ async def test_migration_is_idempotent_and_backfills_same_instant_rows():
             assert again.column_added is False
             assert again.index_created is False
             assert again.constraint_added is False
+        finally:
+            await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
+# §8.1 用例 2（改前红）：终态由行数定
+# --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_finish_derives_status_from_row_count():
+    """请求 3 道、库里已有 3 行：收尾必须落 `completed`。
+
+    改前 `finish` 用**调用方传的**计数判三态，传 1 就落 `partial`（撒谎）。
+    """
+    user = unique_user("t_qs_finish")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=3
+            )
+            token = await _claim(sets, set_id)
+            for slot in range(3):
+                await _insert_quiz(db, set_id, f"已经出好的第 {slot + 1} 题", slot=slot)
+
+            await sets.finish(set_id, lease_token=token)
+
+            assert await _status(db, set_id) == QUIZ_SET_COMPLETED
+            assert await fetch_scalar(
+                db,
+                "SELECT generated_count FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            ) == 3, "终态要把 generated_count 这个缓存刷成真值"
+        finally:
+            await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
+# §8.1 用例 3（改前红）：崩溃兜底也走推导
+# --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_fail_quietly_derives_status_and_skips_auto_retry():
+    """请求 3 道、已有 2 行，资料准备抛异常触发 `_fail_quietly`。
+
+    有产物就落 `partial`（诚实），于是自动重试不触发（它只认 `failed`）。
+    改前兜底写死 `failed`，自动重试会从头再跑一轮：空位只剩 1 个，白烧一轮。
+    """
+    user = unique_user("t_qs_quiet")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db,
+                sets,
+                await _notebook(db, user),
+                user,
+                requested_count=3,
+                file_ids=[str(uuid.uuid4())],
+            )
+            await _insert_quiz(db, set_id, "已经出好的第 1 题", slot=0)
+            await _insert_quiz(db, set_id, "已经出好的第 2 题", slot=1)
+
+            stub = _StubGeneration(db, prepare_error=RuntimeError("抽样失败"))
+            worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
+            await worker.process_quiz_set(set_id)
+
+            assert await _status(db, set_id) == QUIZ_SET_PARTIAL
+            assert stub.prepare_calls == 1, "partial 不进自动重试，管线只该跑一轮"
+        finally:
+            await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
+# §8.1 用例 9：列表不 N+1
+# --------------------------------------------------------------------------
+
+
+@asynccontextmanager
+async def _counted_db():
+    """带 SQL 计数的 session 工厂：只数 SELECT，用来钉「不逐套 count(*)」。"""
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    from config import get_settings
+
+    engine = create_async_engine(get_settings().database_url, poolclass=NullPool)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    statements: list[str] = []
+
+    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _record(conn, cursor, statement, parameters, context, executemany):  # noqa: ARG001
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    @asynccontextmanager
+    async def session_factory():
+        async with maker() as session:
+            try:
+                yield session
+                await session.commit()
+            except BaseException:
+                await session.rollback()
+                raise
+
+    try:
+        yield session_factory, statements
+    finally:
+        await engine.dispose()
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_list_query_count_does_not_grow_with_set_count():
+    """同一笔记本里 1 套与 5 套，`list_for_notebook` 的查询条数必须相等。
+
+    今天各 2 条（笔记本 + 套卡）；R3 之后各 3 条（多一条 `GROUP BY` 拿题数）。
+    断言相等而不是断具体数字：防的是「每套一次 count(*)」的 N+1。
+    """
+    user = unique_user("t_qs_nplus")
+    async with _counted_db() as (db, statements):
+        try:
+            sets = QuizSetService(session_factory=db)
+            notebook_one = await _notebook(db, user)
+            await _set(db, sets, notebook_one, user, requested_count=1)
+
+            notebook_five = await _notebook(db, user)
+            for _ in range(5):
+                await _set(db, sets, notebook_five, user, requested_count=1)
+
+            statements.clear()
+            one = await sets.list_for_notebook(notebook_one, user)
+            count_one = len(statements)
+
+            statements.clear()
+            five = await sets.list_for_notebook(notebook_five, user)
+            count_five = len(statements)
+
+            assert len(one) == 1
+            assert len(five) == 5
+            assert count_one == count_five, (
+                f"查询条数随套卡数增长：1 套 {count_one} 条，5 套 {count_five} 条"
+            )
+            assert count_one == 3
+        finally:
+            await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
+# §8.1 用例 11：不变量成立
+# --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_invariant_holds_after_a_full_run():
+    """跑完一轮管线（含一个缺口位）之后，§8.2 的不变量 SQL 必须返回 0 行。"""
+    user = unique_user("t_qs_inv")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            notebook_id = await _notebook(db, user)
+            set_id = await _set(
+                db, sets, notebook_id, user, requested_count=3
+            )
+            await _insert_quiz(db, set_id, "位置 0 的题", slot=0)
+
+            stub = _StubGeneration(db)
+            worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
+            await worker.process_quiz_set(set_id)
+
+            assert await _status(db, set_id) == QUIZ_SET_COMPLETED
+            assert await _violations(db, user) == []
         finally:
             await cleanup_user(db, user)
 

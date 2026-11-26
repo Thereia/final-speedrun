@@ -276,8 +276,7 @@ async def test_worker_only_fills_the_deficit():
                     {"id": kept_id, "set_id": uuid.UUID(set_id)},
                 )
                 await session.commit()
-            await sets.finish(set_id, generated_count=1, requested_count=3,
-                              error_message="第 2/3 道题生成失败", lease_token=token)
+            await sets.finish(set_id, error_message="第 2/3 道题生成失败", lease_token=token)
             assert await _status(db, set_id) == QUIZ_SET_PARTIAL
 
             stub = _StubGeneration(db)
@@ -319,8 +318,21 @@ async def test_terminal_set_is_not_claimed():
                 db, sets, await _notebook(db, user), user, requested_count=1
             )
             token = await _claim_token(sets, set_id)
-            await sets.finish(set_id, generated_count=1, requested_count=1,
-                              lease_token=token)
+            # 终态按产物行数判（R3）：先真写一道题，收尾才会是 completed
+            from sqlalchemy import text
+
+            async with db() as session:
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                        VALUES (:id, :set_id, 0, '唯一的一题', '答案', 'medium')
+                        """
+                    ),
+                    {"id": uuid.uuid4(), "set_id": uuid.UUID(set_id)},
+                )
+                await session.commit()
+            await sets.finish(set_id, lease_token=token)
 
             stub = _StubGeneration(db)
             worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
@@ -473,19 +485,30 @@ async def test_poll_scope_covers_pending_and_retryable_failed_only():
 
             retryable_id = await _set(db, sets, notebook_id, user, requested_count=1)
             retryable_token = await _claim_token(sets, retryable_id)
-            await sets.finish(retryable_id, generated_count=0, requested_count=1,
-                              lease_token=retryable_token)
+            await sets.finish(retryable_id, lease_token=retryable_token)
 
             exhausted_id = await _set(db, sets, notebook_id, user, requested_count=1)
             exhausted_token = await _claim_token(sets, exhausted_id)
             await sets.update_fields(exhausted_id, auto_retries_used=1)
-            await sets.finish(exhausted_id, generated_count=0, requested_count=1,
-                              lease_token=exhausted_token)
+            await sets.finish(exhausted_id, lease_token=exhausted_token)
 
             partial_id = await _set(db, sets, notebook_id, user, requested_count=2)
             partial_token = await _claim_token(sets, partial_id)
-            await sets.finish(partial_id, generated_count=1, requested_count=2,
-                              lease_token=partial_token)
+            # partial 需要一道真的产物行：终态按行数判（R3）
+            from sqlalchemy import text
+
+            async with db() as session:
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                        VALUES (:id, :set_id, 0, '半套里的唯一一题', '答案', 'medium')
+                        """
+                    ),
+                    {"id": uuid.uuid4(), "set_id": uuid.UUID(partial_id)},
+                )
+                await session.commit()
+            await sets.finish(partial_id, lease_token=partial_token)
 
             owner = "test:1:aaaaaaaa"
 

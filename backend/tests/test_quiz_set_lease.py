@@ -331,12 +331,7 @@ async def test_old_holder_writes_are_rejected_after_interrupt():
 
             # 收尾同样被挡：返回 False，且不把别人的卡改成终态
             assert (
-                await sets.finish(
-                    set_id,
-                    generated_count=1,
-                    requested_count=1,
-                    lease_token=old_token,
-                )
+                await sets.finish(set_id, lease_token=old_token)
                 is False
             )
             assert await _status(db, set_id) == QUIZ_SET_INTERRUPTED
