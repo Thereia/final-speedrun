@@ -83,7 +83,6 @@ async def _create_set(client, headers, notebook_id: str, **overrides) -> dict:
     body = {
         "notebook_id": notebook_id,
         "requested_count": 2,
-        "difficulty": "medium",
         "source": "material",
     }
     body.update(overrides)
@@ -125,13 +124,13 @@ async def test_create_returns_pending_entity_and_list_uses_notebook(
                 assert body["started_at"] is None
                 assert body["completed_at"] is None
 
-                # 真落库：status=pending、source/difficulty/counts 都对
+                # 真落库：status=pending、source/counts 都对，难度是 NULL
                 assert await fetch_scalar(
                     db,
                     """
                     SELECT COUNT(*) FROM quiz_sets
                     WHERE id = :id AND status = 'pending'
-                      AND source = 'past_exam' AND difficulty = 'medium'
+                      AND source = 'past_exam' AND difficulty IS NULL
                       AND requested_count = 3 AND generated_count = 0
                     """,
                     {"id": uuid.UUID(body["id"])},
@@ -638,7 +637,6 @@ async def test_duplicate_returns_new_entity_without_llm(
     from services import quiz_generation_service as module
 
     monkeypatch.setattr(module, "get_chat_client", _boom)
-    monkeypatch.setattr(module, "_glm_verify_client", _boom)
 
     user = unique_user("t_qsa_dup")
     async with make_db() as db:

@@ -207,7 +207,8 @@ describe('产物区：生成', () => {
     count.value = '4'
     count.dispatchEvent(new Event('input'))
     await flushPromises()
-    el<HTMLButtonElement>('.quiz-generate__difficulty:nth-child(3)').click()
+    // 难度下拉已经删掉（§5）：表单上不再有 .quiz-generate__difficulty
+    expect(document.querySelector('.quiz-generate__difficulty')).toBeNull()
     el<HTMLButtonElement>('.quiz-generate__source:nth-child(2)').click()
     await flushPromises()
     el<HTMLButtonElement>('.quiz-generate__confirm').click()
@@ -215,8 +216,8 @@ describe('产物区：生成', () => {
 
     expect(quizSetsApi.createQuizSet).toHaveBeenCalledWith('nb-1', {
       count: 4,
-      difficulty: 'hard',
       source: 'past_exam',
+      quizTypes: ['single_choice', 'fill_blank'],
     })
     // 表单收起，灰卡立刻在列表里 —— 这一条是旧实现（进度只活在前端内存）缺的
     expect(document.querySelector('.quiz-generate')).toBeNull()
@@ -275,8 +276,8 @@ describe('产物区：生成', () => {
 
     expect(quizSetsApi.createQuizSet).toHaveBeenCalledWith('nb-1', {
       count: 5,
-      difficulty: 'medium',
       source: 'material',
+      quizTypes: ['single_choice', 'fill_blank'],
       fileIds: ['f-lex'],
     })
   })

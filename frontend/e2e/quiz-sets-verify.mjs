@@ -320,7 +320,7 @@ const completedText = (
   .replace(/\s+/g, ' ')
   .trim()
 report(
-  '正常卡是「标题 · N 题 · 难度 · MM-DD HH:mm」',
+  '正常卡是「标题 · N 题 · 难度 · MM-DD HH:mm」（老卡有难度才拼）',
   completedText.includes('正则与 DFA') &&
     completedText.includes('3 题') &&
     completedText.includes('中等') &&
@@ -489,7 +489,7 @@ report(
 await page.locator('.artifact-rail__head .artifact-rail__generate').click()
 await page.waitForSelector('.quiz-generate', { timeout: 5000 })
 await page.locator('.quiz-generate__count').fill('4')
-await page.locator('.quiz-generate__difficulty', { hasText: '困难' }).click()
+// 难度下拉已经删掉（§5），题型是勾选集合（§6）：默认两种都勾
 await page.locator('.quiz-generate__source', { hasText: '试卷' }).click()
 await page.locator('.quiz-generate__confirm').click()
 await page.waitForSelector('.artifact-rail__card[data-set-id="set-new"]', { timeout: 8000 })
@@ -506,7 +506,8 @@ report(
 
 // 让「后端」把这张也生成完：列表里不再有 pending/running，轮询应当停下
 state.list = [
-  quizSet({ id: 'set-new', title: '试卷仿写 · 新的一套', source: 'past_exam', difficulty: 'hard', requested_count: 4, generated_count: 4 }),
+  // 新卡没有难度（§5.4）：卡片只拼题数与时间，不拼「未标注」
+  quizSet({ id: 'set-new', title: '试卷仿写 · 新的一套', source: 'past_exam', difficulty: null, requested_count: 4, generated_count: 4 }),
   SET_COMPLETED,
   SET_PARTIAL,
   SET_FAILED,

@@ -2,6 +2,13 @@ import http from './index'
 import type { QuizDifficulty, QuizType } from './quizzes'
 
 /**
+ * 这套**允许哪些**题型。与 `QuizType`（老 submit 的 `material_quiz` 兼容参数）是
+ * 两件事，别混：那个说的是「题从哪来」，这个说的是「出成什么样」。
+ * `short_answer` 留在枚举里但 Q1 不启用（后端 400，Q2 才做）。
+ */
+export type QuizKind = 'single_choice' | 'fill_blank' | 'short_answer'
+
+/**
  * 试题集（quiz set）API 客户端。
  *
  * 契约来源：`docs/quiz-set-design.md` §2（实体）、§4（接口形状）。
@@ -35,7 +42,8 @@ export interface QuizSet {
   notebook_id: string
   title: string
   source: QuizSetSource
-  difficulty: QuizDifficulty
+  /** 难度：Q1 起生成链路不再写它，**新卡恒 null**；老卡照旧有值 */
+  difficulty: QuizDifficulty | null
   requested_count: number
   generated_count: number
   failed_count: number
@@ -72,6 +80,11 @@ export interface QuizSetQuestion {
   question: string
   difficulty: QuizDifficulty | null
   options: string[] | null
+  /**
+   * 解析：**只在已作答时**有值（后端口径，与最新一次作答同时给）。
+   * 作答前给解析等于泄题，所以它跟 `latest_attempt` 一起出现。
+   */
+  explanation?: string | null
   latest_attempt: QuizSetAttempt | null
   /**
    * 这题考的是哪个知识点（`quiz_set_knowledge_points.id`）。
@@ -123,7 +136,11 @@ export interface QuizSetDetail extends QuizSet {
  */
 export interface CreateQuizSetOptions {
   count: number
-  difficulty: QuizDifficulty
+  /**
+   * 这套**允许**哪些题型（至少一项）。省略 = 两种都允许（与后端默认一致）。
+   * Q1 把难度整条删了：请求里没有 `difficulty`，多说一句「适中」也是假信息。
+   */
+  quizTypes?: QuizKind[]
   source: QuizSetSource
   /** 这次出题用哪几份资料；不传 = 全部可用资料 */
   fileIds?: string[]
@@ -131,7 +148,6 @@ export interface CreateQuizSetOptions {
   topic?: string
 }
 
-const DIFFICULTIES: readonly QuizDifficulty[] = ['easy', 'medium', 'hard']
 const SOURCES: readonly QuizSetSource[] = ['material', 'past_exam']
 const STATUSES: readonly QuizSetStatus[] = [
   'pending',
@@ -155,9 +171,11 @@ function toQuizSet(raw: Partial<QuizSet> & { id: string }): QuizSet {
   const status = STATUSES.includes(raw.status as QuizSetStatus)
     ? (raw.status as QuizSetStatus)
     : 'failed'
-  const difficulty = DIFFICULTIES.includes(raw.difficulty as QuizDifficulty)
+  // 未知/缺失的难度收敛成 null：兜底成 'medium' 会让每张新卡都显示「中等」，
+  // 那是纯粹的假信息（§5.4）
+  const difficulty = ['easy', 'medium', 'hard'].includes(raw.difficulty as string)
     ? (raw.difficulty as QuizDifficulty)
-    : 'medium'
+    : null
   return {
     id: raw.id,
     notebook_id: raw.notebook_id ?? '',
@@ -203,6 +221,10 @@ function toQuestion(raw: Partial<QuizSetQuestion> & { id: string }): QuizSetQues
     question: raw.question ?? '',
     difficulty: raw.difficulty ?? null,
     options: Array.isArray(raw.options) && raw.options.length > 0 ? raw.options : null,
+    explanation:
+      typeof raw.explanation === 'string' && raw.explanation.trim()
+        ? raw.explanation
+        : null,
     latest_attempt: toAttempt(raw.latest_attempt),
     knowledge_point_id:
       typeof raw.knowledge_point_id === 'string' && raw.knowledge_point_id
@@ -296,11 +318,14 @@ export async function createQuizSet(
 ): Promise<QuizSet> {
   const topic = options.topic?.trim()
   const fileIds = options.fileIds ?? []
+  // 空列表后端会 400（「至少选一种题型」），所以本地就不发；undefined 交给后端默认
+  const quizTypes =
+    options.quizTypes && options.quizTypes.length > 0 ? options.quizTypes : undefined
   const { data } = await http.post<Partial<QuizSet> & { id: string }>('/quiz-sets', {
     notebook_id: notebookId,
     requested_count: options.count,
-    difficulty: options.difficulty,
     source: options.source,
+    ...(quizTypes ? { quiz_types: quizTypes } : {}),
     ...(fileIds.length > 0 ? { file_ids: fileIds } : {}),
     ...(topic ? { topic } : {}),
   })

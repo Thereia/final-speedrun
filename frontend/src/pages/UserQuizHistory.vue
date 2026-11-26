@@ -181,6 +181,9 @@ function difficultyLabel(level: string): string {
     easy: '简单',
     medium: '中等',
     hard: '困难',
+    // 新题没有难度，后端按 `difficulty or "unknown"` 兜底成 unknown：不翻译就会把
+    // 英文 "unknown" 直接摆到界面上（这个函数的兜底是原样返回）
+    unknown: '未标注',
   }
   return labels[level] || level
 }

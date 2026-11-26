@@ -157,6 +157,59 @@ describe('试题集页：标题与统计', () => {
 })
 
 describe('试题集页：逐题作答', () => {
+  it('解析：作答后从提交响应带出来，作答前不渲染这一行', async () => {
+    quizzesApi.submitQuizAnswer.mockResolvedValue({
+      is_correct: true,
+      correct_answer: '向前看符集合不同',
+      user_answer: '向前看符集合不同',
+      attempt_number: 1,
+      quiz: {
+        id: 'q-choice',
+        type: 'material_quiz',
+        question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+        difficulty: null,
+        options: ['向前看符集合不同', '状态数不同'],
+        explanation: 'LR(1) 的向前看是一个终结符，SLR(1) 用 FOLLOW 集。',
+      },
+    })
+    const wrapper = await mountPage()
+
+    const first = wrapper.findAll('.quiz-set-question')[0]!
+    // 作答前：解析会说答案，页面上一个字都不能有
+    expect(first.find('.quiz-set-question__explanation').exists()).toBe(false)
+
+    await first.findAll('.quiz-set-question__option')[0]!.trigger('click')
+    await first.get('.quiz-set-question__submit').trigger('click')
+    await flushPromises()
+
+    expect(first.get('.quiz-set-question__explanation').text()).toContain(
+      'LR(1) 的向前看是一个终结符',
+    )
+  })
+
+  it('解析：刷新后（详情带 latest_attempt + explanation）也要显示', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({
+        quizzes: [
+          {
+            id: 'q-choice',
+            question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+            difficulty: null,
+            options: ['向前看符集合不同', '状态数不同'],
+            explanation: 'LR(1) 的向前看是一个终结符。',
+            latest_attempt: attempt(),
+            knowledge_point_id: null,
+          },
+        ],
+      }),
+    )
+    const wrapper = await mountPage()
+
+    expect(wrapper.get('.quiz-set-question__explanation').text()).toContain(
+      'LR(1) 的向前看是一个终结符',
+    )
+  })
+
   it('选择题：点选项 → 提交 → 显示对错 / 标准答案 / 第几次，并刷新统计', async () => {
     quizzesApi.submitQuizAnswer.mockResolvedValue({
       is_correct: true,

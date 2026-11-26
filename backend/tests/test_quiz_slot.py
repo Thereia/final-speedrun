@@ -100,9 +100,9 @@ class _StubGeneration:
         self.prepare_calls = 0
 
     async def generate_quiz_with_verification(
-        self, set_id: str, difficulty: str, slot: int, **_: object
+        self, set_id: str, slot: int, **_: object
     ) -> dict:
-        self.calls.append({"set_id": set_id, "difficulty": difficulty, "slot": slot})
+        self.calls.append({"set_id": set_id, "slot": slot})
         if len(self.calls) in self.fail_calls:
             raise RuntimeError("LLM 返回不是有效 JSON（被截断）")
 
@@ -111,8 +111,8 @@ class _StubGeneration:
             await session.execute(
                 text(
                     """
-                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
-                    VALUES (:id, :set_id, :slot, :q, '答案', :d)
+                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer)
+                    VALUES (:id, :set_id, :slot, :q, '答案')
                     """
                 ),
                 {
@@ -120,7 +120,6 @@ class _StubGeneration:
                     "set_id": uuid.UUID(set_id),
                     "slot": slot,
                     "q": f"第 {len(self.calls)} 次生成出来的题",
-                    "d": difficulty,
                 },
             )
             await session.commit()
@@ -131,7 +130,6 @@ class _StubGeneration:
             "slot": slot,
             "question": f"第 {len(self.calls)} 次生成出来的题",
             "correct_answer": "答案",
-            "difficulty": difficulty,
             "options": None,
         }
 
@@ -155,7 +153,6 @@ async def _set(db, sets: QuizSetService, notebook_id: str, user: str, **kwargs) 
         notebook_id=notebook_id,
         user_id=user,
         requested_count=kwargs.pop("requested_count", 1),
-        difficulty=kwargs.pop("difficulty", "medium"),
         **kwargs,
     )
     return created["id"]
@@ -338,7 +335,6 @@ async def test_stale_token_cannot_write_a_quiz_row():
                     set_id=uuid.UUID(set_id),
                     slot=0,
                     lease_token=old_token,
-                    difficulty="medium",
                     question="旧持有者写的题",
                     correct_answer="答案",
                     options=None,
@@ -377,7 +373,6 @@ async def test_occupied_slot_returns_none_without_raising():
                 set_id=uuid.UUID(set_id),
                 slot=1,
                 lease_token=token,
-                difficulty="medium",
                 question="想挤进位置 1 的另一道题",
                 correct_answer="答案",
                 options=None,

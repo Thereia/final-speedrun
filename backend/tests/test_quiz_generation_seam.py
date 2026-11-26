@@ -36,23 +36,27 @@ from services import quiz_generation_service as module
 from services.notebook_service import NotebookService
 from services.quiz_set_service import QuizSetService
 
-# 「凭常识出题」这条路径的 prompt 快照（difficulty=medium，无 topic/知识点/材料）。
+# 「凭常识出题」这条路径的 prompt 快照（无 topic / 知识点 / 材料，题型默认单选）。
 # 逐字抄录当前模板，不做任何「顺手修一下」的改动。
-PLAIN_PROMPT = """生成一道 中等（需要多步推理或组合概念，5-10 分钟） 的 数据库系统 题目。
+PLAIN_PROMPT = """生成一道 数据库系统 题目。
 
 要求：
-1. 题目是选择题或填空题
-2. 返回 JSON 格式，必须包含以下字段：
+1. 出单选题
+2. 固定 4 个选项，options 里必须有一项与 correct_answer 逐字相同
+3. options 每一项都是纯内容，不要写 A) / B) / 1. 这类前缀
+4. 错误选项必须是「看起来合理但确实错误」的：同一概念的错细节、相邻概念的混淆、常见算错的结果。
+   禁止「以上都对 / 以上都不对」，禁止一眼假的凑数项
+5. 返回 JSON 格式，必须包含以下字段：
    - question: 题目文本
-   - correct_answer: 标准答案
-   - options: 选项列表（如果是选择题）或 null（如果是填空题）
+   - correct_answer: 标准答案（与 options 里某一项逐字相同）
+   - options: 4 个选项的字符串列表
    - explanation: 解答过程或为什么这是正确答案
 
 示例：
 {
   "question": "关系数据库中，第一范式（1NF）要求...",
-  "correct_answer": "属性值必须是原子的，不能再分割",
-  "options": ["A) 属性值必须是原子的", "B) 任何字段都不能为空", "C) 所有字段都是主键", "D) 表必须有外键"],
+  "correct_answer": "属性值必须是原子的",
+  "options": ["属性值必须是原子的", "任何字段都不能为空", "所有字段都是主键", "表必须有外键"],
   "explanation": "1NF 的定义就是要求所有属性值都是原子的..."
 }
 
@@ -140,27 +144,6 @@ def _chat_client(
     )
 
 
-class _FakeVerdictChat:
-    """替掉难度校验的 ChatClient：记下校验 prompt，返回固定难度。"""
-
-    def __init__(self, verdict: str = "medium") -> None:
-        self.prompts: list[str] = []
-        self._verdict = verdict
-
-    def text(
-        self,
-        messages,
-        *,
-        session_id=None,
-        temperature=None,
-        max_tokens=None,
-        deadline_at,
-        stage,
-    ):
-        self.prompts.append(messages[0]["content"])
-        return self._verdict
-
-
 # --------------------------------------------------------------------------
 # 1-2. prompt：等价性 + 材料片段
 # --------------------------------------------------------------------------
@@ -174,7 +157,6 @@ async def test_prompt_without_evidence_is_stable(monkeypatch):
     monkeypatch.setattr(module, "get_chat_client", lambda: _chat_client(sent))
 
     quiz = await module.QuizGenerationService()._generate_quiz_by_llm(
-        difficulty="medium"
     )
 
     assert quiz["question"].startswith("时间片轮转")
@@ -192,7 +174,7 @@ async def test_prompt_with_evidence_numbers_the_snippets(monkeypatch):
     monkeypatch.setattr(module, "get_chat_client", lambda: _chat_client(sent))
 
     await module.QuizGenerationService()._generate_quiz_by_llm(
-        difficulty="medium", evidence=EVIDENCE
+        evidence=EVIDENCE
     )
 
     prompt = sent[0]["messages"][0]["content"]
@@ -211,16 +193,14 @@ async def test_prompt_with_evidence_numbers_the_snippets(monkeypatch):
 
 @pytest.mark.unit
 def test_quiz_session_id_prefers_caller_and_stays_reproducible():
-    """调用方给的（worker 的 job_id）优先；没给时退回笔记本 + 难度，不用随机数。
+    """调用方给的（worker 的 job_id）优先；没给时退回套卡 id，不用随机数。
 
     同一批题必须落在同一个会话里，否则网关侧的上下文复用白丢。
     """
-    assert module._quiz_session_id("nb-1", "easy", "quiz-job-42") == "quiz-job-42"
-    assert module._quiz_session_id("nb-1", "easy", None) == "quiz-nb-1-easy"
+    assert module._quiz_session_id("nb-1", "quiz-job-42") == "quiz-job-42"
+    assert module._quiz_session_id("nb-1", None) == "quiz-nb-1"
     # 同样入参两次调用必须一致（uuid4 会在这里挂掉）
-    assert module._quiz_session_id("nb-1", "easy", None) == module._quiz_session_id(
-        "nb-1", "easy", None
-    )
+    assert module._quiz_session_id("nb-1", None) == module._quiz_session_id("nb-1", None)
 
 
 @pytest.mark.unit
@@ -236,7 +216,7 @@ async def test_generation_sends_the_session_header(monkeypatch):
     )
 
     await module.QuizGenerationService()._generate_quiz_by_llm(
-        difficulty="easy", session_id="quiz-job-42"
+        session_id="quiz-job-42"
     )
 
     assert headers[0]["x-opencode-session"] == "quiz-job-42"
@@ -254,7 +234,7 @@ async def test_no_session_header_when_caller_passes_none(monkeypatch):
         lambda: _chat_client(sent, headers, session_header="x-opencode-session"),
     )
 
-    await module.QuizGenerationService()._generate_quiz_by_llm(difficulty="easy")
+    await module.QuizGenerationService()._generate_quiz_by_llm()
 
     assert "x-opencode-session" not in headers[0]
 
@@ -275,7 +255,6 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
     user = unique_user("t_quiz_seam")
     sent: list[dict] = []
     headers: list[dict] = []
-    zhipu = _FakeVerdictChat("medium")
 
     async with make_db() as db:
         try:
@@ -294,7 +273,6 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
                     notebook_id=notebook_id,
                     user_id=user,
                     requested_count=requested_count,
-                    difficulty="medium",
                     source=source,
                 )
                 claim = await sets.claim(
@@ -314,25 +292,21 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
                 "get_chat_client",
                 lambda: _chat_client(sent, headers, session_header="x-opencode-session"),
             )
-            monkeypatch.setattr(module, "_glm_verify_client", lambda: zhipu)
             service = module.QuizGenerationService(session_factory=db)
 
             plain = await service.generate_quiz_with_verification(
                 set_id=material_set,
-                difficulty="medium",
                 slot=0,
                 lease_token=material_token,
             )
             grounded = await service.generate_quiz_with_verification(
                 set_id=material_set,
-                difficulty="medium",
                 evidence=EVIDENCE,
                 slot=1,
                 lease_token=material_token,
             )
             exam = await service.generate_quiz_with_verification(
                 set_id=exam_set,
-                difficulty="medium",
                 evidence=EVIDENCE,
                 slot=0,
                 lease_token=exam_token,
@@ -349,11 +323,11 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
             assert "参考片段" in sent[2]["messages"][0]["content"]
 
             # 没给 session_id 时按套卡 + 难度推导，同一套的两次同一个标识（可复用）
-            expected_session = f"quiz-{material_set}-medium"
+            expected_session = f"quiz-{material_set}"
             assert [h["x-opencode-session"] for h in headers] == [
                 expected_session,
                 expected_session,
-                f"quiz-{exam_set}-medium",
+                f"quiz-{exam_set}",
             ]
 
             rows = await fetch_all(

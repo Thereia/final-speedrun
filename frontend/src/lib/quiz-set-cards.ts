@@ -75,7 +75,11 @@ export function progressTextOf(set: QuizSet): string {
  */
 export function metaTextOf(set: QuizSet): string {
   const when = formatSetTime(set.completed_at ?? set.started_at ?? set.created_at)
-  const parts = [`${set.generated_count} 题`, difficultyLabel(set.difficulty)]
+  const parts = [`${set.generated_count} 题`]
+  // 新卡没有难度（§5）：不拼这一格，而不是挂一个「未标注」的噪音
+  if (set.difficulty) {
+    parts.push(difficultyLabel(set.difficulty))
+  }
   if (when) {
     parts.push(when)
   }

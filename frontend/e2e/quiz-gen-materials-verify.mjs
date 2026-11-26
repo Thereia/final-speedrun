@@ -304,18 +304,22 @@ report(
   JSON.stringify(body),
 )
 report(
-  '请求体字段就是契约那几项（没有多余字段，也没有空数组）',
+  '请求体字段就是契约那几项（难度已删，题型是允许哪些）',
   JSON.stringify(Object.keys(body).sort()) ===
-    JSON.stringify(['difficulty', 'file_ids', 'notebook_id', 'requested_count', 'source', 'topic']),
+    JSON.stringify(['file_ids', 'notebook_id', 'quiz_types', 'requested_count', 'source', 'topic']),
   JSON.stringify(Object.keys(body).sort()),
 )
 report(
   '请求体其余字段按表单填',
   body.notebook_id === NOTEBOOK_ID &&
     body.requested_count === 5 &&
-    body.difficulty === 'medium' &&
+    JSON.stringify(body.quiz_types) === JSON.stringify(['single_choice', 'fill_blank']) &&
     body.source === 'material',
   JSON.stringify(body),
+)
+report(
+  '表单上不再有难度下拉（§5 整条删掉）',
+  (await page.locator('.quiz-generate__difficulty').count()) === 0,
 )
 
 /* ---------- 4. 全选时省略 file_ids（契约：省略 = 全部可用资料） ---------- */

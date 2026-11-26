@@ -371,7 +371,16 @@ class QuizSet(Base):
     source_file_ids = Column(JSONB)
     # 用户给的出题方向（如「第 3 章 LR 分析」）。生成在另一个进程里跑，必须落库
     topic = Column(String(200))
-    # 本次出题的目标难度；归档集为 NULL（旧数据没有统一目标难度，不编造）
+    # 这套**允许**哪些题型（`single_choice` / `fill_blank`，Q2 再加 `short_answer`）。
+    # 它是生成前的输入：worker 在另一个进程里只认库里这一份，不落库就传不过去。
+    # 每道题的题型**不落列**——从 `options` 有无就能推出来，落一列就是第二份真相。
+    # `server_default` 与迁移 022 的 DEFAULT 逐字一致：走迁移的老库拿库级默认，
+    # 走 `create_all` 的新库拿这里的 server_default，两条路径必须给出同一个值。
+    quiz_types = Column(
+        JSONB, nullable=False, server_default=text("""'["single_choice","fill_blank"]'::jsonb""")
+    )
+    # 本次出题的目标难度；归档集为 NULL（旧数据没有统一目标难度，不编造）。
+    # Q1 起生成链路不再写它（新行恒 NULL），列留着只是因为它装着历史套卡的记录。
     difficulty = Column(String(10), nullable=True)
     requested_count = Column(Integer, nullable=False)
     generated_count = Column(
@@ -444,6 +453,9 @@ class Quiz(Base):
     correct_answer = Column(Text, nullable=False)
     options = Column(JSONB)
     difficulty = Column(String(10))
+    # 模型给的解析（为什么这是正确答案）。只在**已作答**时对外返回：解析会说答案，
+    # 作答前给就等于泄题（与 `correct_answer` 同一口径）。
+    explanation = Column(Text)
     # 出题依据的材料片段（可空），两个数组按下标一一对应；凭常识出的题是 NULL
     source_chunk_ids = Column(JSONB)
     source_pages = Column(JSONB)
@@ -504,6 +516,11 @@ class QuizSetKnowledgePoint(Base):
     )
     # 页码只在 PDF 有意义；DOCX 没有页，恒为 NULL
     page = Column(Integer)
+    # 这个知识点出自文件的第几节（0 起）。是**标签不是外键**：S4 重切之后它可能
+    # 指向「第 3 节现在是别的内容」，但不会崩、不会丢行。
+    # 薄弱节（services/quiz_generation_service._weak_sections）的聚合键就是
+    # `(file_id, section_idx)`——没有它，答题历史和「节」之间没有任何连接。
+    section_idx = Column(Integer)
     chapter = Column(String(200), nullable=False, default="未标注")
     point = Column(String(200), nullable=False)
     created_at = Column(

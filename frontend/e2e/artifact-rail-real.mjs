@@ -90,9 +90,7 @@ await page.locator('.artifact-rail__generate').first().click()
 await page.waitForSelector('.quiz-generate__panel')
 const countInput = page.locator('.quiz-generate__count')
 await countInput.fill('1')
-// 默认是 medium；实测 medium 下 LLM 容易返回被截断的 JSON（max_tokens 1000），
-// 这里用 easy 只验证「链路通不通」，难度与出题质量留给用户拍板。
-await page.locator('.quiz-generate__difficulty', { hasText: '简单' }).click()
+// 难度已经没有这个开关了（Q1 §5 整条删掉）：这个脚本只验证「链路通不通」
 await page.screenshot({ path: `${SHOT}/02-dialog.png` })
 
 const t0 = Date.now()

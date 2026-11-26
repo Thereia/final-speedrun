@@ -58,13 +58,23 @@ _ERROR_RESPONSES = {
 # 请求 / 响应模型
 # =========================================================================
 
+# 真正能生成的题型。顺序决定轮转序列（`allowed[slot % len(allowed)]`），所以要固定、
+# 可复现——乱序等于同一张卡重跑时题型分布会变。
+QUIZ_TYPES = ("single_choice", "fill_blank")
+
+# 枚举留位、本单不启用：判分链路还是文本全等，简答要模型判卷（Q2，见 §16）。
+QUIZ_TYPES_RESERVED = ("short_answer",)
+
 
 class CreateQuizSetRequest(BaseModel):
     """创建套卡：一次出题的全部入参。"""
 
     notebook_id: str
     requested_count: int
-    difficulty: Literal["easy", "medium", "hard"]
+    # 难度**没有了**：Q1 把「按档位写 + 另一个模型判档」整条删掉（调研已证 LLM
+    # 自评难度不可靠）。多传的字段刻意忽略（`extra="ignore"` 是 Pydantic 默认）：
+    # 老客户端还带着它时不该 422，而响应侧仍保留这个字段（老卡有值、新卡 null），
+    # 两侧不对称是有意的——请求侧留着它会让人当它是功能。
     # material = 按课件出题，past_exam = 按试卷出题（原来两张题库的差异）
     source: Literal["material", "past_exam"] = "material"
     # 这次出题用哪几份资料。省略/空 = 这本笔记本里全部可用的课件。
@@ -73,6 +83,11 @@ class CreateQuizSetRequest(BaseModel):
     file_ids: list[str] | None = None
     # 可选方向（如「第 3 章 LR 分析」）：只影响「优先覆盖哪个知识点」
     topic: str | None = None
+    # 这套**允许**哪些题型（多选题列的语义：勾了什么就会出现什么）。
+    # 省略/null = 两种都要（等于现状的可预期版）；空列表 → 400；含 short_answer → 400。
+    # `short_answer` 放进枚举而不是让 Pydantic 直接 422：OpenAPI 里就能看到「有这一项
+    # 但没启用」，错误信息也能是「Q2」而不是「字段非法」。业务判定在服务层（§6.3）。
+    quiz_types: list[Literal["single_choice", "fill_blank", "short_answer"]] | None = None
 
 
 class RenameQuizSetRequest(BaseModel):
@@ -133,6 +148,9 @@ class QuizSetQuizItem(BaseModel):
     question: str
     difficulty: str | None = None
     options: list[str] | None = None
+    # 解析：**只在已作答时返回**（与 correct_answer 同一口径）。解析会说答案，作答前给
+    # 就等于泄题
+    explanation: str | None = None
     latest_attempt: QuizSetLatestAttempt | None = None
     knowledge_point_id: str | None = None
 
@@ -145,6 +163,9 @@ class QuizSetKnowledgePointItem(BaseModel):
     page: int | None = None
     chapter: str
     point: str
+    # 这个知识点出自文件的第几节（0 起）。老知识点是 null（提炼时还没有节）；
+    # 前端 Q1 不展示「第 N 节」，只给字段（§14 待评审第 7 条）
+    section_idx: int | None = None
 
 
 class QuizSetStats(BaseModel):
@@ -205,8 +226,8 @@ async def create_quiz_set(
         notebook_id=req.notebook_id,
         user_id=current_user,
         requested_count=req.requested_count,
-        difficulty=req.difficulty,
         source=req.source,
+        quiz_types=req.quiz_types,
         file_ids=resolved_file_ids,
         topic=req.topic,
     )

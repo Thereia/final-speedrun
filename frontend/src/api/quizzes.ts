@@ -39,6 +39,8 @@ export interface SubmitAnswerResult {
     question: string
     difficulty: QuizDifficulty | null
     options: string[] | null
+    /** 解析：为什么这是正确答案（老题没有，Q1 起生成时存下来） */
+    explanation?: string | null
   }
 }
 

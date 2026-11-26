@@ -36,7 +36,10 @@ const emit = defineEmits<{ answered: [] }>()
 type AnswerView = Pick<
   SubmitAnswerResult,
   'is_correct' | 'correct_answer' | 'user_answer' | 'attempt_number'
->
+> & {
+  /** 解析：提交响应直接带，刷新后从详情的 `question.explanation` 拿 */
+  explanation: string | null
+}
 
 const answer = ref('')
 const submitting = ref(false)
@@ -45,7 +48,15 @@ const error = ref<string | null>(null)
  * 只在挂载时读一次 latest_attempt：题目对象在父页面静默刷新时会换新实例，
  * 若跟着 prop 变化走，「再答一次」刚回到表单就会被上一次的结果顶掉。
  */
-const result = ref<AnswerView | null>(props.question.latest_attempt)
+const result = ref<AnswerView | null>(
+  props.question.latest_attempt
+    ? {
+        ...props.question.latest_attempt,
+        // 刷新后解析不在 latest_attempt 里（那是答题记录），在题目自己身上
+        explanation: props.question.explanation ?? null,
+      }
+    : null,
+)
 
 /** 开始作答时刻：后端要 time_spent_seconds，只能在前端按时间差算 */
 let startedAt = Date.now()
@@ -66,11 +77,18 @@ async function submit(): Promise<void> {
   submitting.value = true
   error.value = null
   try {
-    result.value = await submitQuizAnswer(props.notebookId, props.question.id, {
+    const submitted = await submitQuizAnswer(props.notebookId, props.question.id, {
       quizType: props.quizType,
       answer: answer.value.trim(),
       timeSpentSeconds: Math.max(1, Math.round((Date.now() - startedAt) / 1000)),
     })
+    result.value = {
+      is_correct: submitted.is_correct,
+      correct_answer: submitted.correct_answer,
+      user_answer: submitted.user_answer,
+      attempt_number: submitted.attempt_number,
+      explanation: submitted.quiz?.explanation ?? null,
+    }
     // 答过一次，这套的「已做 / 正确率」就变了：让页面重新拉一次详情
     emit('answered')
   } catch (err) {
@@ -93,7 +111,10 @@ function retry(): void {
   <article class="quiz-set-question">
     <header class="quiz-set-question__head">
       <span class="quiz-set-question__index">第 {{ index }} 题</span>
-      <span class="quiz-set-question__tag">{{ difficultyLabel(question.difficulty) }}</span>
+      <!-- 一套 5 题全挂「未标注」是噪音：没有难度就不渲染这一格（§5.4） -->
+      <span v-if="question.difficulty" class="quiz-set-question__tag">{{
+        difficultyLabel(question.difficulty)
+      }}</span>
       <span class="quiz-set-question__tag">{{ isChoice ? '选择题' : '填空题' }}</span>
       <!-- 这一题考的是哪个知识点：小字，缺了就不显示（老套卡没有） -->
       <span v-if="props.knowledgePoint" class="quiz-set-question__kp">
@@ -156,6 +177,11 @@ function retry(): void {
         <dd>{{ result.user_answer }}</dd>
         <dt>作答次数</dt>
         <dd class="quiz-set-question__attempt">第 {{ result.attempt_number }} 次</dd>
+        <!-- 解析：老题没有，空就不渲染这一行（不摆一个「暂无」占位） -->
+        <template v-if="result.explanation">
+          <dt>解析</dt>
+          <dd class="quiz-set-question__explanation">{{ result.explanation }}</dd>
+        </template>
       </dl>
       <button type="button" class="quiz-set-question__again" @click="retry">再答一次</button>
     </div>

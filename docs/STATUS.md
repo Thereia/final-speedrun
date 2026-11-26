@@ -35,18 +35,23 @@
 | 产物区 | 只渲染套卡：灰卡（生成中，带 `已生成 x/y`）/ 完成卡 / 部分失败卡（带「y 道失败」+「补全」）/ 失败卡（原因 + 重试）+ 视频占位。列表 2 秒轮询，全终结即停。点卡进 `/quiz-sets/:id` |
 | 试题集页 | `/quiz-sets/:id`：标题可改、按套统计（题数/已做/正确率）、逐题作答（选择点选项、填空输入），提交后显示对错/标准答案/第几次。**详情按题带回 `latest_attempt`**（该用户最后一次作答，没答过是 `null`），所以刷新后答过的题仍是已答状态，「再答一次」才回答题表单 |
 | 出题接资料 | 出题请求带 `file_ids`（勾选子集；缺省=全部可用）与可选 `topic`。服务层校验五件事（归属/启用/类别/向量/存在），越权与不存在分别 403/404，非法一律 400 且不回显 id。**课件要求有向量，试卷（exam）不查 chunks**（试卷本来不切块） |
+| 题型 | `quiz_sets.quiz_types`（JSONB，库级默认 `["single_choice","fill_blank"]`）是**生成前的输入**，worker 按**绝对 `slot`** 取模轮转（`allowed[slot % len(allowed)]`），所以「勾两种 → 5 题」是 选/填/选/填/选，补缺额时同一个位置仍是同一个题型。模型给的题与请求不符时**降级不丢弃**（要选择却回 `options=null` → 当填空存；要填空却回了选项 → 当选择存），记 `quiz_type_degraded`。`short_answer` 在枚举里留位，用就 400（Q2 才做简答 + AI 判卷）。每道题的题型**不落列**：从 `options` 有无就能推 |
+| 按节分题 | 选题单位从「抽样片段」换成「文档里的节」：`list_sections` 一条只读 SQL 拿 `(file_id, section_idx)` 的块数/字数/首块（**不过滤 embedding**，节是结构不是向量），`sample_section_chunks` 每节取首段 + 中间段当证据，`_plan_section_quotas` 摊配额（每份文件先占 1 节 → 薄弱节上限 `ceil(N/2)` → 等距铺开 → 不够再按 `char_total` 补第 2 题），每节上限 2 题。`prepare_quiz_sources` 改成**先选节、再只对入选的节提炼**：提炼输入随题数走（5–10 段），不随节数走。没有节就退回原路径，一行不改 |
+| 薄弱节 | 出题前**现算**（不建表）：`_weak_sections` 按 `(file_id, section_idx)` 聚合错误率，每题只算最后一次尝试、限本笔记本+本用户、只统计本次勾选的文件；`attempted >= 2` 且真的错过才算薄弱。配额里优先占位，上限 `ceil(N/2)`（「一半补弱、一半覆盖」），上限用满后剩余名额只在非薄弱节上等距抽。冷启动（无历史）不是一条 `if`：字符串入参为空就是同一段循环少了元素 |
+| 试卷出题 | 试卷不向量化，它的「节」是**页**：`sample_exam_pages` 按 `(file_id, page_number)` 取原文（`f.category='exam'` 写死在 SQL 里），配额与结构路径共用同一个函数；提炼用「阅卷老师」措辞、`chapter` 固定「未标注」、`section_idx` 留 NULL（页级薄弱点留给 Q2）。`_prepare_sources` 不再对 `source != material` 早退 —— 改前试卷的 prompt 落回兜底主题「数据库系统」，出的题与那张卷子无关 |
 | 知识点 | 抽样按页码分层（PDF 等分 5 段，DOCX 按 chunk_index）→ 模型提炼 → 落 `quiz_set_knowledge_points`（含 chapter/page），`quizzes.knowledge_point_id` 指向它。**模型用「片段编号」定位**而不是回显 file_id（它没见过 UUID，只能编）。一题一知识点，同点最多 2 题 |
+| 产物质量 | `quizzes.explanation` 落库（生成时已付过 token）；`GET /api/quiz-sets/{id}` 的 `explanation` **只在已作答时返回**（解析会说答案，作答前给等于泄题），提交响应直接带，做题页结果面板多一行「解析」。`_options_fit_answer` 兜住「正确答案根本不在选项里」：归一化后互含才算匹配，不匹配就把这道选择题降级成填空题并记 `quiz_options_mismatch`（比丢弃重问便宜，题还永远可判） |
 | 降级 | 知识点提炼两次失败 → 跳过知识点、按片段直接出题（`knowledge_point_id` 为 NULL），`error_message` 记「已降级」，套卡照常完成 |
 | 出题预算 | `max_tokens=32000`（一次给够，不翻倍）；空正文或 JSON 解析失败同预算重试一次；每次调用记 `quiz_llm_call`（finish_reason / content_len），截断另记事件 |
-| 出题 prompt | 片段进 prompt 前截断到 1500 字；带知识点、支撑片段（含页码）、难度、已出题干（防同批重复）；**不写来源角标**；出处数据照存（`source_file_id`/`source_pages`/`source_chunk_ids`） |
+| 出题 prompt | 片段进 prompt 前截断到 1500 字；要求段按题型分支（选择题：固定 4 个选项、选项与答案逐字相同、不写 `A)` 前缀、「看起来合理但确实错误」的干扰项）；带知识点、支撑片段（含页码）、已出题干（防同批重复）；**不写来源角标**；出处数据照存（`source_file_id`/`source_pages`/`source_chunk_ids`）。**难度这一项没有了**（Q1） |
 | 产物区 | 左栏「产物」已从写死占位换成真实题目列表：拉 `GET /api/quizzes`、生成按钮 + 2s 轮询进度、点题做题并显示对错/标准答案/第几次；空态/加载/失败重试都有；视频那一条仍是占位 |
 | 做题历史页 | 前端有独立全局页 `/user/quiz-history`（统计卡片 + 难度分组 + 筛选 + 可展开的多次尝试）；入口在账户菜单「做题历史」；`vue-router` 只有两条路由：`/`（工作台）与 `/user/quiz-history` |
 | 账号 | 双 token + Redis 黑名单、改密、注销、限流、trace_id |
 
 ## 数字
 
-- 后端：默认 `pytest` **385 passed / ~11s**；`-m integration` **164 passed / ~48s**（全绿，无已知 flake）
-- 前端：39 文件 / **329 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
+- 后端：默认 `pytest` **396 passed / ~11s**；`-m integration` **180 passed / ~54s**（全绿，无已知 flake）
+- 前端：40 文件 / **333 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
 - 浏览器用例：
   - `frontend/e2e/quiz-history-verify.mjs` 13 项（做题历史页）
   - `frontend/e2e/quiz-sets-verify.mjs` 29 项（试题集，契约 mock 验全部卡片分支 + 刷新后仍是已答）
@@ -66,7 +71,7 @@
 ## 明确没做
 
 - **知识点来自抽样，不是文档结构**：PDF 等分 5 段分层抽样、DOCX 按 `chunk_index` 抽样，再交模型提炼；`chapter` 是模型给出的章节名，不是标题层级（S1 结构线进行中，迁移 021 未落地）
-- **难度校验会误杀**：GLM 说不是目标难度就重做，3 次不符整题丢弃；`medium` 实测已出现 1/2 失败（JSON 截断）。阈值与 `max_tokens` 未调
+- **难度这条链路已删（Q1 c3）**：请求字段、prompt 里的档位段、`_DIFFICULTY_DESCRIPTIONS`、GLM-4 二次校验（含它的独立端点与 60s 预算）全部移除；`quiz_sets.difficulty` / `quizzes.difficulty` 两列留着（新行写 NULL，装着历史值）。老客户端多传 `difficulty` 不 422，只是被忽略
 - **017 未执行**：旧表 `material_quiz` / `past_exam_quiz` / `quiz_generation_job` 与两个旧 FK 列都还在（016 只做加法）。旧生成端点保留并内部转发到试题集，标注 deprecated
 - 讲解视频（产物区视频条目仍是占位）；Docker/CI；评测固化（P50/P90、失败率）
 - 自适应难度（C²）：按套统计已可用（`stats` 里有 accuracy），选题策略未写

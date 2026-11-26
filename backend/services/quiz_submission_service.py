@@ -24,6 +24,7 @@ import structlog
 from sqlalchemy import text
 
 from exceptions import NotFoundException, ValidationError, PermissionException
+from services.answer_text import normalize_answer
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet, UserQuizHistory
 
@@ -72,7 +73,8 @@ class QuizSubmissionService:
                     "type": str,
                     "question": str,
                     "difficulty": str,
-                    "options": list or None
+                    "options": list or None,
+                    "explanation": str or None
                 }
             }
 
@@ -113,10 +115,14 @@ class QuizSubmissionService:
                 )
             ).scalar() + 1
 
-            # 判断答案对错（简单字符串匹配，可扩展为其他逻辑）
+            # 判断答案对错：两侧走同一个归一化（剥选项前缀 / 全角转半角 / 去空白标点 /
+            # casefold）。改成文本全等时，prompt 示例教的 `options: ["A) …"]` +
+            # 裸 correct_answer 会让「选中正确选项」被判错——那是现在就能踩到的 bug。
             correct_answer = quiz.correct_answer.strip()
             user_answer_stripped = user_answer.strip()
-            is_correct = user_answer_stripped.lower() == correct_answer.lower()
+            is_correct = normalize_answer(user_answer_stripped) == normalize_answer(
+                correct_answer
+            )
 
             session.add(
                 UserQuizHistory(
@@ -154,6 +160,9 @@ class QuizSubmissionService:
                     "question": quiz.question,
                     "difficulty": quiz.difficulty,
                     "options": quiz.options,
+                    # 提交响应直接带解析：答完才给不泄题，而错题讲解是学习产品最直接的
+                    # 那点价值
+                    "explanation": quiz.explanation,
                 },
             }
 

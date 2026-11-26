@@ -225,34 +225,6 @@ def _with_unique_question(content: str, call_no: int) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-class _FakeVerdictChat:
-    """替掉难度校验的 ChatClient：只实现 text()，一律回 medium（不联网）。"""
-
-    def __init__(self, verdict: str = "medium") -> None:
-        self._verdict = verdict
-        self.calls: list[dict] = []
-
-    def text(
-        self,
-        messages,
-        *,
-        session_id=None,
-        temperature=None,
-        max_tokens=None,
-        deadline_at,
-        stage,
-    ):
-        self.calls.append(
-            {
-                "prompt": messages[0]["content"],
-                "max_tokens": max_tokens,
-                "deadline_at": deadline_at,
-                "stage": stage,
-            }
-        )
-        return self._verdict
-
-
 # ==========================================================================
 # 1. file_ids 校验（§2.2）：四种非法情况 + 空选择
 # ==========================================================================
@@ -415,7 +387,6 @@ async def test_create_rejects_file_ids_with_400_and_empty_notebook(
                     json={
                         "notebook_id": empty_notebook,
                         "requested_count": 2,
-                        "difficulty": "medium",
                         "source": "material",
                     },
                     headers=headers,
@@ -436,7 +407,6 @@ async def test_create_rejects_file_ids_with_400_and_empty_notebook(
                     json={
                         "notebook_id": empty_notebook,
                         "requested_count": 2,
-                        "difficulty": "medium",
                         "source": "material",
                         "file_ids": [exam],
                     },
@@ -450,7 +420,6 @@ async def test_create_rejects_file_ids_with_400_and_empty_notebook(
                     json={
                         "notebook_id": empty_notebook,
                         "requested_count": 2,
-                        "difficulty": "medium",
                         "source": "past_exam",
                         "file_ids": [exam],
                     },
@@ -674,14 +643,12 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
 
             chat = _ScriptedChat([(_points_payload(), "stop"), (QUIZ_JSON, "stop")])
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
 
             sets = QuizSetService(session_factory=db)
             created = await sets.create(
                 notebook_id=notebook_id,
                 user_id=user,
                 requested_count=4,
-                difficulty="medium",
                 source="material",
                 file_ids=[file_id],
                 topic="语法分析",
@@ -765,10 +732,12 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
             # --- 出题 prompt：知识点 + 支撑片段 + 页码 + 已出题干，且不带会话口语
             first = chat.calls[1]["prompt"]
             second = chat.calls[2]["prompt"]
-            assert first.startswith("生成一道 中等（需要多步推理或组合概念，5-10 分钟） 的 语法分析 题目。")
+            assert first.startswith("生成一道 语法分析 题目。")
             assert "本题只考这一个知识点：语法分析 / LL(1) 判定条件" in first
             assert "第 3 页" in first and "LL(1) 判定条件：每个非终结符" in first
             assert "不要出现来源编号" in first
+            # c8：干扰项要求也进 prompt（唯一不需要额外质量门的质量提升点）
+            assert "看起来合理但确实错误" in first
             # 凭常识出题那段「关系数据库 1NF」示例不进按知识点出题的 prompt
             assert "第一范式" not in first
             assert "已经出过的题目" not in first
@@ -800,6 +769,8 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
                     "page",
                     "chapter",
                     "point",
+                    # Q1 c8：知识点多了一列「出自第几节」（老知识点是 null）
+                    "section_idx",
                 }
                 assert {quiz["knowledge_point_id"] for quiz in body["quizzes"]} == set(
                     point_ids
@@ -839,12 +810,10 @@ async def test_truncated_generation_is_logged_apart(monkeypatch, capfd):
                 notebook_id=notebook_id,
                 user_id=user,
                 requested_count=1,
-                difficulty="medium",
             )
 
             chat = _EmptyChat()
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
             claim = await sets.claim(
                 created["id"], owner="test:1:aaaaaaaa", lease_seconds=60, auto_retry_limit=1
             )
@@ -854,7 +823,6 @@ async def test_truncated_generation_is_logged_apart(monkeypatch, capfd):
                     session_factory=db
                 ).generate_quiz_with_verification(
                     set_id=created["id"],
-                    difficulty="medium",
                     slot=0,
                     lease_token=claim["lease_token"],
                 )
@@ -893,14 +861,12 @@ async def test_knowledge_point_failure_degrades_instead_of_failing_the_set(
             # 前两次（提炼 + 同预算重试）空正文；之后出题正常回 JSON
             chat = _ScriptedChat([("", "length"), ("", "length"), (QUIZ_JSON, "stop")])
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
 
             sets = QuizSetService(session_factory=db)
             created = await sets.create(
                 notebook_id=notebook_id,
                 user_id=user,
                 requested_count=2,
-                difficulty="medium",
                 source="material",
                 file_ids=[file_id],
             )
@@ -1027,7 +993,6 @@ async def test_knowledge_point_rate_limit_degrades_instead_of_failing_the_set(
             monkeypatch.setattr(
                 module, "get_chat_client", lambda: _rate_limited_chat(quiz_calls)
             )
-            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
             # 退避不真睡：这条用例只关心「重试用尽之后业务层接不接得住」
             monkeypatch.setattr(policy, "_sleep", lambda _seconds: None)
 
@@ -1036,7 +1001,6 @@ async def test_knowledge_point_rate_limit_degrades_instead_of_failing_the_set(
                 notebook_id=notebook_id,
                 user_id=user,
                 requested_count=2,
-                difficulty="medium",
                 source="material",
                 file_ids=[file_id],
             )
@@ -1228,13 +1192,13 @@ async def test_quiz_call_gets_the_single_and_step_budgets(monkeypatch):
     service = module.QuizGenerationService()
 
     before = time.monotonic()
-    await service._generate_quiz_by_llm(difficulty="medium")
+    await service._generate_quiz_by_llm()
     assert recorded[0]["stage"] == "quiz"
     assert 0 < recorded[0]["deadline_at"] - before <= module._QUIZ_LLM_BUDGET_S + 1
 
     before = time.monotonic()
     await service._generate_quiz_by_llm(
-        difficulty="medium", step_deadline_at=before + 20
+        step_deadline_at=before + 20
     )
     assert recorded[1]["deadline_at"] - before <= 20.5, "总闸更紧时要被它压住"
 
@@ -1254,7 +1218,6 @@ def test_prompts_cut_excerpts_to_the_limit():
     assert long_text[: module._EXCERPT_CHARS] in extraction
 
     quiz_prompt = module._render_quiz_prompt(
-        difficulty="easy",
         topic=None,
         evidence=[{"text": long_text, "doc_title": "本章.pdf", "page_number": 4}],
     )
@@ -1266,3 +1229,4 @@ def test_prompts_cut_excerpts_to_the_limit():
         [{"doc_title": "本章.pdf", "page_number": 4, "content": "NFA 到 DFA 的子集构造"}]
     )
     assert "NFA 到 DFA 的子集构造" in short and "…" not in short
+

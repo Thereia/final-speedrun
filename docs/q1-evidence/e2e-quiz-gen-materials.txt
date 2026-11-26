@@ -1,0 +1,58 @@
+(node:45192) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+PASS  表单列出本笔记本的 3 份课件  rows=3
+PASS  两份有切片的资料默认勾选  lex=true parse=true
+PASS  没有切片的资料禁用并说明原因  disabled=true reason=该文件没有切片，无法出题
+PASS  取消勾选后该资料为未选状态
+PASS  请求体带 file_ids = 取消后剩下的那份，topic = 填的方向  {"notebook_id":"nb-1","requested_count":5,"source":"material","quiz_types":["single_choice","fill_blank"],"file_ids":["f-lex"],"topic":"第 3 章 LR 分析"}
+PASS  请求体字段就是契约那几项（难度已删，题型是允许哪些）  ["file_ids","notebook_id","quiz_types","requested_count","source","topic"]
+PASS  请求体其余字段按表单填  {"notebook_id":"nb-1","requested_count":5,"source":"material","quiz_types":["single_choice","fill_blank"],"file_ids":["f-lex"],"topic":"第 3 章 LR 分析"}
+PASS  表单上不再有难度下拉（§5 整条删掉）
+PASS  再次打开表单回到默认全选
+PASS  方向输入框也回到空
+PASS  全选提交时请求体里没有 file_ids / topic  {"notebook_id":"nb-1","requested_count":5,"source":"material","quiz_types":["single_choice","fill_blank"]}
+PASS  知识点块按章节分组：语法分析 2 个 + 词法分析 1 个  本套覆盖的知识点 语法分析 LL(1) 判定条件 LR(1) 项目集闭包 词法分析 正规式到 NFA
+PASS  短语来自返回的 point 字段  本套覆盖的知识点 语法分析 LL(1) 判定条件 LR(1) 项目集闭包 词法分析 正规式到 NFA
+PASS  不显示页码角标（知识点的 page 字段不上屏）  本套覆盖的知识点 语法分析 LL(1) 判定条件 LR(1) 项目集闭包 词法分析 正规式到 NFA
+PASS  挂了知识点的两道题各带短语，没挂的第三题不带  ["LL(1) 判定条件","LR(1) 项目集闭包"]
+PASS  没有打到未 mock 的接口
+PASS  页面无 pageerror
+PASS  页面无 console error
+
+--- console errors ---
+(none)
+--- page errors ---
+(none)
+--- 4xx/5xx 请求 ---
+(none)
+--- 未 mock 的接口 ---
+(none)
+--- 捕获的请求体 ---
+[
+  {
+    "notebook_id": "nb-1",
+    "requested_count": 5,
+    "source": "material",
+    "quiz_types": [
+      "single_choice",
+      "fill_blank"
+    ],
+    "file_ids": [
+      "f-lex"
+    ],
+    "topic": "第 3 章 LR 分析"
+  },
+  {
+    "notebook_id": "nb-1",
+    "requested_count": 5,
+    "source": "material",
+    "quiz_types": [
+      "single_choice",
+      "fill_blank"
+    ]
+  }
+]
+
+截图目录：e2e/shots/quiz-gen-materials
+
+结果：全部通过

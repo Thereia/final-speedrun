@@ -184,13 +184,11 @@ async function waitStreamDone(timeout = 180000) {
 }
 
 /** 打开生成弹层并提交；返回点确认的时刻 */
-async function startGeneration({ count, difficultyLabel, sourceLabel }) {
+async function startGeneration({ count, sourceLabel }) {
   await page.locator('.artifact-rail__generate').first().click()
   await page.waitForSelector('.quiz-generate__panel')
   await page.locator('.quiz-generate__count').fill(String(count))
-  if (difficultyLabel) {
-    await page.locator('.quiz-generate__difficulty', { hasText: difficultyLabel }).click()
-  }
+  // 难度控件已在 Q1 §5 整条删掉：脚本不再演这一步
   if (sourceLabel) {
     await page.locator('.quiz-generate__source', { hasText: sourceLabel }).click()
   }
@@ -267,7 +265,7 @@ await shot('02-two-notebooks')
 /* ================= 3. 错误展示：空笔记本按课件出题必须可读 ================= */
 await openNotebook(N1)
 const beforeErr = await railRows()
-await startGeneration({ count: 1, difficultyLabel: '简单', sourceLabel: '课件' })
+await startGeneration({ count: 1, sourceLabel: '课件' })
 let alertText = ''
 const errDeadline = Date.now() + 20000
 while (Date.now() < errDeadline) {
@@ -348,7 +346,7 @@ await shot('06-order-after-rename')
 
 /* ============ 8. 第一套出题（真 LLM，1 道 easy）+ 答题 + 刷新 ============ */
 await openNotebook(N1)
-const gen1Start = await startGeneration({ count: 1, difficultyLabel: '简单', sourceLabel: '试卷' })
+const gen1Start = await startGeneration({ count: 1, sourceLabel: '试卷' })
 
 let sawGray = false
 const grayDeadline = Date.now() + 20000
@@ -369,7 +367,7 @@ record('1d', '灰卡变成完成卡（真 LLM 出题成功）', gen1.status === 
 const railAfterGen1 = await railRows()
 record(
   '1e',
-  '完成卡显示题数与难度',
+  '完成卡显示题数与时间',
   /题/.test(railAfterGen1[0] ?? '') && /(简单|中等|困难)/.test(railAfterGen1[0] ?? ''),
   railAfterGen1[0] ?? '',
 )
@@ -421,7 +419,7 @@ const sampler = startPoolSampler(
 )
 
 const gen2RowsBefore = (await railRows()).length
-const gen2Start = await startGeneration({ count: 3, difficultyLabel: '简单', sourceLabel: '试卷' })
+const gen2Start = await startGeneration({ count: 3, sourceLabel: '试卷' })
 
 // 先确认灰卡真的出现了（出题确实在飞），再发对话：否则「重叠」只是时序巧合
 let gray2At = -1

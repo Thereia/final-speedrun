@@ -82,7 +82,7 @@ report('产物区空态（还没有试题集）', (await page.locator('.artifact
 await page.locator('.artifact-rail__generate').first().click()
 await page.waitForSelector('.quiz-generate__panel')
 await page.locator('.quiz-generate__count').fill('1')
-await page.locator('.quiz-generate__difficulty', { hasText: '简单' }).click()
+// 难度控件已经在 Q1 §5 删掉：这个脚本只验「真链路通不通」，题型取默认（两种都要）
 await page.screenshot({ path: `${SHOT}/02-dialog.png` })
 
 const t0 = Date.now()
