@@ -17,6 +17,8 @@
 | 012 | 幂等 | 偏好改成整份 Markdown：建 `preference_docs` / `preference_review_state`，并 DROP 旧的 `user_preferences`（该表已无写入方） |
 | 013 | 幂等 | 题目集：建 `material_quiz` / `past_exam_quiz` / `user_quiz_history` / `quiz_generation_job` 四张表与索引 |
 | 014 | 幂等 | 给 `quiz_generation_job` 加 `quiz_ids`（该任务产出的题目 id，进度接口据此回查题目） |
+| 015–019 | 幂等 | 题目来源表、套卡、资料关联、套卡租约 |
+| 021 | 幂等 | 结构化切分：`chunks.section_idx` / `chunks.heading_path` / `files.chunker_version` / `files.structure_source`，纯加法不回填 |
 
 ## 011 之后不要重跑 006/007/008
 
