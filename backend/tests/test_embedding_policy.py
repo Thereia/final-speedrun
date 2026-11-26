@@ -54,8 +54,8 @@ class _FakeEmbeddingsAPI:
         self.script = list(script)
         self.calls: list[dict] = []
 
-    def create(self, *, model, input):
-        self.calls.append({"model": model, "input": input})
+    def create(self, *, model, input, timeout=None):
+        self.calls.append({"model": model, "input": input, "timeout": timeout})
         step = self.script[min(len(self.calls) - 1, len(self.script) - 1)]
         if isinstance(step, BaseException):
             raise step
@@ -104,7 +104,7 @@ def test_embed_batch_retries_429_then_succeeds(monkeypatch):
     _patch_backoff(monkeypatch)
     service, api = _service(monkeypatch, [_status_error(429), _status_error(429), None])
 
-    vectors = service.embed_batch(["第一段", "第二段"])
+    vectors = service.embed_batch(["第一段", "第二段"], deadline_at=time.monotonic() + 10)
 
     assert len(vectors) == 2
     assert len(api.calls) == 3
@@ -119,7 +119,7 @@ def test_embed_batch_does_not_retry_400(monkeypatch):
     service, api = _service(monkeypatch, [_status_error(400)])
 
     with pytest.raises(AppException) as raised:
-        service.embed_batch(["第一段"])
+        service.embed_batch(["第一段"], deadline_at=time.monotonic() + 10)
 
     assert len(api.calls) == 1
     assert raised.value.status_code == 503
@@ -135,7 +135,7 @@ def test_embed_batch_gives_up_after_three_attempts(monkeypatch):
     service, api = _service(monkeypatch, [_status_error(503)])
 
     with pytest.raises(AppException):
-        service.embed_batch(["第一段"])
+        service.embed_batch(["第一段"], deadline_at=time.monotonic() + 10)
 
     assert len(api.calls) == 3
     # 两次退避，且都不越过预算（预算给得很宽）
@@ -151,7 +151,7 @@ def test_embed_text_empty_response_is_an_upstream_error(monkeypatch):
     service, _api = _service(monkeypatch, [0])
 
     with pytest.raises(AppException) as raised:
-        service.embed_text("一句话")
+        service.embed_text("一句话", deadline_at=time.monotonic() + 10)
 
     assert raised.value.status_code == 503
 
@@ -165,14 +165,51 @@ def test_embed_batch_short_return_is_reported_with_counts(monkeypatch):
     service, _api = _service(monkeypatch, [1])
 
     with pytest.raises(AppException) as raised:
-        service.embed_batch(["第一段", "第二段"])
+        service.embed_batch(["第一段", "第二段"], deadline_at=time.monotonic() + 10)
 
     detail = str(raised.value.detail)
     assert "1" in detail and "2" in detail
 
 
 # --------------------------------------------------------------------------
-# 2. 入库：短返 = 任务失败 + 不写文件（改前红）
+# 2. 观测：每次尝试一条、整批一条（预算数字的实测来源）
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.unit
+def test_embedding_calls_are_observed(monkeypatch):
+    """检索 1 次 + 入库 2 批：每批一条 attempt 记录，整批再加一条 span 记录。
+
+    span 存在的原因：policy 的粒度是「一批」，「整批 120s 够不够」问的是累计耗时，
+    只有一个看得到整批起止点的地方能给出这个数。
+    """
+    from llm import policy
+
+    _patch_backoff(monkeypatch)
+    records: list[dict] = []
+    policy.set_listener(records.append)
+    try:
+        service, api = _service(monkeypatch, [None])
+        service.embed_text("检索词", deadline_at=time.monotonic() + 10)
+        # BATCH_SIZE = 25：50 段正好两批
+        service.embed_batch([f"第 {index} 段" for index in range(50)], deadline_at=time.monotonic() + 10)
+    finally:
+        policy.set_listener(None)
+
+    assert len(api.calls) == 3, "检索 1 次 + 入库 2 批"
+    attempts = [r for r in records if r["kind"] == policy.KIND_ATTEMPT]
+    spans = [r for r in records if r["kind"] == policy.KIND_SPAN]
+    assert len(attempts) == 3
+    assert [r["stage"] for r in attempts] == ["embedding"] * 3
+    assert len(spans) == 1
+    assert spans[0]["attempt"] == 2, "整批记录要写清跨了几批"
+    assert all(r["duration_ms"] >= 0 for r in records)
+    # 每次请求都带与预算对齐的 timeout（deadline_at 给的是 10s）
+    assert all(0 < call["timeout"] <= 10 for call in api.calls)
+
+
+# --------------------------------------------------------------------------
+# 3. 入库：短返 = 任务失败 + 不写文件（改前红）
 # --------------------------------------------------------------------------
 
 
@@ -242,9 +279,8 @@ async def test_embed_batch_short_return_fails_and_writes_nothing(monkeypatch, tm
 
 
 # --------------------------------------------------------------------------
-# 3. 检索不阻塞事件循环（改前红）
+# 4. 检索不阻塞事件循环（改前红）
 # --------------------------------------------------------------------------
-
 
 @pytest.mark.unit
 @pytest.mark.asyncio
@@ -257,11 +293,11 @@ async def test_search_does_not_block_the_event_loop():
     from parsers.ingestion import FileIngestionService
 
     class _SlowEmbedding:
-        def embed_text(self, text):
+        def embed_text(self, text, *, deadline_at):
             time.sleep(1.0)  # 同步 SDK 的阻塞调用
             return [0.01] * 8
 
-        def embed_batch(self, texts):
+        def embed_batch(self, texts, *, deadline_at):
             raise AssertionError("检索不该走批量接口")
 
     class _EmptyStore:

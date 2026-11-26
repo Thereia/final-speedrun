@@ -6,6 +6,10 @@
 
 每一次调用都走 `llm.policy.call_with_policy`：429/5xx/超时会重试，4xx 直接失败，
 重试用尽或不可重试都变成可读的 503，而不是把智谱的异常族扔给业务层。
+
+时间预算是**必填参数**（`deadline_at`，`time.monotonic()` 域）：只有调用方知道
+「这次是检索路径上用户在等，还是入库时后台在跑」，所以这一层不再自带
+`EMBED_BUDGET_S`——预算上浮到调用方（parsers/ingestion.py 的两个常量）。
 """
 
 import time
@@ -15,7 +19,7 @@ import httpx
 import structlog
 
 from config import create_zhipu_client
-from llm.policy import call_with_policy
+from llm.policy import call_with_policy, observe_span
 
 logger = structlog.get_logger()
 
@@ -26,12 +30,10 @@ EMBED_MODEL = "embedding-3"
 # 为什么不跟着 SDK 默认的 300s 走：embedding 是同步调用，跑在 asyncio 的默认线程池
 # （min(32, cpu+4) 个线程）里，一条 300s 的慢请求会长期占住一个线程，把别处的
 # to_thread 一起拖住。短超时 + deadline 比「给 embedding 单开一个线程池」便宜。
+#
+# 它是「一次 HTTP 请求」的上限，与「整段调用的预算」不是一回事：后者由调用方的
+# deadline_at 决定（每次请求还会按剩余预算把 timeout 压下来）。
 EMBED_TIMEOUT = httpx.Timeout(30.0, connect=8.0)
-
-# 一次 embedding 调用的预算（秒）：与上面的读写超时同一个数量级，意思是一批
-# 「含重试」一共只给这么多。不是整条任务的预算——那属于任务编排（R2），
-# 到时候从这里灌进来。
-EMBED_BUDGET_S = 30.0
 
 
 class EmbeddingService:
@@ -46,40 +48,56 @@ class EmbeddingService:
         # 单独一个客户端：超时比问答用的短（见 EMBED_TIMEOUT）
         self.client = create_zhipu_client(timeout=EMBED_TIMEOUT)
 
-    def embed_text(self, text: str) -> List[float]:
+    def embed_text(self, text: str, *, deadline_at: float) -> List[float]:
         """单条文本生成向量。
 
         检索链路走这里（`FileIngestionService.search`），所以它和批量一样必须
         有重试与分类：只包批量等于在检索上留了个洞。
         """
+
+        def attempt():
+            return self.client.embeddings.create(
+                model=EMBED_MODEL,
+                input=text,
+                # 每次尝试都重算：预算在两次尝试之间会变少
+                timeout=max(1.0, deadline_at - time.monotonic()),
+            )
+
         response = call_with_policy(
-            self.client.embeddings.create,
-            model=EMBED_MODEL,
-            input=text,
+            attempt,
             stage="embedding",
-            deadline_at=time.monotonic() + EMBED_BUDGET_S,
+            deadline_at=deadline_at,
             validate=_expect_at_least_one,
         )
         return response.data[0].embedding
 
-    def embed_batch(self, texts: List[str]) -> List[List[float]]:
+    def embed_batch(self, texts: List[str], *, deadline_at: float) -> List[List[float]]:
         """批量生成向量（自动分批）。
 
-        每批一次调用、一次重试预算；整批共用一个 deadline（`EMBED_BUDGET_S * 批数`），
-        免得一批卡住就把后面所有批次的预算吃光。
+        整批共用一个 deadline（调用方给的整批预算），免得一批卡住就把后面所有批次
+        的预算吃光；每批一次的 timeout 按剩余预算压下来，与 `embed_text` 同口径。
+
+        整批的耗时另发一条 span 记录：policy 只看得到「一批」，「120s 够不够」
+        问的是整批（docs/spec-r15-unified-model-calls.md §4 末段）。
         """
         all_embeddings: List[List[float]] = []
         batches = [
             texts[i: i + self.BATCH_SIZE]
             for i in range(0, len(texts), self.BATCH_SIZE)
         ]
-        deadline_at = time.monotonic() + EMBED_BUDGET_S * max(len(batches), 1)
+        started_at = time.monotonic()
 
         for batch_index, batch in enumerate(batches):
+
+            def attempt(batch=batch):
+                return self.client.embeddings.create(
+                    model=EMBED_MODEL,
+                    input=batch,
+                    timeout=max(1.0, deadline_at - time.monotonic()),
+                )
+
             response = call_with_policy(
-                self.client.embeddings.create,
-                model=EMBED_MODEL,
-                input=batch,
+                attempt,
                 stage="embedding",
                 deadline_at=deadline_at,
                 validate=_expect_same_count(len(batch)),
@@ -97,6 +115,13 @@ class EmbeddingService:
                 total=len(texts),
             )
 
+        observe_span(
+            stage="embedding",
+            started_at=started_at,
+            outcome="ok",
+            attempts=len(batches),
+            deadline_at=deadline_at,
+        )
         return all_embeddings
 
 

@@ -19,15 +19,17 @@ pytestmark = pytest.mark.unit
 
 
 class _FakeLLM:
-    """记录 prompt，按配置返回 / 抛异常。"""
+    """记录 prompt 与调用参数，按配置返回 / 抛异常。"""
 
     def __init__(self, result=None, error: Exception | None = None) -> None:
         self.result = result
         self.error = error
         self.calls: list[list] = []
+        self.kwargs: list[dict] = []
 
-    def json(self, messages, *, session_id=None):
+    def json(self, messages, *, session_id=None, deadline_at=None, stage=None):
         self.calls.append(messages)
+        self.kwargs.append({"session_id": session_id, "deadline_at": deadline_at, "stage": stage})
         if self.error is not None:
             raise self.error
         return self.result
@@ -149,3 +151,21 @@ def test_llm_exception_is_none():
     result, _ = _review(error=TimeoutError("upstream timeout"))
 
     assert result is None
+
+
+def test_review_passes_a_budget_to_the_client():
+    """复盘是后台任务，也要给出上界：改前 `json()` 连这个形参都没有。
+
+    不传预算 = 这一次调用没有上界（SDK 默认读写 300s），关停时会把进程拖住。
+    """
+    import time
+
+    from preferences.reviewer import REVIEW_BUDGET_S
+
+    before = time.monotonic()
+    _, llm = _review(result={"markdown": "- 用中文回答"}, window=_window())
+
+    budgets = llm.kwargs[0]
+    assert budgets["stage"] == "prefs_review"
+    remaining = budgets["deadline_at"] - before
+    assert 0 < remaining <= REVIEW_BUDGET_S + 1

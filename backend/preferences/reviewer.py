@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import time
+
 import structlog
 
 logger = structlog.get_logger()
@@ -19,6 +21,10 @@ MAX_MARKDOWN_CHARS = 4000
 
 # 一次复盘最多新增几条：防止模型把一段闲聊扩写成十几条“偏好”
 MAX_NEW_ITEMS = 3
+
+# 一次复盘的模型调用预算（秒）。后台任务、无人在等，失败代价只是下一轮重做同一段
+# 窗口；不跟着 SDK 默认的 300s 走——那点时间只会在关停时把进程拖住。
+REVIEW_BUDGET_S = 120.0
 
 # 规则 prompt。措辞是契约的一部分（测试断言这些口径都在），改文案时别丢条件。
 REVIEW_RULES = f"""你在维护一份「用户长期偏好」Markdown。只保留能从用户原话里指出出处的显式长期偏好。
@@ -94,7 +100,12 @@ class PreferenceReviewer:
         ]
 
         try:
-            response = self.llm.json(messages, session_id=session_id)
+            response = self.llm.json(
+                messages,
+                session_id=session_id,
+                deadline_at=time.monotonic() + REVIEW_BUDGET_S,
+                stage="prefs_review",
+            )
         except Exception as exc:  # 超时 / 非法 JSON / 上游 5xx 都走这里
             logger.warning("prefs_review_failed", error=str(exc))
             return None

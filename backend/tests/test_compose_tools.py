@@ -23,11 +23,28 @@ class _FakeLLM:
         self._rounds = iter(rounds)
         self.seen_messages: list[list] = []
         self.tools_seen: list[list] = []
+        self.budgets: list[dict] = []
         self.rounds = 0
 
-    def stream_with_tools(self, messages, tools, *, session_id=None):
+    def stream_with_tools(
+        self,
+        messages,
+        tools,
+        *,
+        session_id=None,
+        deadline_at=None,
+        first_token_deadline_at=None,
+        stage=None,
+    ):
         self.seen_messages.append([dict(m) for m in messages])
         self.tools_seen.append(list(tools))
+        self.budgets.append(
+            {
+                "deadline_at": deadline_at,
+                "first_token_deadline_at": first_token_deadline_at,
+                "stage": stage,
+            }
+        )
         self.rounds += 1
         for item in next(self._rounds):
             yield item
@@ -97,6 +114,80 @@ def _tool_call(call_id: str, query: str) -> list[dict]:
 
 def _run_graph(state: dict) -> dict:
     return asyncio.run(build_graph().ainvoke(state))
+
+
+def test_compose_passes_the_stream_and_first_token_budgets(monkeypatch):
+    """对话流拿到两个绝对预算：单次流 210s、首字 90s，并与本轮总闸取小。
+
+    改前 `stream_with_tools` 连「这次调用最多多久」这个参数都没有，一次挂住的读
+    会等满 SDK 的 300s。
+    """
+    import time
+
+    fake = _FakeLLM([[("text", "好 [1]。")]])
+    monkeypatch.setattr(nodes, "_llm", fake)
+    monkeypatch.setattr(
+        nodes,
+        "_ingestion",
+        _FakeIngestion([{"doc_title": "讲义", "page_number": 1, "content": "原文"}]),
+    )
+
+    # 本轮总闸给得很紧：节点的预算必须被它压住（不是写死 210/90）
+    before = time.monotonic()
+    state = {**_state(), "turn_deadline_at": before + 5}
+    _run_graph(state)
+
+    budget = fake.budgets[0]
+    assert budget["stage"] == "chat_stream"
+    assert budget["deadline_at"] - before <= nodes.CHAT_STREAM_BUDGET_S + 1
+    assert budget["deadline_at"] - before <= 5.5, "本轮总闸没被算进去"
+    assert budget["first_token_deadline_at"] <= budget["deadline_at"]
+    assert budget["first_token_deadline_at"] - before <= 90.5
+
+
+def test_stream_budget_only_binds_early_in_the_turn():
+    """210s 只在「本轮开始后 30s 内发起的那次流」上生效，之后一律回到本轮总闸。
+
+    这条把「对话体验会不会变」说清楚：整轮 240s 的总闸没动，210 比它更紧，
+    所以只有「开局那次流就超过 210s」这一种情况会比改前早 30s 结束
+    （文档 §7 风险 1 的唯一误杀条件）。
+    """
+    import time
+
+    now = time.monotonic()
+    early = nodes._deadline_at({"turn_deadline_at": now + 240}, nodes.CHAT_STREAM_BUDGET_S)
+    late = nodes._deadline_at({"turn_deadline_at": now + 100}, nodes.CHAT_STREAM_BUDGET_S)
+
+    assert early - now <= nodes.CHAT_STREAM_BUDGET_S + 1
+    assert late - now <= 100.5, "轮次后段发起的流不该被 210 提前截断"
+
+
+def test_processing_tool_passes_its_own_budget(monkeypatch):
+    """加工工具是「工具节点里的另一次模型调用」：预算 50s，小于外层的 60s 闸。
+
+    相等会让外层的 wait_for 先抛 CancelledError→TimeoutError，客户端写好的
+    「谁的调用、试了几次」就白写了。
+    """
+    import time
+
+    captured: dict = {}
+
+    class _FakeClient:
+        def text(self, messages, *, session_id=None, deadline_at=None, stage=None, **kwargs):
+            captured["deadline_at"] = deadline_at
+            captured["stage"] = stage
+            return "结果"
+
+    monkeypatch.setattr(nodes.learning_tools, "_llm", _FakeClient())
+
+    before = time.monotonic()
+    with nodes.learning_tools.tool_evidence("片段"):
+        nodes.learning_tools.knowledge_explainer.invoke({"concept": "A"})
+
+    remaining = captured["deadline_at"] - before
+    assert captured["stage"] == "tool"
+    assert 0 < remaining <= nodes.learning_tools.TOOL_LLM_BUDGET_S + 1
+    assert nodes.learning_tools.TOOL_LLM_BUDGET_S < nodes.TOOL_TIMEOUT_S
 
 
 def test_graph_cycle_searches_again_and_numbers_continue(monkeypatch):
@@ -438,7 +529,7 @@ def test_processing_tool_prompt_requires_evidence_even_when_empty(monkeypatch):
     captured: dict = {}
 
     class _FakeClient:
-        def text(self, messages, session_id=None):
+        def text(self, messages, session_id=None, deadline_at=None, stage=None):
             captured["prompt"] = messages[0]["content"]
             return "结果"
 

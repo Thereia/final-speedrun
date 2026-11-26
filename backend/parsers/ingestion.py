@@ -10,12 +10,24 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 import asyncio
+import time
 import uuid
 import structlog
 
 from exceptions import UpstreamError, ValidationError
 
 logger = structlog.get_logger()
+
+# embedding 的两笔预算（秒）。**预算上浮到调用方**：EmbeddingService 不再自带
+# 「一次调用给多久」，「这次是检索路径上用户在等，还是入库时后台在跑」只有这里知道。
+#
+# 检索 30s：它在对话首字路径上，且一次检索本身是有界的（一次 embed + 一条 SQL）。
+# 不是「跟整轮 240s 走」：超了就是上游坏，不该让用户陪着等到 240s。
+SEARCH_EMBED_BUDGET_S = 30.0
+# 入库整批 120s（不是「30s × 批数」）：后者没有总上限，300 块的课件 = 12 批 = 360s，
+# 一个上传就占住默认线程池里的一条线程 6 分钟，几个大文件同时传，对话里的
+# to_thread 全部排队。
+INGEST_EMBED_BUDGET_S = 120.0
 
 
 @dataclass(frozen=True)
@@ -107,7 +119,11 @@ class FileIngestionService:
         embeddings = (
             [None] * len(texts)
             if category == FILE_CATEGORY_EXAM
-            else await asyncio.to_thread(self.embedding_service.embed_batch, texts)
+            else await asyncio.to_thread(
+                self.embedding_service.embed_batch,
+                texts,
+                deadline_at=time.monotonic() + INGEST_EMBED_BUDGET_S,
+            )
         )
         # 双保险：embedding 服务自己已断言过条数，这里再断言一次是因为下面那个
         # zip() 少返就**静默丢尾块**——文件照入库、chunk_count 还是全量，用户以为
@@ -181,7 +197,9 @@ class FileIngestionService:
         """
         # 同样是同步 SDK 调用：塞进线程，别让一次检索把事件循环按住
         query_vector = await asyncio.to_thread(
-            self.embedding_service.embed_text, query
+            self.embedding_service.embed_text,
+            query,
+            deadline_at=time.monotonic() + SEARCH_EMBED_BUDGET_S,
         )
         return await self.vector_store.search(
             query_vector,

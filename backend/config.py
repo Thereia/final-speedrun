@@ -88,17 +88,37 @@ def get_settings() -> Settings:
     return Settings()
 
 
-def create_chat_client() -> "ChatClient":
+def create_chat_client(
+    *,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    model: str | None = None,
+) -> "ChatClient":
     """按配置装配问答客户端。
 
     配置了 CHAT_API_KEY 就用它指向的端点（DeepSeek / opencode zen / 任意兼容服务），
     否则回落到智谱的 OpenAI 兼容端点，行为与改造前一致。
 
     厂商差异（地址、模型名、私有请求头）全部来自配置，此处不含任何厂商分支。
+
+    Args:
+        base_url / api_key / model: 显式覆盖（三个都给才是「另一个端点」）。
+            用例是难度校验：它打智谱官方端点 + `glm-4`，而 `get_chat_client()` 指向的
+            可能是转发通道（Settings.chat_base_url），那里不一定有这个模型名。
+            走同一个 ChatClient 而不是再包一层的原因是：智谱本身就提供 OpenAI 兼容
+            端点，另写一个客户端等于把分类/退避/预算再抄一遍。
     """
     from llm.chat import ChatClient
 
     s = get_settings()
+    if base_url or api_key or model:
+        # 显式端点：不继承对话通道的会话级请求头与静态头（那是给转发通道用的，
+        # 校验调用不带 session_id，注进去只会让报文多两个无用字段）
+        return ChatClient(
+            base_url=base_url or ZHIPU_OPENAI_BASE_URL,
+            api_key=api_key or s.zhipu_api_key,
+            model=model or ZHIPU_DEFAULT_CHAT_MODEL,
+        )
     if s.chat_api_key:
         return ChatClient(
             base_url=s.chat_base_url,

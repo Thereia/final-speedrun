@@ -15,6 +15,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from collections import defaultdict
 
@@ -24,11 +25,26 @@ env_file = Path(__file__).parent.parent / ".env"
 if env_file.exists():
     load_dotenv(env_file)
 
-try:
-    from zhipuai import ZhipuAI
-except ImportError:
-    print("❌ 缺少 zhipuai 库。运行：pip install zhipuai")
-    sys.exit(1)
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+# 脚本与业务代码走同一个出口（config 的工厂造客户端，分类/退避/预算/形状校验都在
+# 客户端里）。「一次性脚本」在这个仓库里会变成永久文件，白名单里留一条裸 SDK 调用，
+# 封口方案就多一个挡不住的洞（docs/spec-r15-unified-model-calls.md §3 c4）。
+from config import ZHIPU_OPENAI_BASE_URL, create_chat_client, get_settings  # noqa: E402
+
+# 评分用哪个模型、一次调用给多久
+SCORE_MODEL = "glm-4"
+# 只回一段不长的 JSON，120s 已经是很宽的余量
+SCORE_BUDGET_S = 120.0
+
+
+def _score_client():
+    """评分客户端：智谱官方端点 + glm-4（与难度校验同一个装配方式）。"""
+    return create_chat_client(
+        base_url=ZHIPU_OPENAI_BASE_URL,
+        api_key=get_settings().zhipu_api_key,
+        model=SCORE_MODEL,
+    )
 
 
 def load_results() -> list[dict]:
@@ -58,9 +74,8 @@ def group_by_case(results: list[dict]) -> dict[str, dict]:
     return dict(grouped)
 
 
-def evaluate_pair(client: ZhipuAI, case_id: str, answer_a: str, answer_b: str, question: str) -> dict:
+def evaluate_pair(client, case_id: str, answer_a: str, answer_b: str, question: str) -> dict:
     """调用 GLM-4 评估一对答案。"""
-    
     prompt = f"""你是讲解质量评估专家。请按以下标准评分：
 
 ## 评分标准
@@ -90,22 +105,18 @@ def evaluate_pair(client: ZhipuAI, case_id: str, answer_a: str, answer_b: str, q
 **注意**：只返回 JSON，不要其他文字。
 """
     
+    deadline_at = time.monotonic() + SCORE_BUDGET_S
+
     try:
-        response = client.chat.completions.create(
-            model="glm-4",
-            messages=[{
-                "role": "user",
-                "content": prompt,
-            }],
-            response_format={"type": "json_object"},
+        result = client.json(
+            [{"role": "user", "content": prompt}],
+            deadline_at=deadline_at,
+            stage="prefs_ab_eval",
         )
-        
-        result_text = response.choices[0].message.content
-        result = json.loads(result_text)
-        
+
         return result
     except json.JSONDecodeError as e:
-        print(f"⚠️  JSON 解析失败：{result_text[:100]}")
+        print(f"⚠️  JSON 解析失败：{e}")
         return None
     except Exception as e:
         print(f"❌ GLM-4 调用失败：{e}")
@@ -120,7 +131,7 @@ def main():
         print("请在 backend/.env 中添加：ZHIPU_API_KEY=your_key")
         sys.exit(1)
     
-    client = ZhipuAI(api_key=api_key)
+    client = _score_client()
     
     # 加载演示数据
     results = load_results()

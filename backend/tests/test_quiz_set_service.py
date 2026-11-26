@@ -143,7 +143,7 @@ def _forbid_llm(monkeypatch) -> None:
     from services import quiz_generation_service as module
 
     monkeypatch.setattr(module, "get_chat_client", _boom)
-    monkeypatch.setattr(module, "create_zhipu_client", _boom)
+    monkeypatch.setattr(module, "_glm_verify_client", _boom)
 
 
 # --------------------------------------------------------------------------

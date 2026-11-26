@@ -1,13 +1,20 @@
-"""ChatClient 的会话级请求头行为。
+"""ChatClient 的会话级请求头与「预算 / 重试」行为。
 
-接缝 = 发往 provider 的出网 HTTP 请求。用 httpx.MockTransport 在网络层拦截，
-断言真实发出的头，不碰 ChatClient 的内部实现。
+会话头那几条的接缝 = 发往 provider 的出网 HTTP 请求：用 httpx.MockTransport 在
+网络层拦截，断言真实发出的头，不碰 ChatClient 的内部实现。
+
+重试那几条的接缝 = **可观测的调用次数与抛出的异常类型**：重试现在由
+`llm.policy` 统一持有，所以「三次为止」「4xx 不重试」「退避不越预算」都必须
+在这里断言客户端的行为，而不是断言 policy 的内部算式。
 """
 import json
+import time
 
 import pytest
 import httpx
 
+from exceptions import DeadlineExceeded, UpstreamError
+from llm import policy
 from llm.chat import ChatClient
 
 HEADER = "x-opencode-session"
@@ -53,8 +60,12 @@ def test_same_session_id_sends_same_header_on_every_call():
     """同一会话连续两次调用，provider 收到的会话头必须一致（才谈得上 prompt cache）。"""
     client, seen = _client()
 
-    client.text([{"role": "user", "content": "第一问"}], session_id="sess-A")
-    client.text([{"role": "user", "content": "第二问"}], session_id="sess-A")
+    for _ in range(2):
+        client.text(
+            [{"role": "user", "content": "问"}],
+            session_id="sess-A",
+            deadline_at=time.monotonic() + 5, stage="chat",
+        )
 
     assert seen == ["sess-A", "sess-A"]
 
@@ -63,9 +74,12 @@ def test_different_session_id_sends_different_header():
     """两个并存的会话不能共用同一个头值，否则 provider 侧缓存会串味。"""
     client, seen = _client()
 
-    client.text([{"role": "user", "content": "会话一的问"}], session_id="sess-A")
-    client.text([{"role": "user", "content": "会话二的问"}], session_id="sess-B")
-    client.text([{"role": "user", "content": "回到会话一"}], session_id="sess-A")
+    for session_id in ("sess-A", "sess-B", "sess-A"):
+        client.text(
+            [{"role": "user", "content": "问"}],
+            session_id=session_id,
+            deadline_at=time.monotonic() + 5, stage="chat",
+        )
 
     assert seen == ["sess-A", "sess-B", "sess-A"]
 
@@ -74,7 +88,7 @@ def test_no_header_when_session_id_missing():
     """没传 session_id 时不能凭空造一个头，否则 provider 会把不同请求混作一谈。"""
     client, seen = _client()
 
-    client.text([{"role": "user", "content": "无会话"}])
+    client.text([{"role": "user", "content": "无会话"}], deadline_at=time.monotonic() + 5, stage="chat")
 
     assert seen == [None]
 
@@ -83,7 +97,11 @@ def test_no_header_when_provider_does_not_need_one():
     """未配置头名（例如官方 DeepSeek）时，即使有 session_id 也不注任何头。"""
     client, seen = _client(session_header=None)
 
-    client.text([{"role": "user", "content": "官方端点"}], session_id="sess-A")
+    client.text(
+        [{"role": "user", "content": "官方端点"}],
+        session_id="sess-A",
+        deadline_at=time.monotonic() + 5, stage="chat",
+    )
 
     assert seen == [None]
 
@@ -104,7 +122,9 @@ def test_json_call_also_carries_session_header():
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
 
-    result = client.json("提取知识点", session_id="sess-J")
+    result = client.json(
+        "提取知识点", session_id="sess-J", deadline_at=time.monotonic() + 5, stage="chat"
+    )
 
     assert result == {"knowledge_points": ["进程调度"]}
     assert seen == ["sess-J"]
@@ -113,7 +133,27 @@ def test_json_call_also_carries_session_header():
 # 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
 pytestmark = pytest.mark.unit
 
-def _retry_client(attempts: list[int], status: int):
+
+@pytest.fixture
+def sleeps(monkeypatch) -> list[float]:
+    """退避不真睡：只记下「本该睡多久」（退避本身在 test_upstream_policy 里测）。"""
+    recorded: list[float] = []
+    monkeypatch.setattr(policy, "_sleep", recorded.append)
+    return recorded
+
+
+def _scripted_client(handler, **kwargs) -> ChatClient:
+    """网络层换成按剧本回话的 MockTransport 的 ChatClient。"""
+    return ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        **kwargs,
+    )
+
+
+def _sequence_client(attempts: list, status: int = 500) -> ChatClient:
     """每次请求都记一笔；前两次按 status 失败，之后成功。"""
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -122,70 +162,46 @@ def _retry_client(attempts: list[int], status: int):
             return httpx.Response(status, json={"error": {"message": "boom"}})
         return httpx.Response(200, json=_completion("ok"))
 
-    return ChatClient(
-        base_url="https://provider.invalid/v1",
-        api_key="test-key",
-        model="test-model",
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        retry_backoff=(0.0, 0.0),
-        retry_jitter=0.0,
-    )
+    return _scripted_client(handler)
 
 
-def test_text_retries_5xx_then_succeeds():
+def test_text_retries_5xx_then_succeeds(sleeps):
     """5xx 是暂时性错误：重试到上限之前恢复就正常返回。"""
     attempts: list[int] = []
-    client = _retry_client(attempts, 500)
+    client = _sequence_client(attempts)
 
-    assert client.text([{"role": "user", "content": "问"}]) == "ok"
-    assert len(attempts) == 3  # 首次 + 2 次重试
+    assert (
+        client.text(
+            [{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10, stage="chat"
+        )
+        == "ok"
+    )
+    assert len(attempts) == 3  # 首次 + 2 次重试（MAX_ATTEMPTS）
+    assert len(sleeps) == 2
 
 
-def test_text_gives_up_after_two_retries():
-    """一直 5xx：最多三次请求，然后把错误抛给上层（由执行器记失败）。"""
+def test_text_gives_up_after_three_attempts(sleeps):
+    """一直 5xx：三次请求为止，抛可读的 503（不是 SDK 异常族）。"""
     attempts: list[int] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         attempts.append(1)
         return httpx.Response(500, json={"error": {"message": "boom"}})
 
-    client = ChatClient(
-        base_url="https://provider.invalid/v1",
-        api_key="test-key",
-        model="test-model",
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        retry_backoff=(0.0, 0.0),
-        retry_jitter=0.0,
-    )
+    client = _scripted_client(handler)
 
-    with pytest.raises(Exception):
-        client.text([{"role": "user", "content": "问"}])
+    with pytest.raises(UpstreamError) as raised:
+        client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10, stage="chat")
+
     assert len(attempts) == 3
+    assert raised.value.status_code == 503
+    # 「谁的调用、试了几次」要能写进给用户看的那句话
+    assert "chat" in str(raised.value.detail)
+    assert "3 次" in str(raised.value.detail)
 
 
-def test_stream_does_not_retry():
-    """流式一旦开始就不能重放：失败只发一次请求，由上层记失败。"""
-    attempts: list[int] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        attempts.append(1)
-        return httpx.Response(500, json={"error": {"message": "boom"}})
-
-    client = ChatClient(
-        base_url="https://provider.invalid/v1",
-        api_key="test-key",
-        model="test-model",
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        retry_backoff=(0.0, 0.0),
-        retry_jitter=0.0,
-    )
-
-    with pytest.raises(Exception):
-        list(client.stream([{"role": "user", "content": "问"}]))
-    assert len(attempts) == 1
-
-def test_text_does_not_retry_4xx():
-    """4xx 是请求本身的问题：只发一次，且原始异常类型不变。"""
+def test_text_does_not_retry_4xx(sleeps):
+    """4xx 是请求本身的问题：只发一次，原始 SDK 异常挂在 __cause__ 上。"""
     import openai
 
     attempts: list[int] = []
@@ -194,21 +210,17 @@ def test_text_does_not_retry_4xx():
         attempts.append(1)
         return httpx.Response(400, json={"error": {"message": "bad request"}})
 
-    client = ChatClient(
-        base_url="https://provider.invalid/v1",
-        api_key="test-key",
-        model="test-model",
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        retry_backoff=(0.0, 0.0),
-        retry_jitter=0.0,
-    )
+    client = _scripted_client(handler)
 
-    with pytest.raises(openai.BadRequestError):
-        client.text([{"role": "user", "content": "问"}])
+    with pytest.raises(UpstreamError) as raised:
+        client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10, stage="chat")
+
     assert len(attempts) == 1
+    assert isinstance(raised.value.__cause__, openai.BadRequestError)
+    assert sleeps == []
 
 
-def test_text_retries_429_then_succeeds():
+def test_text_retries_429_then_succeeds(sleeps):
     """429 是限流，属于可重试；恢复后正常返回。"""
     attempts: list[int] = []
 
@@ -218,21 +230,19 @@ def test_text_retries_429_then_succeeds():
             return httpx.Response(429, json={"error": {"message": "slow down"}})
         return httpx.Response(200, json=_completion("ok"))
 
-    client = ChatClient(
-        base_url="https://provider.invalid/v1",
-        api_key="test-key",
-        model="test-model",
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        retry_backoff=(0.0, 0.0),
-        retry_jitter=0.0,
-    )
+    client = _scripted_client(handler)
 
-    assert client.text([{"role": "user", "content": "问"}]) == "ok"
+    assert (
+        client.text(
+            [{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10, stage="chat"
+        )
+        == "ok"
+    )
     assert len(attempts) == 2
 
 
-def test_retry_exhaustion_raises_original_error_type():
-    """重试用尽抛的是原始 APIStatusError，不是 RuntimeError（否则错误码会变成 internal）。"""
+def test_retry_exhaustion_raises_upstream_error(sleeps):
+    """重试用尽抛 503：改前抛 openai.APIStatusError，业务层只能靠模块名猜分类。"""
     import openai
 
     attempts: list[int] = []
@@ -241,18 +251,91 @@ def test_retry_exhaustion_raises_original_error_type():
         attempts.append(1)
         return httpx.Response(503, json={"error": {"message": "unavailable"}})
 
-    client = ChatClient(
-        base_url="https://provider.invalid/v1",
-        api_key="test-key",
-        model="test-model",
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-        retry_backoff=(0.0, 0.0),
-        retry_jitter=0.0,
-    )
+    client = _scripted_client(handler)
 
-    with pytest.raises(openai.APIStatusError):
-        client.text([{"role": "user", "content": "问"}])
+    with pytest.raises(UpstreamError) as raised:
+        client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10, stage="chat")
+
     assert len(attempts) == 3
+    assert isinstance(raised.value.__cause__, openai.APIStatusError)
+
+
+def test_empty_choices_is_retried_as_a_shape_error(sleeps):
+    """上游回了个没有 choices 的响应：当成形状错误再试，三次都不对才是 503。
+
+    改前这里会在 `choices[0]` 抛 IndexError → 500，用户看到「内部错误」。
+    """
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(200, json={**_completion(), "choices": []})
+
+    client = _scripted_client(handler)
+
+    with pytest.raises(UpstreamError) as raised:
+        client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10, stage="chat")
+
+    assert len(attempts) == 3
+    assert "choices" in str(raised.value.detail)
+
+
+def test_budget_already_gone_sends_no_request(sleeps):
+    """预算在调用前就没了：一次请求都不发（发出去只是白烧钱）。"""
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(200, json=_completion())
+
+    client = _scripted_client(handler)
+
+    with pytest.raises(DeadlineExceeded):
+        client.text(
+            [{"role": "user", "content": "问"}], deadline_at=time.monotonic() - 1, stage="chat"
+        )
+
+    assert attempts == []
+
+
+def test_backoff_does_not_sleep_past_the_budget(sleeps):
+    """剩余 100ms、退避要 0.5s+：不睡，直接抛 504（用户不该白等一个退避）。"""
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(503, json={"error": {"message": "boom"}})
+
+    client = _scripted_client(handler)
+
+    with pytest.raises(DeadlineExceeded):
+        client.text(
+            [{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 0.1, stage="chat"
+        )
+
+    assert len(attempts) == 1
+    assert sleeps == []
+
+
+def test_request_timeout_follows_the_remaining_budget(sleeps):
+    """每次请求都带与预算对齐的 timeout：卡在 socket 读上的那一次也有上界。
+
+    改前 SDK 用的是 CHAT_TIMEOUT（读写 300s），预算对那次读完全无效。
+    """
+    seen_timeouts: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # httpx 把本次请求的 timeout 放进 extensions（不是请求头）
+        seen_timeouts.append(request.extensions["timeout"]["read"])
+        return httpx.Response(200, json=_completion())
+
+    client = _scripted_client(handler)
+
+    client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 2, stage="chat")
+
+    assert len(seen_timeouts) == 1
+    assert 0 < seen_timeouts[0] <= 2.0, f"请求 timeout={seen_timeouts[0]}s，预算 2s"
+
 
 def _sse_tool_call_body() -> bytes:
     """两片工具调用参数：必须按 index 拼起来（第一片带 id/name，第二片只带参数）。"""
@@ -315,12 +398,7 @@ def test_stream_with_tools_accumulates_tool_call_arguments():
             headers={"content-type": "text/event-stream"},
         )
 
-    client = ChatClient(
-        base_url="https://provider.invalid/v1",
-        api_key="test-key",
-        model="test-model",
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-    )
+    client = _scripted_client(handler)
 
     events = list(
         client.stream_with_tools(
@@ -334,6 +412,7 @@ def test_stream_with_tools_accumulates_tool_call_arguments():
                     },
                 }
             ],
+            deadline_at=time.monotonic() + 10, stage="chat",
         )
     )
 
@@ -358,18 +437,115 @@ def test_stream_with_tools_yields_text_incrementally():
             headers={"content-type": "text/event-stream"},
         )
 
-    client = ChatClient(
-        base_url="https://provider.invalid/v1",
-        api_key="test-key",
-        model="test-model",
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-    )
+    client = _scripted_client(handler)
 
     events = list(
         client.stream_with_tools(
             [{"role": "user", "content": "hi"}],
             [{"type": "function", "function": {"name": "noop", "parameters": {}}}],
+            deadline_at=time.monotonic() + 10, stage="chat",
         )
     )
 
     assert events == [("text", "你"), ("text", "好")]
+
+
+# --------------------------------------------------------------------------
+# 流式：首字前可重试，首字后不能重放
+# --------------------------------------------------------------------------
+
+
+def _sse_bytes(texts: list[str]) -> bytes:
+    body = "".join(
+        f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': t}}]})}\n\n"
+        for t in texts
+    )
+    return (body + "data: [DONE]\n\n").encode()
+
+
+def test_stream_retries_before_the_first_token(sleeps):
+    """首字前 429 两次后成功：一共 3 次请求，正文完整且不重复。
+
+    改前红：`stream_with_tools` 一次都不重试，第一片就是 429 时整轮立刻失败，
+    而这期间用户一个字都没看到——这段时间重试不增加任何用户可见的副作用。
+    """
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        if len(attempts) < 3:
+            return httpx.Response(429, json={"error": {"message": "slow down"}})
+        return httpx.Response(
+            200,
+            content=_sse_bytes(["你", "好"]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client = _scripted_client(handler)
+    events = list(
+        client.stream_with_tools(
+            [{"role": "user", "content": "hi"}],
+            [],
+            deadline_at=time.monotonic() + 10, stage="chat",
+        )
+    )
+
+    assert len(attempts) == 3
+    assert events == [("text", "你"), ("text", "好")]
+    assert len(sleeps) == 2
+
+
+def test_stream_does_not_replay_after_the_first_token(sleeps):
+    """首字之后连接断掉：只发一次请求、已吐出的字不重复、抛可读的 503。"""
+    attempts: list[int] = []
+
+    def broken_body():
+        yield f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': '半截'}}]})}\n\n".encode()
+        raise httpx.ReadError("连接中断")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(
+            200,
+            content=broken_body(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client = _scripted_client(handler)
+
+    events: list[tuple[str, object]] = []
+    with pytest.raises(UpstreamError):
+        for event in client.stream_with_tools(
+            [{"role": "user", "content": "hi"}],
+            [],
+            deadline_at=time.monotonic() + 10, stage="chat",
+        ):
+            events.append(event)
+
+    assert len(attempts) == 1, "首字之后不许重放：重放会让界面上出现两遍同一句话"
+    assert events == [("text", "半截")]
+
+
+def test_stream_stops_when_the_first_token_budget_is_gone(sleeps):
+    """首字预算在第 1 次尝试期间用光：不再发第 2 次请求，抛 504。"""
+    requests: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(1)
+        time.sleep(0.2)  # 把预算吃掉
+        return httpx.Response(503, json={"error": {"message": "boom"}})
+
+    client = _scripted_client(handler)
+
+    with pytest.raises(DeadlineExceeded):
+        list(
+            client.stream_with_tools(
+                [{"role": "user", "content": "hi"}],
+                [],
+                deadline_at=time.monotonic() + 0.15, stage="chat",
+            )
+        )
+
+    assert len(requests) == 1
+    assert sleeps == []
+

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 
@@ -25,6 +26,7 @@ import pytest
 
 from agent import events
 from agent.runner import STREAM_MODES, TurnOutcome, TurnRunner
+from config import get_settings
 
 pytestmark = pytest.mark.unit
 
@@ -187,9 +189,14 @@ async def test_forwards_frames_in_order_and_persists_exactly_once():
     )
 
     # 6) 执行器拿到 state_builder 建的状态 + 两种流（custom / values）
-    assert executor.calls == [
-        {"state": _state(prepared), "stream_mode": STREAM_MODES}
-    ]
+    #    本轮总闸是执行器写进状态的（`time.monotonic()` 域），单独断言：它是
+    #    节点的模型调用预算的上界，且必须与 Runner 的计时域分开。
+    passed = executor.calls[0]
+    assert passed["stream_mode"] == STREAM_MODES
+    deadline = passed["state"].pop("turn_deadline_at")
+    assert passed["state"] == _state(prepared)
+    remaining = deadline - time.monotonic()
+    assert 0 < remaining <= get_settings().chat_total_timeout_s
 
 
 @pytest.mark.asyncio

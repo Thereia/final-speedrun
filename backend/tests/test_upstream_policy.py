@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 
 import httpx
@@ -19,12 +20,31 @@ from llm import policy
 URL = "https://open.bigmodel.cn/api/paas/v4/embeddings"
 
 
-def _status_error(status: int) -> Exception:
-    """带状态码的异常：openai / 智谱的 APIStatusError 都是这个形状。"""
-    from zhipuai import APIInternalError, APIReachLimitError, APIRequestFailedError
+def _status_error(status: int, family: str = "zhipuai") -> Exception:
+    """带状态码的异常：openai / 智谱的 APIStatusError 都是这个形状。
 
+    两族各造一遍是刻意的：难度校验从智谱 SDK 换到 ChatClient（openai SDK）之后，
+    异常族跟着换，而分类结果必须不变。只造一族的话「换了 SDK 但分类不变」
+    这句话没有任何证据（docs/spec-r15-unified-model-calls.md §2.6）。
+    """
     request = httpx.Request("POST", URL)
     response = httpx.Response(status, request=request)
+    if family == "openai":
+        import openai
+
+        if status == 429:
+            return openai.RateLimitError(
+                message="限流", response=response, body=None
+            )
+        if status >= 500:
+            return openai.InternalServerError(
+                message=f"HTTP {status}", response=response, body=None
+            )
+        return openai.APIStatusError(
+            message=f"HTTP {status}", response=response, body=None
+        )
+    from zhipuai import APIInternalError, APIReachLimitError, APIRequestFailedError
+
     if status == 429:
         return APIReachLimitError(message="限流", response=response)
     if status >= 500:
@@ -55,14 +75,16 @@ def test_upstream_errors_are_readable_5xx_not_raw_sdk_errors():
     assert not issubclass(DeadlineExceeded, UpstreamError)
 
 
+@pytest.mark.parametrize("family", ["zhipuai", "openai"])
 @pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
-def test_classify_retries_rate_limit_and_server_errors(status):
-    assert policy.classify(_status_error(status)) == policy.RETRY
+def test_classify_retries_rate_limit_and_server_errors(status, family):
+    assert policy.classify(_status_error(status, family)) == policy.RETRY
 
 
+@pytest.mark.parametrize("family", ["zhipuai", "openai"])
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 422])
-def test_classify_does_not_retry_other_4xx(status):
-    assert policy.classify(_status_error(status)) == policy.FATAL
+def test_classify_does_not_retry_other_4xx(status, family):
+    assert policy.classify(_status_error(status, family)) == policy.FATAL
 
 
 def test_classify_retries_connection_and_timeout_errors():
@@ -247,43 +269,155 @@ def test_remaining_budget_is_rechecked_before_every_attempt(monkeypatch, sleeps)
 
 
 # --------------------------------------------------------------------------
+# 观测点：每次尝试一条记录（预算数字的唯一实测来源）
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def records():
+    """装一个观测点收集记录，用完摘掉（别把别的用例的调用也记进来）。"""
+    collected: list[dict] = []
+    policy.set_listener(collected.append)
+    try:
+        yield collected
+    finally:
+        policy.set_listener(None)
+
+
+def test_listener_sees_every_attempt_and_does_not_change_the_result(records, sleeps):
+    """429 两次后成功：三条 attempt 记录，且返回值与不装观测点时一模一样。"""
+    calls: list[int] = []
+
+    def fn():
+        calls.append(1)
+        if len(calls) < 3:
+            raise _status_error(429)
+        return "ok"
+
+    result = policy.call_with_policy(
+        fn, deadline_at=time.monotonic() + 5, stage="embedding"
+    )
+
+    assert result == "ok"
+    attempts = [r for r in records if r["kind"] == policy.KIND_ATTEMPT]
+    assert [r["attempt"] for r in attempts] == [1, 2, 3]
+    assert [r["outcome"] for r in attempts] == ["error", "error", "ok"]
+    assert [r["retried"] for r in attempts] == [True, True, False]
+    for record in attempts:
+        assert record["stage"] == "embedding"
+        # 时长与剩余预算是「210s / 150s / 120s 该给多少」的实测依据
+        assert record["duration_ms"] >= 0
+        assert record["deadline_remaining_ms"] > 0
+
+
+def test_listener_sees_the_fatal_attempt(records, sleeps):
+    """不可重试的错误也记一条：否则「一次 4xx 直接失败」在数据里是不存在的。"""
+
+    def fn():
+        raise _status_error(400)
+
+    with pytest.raises(UpstreamError):
+        policy.call_with_policy(fn, deadline_at=None, stage="chat")
+
+    assert [r["outcome"] for r in records] == ["fatal"]
+    assert records[0]["retried"] is False
+
+
+def test_a_broken_listener_never_breaks_the_call():
+    """观测点自己抛异常：调用照常返回，只是少一条日志。"""
+
+    def boom(_record):
+        raise RuntimeError("观测点坏了")
+
+    policy.set_listener(boom)
+    try:
+        assert policy.call_with_policy(lambda: "ok", deadline_at=None, stage="test") == "ok"
+    finally:
+        policy.set_listener(None)
+
+
+# --------------------------------------------------------------------------
 # 调用方：难度校验（GLM）也走同一套边界
 # --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_glm_verification_goes_through_the_boundary(monkeypatch, sleeps):
-    """难度校验不再是裸调 SDK：429 两次后照样拿到结论。
+    """难度校验走 ChatClient：429 两次后照样拿到结论，且带预算与 stage。
 
     改前 `_verify_difficulty_by_glm` 直接 `client.chat.completions.create(...)`，
-    网关一限流，这道题立刻判失败（错误还是 SDK 的异常族）。
+    网关一限流这道题立刻判失败（错误还是 SDK 的异常族）。改后它和问答链路同一个
+    客户端：分类、退避、预算、形状校验都在客户端里，服务层不再自己包 policy。
     """
-    from types import SimpleNamespace
-
+    from llm.chat import ChatClient
     from services import quiz_generation_service as quiz_module
 
-    class _FlakyGLM:
-        """前两次 429，第三次回 verdict。"""
+    attempts: list[dict] = []
 
-        def __init__(self, verdict: str = "medium") -> None:
-            self.verdict = verdict
-            self.calls = 0
-            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(json.loads(request.content))
+        if len(attempts) < 3:
+            return httpx.Response(429, json={"error": {"message": "限流"}})
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "glm-4",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "medium"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
 
-        def _create(self, **kwargs):
-            self.calls += 1
-            if self.calls < 3:
-                raise _status_error(429)
-            message = SimpleNamespace(content=self.verdict, role="assistant")
-            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
-
-    glm = _FlakyGLM()
-    monkeypatch.setattr(quiz_module, "create_zhipu_client", lambda **_kwargs: glm)
+    client = ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="glm-4",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setattr(quiz_module, "_glm_verify_client", lambda: client)
 
     verified = await quiz_module.QuizGenerationService()._verify_difficulty_by_glm(
         difficulty="medium", question="时间片轮转在什么情况下退化？"
     )
 
     assert verified == "medium"
-    assert glm.calls == 3
+    assert len(attempts) == 3
     assert len(sleeps) == 2
+    # 校验调用的形状不变：同一个模型名、同样的采样参数、短输出
+    assert attempts[0]["model"] == "glm-4"
+    assert attempts[0]["max_tokens"] == 50
+    assert attempts[0]["temperature"] == 0.3
+
+
+def test_glm_verify_client_keeps_the_zhipu_endpoint(monkeypatch):
+    """难度校验的装配：智谱官方端点 + glm-4。
+
+    为什么不是 `get_chat_client()` + `model="glm-4"`：那个端点可能是转发通道，
+    不一定有 glm-4；而校验打的是智谱官方端点，换端点等于换故障面。
+    """
+    from config import ZHIPU_OPENAI_BASE_URL
+    from services import quiz_generation_service as quiz_module
+
+    captured: dict = {}
+
+    def fake_create(**kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(quiz_module, "create_chat_client", fake_create)
+    quiz_module._glm_verify_client.cache_clear()
+    try:
+        quiz_module._glm_verify_client()
+    finally:
+        quiz_module._glm_verify_client.cache_clear()
+
+    assert captured["base_url"] == ZHIPU_OPENAI_BASE_URL
+    assert captured["model"] == "glm-4"
+    assert captured["api_key"]

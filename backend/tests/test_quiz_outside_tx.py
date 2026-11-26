@@ -106,7 +106,8 @@ class _BlockingChat:
         self._lock = threading.Lock()
 
     def text_with_finish_reason(
-        self, messages, *, session_id=None, temperature=None, max_tokens=None
+        self, messages, *, session_id=None, temperature=None, max_tokens=None,
+        deadline_at=None, stage=None
     ):
         with self._lock:
             self.calls += 1
@@ -126,7 +127,8 @@ class _SignallingChat:
         self._lock = threading.Lock()
 
     def text_with_finish_reason(
-        self, messages, *, session_id=None, temperature=None, max_tokens=None
+        self, messages, *, session_id=None, temperature=None, max_tokens=None,
+        deadline_at=None, stage=None
     ):
         with self._lock:
             self.calls += 1
@@ -136,16 +138,23 @@ class _SignallingChat:
         return _quiz_payload(index), "stop"
 
 
-class _FakeZhipu:
-    """难度校验替身：一律判 medium（不联网）。"""
+class _FakeVerdictChat:
+    """难度校验替身：只实现 text()，一律判 medium（不联网）。"""
 
     def __init__(self, verdict: str = "medium") -> None:
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
         self._verdict = verdict
 
-    def _create(self, **kwargs):
-        message = SimpleNamespace(content=self._verdict, role="assistant")
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    def text(
+        self,
+        messages,
+        *,
+        session_id=None,
+        temperature=None,
+        max_tokens=None,
+        deadline_at,
+        stage,
+    ):
+        return self._verdict
 
 
 async def _plain_query(session_factory) -> int:
@@ -203,7 +212,7 @@ async def test_concurrent_generation_does_not_starve_the_pool(monkeypatch):
             set_id = await _new_set(factory, user)
 
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-            monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
+            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
             service = QuizGenerationService(session_factory=factory)
 
             tasks = [
@@ -257,7 +266,7 @@ async def test_no_connection_is_held_while_the_llm_runs(monkeypatch):
             set_id = await _new_set(factory, user)
 
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-            monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
+            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
             service = QuizGenerationService(session_factory=factory)
 
             tasks = [
@@ -329,7 +338,7 @@ async def test_deleting_the_set_midway_is_a_404_without_retry(monkeypatch):
             await sets.transition(set_id, ("pending",), "running")
 
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-            monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
+            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
             service = QuizGenerationService(session_factory=db)
 
             task = asyncio.ensure_future(
