@@ -320,6 +320,7 @@ onUnmounted(() => {
     <QuizGenerateDialog
       :open="generateOpen"
       :submitting="quizSetsStore.isStarting"
+      :files="notebooksStore.files"
       @confirm="onGenerateConfirm"
       @cancel="generateOpen = false"
     />

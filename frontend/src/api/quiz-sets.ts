@@ -73,6 +73,11 @@ export interface QuizSetQuestion {
   difficulty: QuizDifficulty | null
   options: string[] | null
   latest_attempt: QuizSetAttempt | null
+  /**
+   * 这题考的是哪个知识点（`quiz_set_knowledge_points.id`）。
+   * 老套卡与知识点提炼失败时是 null，题目照样能做。
+   */
+  knowledge_point_id: string | null
 }
 
 /** 按套统计：详情页顶部三格（题数 / 已做 / 正确率） */
@@ -87,17 +92,43 @@ export interface QuizSetStats {
   accuracy: number
 }
 
-/** GET /quiz-sets/{id}：实体 + 题目列表 + 按套统计 */
+/**
+ * 一个知识点（§3.3 的 `quiz_set_knowledge_points` 行）。
+ *
+ * `page` 跟着数据走但界面不显示：§5 明确「不显示页码角标」，
+ * 页码只用来给后端口径对齐，前端不拿它当卖点。
+ */
+export interface QuizSetKnowledgePoint {
+  id: string
+  file_id: string
+  page: number | null
+  /** 章节提示，后端判断不出来时给「未标注」 */
+  chapter: string
+  /** 知识点短语（不超过 15 字） */
+  point: string
+}
+
+/** GET /quiz-sets/{id}：实体 + 题目列表 + 按套统计 + 这套覆盖的知识点 */
 export interface QuizSetDetail extends QuizSet {
   quizzes: QuizSetQuestion[]
   stats: QuizSetStats
+  knowledge_points: QuizSetKnowledgePoint[]
 }
 
-/** POST /quiz-sets 的入参：数量 / 难度 / 来源（§4 只校验这三项 + notebook_id） */
+/**
+ * POST /quiz-sets 的入参：数量 / 难度 / 来源 + 可选的范围。
+ *
+ * `fileIds` 省略表示「这次用该来源下全部可用资料」——契约里省略与空数组同义，
+ * 所以这里只留一种写法：要限定范围就传非空数组，其余情况一律不传（见 createQuizSet）。
+ */
 export interface CreateQuizSetOptions {
   count: number
   difficulty: QuizDifficulty
   source: QuizSetSource
+  /** 这次出题用哪几份资料；不传 = 全部可用资料 */
+  fileIds?: string[]
+  /** 可选方向（如「第 3 章 LR 分析」）；不传 = 按整份资料覆盖 */
+  topic?: string
 }
 
 const DIFFICULTIES: readonly QuizDifficulty[] = ['easy', 'medium', 'hard']
@@ -173,7 +204,50 @@ function toQuestion(raw: Partial<QuizSetQuestion> & { id: string }): QuizSetQues
     difficulty: raw.difficulty ?? null,
     options: Array.isArray(raw.options) && raw.options.length > 0 ? raw.options : null,
     latest_attempt: toAttempt(raw.latest_attempt),
+    knowledge_point_id:
+      typeof raw.knowledge_point_id === 'string' && raw.knowledge_point_id
+        ? raw.knowledge_point_id
+        : null,
   }
+}
+
+/**
+ * 知识点是**增强**字段，缺了不抛错（与下面的 toStats 相反，理由是两回事）：
+ *
+ * - stats 是页面主数字，缺了补个安全值就会显示「0 题 / 0.0%」这种假结论，
+ *   用户看不出契约破了，所以宁可直接报错；
+ * - 知识点只多出一块清单和每题一行小字，老套卡本来就没有它（迁移 018 明确不回填）。
+ *   缺字段时整块不渲染，只是少了个提示，题目照样能做——为它抛错会把整页打成白屏。
+ *
+ * 形状不对的条目直接跳过：宁可少列一个短语，也不显示一个空短语或「未标注」占位。
+ */
+function toKnowledgePoints(raw: unknown): QuizSetKnowledgePoint[] {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const points: QuizSetKnowledgePoint[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') {
+      continue
+    }
+    const value = item as Partial<QuizSetKnowledgePoint>
+    const point = typeof value.point === 'string' ? value.point.trim() : ''
+    if (!value.id || !point) {
+      continue
+    }
+    const page =
+      typeof value.page === 'number' && Number.isFinite(value.page) ? Math.round(value.page) : null
+    const chapter = typeof value.chapter === 'string' ? value.chapter.trim() : ''
+    points.push({
+      id: value.id,
+      file_id: typeof value.file_id === 'string' ? value.file_id : '',
+      // DOCX 没有页码（后端给 null）：别让 Number(null) === 0 编出一个「第 0 页」
+      page,
+      chapter: chapter || '未标注',
+      point,
+    })
+  }
+  return points
 }
 
 /**
@@ -207,21 +281,33 @@ export async function listQuizSets(notebookId: string): Promise<QuizSet[]> {
   return list.map((item) => toQuizSet(item as Partial<QuizSet> & { id: string }))
 }
 
-/** POST /quiz-sets —— 落库即返回 status=pending 的实体，前端立刻渲染灰卡 */
+/**
+ * POST /quiz-sets —— 落库即返回 status=pending 的实体，前端立刻渲染灰卡。
+ *
+ * 请求体只带「用户真的指定了范围」的两个字段：
+ * - `file_ids` 只在给了非空数组时出现（契约：省略或空数组都等于「全部已启用课件」，
+ *   那就干脆省略——省掉的空数组不会被日志或抓包误读成「一份都没选」，
+ *   后端也走它自己的默认路径，表单打开之后才启用的文件同样算进来）；
+ * - `topic` 只在非空时出现（留空就是按整份资料覆盖，传空串是另一种意思，别赌）。
+ */
 export async function createQuizSet(
   notebookId: string,
   options: CreateQuizSetOptions,
 ): Promise<QuizSet> {
+  const topic = options.topic?.trim()
+  const fileIds = options.fileIds ?? []
   const { data } = await http.post<Partial<QuizSet> & { id: string }>('/quiz-sets', {
     notebook_id: notebookId,
     requested_count: options.count,
     difficulty: options.difficulty,
     source: options.source,
+    ...(fileIds.length > 0 ? { file_ids: fileIds } : {}),
+    ...(topic ? { topic } : {}),
   })
   return toQuizSet(data)
 }
 
-/** GET /quiz-sets/{id} —— 详情（题目列表 + 按套统计） */
+/** GET /quiz-sets/{id} —— 详情（题目列表 + 按套统计 + 知识点清单） */
 export async function getQuizSet(setId: string): Promise<QuizSetDetail> {
   const { data } = await http.get<Partial<QuizSetDetail> & { id: string }>(
     `/quiz-sets/${encodeURIComponent(setId)}`,
@@ -233,6 +319,7 @@ export async function getQuizSet(setId: string): Promise<QuizSetDetail> {
     ...toQuizSet(data),
     quizzes,
     stats: toStats(data.stats as Record<string, unknown> | undefined),
+    knowledge_points: toKnowledgePoints(data.knowledge_points),
   }
 }
 

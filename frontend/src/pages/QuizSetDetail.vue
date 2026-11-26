@@ -40,6 +40,42 @@ const accuracyText = computed(() => {
   return `${(accuracy * 100).toFixed(1)}%`
 })
 
+/**
+ * 知识点按章节分组（§5：只列章节 + 短语，**不显示页码**）。
+ *
+ * 顺序就是后端给的顺序，前端不排序：这份清单是出题时的覆盖顺序，
+ * 重排一遍会让「先讲哪一章」看起来像前端决定的。
+ */
+const knowledgePointGroups = computed<{ chapter: string; points: string[] }[]>(() => {
+  const groups: { chapter: string; points: string[] }[] = []
+  for (const item of quizSet.value?.knowledge_points ?? []) {
+    let group = groups.find((entry) => entry.chapter === item.chapter)
+    if (!group) {
+      group = { chapter: item.chapter, points: [] }
+      groups.push(group)
+    }
+    group.points.push(item.point)
+  }
+  return groups
+})
+
+/** 知识点 id → 短语：题目上只显示短语，不回显 id */
+const knowledgePointText = computed(() => {
+  const map = new Map<string, string>()
+  for (const item of quizSet.value?.knowledge_points ?? []) {
+    map.set(item.id, item.point)
+  }
+  return map
+})
+
+/**
+ * 某题的知识点短语。挂不上（老数据、知识点被删）就是 null，题目照旧渲染——
+ * 这只是额外提示，不该挡住做题。
+ */
+function knowledgePointOf(id: string | null): string | null {
+  return id ? (knowledgePointText.value.get(id) ?? null) : null
+}
+
 const metaText = computed(() => {
   const set = quizSet.value
   if (!set) {
@@ -169,6 +205,32 @@ onMounted(() => {
         </div>
       </div>
 
+      <!-- 本套覆盖的知识点：没有就整块不渲染（老套卡没有这份数据，§6 明确不回填） -->
+      <section
+        v-if="knowledgePointGroups.length > 0"
+        class="quiz-set-page__kps"
+        data-block="knowledge-points"
+      >
+        <h3 class="quiz-set-page__kps-title">本套覆盖的知识点</h3>
+        <div
+          v-for="group in knowledgePointGroups"
+          :key="group.chapter"
+          class="quiz-set-page__kp-group"
+          :data-chapter="group.chapter"
+        >
+          <span class="quiz-set-page__kp-chapter">{{ group.chapter }}</span>
+          <ul class="quiz-set-page__kp-list">
+            <li
+              v-for="point in group.points"
+              :key="point"
+              class="quiz-set-page__kp-point"
+            >
+              {{ point }}
+            </li>
+          </ul>
+        </div>
+      </section>
+
       <!-- 没生成完 / 失败：只报状态，不摆一个点不动的题目列表 -->
       <div v-if="!canAnswer" class="quiz-set-page__status" role="status">
         <p class="quiz-set-page__status-line">{{ statusText }}</p>
@@ -185,6 +247,7 @@ onMounted(() => {
           :index="index + 1"
           :notebook-id="quizSet.notebook_id"
           :quiz-type="quizType"
+          :knowledge-point="knowledgePointOf(question.knowledge_point_id)"
           @answered="onAnswered"
         />
         <p v-if="quizSet.quizzes.length === 0" class="quiz-set-page__note">
@@ -329,6 +392,50 @@ onMounted(() => {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   background-color: var(--color-surface-2);
+}
+
+/* 知识点清单：按章节一小组，短语一行一个（不显示页码角标） */
+.quiz-set-page__kps {
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background-color: var(--color-surface);
+}
+
+.quiz-set-page__kps-title {
+  margin: 0 0 8px;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-aux);
+  font-weight: 600;
+}
+
+.quiz-set-page__kp-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 3px 0;
+}
+
+.quiz-set-page__kp-chapter {
+  flex: 0 0 auto;
+  color: var(--color-text);
+  font-size: var(--font-size-ui);
+  font-weight: 600;
+}
+
+.quiz-set-page__kp-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.quiz-set-page__kp-point {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-ui);
 }
 
 .quiz-set-page__status-line {
