@@ -197,11 +197,30 @@ class _ScriptedChat:
             }
         )
         index = min(len(self.calls) - 1, len(self._script) - 1)
-        return self._script[index]
+        content, reason = self._script[index]
+        return _with_unique_question(content, len(self.calls)), reason
 
     @property
     def budgets(self) -> list[int]:
         return [call["max_tokens"] for call in self.calls]
+
+
+def _with_unique_question(content: str, call_no: int) -> str:
+    """给题目剧本的题干带上调用序号。
+
+    R1 之后 `_save_quiz` 会按 `(set_id, question)` 查重（命中就不插入，返回已有行）。
+    这段剧本每次都回同一个 QUIZ_JSON，不区分的话同一套卡里的第 2 道起全被判成重复题，
+    用例就从「一题一点 / 出处落库」变成在验查重了。知识点那段剧本没有 question
+    字段，原样返回。
+    """
+    try:
+        payload = json.loads(content)
+    except (TypeError, ValueError):
+        return content
+    if not isinstance(payload, dict) or "question" not in payload:
+        return content
+    payload["question"] = f"{payload['question']}（第 {call_no} 道）"
+    return json.dumps(payload, ensure_ascii=False)
 
 
 class _FakeZhipu:

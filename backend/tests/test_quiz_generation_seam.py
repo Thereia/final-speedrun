@@ -122,7 +122,14 @@ def _chat_client(
         sent.append(json.loads(request.content))
         if headers is not None:
             headers.append(dict(request.headers))
-        return httpx.Response(200, json=_completion(QUIZ_JSON))
+        # 每次回一个**不同**的题干：R1 之后同一套卡里「同一题干」会被当成重复题
+        # （_save_quiz 查重命中即返回已有行）。固定题干会让「调两次落两行」根本
+        # 不可能，这条用例验的却是两次调用各自的出处列。
+        payload = json.loads(QUIZ_JSON)
+        payload["question"] = f"{payload['question']}（第 {len(sent)} 道）"
+        return httpx.Response(
+            200, json=_completion(json.dumps(payload, ensure_ascii=False))
+        )
 
     return ChatClient(
         base_url="https://llm.invalid/v1",

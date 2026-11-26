@@ -37,7 +37,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 import structlog
-from sqlalchemy import text
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
 
 from config import create_zhipu_client, get_chat_client
 from domain import FILE_CATEGORY_EXAM, FILE_CATEGORY_MATERIAL
@@ -1139,6 +1140,11 @@ class QuizGenerationService:
         3. 若符合，存进 quizzes；否则重试（最多 3 次）
         4. 3 次都失败或任何步骤 LLM 调用失败，抛异常（由 worker 捕获并记成失败题）
 
+        **事务边界**：确认套卡存在、以及每题落库，各自是一个短事务；中间的 LLM 与
+        GLM 调用**不持有连接**。改前是一个事务从入口包到 commit，中间夹着三次可能
+        长达数分钟的模型调用——池 20 + 溢出 10，点 20 张卡就能把库抽干，连正在流式
+        输出的对话都会在 pool_timeout 之后 500。
+
         Args:
             set_id: 题目归属的套卡。套卡必须在库里（worker 抢到 running 才会有）
             difficulty: 目标难度（easy / medium / hard），来自套卡
@@ -1162,93 +1168,97 @@ class QuizGenerationService:
             }
 
         Raises:
-            NotFoundException: 套卡不存在
+            NotFoundException: 套卡不存在（含生成途中被删；不重试，重试也没有意义）
             ValidationError: 生成失败或验证失败
         """
         quiz_set_id = self._parse_uuid(set_id, "试题集不存在")
 
+        # 只读一次存在性就把连接还掉：后面每一步都是几秒到几分钟的外部调用
         async with self._session() as session:
-            if await session.get(QuizSet, quiz_set_id) is None:
-                raise NotFoundException("试题集不存在")
+            exists = await session.get(QuizSet, quiz_set_id) is not None
+        if not exists:
+            raise NotFoundException("试题集不存在")
 
-            # 重试期间沿用同一个会话标识：换标识等于换会话，网关侧复用会断
-            session_id = _quiz_session_id(set_id, difficulty, session_id)
+        # 重试期间沿用同一个会话标识：换标识等于换会话，网关侧复用会断
+        session_id = _quiz_session_id(set_id, difficulty, session_id)
 
-            for attempt in range(max_retries):
-                try:
-                    # 1. LLM 生成题目
-                    generated = await self._generate_quiz_by_llm(
-                        difficulty=difficulty,
-                        topic=topic,
-                        evidence=evidence,
-                        session_id=session_id,
-                        knowledge_point=knowledge_point,
-                        avoid_questions=avoid_questions,
-                    )
-                    logger.info(
-                        "quiz_generated",
-                        difficulty=difficulty,
-                        attempt=attempt + 1,
-                        question_len=len(generated.get("question", "")),
-                    )
+        for attempt in range(max_retries):
+            try:
+                # 1. LLM 生成题目（无 session：不持连接）
+                generated = await self._generate_quiz_by_llm(
+                    difficulty=difficulty,
+                    topic=topic,
+                    evidence=evidence,
+                    session_id=session_id,
+                    knowledge_point=knowledge_point,
+                    avoid_questions=avoid_questions,
+                )
+                logger.info(
+                    "quiz_generated",
+                    difficulty=difficulty,
+                    attempt=attempt + 1,
+                    question_len=len(generated.get("question", "")),
+                )
 
-                    # 2. GLM-4 验证难度
-                    verified = await self._verify_difficulty_by_glm(
-                        difficulty=difficulty,
-                        question=generated["question"],
-                        attempt=attempt + 1,
-                    )
-                    logger.info(
-                        "quiz_verified",
-                        difficulty=difficulty,
-                        verified_difficulty=verified,
-                        attempt=attempt + 1,
-                    )
+                # 2. GLM-4 验证难度（无 session：不持连接）
+                verified = await self._verify_difficulty_by_glm(
+                    difficulty=difficulty,
+                    question=generated["question"],
+                    attempt=attempt + 1,
+                )
+                logger.info(
+                    "quiz_verified",
+                    difficulty=difficulty,
+                    verified_difficulty=verified,
+                    attempt=attempt + 1,
+                )
 
-                    # 检查验证结果
-                    if verified != difficulty:
-                        logger.warning(
-                            "quiz_verification_mismatch",
-                            expected=difficulty,
-                            got=verified,
-                            attempt=attempt + 1,
-                        )
-                        continue  # 重试
-
-                    # 3. 验证通过，存库
-                    quiz = await self._save_quiz(
-                        set_id=quiz_set_id,
-                        difficulty=difficulty,
-                        question=generated["question"],
-                        correct_answer=generated.get("correct_answer", ""),
-                        options=generated.get("options"),
-                        session=session,
-                        evidence=evidence,
-                        knowledge_point=knowledge_point,
-                    )
-                    logger.info(
-                        "quiz_persisted",
-                        quiz_id=quiz["id"],
-                        set_id=str(quiz_set_id),
-                        difficulty=difficulty,
-                        knowledge_point_id=quiz.get("knowledge_point_id"),
-                    )
-
-                    return quiz
-
-                except Exception as e:
-                    logger.error(
-                        "quiz_generation_error",
-                        error=str(e),
-                        difficulty=difficulty,
+                # 检查验证结果
+                if verified != difficulty:
+                    logger.warning(
+                        "quiz_verification_mismatch",
+                        expected=difficulty,
+                        got=verified,
                         attempt=attempt + 1,
                     )
-                    if attempt == max_retries - 1:
-                        # 最后一次重试也失败，抛异常
-                        raise ValidationError(
-                            f"生成题目失败：{str(e)}（已重试 {max_retries} 次）"
-                        )
-                    continue
+                    continue  # 重试
+
+                # 3. 验证通过，存库（_save_quiz 自己开短事务）
+                quiz = await self._save_quiz(
+                    set_id=quiz_set_id,
+                    difficulty=difficulty,
+                    question=generated["question"],
+                    correct_answer=generated.get("correct_answer", ""),
+                    options=generated.get("options"),
+                    evidence=evidence,
+                    knowledge_point=knowledge_point,
+                )
+                logger.info(
+                    "quiz_persisted",
+                    quiz_id=quiz["id"],
+                    set_id=str(quiz_set_id),
+                    difficulty=difficulty,
+                    knowledge_point_id=quiz.get("knowledge_point_id"),
+                )
+
+                return quiz
+
+            except NotFoundException:
+                # 套卡在生成途中被删了：重试三次只会白烧三次额度，直接把 404 交出去
+                raise
+            except Exception as e:
+                logger.error(
+                    "quiz_generation_error",
+                    error=str(e),
+                    difficulty=difficulty,
+                    attempt=attempt + 1,
+                )
+                if attempt == max_retries - 1:
+                    # 最后一次重试也失败，抛异常
+                    raise ValidationError(
+                        f"生成题目失败：{str(e)}（已重试 {max_retries} 次）"
+                    )
+                continue
 
             # 不应该到这里，但以防万一
             raise ValidationError(
@@ -1347,11 +1357,23 @@ class QuizGenerationService:
         question: str,
         correct_answer: str,
         options: list[str] | None,
-        session,
         evidence: list[dict] | None = None,
         knowledge_point: dict | None = None,
     ) -> dict:
-        """把这一道题写进套卡，并记下它引用了哪些材料片段与哪个知识点。
+        """把这一道题写进套卡（自己开一个短事务）。
+
+        为什么不再接收外部 session：调用方拿着连接等 LLM 回来，那段时间一条连接
+        都不该占（见 generate_quiz_with_verification 的事务边界说明）。
+
+        一个短事务里按顺序做三件事（拆成两个短事务会把「确认还在」与「插入」之间的
+        竞态窗口拉大）：
+        1. 确认套卡还在——不在就 404「试题集不存在」，而不是让外键违例冒成 500/422
+        2. 按 (set_id, question) 查重——命中就不插入，直接返回已有那题
+        3. 插入 + commit；万一套卡正好在 1 和 3 之间被删（外键违例），同样转 404
+
+        第 2 步是 R1 自己引入的回归防线：事务变短、并发度上升，worker 那层「把已出过
+        的题干塞进 prompt」只是**软约束**，失效概率会随并发上升。真正的硬约束
+        （slot 唯一）在 R3。
 
         source_chunk_ids 与 source_pages 都按 evidence 的顺序，**同一下标就是
         同一段材料**，所以两个数组都不做过滤（缺文件 id 的片段在对应位置留 null，
@@ -1378,33 +1400,79 @@ class QuizGenerationService:
 
         point_id = (knowledge_point or {}).get("id")
 
-        session.add(
-            Quiz(
-                id=quiz_id,
-                set_id=set_id,
-                question=question,
-                correct_answer=correct_answer,
-                options=options,
-                difficulty=difficulty,
-                created_at=now,
-                updated_at=now,
-                source_chunk_ids=source_ids,
-                source_pages=source_pages,
-                source_file_id=_optional_uuid(source_file_id),
-                knowledge_point_id=_optional_uuid(point_id),
-            )
+        quiz = Quiz(
+            id=quiz_id,
+            set_id=set_id,
+            question=question,
+            correct_answer=correct_answer,
+            options=options,
+            difficulty=difficulty,
+            created_at=now,
+            updated_at=now,
+            source_chunk_ids=source_ids,
+            source_pages=source_pages,
+            source_file_id=_optional_uuid(source_file_id),
+            knowledge_point_id=_optional_uuid(point_id),
         )
-        await session.commit()
 
-        return {
-            "id": str(quiz_id),
-            "set_id": str(set_id),
-            "question": question,
-            "correct_answer": correct_answer,
-            "difficulty": difficulty,
-            "options": options,
-            "knowledge_point_id": str(point_id) if point_id else None,
-        }
+        async with self._session() as session:
+            if await session.get(QuizSet, set_id) is None:
+                raise NotFoundException("试题集不存在")
+
+            existing = (
+                (
+                    await session.execute(
+                        select(Quiz).where(
+                            Quiz.set_id == set_id, Quiz.question == question
+                        )
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if existing is not None:
+                # 同一道题已经有行了（并发排期 / 软约束失效）：不插入，返回已有的
+                logger.info(
+                    "quiz_duplicate_skipped",
+                    set_id=str(set_id),
+                    quiz_id=str(existing.id),
+                )
+                return _quiz_row(existing)
+
+            session.add(quiz)
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                await session.rollback()
+                if _is_missing_set(exc):
+                    raise NotFoundException("试题集不存在") from exc
+                raise
+
+        return _quiz_row(quiz)
+
+
+def _quiz_row(quiz: Quiz) -> dict:
+    """题目行的对外形状：接口与 worker 只认这一份字段（新插入与查重命中共用）。"""
+    return {
+        "id": str(quiz.id),
+        "set_id": str(quiz.set_id),
+        "question": quiz.question,
+        "correct_answer": quiz.correct_answer,
+        "difficulty": quiz.difficulty,
+        "options": quiz.options,
+        "knowledge_point_id": (
+            str(quiz.knowledge_point_id) if quiz.knowledge_point_id else None
+        ),
+    }
+
+
+def _is_missing_set(exc: IntegrityError) -> bool:
+    """这条 IntegrityError 是不是「套卡没了」（quizzes_set_id_fkey）。
+
+    只认这一个约束名：别的约束违例是真 bug，不能一起糊成 404。
+    """
+    original = exc.orig if exc.orig is not None else exc
+    return "quizzes_set_id_fkey" in str(original)
 
 
 def _optional_uuid(value: object) -> uuid.UUID | None:
