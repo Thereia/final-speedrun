@@ -363,54 +363,57 @@ async def test_resident_poller_claims_pending_sets():
 
 
 # --------------------------------------------------------------------------
-# 启动扫描
+# 收敛
 # --------------------------------------------------------------------------
 
 
 @requires_db
 @pytest.mark.asyncio
-async def test_startup_scan_interrupts_only_stale_running_sets():
-    """超租约的 running → interrupted（带原因）；没超租约的原样不动。"""
+async def test_reconcile_only_touches_expired_leases():
+    """收敛只动「租约过期」的 running；租约没过期的一个字节都不碰。
+
+    R2 之前这条用例按 `heartbeat_at` 判（10 分钟没心跳就判 interrupted）。R2 之后
+    判据只有 `lease_expires_at`，heartbeat_at 不参与任何 WHERE——两个钟各判一次
+    正是要消灭的形状。第一次回收是 `running → pending`（带退避），不是判死。
+    """
     user = unique_user("t_qw_scan")
     async with make_db() as db:
         try:
             sets = QuizSetService(session_factory=db)
             notebook_id = await _notebook(db, user)
 
-            stale_id = await _set(db, sets, notebook_id, user, requested_count=2)
-            fresh_id = await _set(db, sets, notebook_id, user, requested_count=2)
-            # 心跳早但 started_at 更早的那张：仍按心跳判（心跳就是「还活着」的证据）
-            beating_id = await _set(db, sets, notebook_id, user, requested_count=2)
-
-            for set_id in (stale_id, fresh_id, beating_id):
-                await sets.transition(set_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+            expired_id = await _set(db, sets, notebook_id, user, requested_count=2)
+            alive_id = await _set(db, sets, notebook_id, user, requested_count=2)
+            null_id = await _set(db, sets, notebook_id, user, requested_count=2)
 
             from sqlalchemy import text
 
-            now = datetime.now(timezone.utc)
             async with db() as session:
+                # 租约已过期：没人续租了
                 await session.execute(
                     text(
-                        "UPDATE quiz_sets SET heartbeat_at = :t WHERE id = :id"
+                        "UPDATE quiz_sets SET status = 'running', owner = 'dead:1:deadbeef', "
+                        "lease_token = 1, lease_expires_at = now() - interval '1 second' "
+                        "WHERE id = :id"
                     ),
-                    {"t": now - timedelta(minutes=11), "id": uuid.UUID(stale_id)},
+                    {"id": uuid.UUID(expired_id)},
                 )
+                # 租约还有效：另一个进程正在跑，动它就是抢别人的活
                 await session.execute(
                     text(
-                        "UPDATE quiz_sets SET heartbeat_at = :t WHERE id = :id"
+                        "UPDATE quiz_sets SET status = 'running', owner = 'live:2:cafe0000', "
+                        "lease_token = 1, lease_expires_at = now() + interval '1 minute' "
+                        "WHERE id = :id"
                     ),
-                    {"t": now, "id": uuid.UUID(fresh_id)},
+                    {"id": uuid.UUID(alive_id)},
                 )
+                # 升级前在跑的老行：lease_expires_at 是 NULL，一律当「无限久以前」
                 await session.execute(
                     text(
-                        "UPDATE quiz_sets SET started_at = :started, "
-                        "heartbeat_at = :beat WHERE id = :id"
+                        "UPDATE quiz_sets SET status = 'running', owner = 'old:3:00000000', "
+                        "lease_token = 1, lease_expires_at = NULL WHERE id = :id"
                     ),
-                    {
-                        "started": now - timedelta(minutes=30),
-                        "beat": now - timedelta(seconds=30),
-                        "id": uuid.UUID(beating_id),
-                    },
+                    {"id": uuid.UUID(null_id)},
                 )
                 await session.commit()
 
@@ -418,27 +421,21 @@ async def test_startup_scan_interrupts_only_stale_running_sets():
                 session_factory=db,
                 sets=sets,
                 generation=_StubGeneration(db),
-                lease_seconds=600,
+                lease_seconds=60,
             )
-            recovered = await worker.recover_stale_sets()
+            changed = await worker.reconcile_once()
 
-            assert recovered == 1
-            assert await _status(db, stale_id) == QUIZ_SET_INTERRUPTED
+            assert changed == 2
+            assert await _status(db, expired_id) == QUIZ_SET_PENDING
+            assert await _status(db, null_id) == QUIZ_SET_PENDING
+            assert await _status(db, alive_id) == QUIZ_SET_RUNNING
             assert await fetch_scalar(
                 db,
-                "SELECT error_message FROM quiz_sets WHERE id = :id",
-                {"id": uuid.UUID(stale_id)},
-            ) == "上次生成中断"
-            assert await _status(db, fresh_id) == QUIZ_SET_RUNNING
-            assert await _status(db, beating_id) == QUIZ_SET_RUNNING
-
-            # 被判中断的那张可以被用户重试：interrupted → running 是表里的合法边
-            assert await sets.transition(
-                stale_id, (QUIZ_SET_INTERRUPTED,), QUIZ_SET_RUNNING
-            )
+                "SELECT count(*) FROM quiz_sets WHERE id = :id AND lease_expires_at > now()",
+                {"id": uuid.UUID(alive_id)},
+            ) == 1
         finally:
             await cleanup_user(db, user)
-
 
 @requires_db
 @pytest.mark.asyncio

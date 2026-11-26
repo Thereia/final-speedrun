@@ -38,7 +38,7 @@ reclaim_expired / renew_leases / expire_leases / mark_manual_retry）能写。
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Literal, Sequence
 
 import structlog
@@ -594,27 +594,6 @@ class QuizSetService:
             await own_session.commit()
             return result.rowcount or 0
 
-    async def stale_running_ids(self, lease_seconds: int) -> list[str]:
-        """心跳（没有心跳就看开始时间/创建时间）早于租约的 running 套卡。
-
-        只看确实超租约的行：没超的可能是另一个进程正在跑，动它就是抢别人的活。
-        """
-        cutoff = datetime.now(timezone.utc) - timedelta(seconds=lease_seconds)
-        async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT id FROM quiz_sets
-                        WHERE status = :running
-                          AND COALESCE(heartbeat_at, started_at, created_at) < :cutoff
-                        """
-                    ),
-                    {"running": QUIZ_SET_RUNNING, "cutoff": cutoff},
-                )
-            ).scalars().all()
-        return [str(row) for row in rows]
-
     async def finish(
         self,
         set_id: str,
@@ -679,6 +658,9 @@ class QuizSetService:
         if len(cleaned_topic) > 200:
             raise BadRequestError("方向不能超过 200 字")
 
+        # 这一处是**新行**的创建时间与给人看的标题（本地时区），不是租约判据：
+        # 租约上的时间一律在 SQL 里用 now()（见文件头的 SQL_NOW）。这里留在 Python
+        # 是因为标题要按本机时区格式化。
         now = datetime.now(timezone.utc)
 
         async with self._session() as session:
@@ -825,6 +807,7 @@ class QuizSetService:
         题行是**新 id** 的副本，所以两套的做题历史天然分开（history 按 quiz_id 计）；
         新套直接 completed，没有生成过程。
         """
+        # 同样是新行的创建时间，不参与任何租约判据（见 create 的注释）
         now = datetime.now(timezone.utc)
 
         async with self._session() as session:

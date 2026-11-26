@@ -74,7 +74,6 @@ import socket
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
 from pathlib import Path
 
 import structlog
@@ -123,6 +122,17 @@ AUTO_RETRY_LIMIT = 1
 # 默认 1 时「串行」由这个上限表达，而不是由「收敛循环里 await 管线」表达：
 # 收敛循环一秒都不能被管线挡住。
 QUIZ_WORKER_MAX_CONCURRENCY = 1
+
+# 一张卡最多被「超租约回收」几次就判死（交给用户手动重试）。
+#
+# 防的不是烧钱：回收本身不烧钱（已出的题留在库里，落库前的查重挡住重复行）。它防
+# 的是**崩溃循环**：某张卡每次被认领都把 worker 带走（OOM、网关返回一个能把进程
+# 弄死的载荷），进程反复重启，别的卡一直看不到终态。
+#
+# 为什么是 3：一次抖动该被覆盖，确定性崩溃不该无限重跑。1 太狠（一次 OOM 就判死）；
+# 10 的可见延迟（90 + 30n 秒，n 到 10 已是 8 分钟）早超出用户会刷新页面的耐心窗口，
+# 而每轮重跑都要把进程再杀一遍。判死之后的出路是用户点「补全」，那会把计数归零。
+LEASE_RECLAIM_LIMIT = 3
 
 # 给用户看的失败原因要短：卡片上是一条短句，不是堆栈
 _ERROR_MESSAGE_LIMIT = 200
@@ -181,6 +191,8 @@ class QuizGenerationWorker:
         # 租约缩到 0 时把事件循环打成忙等
         self.heartbeat_seconds = max(lease_seconds / 4, 0.05)
         self.reconcile_seconds = max(lease_seconds / 2, 0.05)
+        # 「cap 顶满连续几轮」的计数，只影响日志，不参与任何判据；进程重启就归零
+        self._cap_blocked_rounds = 0
 
     # ------------------------------------------------------------------
     # 单张套卡
@@ -604,64 +616,47 @@ class QuizGenerationWorker:
             self._leased.pop(set_id, None)
 
     # ------------------------------------------------------------------
-    # 启动扫描 / 轮询
+    # 主循环
     # ------------------------------------------------------------------
 
-    async def recover_stale_sets(self) -> int:
-        """把超租约的 running 判成 interrupted（进程被杀时管线来不及写终态）。"""
-        recovered = 0
-        now = datetime.now(timezone.utc)
-        for set_id in await self._sets.stale_running_ids(self.lease_seconds):
-            if await self._sets.transition(
-                set_id,
-                (QUIZ_SET_RUNNING,),
-                QUIZ_SET_INTERRUPTED,
-                error_message="上次生成中断",
-                completed_at=now,
-            ):
-                recovered += 1
-
-        if recovered:
-            logger.info("quiz_set_stale_recovered", count=recovered)
-        return recovered
-
-    async def poll_pending_sets(self) -> None:
-        """轮询待跑与「失败但还能自动重试」的套卡。
-
-        判据在认领那条 SQL 的 WHERE 里（可认领前态 + 可见时间 + 自动重试额度），
-        循环只负责「一直抢到没有为止」。
-        """
-        while self.running:
-            try:
-                while self.running:
-                    claim = await self._sets.claim_next(
-                        owner=self._owner,
-                        lease_seconds=self.lease_seconds,
-                        auto_retry_limit=AUTO_RETRY_LIMIT,
-                    )
-                    if claim is None:
-                        break
-                    await self._pipeline(claim)
-            except Exception as exc:  # noqa: BLE001 —— 轮询出点问题不能停下循环
-                logger.error("quiz_worker_poll_error", error=str(exc))
-
-            await asyncio.sleep(self.poll_interval)
-
     async def start(self) -> None:
-        """启动：心跳循环 + 先扫超租约的残留，再进轮询。"""
+        """启动：心跳循环 + 一个带两个周期的收敛循环。
+
+        一个循环里两个周期：收尾/回收每 `lease/2`（30s，与租约同量级），派发每
+        `poll_interval`（5s，用户点「补全」后 5 秒内开始跑）。收敛循环一秒都不能被
+        管线挡住——管线跑在 `_dispatch_once` 派出去的独立任务里。
+
+        启动先跑一轮：它不承担正确性（kill -9 后租约还剩 0…60s，这一轮什么都捞不到），
+        只省下「过期之后到下一轮之间」那最长 30 秒。
+        """
         self.running = True
         logger.info(
             "quiz_worker_started",
             poll_interval=self.poll_interval,
+            poll_interval_policy="派发周期",
             lease_seconds=self.lease_seconds,
             heartbeat_seconds=self.heartbeat_seconds,
+            reconcile_seconds=self.reconcile_seconds,
             owner=self._owner,
         )
         heartbeat = asyncio.create_task(self._heartbeat_loop())
 
         try:
-            await self.recover_stale_sets()
-            await self.poll_pending_sets()
+            try:
+                await self.reconcile_once()
+            except Exception as exc:  # noqa: BLE001 —— 第一轮失败不该带走 worker
+                logger.error("quiz_worker_poll_error", error=str(exc))
+            last = time.monotonic()
+            while self.running:
+                now = time.monotonic()
+                try:
+                    if now - last >= self.reconcile_seconds:
+                        await self.reconcile_once()
+                        last = now
+                    await self._dispatch_once()
+                except Exception as exc:  # noqa: BLE001 —— 一轮出错不能停下循环
+                    logger.error("quiz_worker_poll_error", error=str(exc))
+                await asyncio.sleep(self.poll_interval)
         except KeyboardInterrupt:
             logger.info("quiz_worker_interrupted")
         finally:
@@ -670,6 +665,85 @@ class QuizGenerationWorker:
             with contextlib.suppress(asyncio.CancelledError):
                 await heartbeat
             logger.info("quiz_worker_stopped")
+
+    # ------------------------------------------------------------------
+    # 收敛（每租约/2 一轮，一分钟两次）
+    # ------------------------------------------------------------------
+
+    async def reconcile_once(self) -> int:
+        """一轮收敛：收尾 → 回收 → 派发。顺序不能换。
+
+        1 与 2 的候选集重叠（都是「租约过期 + running」）：先收尾才能救回「题已经
+        出齐、只是死在写终态之前」那一类。反过来，2 会把它打回 pending 重跑一遍——
+        落库前的查重能挡住重复题，但白烧一轮额度。
+
+        派发放最后：前两步腾出并发名额。
+
+        这是 level-triggered 的：判据与结果一个都不留在内存里，每一轮从数据全量
+        重算。`took_ms` 进日志也为「要不要建索引」留证据（超过 100ms 或行数过十万
+        再建部分索引，现在复用 ix_quiz_sets_status）。
+        """
+        started = time.monotonic()
+        finished = await self._sets.finish_satisfied()
+        reclaimed = await self._sets.reclaim_expired(
+            lease_seconds=self.lease_seconds, limit=LEASE_RECLAIM_LIMIT
+        )
+        dispatched = await self._dispatch_once()
+        own_running = await self._sets.running_count(self._owner)
+        interrupted = sum(
+            1 for row in reclaimed if row["status"] == QUIZ_SET_INTERRUPTED
+        )
+
+        logger.info(
+            "quiz_worker_reconcile",
+            finished=len(finished),
+            reclaimed=len(reclaimed),
+            interrupted=interrupted,
+            dispatched=dispatched,
+            running=own_running,
+            cap=self.max_concurrency,
+            took_ms=int((time.monotonic() - started) * 1000),
+        )
+
+        # 只影响日志，不参与任何判据。cap 顶满本身是正常的（只有一张卡时就该顶满）；
+        # 连续 3 轮（约 90s）都顶满，才说明那张卡卡住了。看到这条就是该做决定的时候：
+        # 提 cap（多花上游并发），还是加单题绝对 deadline。
+        if own_running >= self.max_concurrency:
+            self._cap_blocked_rounds += 1
+            if self._cap_blocked_rounds == 3:
+                logger.warning(
+                    "quiz_worker_cap_starved",
+                    cap=self.max_concurrency,
+                    running=own_running,
+                    leased=list(self._leased),
+                )
+        else:
+            self._cap_blocked_rounds = 0
+
+        return len(finished) + len(reclaimed)
+
+    async def _dispatch_once(self) -> int:
+        """认领一批可跑的卡，直到并发上限顶满或没有候选。
+
+        上限从库里数（`running_count`），不从内存集合数：收敛的判据必须来自数据，
+        内存集合只服务心跳。`owner = :me` 让每个进程只数自己的，多进程部署时不会
+        互相饿死（但并发上限就变成 N × cap，这一点写在这里当提醒）。
+        """
+        dispatched = 0
+        while (
+            self.running
+            and await self._sets.running_count(self._owner) < self.max_concurrency
+        ):
+            claim = await self._sets.claim_next(
+                owner=self._owner,
+                lease_seconds=self.lease_seconds,
+                auto_retry_limit=AUTO_RETRY_LIMIT,
+            )
+            if claim is None:
+                break
+            self._track(asyncio.create_task(self._pipeline(claim)), claim["id"])
+            dispatched += 1
+        return dispatched
 
     async def shutdown(self) -> None:
         """关停：停循环 → 取消在途管线 → 等它们真停下 → 把自己的租约置过期。
@@ -720,8 +794,14 @@ async def process_quiz_set(set_id: str) -> None:
 
 
 async def recover_stale_sets() -> int:
-    """模块级入口：main.py 启动时扫一遍超租约的 running。"""
-    return await get_worker().recover_stale_sets()
+    """兼容别名：跑的仍是 `reconcile_once()`，一条语句都不多写。
+
+    保留这个名字只为存量调用方与测试（`main.py` 之外还有人在 import 它）。它没有
+    独立的判据——一旦启动扫描写自己的条件（比如「心跳早于 now-600s」），就又出现
+    两个钟：常驻循环按 `lease_expires_at` 判，启动按 `heartbeat_at` 判，两边各自
+    演化，最后没人知道哪条生效。
+    """
+    return await get_worker().reconcile_once()
 
 
 def schedule_generation(set_id: str) -> None:

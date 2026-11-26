@@ -18,9 +18,8 @@ import pytest
 
 from domain import (
     QUIZ_SET_COMPLETED,
-    QUIZ_SET_FAILED,
+    QUIZ_SET_DISPATCHABLE,
     QUIZ_SET_INTERRUPTED,
-    QUIZ_SET_PARTIAL,
     QUIZ_SET_PENDING,
     QUIZ_SET_RUNNING,
     QUIZ_SET_TRANSITIONS,
@@ -510,10 +509,270 @@ async def test_shutdown_expires_own_leases():
             assert row["owner"] == worker._owner
             assert row["expired"] is True
 
-            # 置过期之后，回收立刻能接手（不必等租约自然到期）
-            reclaimed = await sets.reclaim_expired(lease_seconds=60, limit=3)
-            assert [str(r["id"]) for r in reclaimed] == [set_id]
+            # 置过期之后，收敛立刻能接手（不必等租约自然到期）
+            assert await worker.reconcile_once() == 1
             assert await _status(db, set_id) == QUIZ_SET_PENDING
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_cap_starved_warns_after_three_rounds(monkeypatch):
+    """cap 顶满连续 3 轮才记一条 `quiz_worker_cap_starved`（处置信号，不是状态）。
+
+    它要回答的是「这台 worker 是不是被一张卡堵了 90 秒」：单张卡时顶满一次是正常
+    的，连续三轮顶满才说明那张卡卡住了——看到这条就该在「提 cap」与「加单题
+    deadline」之间做决定（两者都不在 R2 的范围里）。
+    """
+    from workers import quiz_generation_worker as worker_module
+    from workers.quiz_generation_worker import QuizGenerationWorker
+
+    from services.quiz_set_service import QuizSetService
+
+    user = unique_user("t_lease_cap")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=2
+            )
+            recorder = _RecordingLogger()
+            monkeypatch.setattr(worker_module, "logger", recorder)
+
+            worker = QuizGenerationWorker(
+                session_factory=db, sets=sets, lease_seconds=60, max_concurrency=1
+            )
+            # 本进程名下有一张「还在跑」的卡：租约有效、归我，收敛不会回收它，
+            # 也不会再派新的（cap=1 已顶满）
+            await _claim(sets, set_id, owner=worker._owner)
+            worker._leased[set_id] = (1, None)
+
+            for _ in range(2):
+                await worker.reconcile_once()
+            assert "quiz_worker_cap_starved" not in recorder.names()
+
+            await worker.reconcile_once()
+            assert "quiz_worker_cap_starved" in recorder.names()
+            starved = [
+                e for e in recorder.events if e[1] == "quiz_worker_cap_starved"
+            ][-1]
+            assert starved[2]["cap"] == 1
+            assert starved[2]["running"] == 1
+
+            # 顶满不再继续刷日志：一条就够下判断，刷屏反而没人看
+            await worker.reconcile_once()
+            assert (
+                len([e for e in recorder.events if e[1] == "quiz_worker_cap_starved"])
+                == 1
+            )
+        finally:
+            await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
+# c5：收敛
+# --------------------------------------------------------------------------
+
+
+async def _park(db, set_id: str, *, status: str, lease: str, reclaims: int = 0) -> None:
+    """手工摆一张「刚被杀掉」的卡：状态、owner、令牌、租约到期、回收计数一次写定。"""
+    await execute(
+        db,
+        f"""
+        UPDATE quiz_sets
+           SET status = :status, owner = 'dead:1:deadbeef', lease_token = 1,
+               lease_expires_at = {lease}, lease_reclaims = :reclaims
+         WHERE id = :id
+        """,
+        {"id": uuid.UUID(set_id), "status": status, "reclaims": reclaims},
+    )
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_reconcile_reclaims_expired_lease():
+    """kill -9 之后的那张卡：一轮收敛就离开 running，回到可派发的 pending。
+
+    进程内版本（真实进程的版本见报告里的 kill -9 实验）。断言的是外观可观测量：
+    status / owner / 回收计数 / 退避窗口，不是「某个方法被调了几次」。
+    """
+    from workers.quiz_generation_worker import QuizGenerationWorker
+
+    from services.quiz_set_service import QuizSetService
+
+    user = unique_user("t_lease_reclaim")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=5
+            )
+            await _park(db, set_id, status=QUIZ_SET_RUNNING,
+                        lease="now() - interval '1 second'")
+            worker = QuizGenerationWorker(
+                session_factory=db, sets=sets, lease_seconds=60
+            )
+
+            await worker.reconcile_once()
+
+            row = await _fetch_one(
+                db,
+                "SELECT status, owner, lease_reclaims, next_visible_at > now() AS backed_off "
+                "FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            )
+            assert row["status"] == QUIZ_SET_PENDING
+            assert row["owner"] is None
+            assert row["lease_reclaims"] == 1
+            assert row["backed_off"] is True
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_reclaim_limit_marks_interrupted():
+    """回收次数到顶 → 判死（带用户看得懂的原因），不再自动重跑。"""
+    from workers.quiz_generation_worker import QuizGenerationWorker
+
+    from services.quiz_set_service import QuizSetService
+
+    user = unique_user("t_lease_limit")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=2
+            )
+            await _park(db, set_id, status=QUIZ_SET_RUNNING,
+                        lease="now() - interval '1 second'", reclaims=2)
+            worker = QuizGenerationWorker(
+                session_factory=db, sets=sets, lease_seconds=60
+            )
+
+            await worker.reconcile_once()
+
+            row = await _fetch_one(
+                db,
+                "SELECT status, error_message, completed_at, lease_reclaims "
+                "FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            )
+            assert row["status"] == QUIZ_SET_INTERRUPTED
+            assert row["error_message"] == "上次生成中断"
+            assert row["completed_at"] is not None
+            assert row["lease_reclaims"] == 3
+
+            # 判死之后自动派发不再认领它（否则计数只增不减，进程被反复带走）
+            assert (
+                await sets.claim(
+                    set_id,
+                    owner="test:1:aaaaaaaa",
+                    lease_seconds=60,
+                    auto_retry_limit=1,
+                    claimable=QUIZ_SET_DISPATCHABLE,
+                )
+                is None
+            )
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_reconcile_finishes_satisfied_card():
+    """题已经出齐、只是死在写终态之前 → 收尾成 completed，不是打回 pending。
+
+    同一轮里没被回收成 pending 就是顺序的证据（收尾必须在回收之前）。
+    """
+    from workers.quiz_generation_worker import QuizGenerationWorker
+
+    from services.quiz_set_service import QuizSetService
+
+    user = unique_user("t_lease_finish")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=3
+            )
+            for index in range(3):
+                await execute(
+                    db,
+                    """
+                    INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
+                    VALUES (:id, :set_id, :q, '答案', 'medium')
+                    """,
+                    {
+                        "id": uuid.uuid4(),
+                        "set_id": uuid.UUID(set_id),
+                        "q": f"第 {index + 1} 题",
+                    },
+                )
+            await _park(db, set_id, status=QUIZ_SET_RUNNING,
+                        lease="now() - interval '1 second'")
+            worker = QuizGenerationWorker(
+                session_factory=db, sets=sets, lease_seconds=60
+            )
+
+            await worker.reconcile_once()
+
+            row = await _fetch_one(
+                db,
+                "SELECT status, generated_count, owner, lease_expires_at, "
+                "lease_reclaims FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            )
+            assert row["status"] == QUIZ_SET_COMPLETED
+            assert row["generated_count"] == 3
+            assert row["owner"] is None
+            assert row["lease_expires_at"] is None
+            assert row["lease_reclaims"] == 0
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_reconcile_finishes_null_lease_card():
+    """`lease_expires_at` 为 NULL 的老行也进收尾候选（NULL 当「无限久以前」）。
+
+    这一条钉住 A3：原来收尾写成裸 `lease_expires_at < now()`，NULL 行永远进不了
+    候选——既不会收尾也不会回收，一个字节都不动，就是永久卡死。
+    """
+    from workers.quiz_generation_worker import QuizGenerationWorker
+
+    from services.quiz_set_service import QuizSetService
+
+    user = unique_user("t_lease_null")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=1
+            )
+            await execute(
+                db,
+                """
+                INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
+                VALUES (:id, :set_id, '唯一的一题', '答案', 'medium')
+                """,
+                {"id": uuid.uuid4(), "set_id": uuid.UUID(set_id)},
+            )
+            await execute(
+                db,
+                "UPDATE quiz_sets SET status = 'running', owner = 'old:3:00000000', "
+                "lease_token = 1, lease_expires_at = NULL WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            )
+            worker = QuizGenerationWorker(
+                session_factory=db, sets=sets, lease_seconds=60
+            )
+
+            await worker.reconcile_once()
+
+            assert await _status(db, set_id) == QUIZ_SET_COMPLETED
         finally:
             await cleanup_user(db, user)
 

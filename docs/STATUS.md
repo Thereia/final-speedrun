@@ -28,7 +28,7 @@
 | 学习模式 | A 深度理解 / B 考试专注 / C 日常解释；**目前只改变回答结构**，检索与工具相同 |
 | 偏好 | 每 6 个用户回合后台复盘一次；整份 Markdown 存 `preference_docs`（乐观锁 + 游标同事务）；每轮冻结注入 system；无 API/UI，纠错只靠对话；每本复盘游标在 `preference_review_state` |
 | 题目集 | **产物只有一个实体：试题集（`quiz_sets`）**。题库合并成一张 `quizzes`（`set_id` 必填，带可空 `source_chunk_ids` / `source_pages`）；做题走 `POST /api/notebooks/{id}/quizzes/{qid}/submit?quiz_type=`，提交后才回标准答案；`attempt_number` 后端自增；`GET /api/user/quiz-history` 全局统计（正确率按**每题最后一次尝试**，`?user_id=` 被忽略防越权） |
-| 试题集状态机 | `pending → running → completed / partial / failed`，`running` 超租约（10 分钟没心跳）由启动扫描判 `interrupted`；`failed / partial / interrupted` 都能被用户重试。**三态判定写死**：`generated==requested`→completed、`0<x<requested`→partial、`0`→failed。状态只有一个写入点（`domain.py` 的条件 UPDATE），worker 里不再散落 `status=` |
+| 试题集状态机 | `pending → running → completed / partial / failed`。`running` 带 60s 租约：心跳 15s 由**独立全局循环**续（与 LLM 调用解耦，单步卡多久都不会被误判），收敛 30s 一轮，把租约过期的卡先**收尾**（题已够数 → completed）再**回收**（→ pending 带 30/60/90s 退避；第 3 次回收判 `interrupted`）；`failed / partial / interrupted` 都能被用户重试，用户点「补全」会把回收计数归零。**三态判定写死**：`generated==requested`→completed、`0<x<requested`→partial、`0`→failed。`status` 只有四条带守卫的写入 SQL（`transition` / `claim` / `reclaim_expired` / `finish_satisfied`），持有者的每一次计数/终态写都带租约令牌 |
 | 试题集接口 | `GET/POST /api/quiz-sets`、`GET/PATCH/DELETE /api/quiz-sets/{id}`、`POST …/fill-failures`（补缺额，partial/failed/interrupted 可用）、`POST …/duplicate`（重练：复制题目成新套，不调 LLM）。创建立刻返回 `pending` 实体，生成交给常驻轮询器；`failed` 自动重试 1 次（立刻，只补缺额） |
 | 产物区 | 只渲染套卡：灰卡（生成中，带 `已生成 x/y`）/ 完成卡 / 部分失败卡（带「y 道失败」+「补全」）/ 失败卡（原因 + 重试）+ 视频占位。列表 2 秒轮询，全终结即停。点卡进 `/quiz-sets/:id` |
 | 试题集页 | `/quiz-sets/:id`：标题可改、按套统计（题数/已做/正确率）、逐题作答（选择点选项、填空输入），提交后显示对错/标准答案/第几次。**详情按题带回 `latest_attempt`**（该用户最后一次作答，没答过是 `null`），所以刷新后答过的题仍是已答状态，「再答一次」才回答题表单 |
