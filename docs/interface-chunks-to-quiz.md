@@ -20,6 +20,14 @@
 1. **块不跨节**：一个块只属于一个 `section_idx`
 2. **不造层级**：拿不到结构就写 `none` + NULL，不靠字号猜
 
+## 1.1 三个容易踩的细节（Q1 设计时提出的，已核实）
+
+| 细节 | 事实 |
+|---|---|
+| `chunk_index` 是否在文件内单调 | **是**。`_split_sections` 用 `len(chunks)` 累加，跨节不重置；PDF 的 `parse` 同样用 `len(chunks)` |
+| 同一文件会不会「一半块有节、一半没有」 | **不会**。同一份文件只走一条路径：`_split_sections`（全部有 `section_idx`）或 `_split_text`（全部 NULL）。S4 重切也必须守住这条 |
+| `section_idx` 非空但 `structure_source = none` 是什么情况 | **可能且合法**：覆盖率闸门只降来源、不清已经抽到的节。**Q 线判据只看 `section_idx` 是否为空，不看 `structure_source`**——后者只用于诊断与展示 |
+
 ## 2. Q 线怎么用
 
 ```
