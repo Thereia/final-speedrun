@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Literal
@@ -48,6 +49,7 @@ from exceptions import (
     PermissionException,
     ValidationError,
 )
+from llm.policy import call_with_policy
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet, QuizSetKnowledgePoint
 
@@ -125,6 +127,11 @@ _EXTRACTION_PROMPT_TEMPLATE = """你在帮老师根据课件出题。下面是�
 
 # 难度校验用哪个模型：这是端点上的模型名，换校验模型只改这里
 _GLM_VERIFY_MODEL = "glm-4"
+
+# 一次难度校验的时间预算（秒）。校验只回一个单词，正常 1~3 秒；60s 是给慢网关的
+# 余量，超过就是上游出了问题，不该让一道题把整张卡的预算吃光。
+# 真正的「单题总预算」属于任务编排（R2 的 step_deadline），这里只兜单次调用。
+_GLM_VERIFY_BUDGET_S = 60.0
 
 # 沿用改造前的 temperature 0.7
 _GENERATION_TEMPERATURE = 0.7
@@ -1329,13 +1336,21 @@ class QuizGenerationService:
 
         # 走 config 的智谱客户端：它带 trust_env=False，绕开 Windows 系统代理
         # 那个 [::1] 解析坑（见 create_zhipu_client）；自己拼 httpx 会再踩一次。
+        #
+        # 调用本身走统一边界：改前这里是**裸调 SDK**，既没有重试，也没有错误分类，
+        # 网关一个 429 就直接把这道题判失败（还带着 SDK 的异常族往上冒）。
+        # 参数顺序：整个重试循环（含退避 sleep）都在 to_thread 的线程里跑，
+        # 事件循环一毫秒都不被占。
         client = create_zhipu_client()
         response = await asyncio.to_thread(
+            call_with_policy,
             client.chat.completions.create,
             model=_GLM_VERIFY_MODEL,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=50,
+            stage="glm_verify",
+            deadline_at=time.monotonic() + _GLM_VERIFY_BUDGET_S,
         )
         content = response.choices[0].message.content.strip().lower()
 
