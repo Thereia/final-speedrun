@@ -398,7 +398,6 @@ class QuizGenerationWorker:
                 try:
                     quiz = await self._generation.generate_quiz_with_verification(
                         set_id=set_id,
-                        difficulty=snapshot["difficulty"] or "medium",
                         # 一套题 = 网关侧一个会话：同一批共用标识，网关才可能复用上下文
                         session_id=f"quiz-{set_id}",
                         # 有知识点就有支撑片段；没有就是凭常识出题（evidence=None）

@@ -399,7 +399,7 @@ async def test_deprecated_generation_job_forwards_to_quiz_sets(monkeypatch, tmp_
                     SELECT COUNT(*) FROM quiz_sets
                     WHERE id = :id AND status = 'pending'
                       AND requested_count = 3 AND generated_count = 0
-                      AND source = 'past_exam' AND difficulty = 'medium'
+                      AND source = 'past_exam' AND difficulty IS NULL
                     """,
                     {"id": uuid.UUID(job_id)},
                 )

@@ -1,0 +1,26 @@
+feat(q1-c3): 删掉难度整条链路（不是降级为标注）
+
+调研已证 LLM 自评难度不可靠，而这一环还是「让模型按档写 + 另一个模型判档」——
+两个环节都被否掉，留一个下拉框只会让用户以为自己在控制什么。
+
+后端删掉：请求字段 `difficulty`（`api/quiz_sets.py`）、`create` 的形参/校验/落库/日志、
+`DIFFICULTIES`、`_WRITABLE_FIELDS` 里的 `difficulty`、`_DIFFICULTY_DESCRIPTIONS`、
+prompt 首句的档位段、`_verify_difficulty_by_glm` / `_glm_verify_client` /
+`_GLM_VERIFY_MODEL` / `_GLM_VERIFY_BUDGET_S` / `quiz_verification_mismatch` 整条校验、
+`_quiz_session_id` 的难度兜底（改成 `quiz-{set_id}`）、worker 传难度；
+弃用端点 `generate-job` 的请求模型也去掉它（老客户端多传被忽略，不 422）。
+
+保留：`quiz_sets.difficulty` / `quizzes.difficulty` 两列（新行 NULL，装着历史值）、
+7 个接口的**响应**字段（老卡有值、新卡 null）、`duplicate` 照抄源卡难度。
+
+前端删掉：生成表单的难度下拉、`QuizSet.difficulty` 的非空类型与 `'medium'` 兜底、
+卡片/详情副标题的难度拼装（null 只拼题数）、每题难度标签（`v-if`）、
+历史页 `unknown` 桶文案（「未标注」，原来直接显示英文 unknown）。
+
+测试：§12.2 的三类处理——整条删除（两条 GLM 校验用例、两个 `_FakeVerdictChat`）、
+删脚手架（11 处 `_glm_verify_client` monkeypatch）、改夹具与断言（85 处 difficulty）。
+
+B5 门禁（§5.6）已 0 命中，取证 `docs/q1-evidence/c3-grep-after.txt`。
+
+两套测试：默认 384 通过（删了 2 条难度校验用例）、integration 167 通过
+（B1/B2/G1 转绿）。前端 328/331：剩下 3 条是 c4 的题型断言，随 c4 转绿。

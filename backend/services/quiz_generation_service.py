@@ -1,4 +1,4 @@
-"""题目生成服务：按勾选资料出题 + LLM 生成题目 + GLM-4 二次校验 + 重试逻辑。
+"""题目生成服务：按勾选资料出题 + LLM 生成题目 + 失败重试。
 
 ## 一次「按资料出题」的完整链（docs/quiz-gen-from-materials.md）
 
@@ -11,8 +11,8 @@
    `quiz_set_knowledge_points`；同一张套卡重跑时复用已有知识点，不重复烧额度
 4. **分配**：一题一个知识点轮流取，同一个点最多 2 题（§4）；分配不写库，是
    「这份计划 + 已出题计数」算出来的
-5. **生成**：prompt 带知识点 + 支撑片段（带页码）+ 难度 + 已出题题干（防重复），
-   `max_tokens=2000`，末尾要求只返回 JSON；截断单独记日志
+5. **生成**：prompt 带知识点 + 支撑片段（带页码）+ 已出题题干（防重复），
+   `max_tokens=32000`，末尾要求只返回 JSON；截断单独记日志
 
 ## 没勾资料时
 
@@ -43,14 +43,12 @@ import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
-from typing import Literal
 
 import structlog
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
-from config import ZHIPU_OPENAI_BASE_URL, create_chat_client, get_chat_client, get_settings
+from config import get_chat_client
 from domain import FILE_CATEGORY_EXAM, FILE_CATEGORY_MATERIAL
 from exceptions import (
     BadRequestError,
@@ -75,12 +73,6 @@ logger = structlog.get_logger()
 # 改文案、换材料来源、换模型端点，都只动本文件开头这一块，不碰下面的流程代码。
 # ----------------------------------------------------------------------
 
-_DIFFICULTY_DESCRIPTIONS = {
-    "easy": "简单（单个概念或简单操作，2-5 分钟）",
-    "medium": "中等（需要多步推理或组合概念，5-10 分钟）",
-    "hard": "困难（需要深入理解或综合应用，10+ 分钟）",
-}
-
 # 没给主题时的兜底值。它是 prompt 的一部分（模型据此选题材），不是空串。
 _DEFAULT_TOPIC = "数据库系统"
 
@@ -90,7 +82,7 @@ _DEFAULT_TOPIC = "数据库系统"
 # `{example_block}` 是那段 JSON 示例：凭常识出题时它是唯一的题材提示，有用；
 # 按知识点出题时不带——那个示例写的是「关系数据库 1NF」，放进操作系统/编译原理
 # 的题里只会把模型往数据库上带。
-_QUIZ_PROMPT_TEMPLATE = """生成一道 {difficulty_desc} 的 {topic_hint} 题目。
+_QUIZ_PROMPT_TEMPLATE = """生成一道 {topic_hint} 题目。
 {knowledge_point_block}{evidence_block}{avoid_block}
 要求：
 1. 题目是选择题或填空题
@@ -135,31 +127,6 @@ _EXTRACTION_PROMPT_TEMPLATE = """你在帮老师根据课件出题。下面是�
 3. chapter 用文件名或片段里的章节标题，判断不出来就给 "未标注"
 4. fragment 是上面 [片段 N] 的编号，只能取 1 到 {fragment_count}，不要自己编
 5. 只返回 JSON，不要解释"""
-
-# 难度校验用哪个模型：这是端点上的模型名，换校验模型只改这里
-_GLM_VERIFY_MODEL = "glm-4"
-
-
-@lru_cache(maxsize=1)
-def _glm_verify_client():
-    """难度校验专用的问答客户端：智谱官方端点 + `glm-4`，进程内复用一条连接池。
-
-    为什么不复用 `get_chat_client()`：它指向的可能是 opencode-zen 之类的转发通道
-    （Settings.chat_base_url），那里不一定有 `glm-4`；而校验现在打的是智谱官方
-    端点，换端点等于换故障面。
-    为什么不新写一个 `GlmVerifyClient`：智谱本身提供 OpenAI 兼容端点，
-    再包一层就是把 ChatClient 的分类/退避/预算抄一遍。
-    """
-    return create_chat_client(
-        base_url=ZHIPU_OPENAI_BASE_URL,
-        api_key=get_settings().zhipu_api_key,
-        model=_GLM_VERIFY_MODEL,
-    )
-
-# 一次难度校验的时间预算（秒）。校验只回一个单词，正常 1~3 秒；60s 是给慢网关的
-# 余量，超过就是上游出了问题，不该让一道题把整张卡的预算吃光。
-# 这是一次外部调用的上界；「单题总预算」见 _QUIZ_STEP_BUDGET_S。
-_GLM_VERIFY_BUDGET_S = 60.0
 
 # 一次出题调用的预算（秒）：真链路 40.5s 出 2 题（ROADMAP.md:16）⇒ 单题 ~20s，
 # 而 max_tokens=32000 是「思考 + 正文」共享，慢网关上的推理模型单次可能 90s+。
@@ -373,7 +340,6 @@ def _render_topic_hint(
 
 def _render_quiz_prompt(
     *,
-    difficulty: Literal["easy", "medium", "hard"],
     topic: str | None,
     evidence: list[dict] | None,
     knowledge_point: dict | None = None,
@@ -382,7 +348,6 @@ def _render_quiz_prompt(
     """渲染出题 prompt。纯函数：同样的入参永远得到同一段文字。"""
     items = _evidence_items(evidence)
     return _QUIZ_PROMPT_TEMPLATE.format(
-        difficulty_desc=_DIFFICULTY_DESCRIPTIONS[difficulty],
         topic_hint=_render_topic_hint(topic, knowledge_point, items),
         knowledge_point_block=_render_knowledge_point_block(knowledge_point),
         evidence_block=_render_evidence_block(items),
@@ -657,19 +622,17 @@ def _pick_session_context(rows: list[dict]) -> str | None:
     return "；".join(questions) or None
 
 
-def _quiz_session_id(
-    set_id: str, difficulty: str, session_id: str | None
-) -> str:
+def _quiz_session_id(set_id: str, session_id: str | None) -> str:
     """出题在网关侧的「会话」标识。
 
     有些 OpenAI 兼容网关（如 opencode zen）按对话要求会话级请求头，缺了直接
     400。标识必须**可复现**：同一批题要落在同一个会话里，网关才可能复用
     上下文/缓存；用随机 uuid 等于每道题开一个新会话，白丢这份复用。
 
-    worker 会传 `quiz-{set_id}`（一张套卡 = 一个会话）；没有套卡上下文时
-    退回「套卡 id + 难度」，仍是稳定串。
+    worker 会传 `quiz-{set_id}`（一张套卡 = 一个会话）；没有套卡上下文时退回
+    「quiz-{套卡 id}」，仍是稳定串。
     """
-    return session_id or f"quiz-{set_id}-{difficulty}"
+    return session_id or f"quiz-{set_id}"
 
 
 class QuizGenerationService:
@@ -1191,7 +1154,6 @@ class QuizGenerationService:
     async def generate_quiz_with_verification(
         self,
         set_id: str,
-        difficulty: Literal["easy", "medium", "hard"],
         topic: str | None = None,
         evidence: list[dict] | None = None,
         session_id: str | None = None,
@@ -1202,16 +1164,19 @@ class QuizGenerationService:
         slot: int,
         lease_token: int,
     ) -> dict | None:
-        """生成一道题目挂到套卡的第 `slot` 位，经过 GLM-4 验证，失败重试。
+        """生成一道题目挂到套卡的第 `slot` 位，失败重试。
 
         流程：
-        1. LLM 生成题目（带难度约束；有知识点/材料时按它们出）
-        2. GLM-4 验证难度是否符合
-        3. 若符合，存进 quizzes；否则重试（最多 3 次）
-        4. 3 次都失败或任何步骤 LLM 调用失败，抛异常（由 worker 捕获并记成失败题）
+        1. LLM 生成题目（有知识点/材料时按它们出）
+        2. 存进 `quizzes`（`_save_quiz` 自己开短事务）；撞槽时返回 `None`
+        3. 任何一步失败就重试，最多 `max_retries` 次；都失败抛异常（worker 记成失败题）
 
-        **事务边界**：确认套卡存在、以及每题落库，各自是一个短事务；中间的 LLM 与
-        GLM 调用**不持有连接**。改前是一个事务从入口包到 commit，中间夹着三次可能
+        **难度不在这里**：Q1 把「按档位写 + 另一个模型判档」整条删掉了。调研已证
+        LLM 自评难度不可靠，而这一环还要多一次调用、一个 60s 预算、一个绕开
+        `get_chat_client` 的独立端点。既然不再用它做判断，留着它就是账单上的一句谎。
+
+        **事务边界**：确认套卡存在、以及每题落库，各自是一个短事务；中间的 LLM
+        调用**不持有连接**。改前是一个事务从入口包到 commit，中间夹着三次可能
         长达数分钟的模型调用——池 20 + 溢出 10，点 20 张卡就能把库抽干，连正在流式
         输出的对话都会在 pool_timeout 之后 500。
 
@@ -1220,13 +1185,12 @@ class QuizGenerationService:
 
         Args:
             set_id: 题目归属的套卡。套卡必须在库里（worker 抢到 running 才会有）
-            difficulty: 目标难度（easy / medium / hard），来自套卡
             topic: 题目主题（可选，用于 LLM 生成提示）
             evidence: 出题依据的材料片段（形状见 _evidence_items）。None 表示凭常识
                 出题，与改造前行为一致
-            session_id: 提供给网关的会话标识；None 时按套卡 + 难度推导一个稳定串
+            session_id: 提供给网关的会话标识；None 时按套卡推导一个稳定串
                 （见 _quiz_session_id）。端点不需要该头时 ChatClient 会忽略它
-            max_retries: 最多重试次数，默认 3
+            max_retries: 最多尝试几次，默认 3
             knowledge_point: 这道题要考的知识点（§4 一题一点）；None 表示不限定
             avoid_questions: 这套里已经出过的题干，prompt 里用来防重复
             slot: 这道题写进套卡的哪一位（`0 … requested_count-1`）
@@ -1239,7 +1203,6 @@ class QuizGenerationService:
                 "slot": int,
                 "question": str,
                 "correct_answer": str,
-                "difficulty": str,
                 "options": list or None
             }
             或 `None`——这个位置已经被别人占了（预期结果，不是失败）。
@@ -1247,7 +1210,7 @@ class QuizGenerationService:
         Raises:
             NotFoundException: 套卡不存在（含生成途中被删；不重试，重试也没有意义）
             LeaseLost: 这张卡已经不归我了（立刻停手，不重试）
-            ValidationError: 生成失败或验证失败
+            ValidationError: 生成失败
         """
         quiz_set_id = self._parse_uuid(set_id, "试题集不存在")
 
@@ -1258,7 +1221,7 @@ class QuizGenerationService:
             raise NotFoundException("试题集不存在")
 
         # 重试期间沿用同一个会话标识：换标识等于换会话，网关侧复用会断
-        session_id = _quiz_session_id(set_id, difficulty, session_id)
+        session_id = _quiz_session_id(set_id, session_id)
         # 这道题的总闸：3 次外层重试共用它，每次调用再各自被 150s 压一次。
         # 它在重试循环之外算一次，否则「3 次重试」等于把上界乘 3。
         step_deadline_at = time.monotonic() + _QUIZ_STEP_BUDGET_S
@@ -1267,7 +1230,6 @@ class QuizGenerationService:
             try:
                 # 1. LLM 生成题目（无 session：不持连接）
                 generated = await self._generate_quiz_by_llm(
-                    difficulty=difficulty,
                     topic=topic,
                     evidence=evidence,
                     session_id=session_id,
@@ -1277,40 +1239,15 @@ class QuizGenerationService:
                 )
                 logger.info(
                     "quiz_generated",
-                    difficulty=difficulty,
                     attempt=attempt + 1,
                     question_len=len(generated.get("question", "")),
                 )
 
-                # 2. GLM-4 验证难度（无 session：不持连接）
-                verified = await self._verify_difficulty_by_glm(
-                    difficulty=difficulty,
-                    question=generated["question"],
-                    attempt=attempt + 1,
-                )
-                logger.info(
-                    "quiz_verified",
-                    difficulty=difficulty,
-                    verified_difficulty=verified,
-                    attempt=attempt + 1,
-                )
-
-                # 检查验证结果
-                if verified != difficulty:
-                    logger.warning(
-                        "quiz_verification_mismatch",
-                        expected=difficulty,
-                        got=verified,
-                        attempt=attempt + 1,
-                    )
-                    continue  # 重试
-
-                # 3. 验证通过，存库（_save_quiz 自己开短事务）；撞槽时返回 None
+                # 2. 存库（_save_quiz 自己开短事务）；撞槽时返回 None
                 quiz = await self._save_quiz(
                     set_id=quiz_set_id,
                     slot=slot,
                     lease_token=lease_token,
-                    difficulty=difficulty,
                     question=generated["question"],
                     correct_answer=generated.get("correct_answer", ""),
                     options=generated.get("options"),
@@ -1330,7 +1267,6 @@ class QuizGenerationService:
                     quiz_id=quiz["id"],
                     set_id=str(quiz_set_id),
                     slot=quiz["slot"],
-                    difficulty=difficulty,
                     knowledge_point_id=quiz.get("knowledge_point_id"),
                 )
 
@@ -1339,14 +1275,13 @@ class QuizGenerationService:
             except (NotFoundException, LeaseLost):
                 # 套卡在生成途中被删了：重试三次只会白烧三次额度，直接把 404 交出去。
                 # 丢租约同理，而且更严格：R2 §6.3 要的是「立刻停、不重试」，被下面的
-                # `except Exception` 接住会变成 3 次 LLM + 3 次 GLM 全烧，最后抛
-                # ValidationError，worker 那条 `except LeaseLost: raise` 永远收不到。
+                # `except Exception` 接住会变成 3 次 LLM 全烧，最后抛 ValidationError，
+                # worker 那条 `except LeaseLost: raise` 永远收不到。
                 raise
             except Exception as e:
                 logger.error(
                     "quiz_generation_error",
                     error=str(e),
-                    difficulty=difficulty,
                     attempt=attempt + 1,
                 )
                 if attempt == max_retries - 1:
@@ -1356,14 +1291,8 @@ class QuizGenerationService:
                     )
                 continue
 
-            # 不应该到这里，但以防万一
-            raise ValidationError(
-                f"生成题目失败：{max_retries} 次重试后仍未通过验证"
-            )
-
     async def _generate_quiz_by_llm(
         self,
-        difficulty: Literal["easy", "medium", "hard"],
         topic: str | None = None,
         evidence: list[dict] | None = None,
         session_id: str | None = None,
@@ -1388,7 +1317,6 @@ class QuizGenerationService:
             }
         """
         prompt = _render_quiz_prompt(
-            difficulty=difficulty,
             topic=topic,
             evidence=evidence,
             knowledge_point=knowledge_point,
@@ -1411,60 +1339,12 @@ class QuizGenerationService:
             deadline_at=deadline_at,
         )
 
-    async def _verify_difficulty_by_glm(
-        self,
-        difficulty: Literal["easy", "medium", "hard"],
-        question: str,
-        attempt: int = 1,
-    ) -> str:
-        """调用 GLM-4 验证题目难度。
-
-        Returns:
-            "easy" / "medium" / "hard"（实际评估的难度）
-        """
-        prompt = f"""评估以下题目的难度：
-
-{question}
-
-难度定义：
-- easy: 单个概念或简单操作，2-5 分钟可完成
-- medium: 需要多步推理或组合概念，5-10 分钟
-- hard: 需要深入理解或综合应用，10+ 分钟
-
-请返回纯文本，仅一个单词：easy / medium / hard"""
-
-        # 端点 / 密钥 / 模型名显式给（见 _glm_verify_client）：校验打的是智谱官方
-        # 端点，不跟着对话通道走，换端点等于换故障面。
-        # 调用本身还是同一个 ChatClient：分类、退避、预算、形状校验都在客户端里，
-        # 这里不需要再包一层 policy（改前的裸 SDK 调用连重试都没有）。
-        content = await asyncio.to_thread(
-            _glm_verify_client().text,
-            [{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_tokens=50,
-            deadline_at=time.monotonic() + _GLM_VERIFY_BUDGET_S,
-            stage="glm_verify",
-        )
-        content = content.strip().lower()
-
-        if "hard" in content:
-            return "hard"
-        elif "medium" in content or "中等" in content:
-            return "medium"
-        elif "easy" in content:
-            return "easy"
-        else:
-            raise ValidationError(
-                f"GLM-4 返回无法识别的难度（attempt {attempt}）：{content}"
-            )
-
     async def _save_quiz(
         self,
         *,
         set_id: uuid.UUID,
         slot: int,
         lease_token: int,
-        difficulty: str,
         question: str,
         correct_answer: str,
         options: list[str] | None,
@@ -1532,7 +1412,6 @@ class QuizGenerationService:
             question=question,
             correct_answer=correct_answer,
             options=options,
-            difficulty=difficulty,
             created_at=now,
             updated_at=now,
             source_chunk_ids=source_ids,
@@ -1553,12 +1432,12 @@ class QuizGenerationService:
         insert_sql = text(
             """
             INSERT INTO quizzes (
-                id, set_id, slot, question, correct_answer, options, difficulty,
+                id, set_id, slot, question, correct_answer, options,
                 created_at, updated_at, source_chunk_ids, source_pages,
                 source_file_id, knowledge_point_id
             )
             SELECT :id, :set_id, :slot, :question, :correct_answer,
-                   CAST(:options AS jsonb), :difficulty,
+                   CAST(:options AS jsonb),
                    :created_at, :updated_at,
                    CAST(:source_chunk_ids AS jsonb), CAST(:source_pages AS jsonb),
                    :source_file_id, :knowledge_point_id
@@ -1578,7 +1457,6 @@ class QuizGenerationService:
             "question": question,
             "correct_answer": correct_answer,
             "options": _json_or_none(options),
-            "difficulty": difficulty,
             "created_at": now,
             "updated_at": now,
             "source_chunk_ids": _json_or_none(source_ids),
@@ -1693,7 +1571,6 @@ def _quiz_row(quiz: Quiz) -> dict:
         "slot": quiz.slot,
         "question": quiz.question,
         "correct_answer": quiz.correct_answer,
-        "difficulty": quiz.difficulty,
         "options": quiz.options,
         "knowledge_point_id": (
             str(quiz.knowledge_point_id) if quiz.knowledge_point_id else None

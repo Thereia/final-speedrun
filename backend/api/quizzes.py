@@ -250,8 +250,10 @@ async def list_quizzes(
 
 class GenerateJobRequest(BaseModel):
     """创建生成任务的请求体（**已弃用**，改用 POST /api/quiz-sets）。"""
+
     count: int  # 要生成多少道题
-    difficulty: Literal["easy", "medium", "hard"]
+    # 难度没有了（§5）：老客户端还会带 `difficulty`，Pydantic 默认忽略多余字段，
+    # 这里刻意不声明它——声明一个不生效的字段，下一个人会当它是功能。
     quiz_type: Literal["material_quiz", "past_exam_quiz"]
     topic: str | None = None  # 题目主题（可选）
 
@@ -315,7 +317,6 @@ async def create_generation_job(
             notebook_id=notebook_id,
             user_id=current_user,
             requested_count=req.count,
-            difficulty=req.difficulty,
             source=_SOURCE_BY_LEGACY_TYPE[req.quiz_type],
         )
         # 落库之后再排期：worker 起来第一件事就是按 id 读这张套卡

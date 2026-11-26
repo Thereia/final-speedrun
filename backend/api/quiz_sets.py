@@ -64,7 +64,10 @@ class CreateQuizSetRequest(BaseModel):
 
     notebook_id: str
     requested_count: int
-    difficulty: Literal["easy", "medium", "hard"]
+    # 难度**没有了**：Q1 把「按档位写 + 另一个模型判档」整条删掉（调研已证 LLM
+    # 自评难度不可靠）。多传的字段刻意忽略（`extra="ignore"` 是 Pydantic 默认）：
+    # 老客户端还带着它时不该 422，而响应侧仍保留这个字段（老卡有值、新卡 null），
+    # 两侧不对称是有意的——请求侧留着它会让人当它是功能。
     # material = 按课件出题，past_exam = 按试卷出题（原来两张题库的差异）
     source: Literal["material", "past_exam"] = "material"
     # 这次出题用哪几份资料。省略/空 = 这本笔记本里全部可用的课件。
@@ -205,7 +208,6 @@ async def create_quiz_set(
         notebook_id=req.notebook_id,
         user_id=current_user,
         requested_count=req.requested_count,
-        difficulty=req.difficulty,
         source=req.source,
         file_ids=resolved_file_ids,
         topic=req.topic,

@@ -99,8 +99,14 @@ describe('生成表单：资料多选', () => {
 
     const options = await confirm(wrapper)
 
-    expect(options).toEqual({ count: 5, difficulty: 'medium', source: 'material' })
+    // 难度整条删掉（§5），题型是「允许哪些」（§6）：默认两种都允许
+    expect(options).toEqual({
+      count: 5,
+      source: 'material',
+      quizTypes: ['single_choice', 'fill_blank'],
+    })
     expect('fileIds' in options).toBe(false)
+    expect('difficulty' in options).toBe(false)
   })
 
   it('取消一份资料后只提交剩下的那几份', async () => {

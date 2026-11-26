@@ -93,7 +93,10 @@ function retry(): void {
   <article class="quiz-set-question">
     <header class="quiz-set-question__head">
       <span class="quiz-set-question__index">第 {{ index }} 题</span>
-      <span class="quiz-set-question__tag">{{ difficultyLabel(question.difficulty) }}</span>
+      <!-- 一套 5 题全挂「未标注」是噪音：没有难度就不渲染这一格（§5.4） -->
+      <span v-if="question.difficulty" class="quiz-set-question__tag">{{
+        difficultyLabel(question.difficulty)
+      }}</span>
       <span class="quiz-set-question__tag">{{ isChoice ? '选择题' : '填空题' }}</span>
       <!-- 这一题考的是哪个知识点：小字，缺了就不显示（老套卡没有） -->
       <span v-if="props.knowledgePoint" class="quiz-set-question__kp">

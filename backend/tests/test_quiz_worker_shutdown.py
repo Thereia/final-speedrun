@@ -97,7 +97,6 @@ class _StubGeneration:
     async def generate_quiz_with_verification(
         self,
         set_id: str,
-        difficulty: str,
         session_id: str | None = None,
         slot: int | None = None,
         **_: object,
@@ -121,8 +120,8 @@ class _StubGeneration:
             await session.execute(
                 text(
                     """
-                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
-                    VALUES (:id, :set_id, :slot, :q, '答案', :d)
+                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer)
+                    VALUES (:id, :set_id, :slot, :q, '答案')
                     """
                 ),
                 {
@@ -130,7 +129,6 @@ class _StubGeneration:
                     "set_id": uuid.UUID(set_id),
                     "slot": slot,
                     "q": question,
-                    "d": difficulty,
                 },
             )
             await session.commit()
@@ -140,7 +138,6 @@ class _StubGeneration:
             "slot": slot,
             "question": question,
             "correct_answer": "答案",
-            "difficulty": difficulty,
             "options": None,
         }
 
@@ -179,7 +176,6 @@ async def _set(db, sets: QuizSetService, notebook_id: str, user: str, count: int
         notebook_id=notebook_id,
         user_id=user,
         requested_count=count,
-        difficulty="medium",
     )
     return created["id"]
 

@@ -82,7 +82,11 @@ const metaText = computed(() => {
     return ''
   }
   const when = formatSetTime(set.completed_at ?? set.created_at)
-  const parts = [`${set.generated_count} 题`, difficultyLabel(set.difficulty)]
+  const parts = [`${set.generated_count} 题`]
+  // 新卡没有难度（§5.4）：只在有值时拼，否则就是「5 题」而不是「5 题 · 未标注」
+  if (set.difficulty) {
+    parts.push(difficultyLabel(set.difficulty))
+  }
   if (when) {
     parts.push(when)
   }

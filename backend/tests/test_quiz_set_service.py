@@ -58,7 +58,6 @@ async def _create_set(db, service: QuizSetService, notebook_id: str, user: str, 
         notebook_id=notebook_id,
         user_id=user,
         requested_count=kwargs.pop("requested_count", 3),
-        difficulty=kwargs.pop("difficulty", "medium"),
         **kwargs,
     )
 
@@ -155,7 +154,6 @@ def _forbid_llm(monkeypatch) -> None:
     from services import quiz_generation_service as module
 
     monkeypatch.setattr(module, "get_chat_client", _boom)
-    monkeypatch.setattr(module, "_glm_verify_client", _boom)
 
 
 # --------------------------------------------------------------------------

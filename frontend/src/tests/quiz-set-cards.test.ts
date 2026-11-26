@@ -113,6 +113,14 @@ describe('套卡：卡片文案', () => {
     expect(text).toBe('2 题 · 中等 · 01-02 09:05')
   })
 
+  it('难度为 null 时不拼难度（新卡没难度，写「中等」就是假信息）', () => {
+    const local = new Date(2026, 10, 25, 22, 3)
+    const text = metaTextOf(
+      set({ generated_count: 5, difficulty: null, completed_at: local.toISOString() }),
+    )
+    expect(text).toBe('5 题 · 11-25 22:03')
+  })
+
   it('失败卡用后端的短句；中断没有原因时用固定文案', () => {
     expect(failureTextOf(set({ status: 'failed', error_message: '没有可用资料' }))).toBe('没有可用资料')
     expect(failureTextOf(set({ status: 'failed', error_message: null }))).toBe('生成失败')

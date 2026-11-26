@@ -7,11 +7,13 @@ let dialogIdSeed = 0
 import { computed, nextTick, ref, watch } from 'vue'
 import type { NotebookFile } from '../../api/notebooks'
 import type { CreateQuizSetOptions, QuizSetSource } from '../../api/quiz-sets'
-import type { QuizDifficulty } from '../../api/quizzes'
 import { QUIZ_SET_MAX_COUNT, QUIZ_SET_MIN_COUNT } from '../../stores/quizSets'
 
 /**
- * 生成试题集表单：数量 / 难度 / 来源 + 资料多选 + 可选方向。
+ * 生成试题集表单：数量 / 来源 + 资料多选 + 可选方向。
+ *
+ * 难度下拉**删掉了**（§5）：档位由模型自己写、写完还能被另一个模型推翻，两个环节
+ * 都被调研否掉；留一个下拉框，用户只会以为自己在控制什么。
  *
  * 用「来源」而不是「类型」：合表后题目不再分类，课件题 / 试卷题的区别落在套卡上；
  * 少了这一项就永远生成不出试卷题，那条路径等于死的。
@@ -32,12 +34,6 @@ interface Option<T> {
   label: string
 }
 
-const DIFFICULTIES: Option<QuizDifficulty>[] = [
-  { value: 'easy', label: '简单' },
-  { value: 'medium', label: '中等' },
-  { value: 'hard', label: '困难' },
-]
-
 const SOURCES: Option<QuizSetSource>[] = [
   { value: 'material', label: '课件' },
   { value: 'past_exam', label: '试卷' },
@@ -49,7 +45,6 @@ const uid = `quiz-generate-${++dialogIdSeed}`
 const titleId = `${uid}-title`
 
 const count = ref<number>(DEFAULT_COUNT)
-const difficulty = ref<QuizDifficulty>('medium')
 const source = ref<QuizSetSource>('material')
 /** 可选方向：空串 = 按整份资料覆盖（提交时不带 topic） */
 const topic = ref('')
@@ -133,7 +128,6 @@ function onConfirm(): void {
     picked.length === 0 || picked.length === usableIds.value.length ? undefined : picked
   emit('confirm', {
     count: normalizedCount.value,
-    difficulty: difficulty.value,
     source: source.value,
     ...(fileIds ? { fileIds } : {}),
     ...(topic.value.trim() ? { topic: topic.value.trim() } : {}),
@@ -153,7 +147,6 @@ watch(
       return
     }
     count.value = DEFAULT_COUNT
-    difficulty.value = 'medium'
     source.value = 'material'
     topic.value = ''
     deselectedIds.value = []
@@ -189,21 +182,6 @@ watch(
           :max="QUIZ_SET_MAX_COUNT"
           step="1"
         />
-
-        <span class="quiz-generate__label">难度</span>
-        <div class="quiz-generate__row" role="group" aria-label="难度">
-          <button
-            v-for="option in DIFFICULTIES"
-            :key="option.value"
-            type="button"
-            class="quiz-generate__choice quiz-generate__difficulty"
-            :class="{ 'quiz-generate__choice--on': difficulty === option.value }"
-            :aria-pressed="difficulty === option.value"
-            @click="difficulty = option.value"
-          >
-            {{ option.label }}
-          </button>
-        </div>
 
         <span class="quiz-generate__label">来源</span>
         <div class="quiz-generate__row" role="group" aria-label="来源">

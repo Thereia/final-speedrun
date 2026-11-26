@@ -39,7 +39,7 @@ SCORE_BUDGET_S = 120.0
 
 
 def _score_client():
-    """评分客户端：智谱官方端点 + glm-4（与难度校验同一个装配方式）。"""
+    """评分客户端：智谱官方端点 + glm-4（绕开对话通道，换端点等于换故障面）。"""
     return create_chat_client(
         base_url=ZHIPU_OPENAI_BASE_URL,
         api_key=get_settings().zhipu_api_key,

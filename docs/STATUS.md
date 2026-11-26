@@ -38,7 +38,7 @@
 | 知识点 | 抽样按页码分层（PDF 等分 5 段，DOCX 按 chunk_index）→ 模型提炼 → 落 `quiz_set_knowledge_points`（含 chapter/page），`quizzes.knowledge_point_id` 指向它。**模型用「片段编号」定位**而不是回显 file_id（它没见过 UUID，只能编）。一题一知识点，同点最多 2 题 |
 | 降级 | 知识点提炼两次失败 → 跳过知识点、按片段直接出题（`knowledge_point_id` 为 NULL），`error_message` 记「已降级」，套卡照常完成 |
 | 出题预算 | `max_tokens=32000`（一次给够，不翻倍）；空正文或 JSON 解析失败同预算重试一次；每次调用记 `quiz_llm_call`（finish_reason / content_len），截断另记事件 |
-| 出题 prompt | 片段进 prompt 前截断到 1500 字；带知识点、支撑片段（含页码）、难度、已出题干（防同批重复）；**不写来源角标**；出处数据照存（`source_file_id`/`source_pages`/`source_chunk_ids`） |
+| 出题 prompt | 片段进 prompt 前截断到 1500 字；带知识点、支撑片段（含页码）、已出题干（防同批重复）；**不写来源角标**；出处数据照存（`source_file_id`/`source_pages`/`source_chunk_ids`）。**难度这一项没有了**（Q1） |
 | 产物区 | 左栏「产物」已从写死占位换成真实题目列表：拉 `GET /api/quizzes`、生成按钮 + 2s 轮询进度、点题做题并显示对错/标准答案/第几次；空态/加载/失败重试都有；视频那一条仍是占位 |
 | 做题历史页 | 前端有独立全局页 `/user/quiz-history`（统计卡片 + 难度分组 + 筛选 + 可展开的多次尝试）；入口在账户菜单「做题历史」；`vue-router` 只有两条路由：`/`（工作台）与 `/user/quiz-history` |
 | 账号 | 双 token + Redis 黑名单、改密、注销、限流、trace_id |
@@ -66,7 +66,7 @@
 ## 明确没做
 
 - **知识点来自抽样，不是文档结构**：PDF 等分 5 段分层抽样、DOCX 按 `chunk_index` 抽样，再交模型提炼；`chapter` 是模型给出的章节名，不是标题层级（S1 结构线进行中，迁移 021 未落地）
-- **难度校验会误杀**：GLM 说不是目标难度就重做，3 次不符整题丢弃；`medium` 实测已出现 1/2 失败（JSON 截断）。阈值与 `max_tokens` 未调
+- **难度这条链路已删（Q1 c3）**：请求字段、prompt 里的档位段、`_DIFFICULTY_DESCRIPTIONS`、GLM-4 二次校验（含它的独立端点与 60s 预算）全部移除；`quiz_sets.difficulty` / `quizzes.difficulty` 两列留着（新行写 NULL，装着历史值）。老客户端多传 `difficulty` 不 422，只是被忽略
 - **017 未执行**：旧表 `material_quiz` / `past_exam_quiz` / `quiz_generation_job` 与两个旧 FK 列都还在（016 只做加法）。旧生成端点保留并内部转发到试题集，标注 deprecated
 - 讲解视频（产物区视频条目仍是占位）；Docker/CI；评测固化（P50/P90、失败率）
 - 自适应难度（C²）：按套统计已可用（`stats` 里有 accuracy），选题策略未写

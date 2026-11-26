@@ -23,7 +23,7 @@ URL = "https://open.bigmodel.cn/api/paas/v4/embeddings"
 def _status_error(status: int, family: str = "zhipuai") -> Exception:
     """带状态码的异常：openai / 智谱的 APIStatusError 都是这个形状。
 
-    两族各造一遍是刻意的：难度校验从智谱 SDK 换到 ChatClient（openai SDK）之后，
+    两族各造一遍是刻意的：同一条链路从 SDK 换到 ChatClient（openai SDK）之后，
     异常族跟着换，而分类结果必须不变。只造一族的话「换了 SDK 但分类不变」
     这句话没有任何证据（docs/spec-r15-unified-model-calls.md §2.6）。
     """
@@ -334,90 +334,3 @@ def test_a_broken_listener_never_breaks_the_call():
         assert policy.call_with_policy(lambda: "ok", deadline_at=None, stage="test") == "ok"
     finally:
         policy.set_listener(None)
-
-
-# --------------------------------------------------------------------------
-# 调用方：难度校验（GLM）也走同一套边界
-# --------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_glm_verification_goes_through_the_boundary(monkeypatch, sleeps):
-    """难度校验走 ChatClient：429 两次后照样拿到结论，且带预算与 stage。
-
-    改前 `_verify_difficulty_by_glm` 直接 `client.chat.completions.create(...)`，
-    网关一限流这道题立刻判失败（错误还是 SDK 的异常族）。改后它和问答链路同一个
-    客户端：分类、退避、预算、形状校验都在客户端里，服务层不再自己包 policy。
-    """
-    from llm.chat import ChatClient
-    from services import quiz_generation_service as quiz_module
-
-    attempts: list[dict] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        attempts.append(json.loads(request.content))
-        if len(attempts) < 3:
-            return httpx.Response(429, json={"error": {"message": "限流"}})
-        return httpx.Response(
-            200,
-            json={
-                "id": "chatcmpl-test",
-                "object": "chat.completion",
-                "created": 0,
-                "model": "glm-4",
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "medium"},
-                        "finish_reason": "stop",
-                    }
-                ],
-            },
-        )
-
-    client = ChatClient(
-        base_url="https://provider.invalid/v1",
-        api_key="test-key",
-        model="glm-4",
-        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
-    )
-    monkeypatch.setattr(quiz_module, "_glm_verify_client", lambda: client)
-
-    verified = await quiz_module.QuizGenerationService()._verify_difficulty_by_glm(
-        difficulty="medium", question="时间片轮转在什么情况下退化？"
-    )
-
-    assert verified == "medium"
-    assert len(attempts) == 3
-    assert len(sleeps) == 2
-    # 校验调用的形状不变：同一个模型名、同样的采样参数、短输出
-    assert attempts[0]["model"] == "glm-4"
-    assert attempts[0]["max_tokens"] == 50
-    assert attempts[0]["temperature"] == 0.3
-
-
-def test_glm_verify_client_keeps_the_zhipu_endpoint(monkeypatch):
-    """难度校验的装配：智谱官方端点 + glm-4。
-
-    为什么不是 `get_chat_client()` + `model="glm-4"`：那个端点可能是转发通道，
-    不一定有 glm-4；而校验打的是智谱官方端点，换端点等于换故障面。
-    """
-    from config import ZHIPU_OPENAI_BASE_URL
-    from services import quiz_generation_service as quiz_module
-
-    captured: dict = {}
-
-    def fake_create(**kwargs):
-        captured.update(kwargs)
-        return object()
-
-    monkeypatch.setattr(quiz_module, "create_chat_client", fake_create)
-    quiz_module._glm_verify_client.cache_clear()
-    try:
-        quiz_module._glm_verify_client()
-    finally:
-        quiz_module._glm_verify_client.cache_clear()
-
-    assert captured["base_url"] == ZHIPU_OPENAI_BASE_URL
-    assert captured["model"] == "glm-4"
-    assert captured["api_key"]

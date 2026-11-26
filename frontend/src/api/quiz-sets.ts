@@ -35,7 +35,8 @@ export interface QuizSet {
   notebook_id: string
   title: string
   source: QuizSetSource
-  difficulty: QuizDifficulty
+  /** 难度：Q1 起生成链路不再写它，**新卡恒 null**；老卡照旧有值 */
+  difficulty: QuizDifficulty | null
   requested_count: number
   generated_count: number
   failed_count: number
@@ -123,7 +124,11 @@ export interface QuizSetDetail extends QuizSet {
  */
 export interface CreateQuizSetOptions {
   count: number
-  difficulty: QuizDifficulty
+  /**
+   * 这套**允许**哪些题型（至少一项）。省略 = 两种都允许（与后端默认一致）。
+   * Q1 把难度整条删了：请求里没有 `difficulty`，多说一句「适中」也是假信息。
+   */
+  quizTypes?: QuizType[]
   source: QuizSetSource
   /** 这次出题用哪几份资料；不传 = 全部可用资料 */
   fileIds?: string[]
@@ -131,7 +136,6 @@ export interface CreateQuizSetOptions {
   topic?: string
 }
 
-const DIFFICULTIES: readonly QuizDifficulty[] = ['easy', 'medium', 'hard']
 const SOURCES: readonly QuizSetSource[] = ['material', 'past_exam']
 const STATUSES: readonly QuizSetStatus[] = [
   'pending',
@@ -155,9 +159,11 @@ function toQuizSet(raw: Partial<QuizSet> & { id: string }): QuizSet {
   const status = STATUSES.includes(raw.status as QuizSetStatus)
     ? (raw.status as QuizSetStatus)
     : 'failed'
-  const difficulty = DIFFICULTIES.includes(raw.difficulty as QuizDifficulty)
+  // 未知/缺失的难度收敛成 null：兜底成 'medium' 会让每张新卡都显示「中等」，
+  // 那是纯粹的假信息（§5.4）
+  const difficulty = ['easy', 'medium', 'hard'].includes(raw.difficulty as string)
     ? (raw.difficulty as QuizDifficulty)
-    : 'medium'
+    : null
   return {
     id: raw.id,
     notebook_id: raw.notebook_id ?? '',
@@ -296,11 +302,14 @@ export async function createQuizSet(
 ): Promise<QuizSet> {
   const topic = options.topic?.trim()
   const fileIds = options.fileIds ?? []
+  // 空列表后端会 400（「至少选一种题型」），所以本地就不发；undefined 交给后端默认
+  const quizTypes =
+    options.quizTypes && options.quizTypes.length > 0 ? options.quizTypes : undefined
   const { data } = await http.post<Partial<QuizSet> & { id: string }>('/quiz-sets', {
     notebook_id: notebookId,
     requested_count: options.count,
-    difficulty: options.difficulty,
     source: options.source,
+    ...(quizTypes ? { quiz_types: quizTypes } : {}),
     ...(fileIds.length > 0 ? { file_ids: fileIds } : {}),
     ...(topic ? { topic } : {}),
   })

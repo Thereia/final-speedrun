@@ -138,25 +138,6 @@ class _SignallingChat:
         return _quiz_payload(index), "stop"
 
 
-class _FakeVerdictChat:
-    """难度校验替身：只实现 text()，一律判 medium（不联网）。"""
-
-    def __init__(self, verdict: str = "medium") -> None:
-        self._verdict = verdict
-
-    def text(
-        self,
-        messages,
-        *,
-        session_id=None,
-        temperature=None,
-        max_tokens=None,
-        deadline_at,
-        stage,
-    ):
-        return self._verdict
-
-
 async def _plain_query(session_factory) -> int:
     """一条与出题无关的普通查询（对话链路每一步都要它）。"""
     async with session_factory() as session:
@@ -179,7 +160,6 @@ async def _new_set(factory, user: str, requested_count: int = 3) -> tuple[str, i
         notebook_id=notebook_id,
         user_id=user,
         requested_count=requested_count,
-        difficulty="medium",
     )
     claim = await sets.claim(
         created["id"], owner="test:1:aaaaaaaa", lease_seconds=60, auto_retry_limit=1
@@ -219,7 +199,6 @@ async def test_concurrent_generation_does_not_starve_the_pool(monkeypatch):
             set_id, lease_token = await _new_set(factory, user)
 
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
             service = QuizGenerationService(session_factory=factory)
 
             # 三个并发各占一个位置：同一位置会撞 ux_quizzes_set_slot，那时测的就不是
@@ -228,7 +207,6 @@ async def test_concurrent_generation_does_not_starve_the_pool(monkeypatch):
                 asyncio.ensure_future(
                     service.generate_quiz_with_verification(
                         set_id=set_id,
-                        difficulty="medium",
                         slot=index,
                         lease_token=lease_token,
                     )
@@ -278,14 +256,12 @@ async def test_no_connection_is_held_while_the_llm_runs(monkeypatch):
             set_id, lease_token = await _new_set(factory, user, requested_count=1)
 
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
             service = QuizGenerationService(session_factory=factory)
 
             tasks = [
                 asyncio.ensure_future(
                     service.generate_quiz_with_verification(
                         set_id=set_id,
-                        difficulty="medium",
                         slot=0,
                         lease_token=lease_token,
                     )
@@ -347,7 +323,6 @@ async def test_deleting_the_set_midway_is_a_404_without_retry(monkeypatch):
                 notebook_id=notebook_id,
                 user_id=user,
                 requested_count=1,
-                difficulty="medium",
             )
             set_id = created["id"]
             claim = await sets.claim(
@@ -356,13 +331,11 @@ async def test_deleting_the_set_midway_is_a_404_without_retry(monkeypatch):
             assert claim is not None, "这张卡本该可认领"
 
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
             service = QuizGenerationService(session_factory=db)
 
             task = asyncio.ensure_future(
                 service.generate_quiz_with_verification(
                     set_id=set_id,
-                    difficulty="medium",
                     slot=0,
                     lease_token=claim["lease_token"],
                 )

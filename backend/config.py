@@ -103,7 +103,7 @@ def create_chat_client(
 
     Args:
         base_url / api_key / model: 显式覆盖（三个都给才是「另一个端点」）。
-            用例是难度校验：它打智谱官方端点 + `glm-4`，而 `get_chat_client()` 指向的
+            用例是一处独立校验调用：它打智谱官方端点 + `glm-4`，而 `get_chat_client()` 指向的
             可能是转发通道（Settings.chat_base_url），那里不一定有这个模型名。
             走同一个 ChatClient 而不是再包一层的原因是：智谱本身就提供 OpenAI 兼容
             端点，另写一个客户端等于把分类/退避/预算再抄一遍。

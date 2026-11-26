@@ -54,7 +54,7 @@ _POLICY_ALLOWED_FILES = {"backend/parsers/embedding.py"}
 # 为什么 S1/S2 带结尾的 `(`：「裸调用」就是带括号那次。不带括号会把
 # `llm/policy.py` 文档里的举例（`client.embeddings.create`）也算成命中，而那只是
 # 一句说明。**方法引用**形态（`call_with_policy(client.chat.completions.create, …)`，
-# 改前的难度校验就是这样）由 S4 拦：那种写法必须先 import policy，而 S4 盯的就是
+# 改前那条校验调用就是这样）由 S4 拦：那种写法必须先 import policy，而 S4 盯的就是
 # 谁 import 了它。
 # S3 只认「构造 SDK 客户端」：import 那一层由 S6 的 AST 断言精确到文件与族，
 # 文本再抄一遍只会误伤 llm/policy.py 里合法的异常 import。

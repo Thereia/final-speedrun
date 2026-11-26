@@ -7,8 +7,8 @@
 
 ## 为什么要有它
 
-改前每个调用点各写一套：`ChatClient` 自带 max_retries，`_verify_difficulty_by_glm`
-裸调 SDK 连重试都没有，`EmbeddingService` 零重试零分类。于是同一个网关 429 在问答
+改前每个调用点各写一套：`ChatClient` 自带 max_retries，出题那条链上的另一处
+校验调用裸调 SDK、连重试都没有，`EmbeddingService` 零重试零分类。于是同一个网关 429 在问答
 链路能自愈，在出题校验和向量化上直接变成 500；而「返回少了半截」谁都不检查，
 静默丢数据。
 
@@ -151,7 +151,7 @@ def call_with_policy(
 ) -> T:
     """把一次外部调用交给边界：预算、分类、退避、形状校验、统一异常。
 
-    同步而不是 async：现有调用方（智谱 embedding、GLM 难度校验）的 SDK 都是同步的，
+    同步而不是 async：现有调用方（智谱 embedding 等）的 SDK 都是同步的，
     异步入口应当 `await asyncio.to_thread(call_with_policy, ...)`——把整段重试（含
     退避 sleep）都放进线程里，事件循环一秒都不被占。
 

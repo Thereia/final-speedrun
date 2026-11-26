@@ -65,7 +65,6 @@ async def _set(db, sets, notebook_id: str, user: str, **kwargs) -> str:
         notebook_id=notebook_id,
         user_id=user,
         requested_count=kwargs.pop("requested_count", 1),
-        difficulty=kwargs.pop("difficulty", "medium"),
         **kwargs,
     )
     return created["id"]

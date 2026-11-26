@@ -96,8 +96,6 @@ MAX_REQUESTED_COUNT = 50
 # 共用一份：漏一个，那一类卡就没有出路。
 _FILLABLE_STATUSES = (QUIZ_SET_PARTIAL, QUIZ_SET_FAILED, QUIZ_SET_INTERRUPTED)
 
-DIFFICULTIES = ("easy", "medium", "hard")
-
 # source → 卡片标题的前缀。「按 2023 期末卷仿写」这类语义由 title 表达（规格 §2.2）
 SOURCE_LABELS = {"material": "课件自测", "past_exam": "试卷自测"}
 
@@ -108,7 +106,6 @@ SOURCE_LABELS = {"material": "课件自测", "past_exam": "试卷自测"}
 _WRITABLE_FIELDS = frozenset(
     {
         "title",
-        "difficulty",
         "source",
         "generated_count",
         "failed_count",
@@ -735,7 +732,6 @@ class QuizSetService:
         notebook_id: str,
         user_id: str,
         requested_count: int,
-        difficulty: Literal["easy", "medium", "hard"],
         source: Literal["material", "past_exam"] = "material",
         title: str | None = None,
         file_ids: list[str] | None = None,
@@ -756,8 +752,6 @@ class QuizSetService:
             )
         if source not in SOURCE_LABELS:
             raise BadRequestError(f"无效的来源：{source}")
-        if difficulty not in DIFFICULTIES:
-            raise BadRequestError(f"无效的难度：{difficulty}")
         cleaned_topic = (topic or "").strip()
         if len(cleaned_topic) > 200:
             raise BadRequestError("方向不能超过 200 字")
@@ -781,7 +775,6 @@ class QuizSetService:
                 user_id=user_id,
                 title=title or _default_title(source, now),
                 source=source,
-                difficulty=difficulty,
                 requested_count=requested_count,
                 generated_count=0,
                 failed_count=0,
@@ -802,7 +795,6 @@ class QuizSetService:
             set_id=summary["id"],
             notebook_id=notebook_id,
             requested_count=requested_count,
-            difficulty=difficulty,
             source=source,
             files=len(file_ids or []),
         )

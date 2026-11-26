@@ -76,7 +76,8 @@ describe('GET /quiz-sets', () => {
       notebook_id: '',
       title: '',
       source: 'material',
-      difficulty: 'medium',
+      // 难度缺失/未知一律收敛成 null：兜底成 'medium' 会让新卡显示假难度
+      difficulty: null,
       requested_count: 0,
       generated_count: 0,
       failed_count: 0,
@@ -97,21 +98,19 @@ describe('GET /quiz-sets', () => {
 })
 
 describe('POST /quiz-sets', () => {
-  it('请求体是 notebook_id / requested_count / difficulty / source', async () => {
+  it('请求体是 notebook_id / requested_count / source（难度不在里面了）', async () => {
     http.post.mockResolvedValue({
       data: { ...RAW_SET, status: 'pending', generated_count: 0, completed_at: null },
     })
 
     const created = await createQuizSet('nb-1', {
       count: 4,
-      difficulty: 'medium',
       source: 'material',
     })
 
     expect(http.post).toHaveBeenCalledWith('/quiz-sets', {
       notebook_id: 'nb-1',
       requested_count: 4,
-      difficulty: 'medium',
       source: 'material',
     })
     // 建完就是 pending：前端立刻渲染灰卡，不等生成
@@ -123,7 +122,6 @@ describe('POST /quiz-sets', () => {
 
     await createQuizSet('nb-1', {
       count: 3,
-      difficulty: 'hard',
       source: 'material',
       fileIds: ['f-lex', 'f-parse'],
       topic: '第 3 章 LR 分析',
@@ -132,7 +130,6 @@ describe('POST /quiz-sets', () => {
     expect(http.post).toHaveBeenCalledWith('/quiz-sets', {
       notebook_id: 'nb-1',
       requested_count: 3,
-      difficulty: 'hard',
       source: 'material',
       file_ids: ['f-lex', 'f-parse'],
       topic: '第 3 章 LR 分析',
@@ -144,7 +141,6 @@ describe('POST /quiz-sets', () => {
 
     await createQuizSet('nb-1', {
       count: 2,
-      difficulty: 'easy',
       source: 'past_exam',
       fileIds: [],
       // 空串也不该出现：留空就是「按整份资料覆盖」
