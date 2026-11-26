@@ -4,6 +4,8 @@
 
 **状态**：设计已定，待实现
 
+> **注意**：本文档对应 016 之前的模型（`material_quiz` / `past_exam_quiz` 两张题库表）。当前模型见 `docs/quiz-set-design.md`。
+
 ---
 
 ## 1. 表结构改造
@@ -451,26 +453,29 @@ GET /user/quiz-history?notebook_id=X&difficulty=medium&limit=20&offset=0
 
 **后端统计 SQL**：
 ```sql
--- 计算用户的总体正确率（基于每题的最后一次尝试）
-SELECT 
-  COUNT(DISTINCT COALESCE(material_quiz_id, past_exam_quiz_id)) as unique_quizzes,
-  SUM(CASE WHEN is_correct THEN 1 ELSE 0 END) as total_correct,
-  ROUND(SUM(CASE WHEN is_correct THEN 1 ELSE 0 END) * 100.0 / 
-        COUNT(DISTINCT COALESCE(material_quiz_id, past_exam_quiz_id)), 2) as accuracy_percent
-FROM (
-  SELECT 
-    material_quiz_id, 
-    past_exam_quiz_id, 
-    is_correct,
+-- 用户总体正确率：分母是题数，每题只认最后一次尝试
+WITH ranked AS (
+  SELECT
+    h.quiz_id,
+    h.is_correct,
     ROW_NUMBER() OVER (
-      PARTITION BY COALESCE(material_quiz_id, past_exam_quiz_id) 
-      ORDER BY created_at DESC
-    ) as rn
-  FROM user_quiz_history
-  WHERE user_id = ?
-) as latest_attempts
-WHERE rn = 1  -- 每题只取最后一次
+      PARTITION BY h.quiz_id
+      ORDER BY h.created_at DESC, h.attempt_number DESC
+    ) AS rn
+  FROM user_quiz_history h
+  JOIN quizzes q ON h.quiz_id = q.id
+  JOIN quiz_sets s ON q.set_id = s.id
+  WHERE h.user_id = :user_id
+)
+SELECT
+  COUNT(*) FILTER (WHERE rn = 1)                AS unique_quizzes,
+  COUNT(*) FILTER (WHERE rn = 1 AND is_correct) AS total_correct,
+  COUNT(*)                                      AS total_attempts
+FROM ranked;
+-- accuracy = total_correct / unique_quizzes，服务层算，0 道时为 0.0
 ```
+
+**说明**：题库合并成一张 `quizzes` 之后，「这是哪道题」只有 `h.quiz_id` 一个口径，不再 `COALESCE(material_quiz_id, past_exam_quiz_id)`；`created_at` 同刻用 `attempt_number` 兜底，保证「最后一次」是确定的那一条。`unique_quizzes` 是题数、`total_attempts` 是记录数，同一题做 10 次只算 1 道。按难度分组的卡片与整体用同一条 SQL 的 `GROUP BY GROUPING SETS ((), (difficulty))`，筛选条件只拼一次，否则卡片与列表会各说各话。实现见 `backend/services/quiz_submission_service.py`（`GET /api/user/quiz-history`）。
 
 **例**：
 - 用户第 1 次做题 X，答错

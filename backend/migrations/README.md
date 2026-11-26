@@ -5,7 +5,7 @@
 ## 两种库
 
 - **新库 / 清库重建**：不要跑这些脚本。启动后端时 `init_db()` 的 `create_all` 会直接按 `storage/models.py` 建好当前形状。
-- **已有数据的旧库**：从 001 起按序跑到 014。**011 之前必须备份**（例如 `CREATE DATABASE final_speedrun_backup … TEMPLATE final_speedrun`）。
+- **已有数据的旧库**：从 001 起按序跑到 019（020 / 021 还没有脚本）。**011 之前必须备份**（例如 `CREATE DATABASE final_speedrun_backup … TEMPLATE final_speedrun`）。
 
 ## 顺序与性质
 
@@ -17,6 +17,13 @@
 | 012 | 幂等 | 偏好改成整份 Markdown：建 `preference_docs` / `preference_review_state`，并 DROP 旧的 `user_preferences`（该表已无写入方） |
 | 013 | 幂等 | 题目集：建 `material_quiz` / `past_exam_quiz` / `user_quiz_history` / `quiz_generation_job` 四张表与索引 |
 | 014 | 幂等 | 给 `quiz_generation_job` 加 `quiz_ids`（该任务产出的题目 id，进度接口据此回查题目） |
+| 015 | 幂等 | 给 `material_quiz` / `past_exam_quiz` 各加 `source_chunk_ids` / `source_pages`（题目出处，两列可空，旧题留 NULL） |
+| 016 | 幂等 | 试题集：建 `quiz_sets` / `quizzes`，把两张旧题库的行搬进 `quizzes`（按「笔记本 × 来源」挂到「迁移归档」套卡），`user_quiz_history` 加 `quiz_id` / `set_id` 并按旧 FK 回填。纯加法，旧表与旧列一行不删 |
+| 017 | **未写** | 计划删掉 `material_quiz` / `past_exam_quiz` / `quiz_generation_job` 与两个旧 FK 列。**目录里没有这个脚本**，旧结构仍在，见 `docs/STATUS.md` 的「明确没做」 |
+| 018 | 幂等 | 知识点与出处：建 `quiz_set_knowledge_points`；`quizzes` 加 `knowledge_point_id` / `source_file_id`；`quiz_sets` 加 `source_file_ids` / `topic`。老数据一律留 NULL，不回填 |
+| 019 | 幂等 | 租约：`quiz_sets` 加 `owner` / `lease_token` / `lease_expires_at` / `lease_reclaims` / `next_visible_at` / `manual_next_visible_at`。六列全可空，一行 UPDATE 都没有，NULL 按「无限久以前」读 |
+| 020 | 进行中 | 槽位：`quizzes.slot` + `UNIQUE (set_id, slot)` + 回填。**脚本尚未落地**（`020_quiz_slot.py` 不存在），施工单 `docs/spec-r3-slot-idempotency.md` §7 |
+| 021 | 进行中 | 结构：`chunks.section_idx` / `heading_path`、`files.chunker_version` / `structure_source`。**脚本尚未落地**（`021_*.py` 不存在），施工单 `docs/spec-s1-structured-chunking.md` §2 |
 
 ## 011 之后不要重跑 006/007/008
 

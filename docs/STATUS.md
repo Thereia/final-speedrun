@@ -1,6 +1,6 @@
 # 当前状态（唯一事实源）
 
-> 最后更新：2026-11-25（题目集上线 + 前端接入 vue-router；未提交，工作区状态）。
+> 最后更新：2026-11-26（R1.5 与 R2 已合并，基线 355 / 144；题目集与前端 vue-router 于 11-25 上线）。
 > 本文只写「现在是什么样」；历史过程见 git 提交。
 
 ## 一句话
@@ -25,6 +25,7 @@
 | 可靠性 | 成功/失败/已中断三种终态都落库；取消留「已中断」并写运行记录；重新生成失败保留旧回答 |
 | 超时/重试 | 整轮 240s、首字 90s、分片 90s 不变，但**每次模型调用另有自己的预算**（必填的 `deadline_at`，由调用方给：对话单次流 210s / 加工工具 50s / 复盘 120s / 出题单次 150s、单题总闸 540s / 检索 embedding 30s、入库 120s），每次请求都带与预算对齐的 `timeout`。分类/退避/异常翻译只在 `llm.policy` 一处：429/5xx/超时重试 3 次尝试，4xx 不重试；流式**首字前**可重试、**首字后不重放**。业务层只会看到 `UpstreamError`(503) 与 `DeadlineExceeded`(504)。**契约变更**：非流式 `/chat` 的上游故障从 500 变 503（`docs/spec-r15-unified-model-calls.md` §7 风险 2） |
 | 事件 | SSE 每帧 `seq`，`done` 带 `last_seq`；新增 `tool_call` / `tool_result`；前端校验完整性 |
+| 长任务兜底（R 线） | R1（外部调用出事务 + `UpstreamError` 503 / `DeadlineExceeded` 504）、R1.5（策略下沉进客户端：`deadline_at` 必填 + AST 白名单挡绕过，`backend/tests/test_client_structure.py` S1–S6）、R2（租约 + 收敛，`kill -9` 后 67 秒自动恢复）均已合并；R3（`quizzes.slot` 唯一约束）进行中，迁移 020 未落地 |
 | 学习模式 | A 深度理解 / B 考试专注 / C 日常解释；**目前只改变回答结构**，检索与工具相同 |
 | 偏好 | 每 6 个用户回合后台复盘一次；整份 Markdown 存 `preference_docs`（乐观锁 + 游标同事务）；每轮冻结注入 system；无 API/UI，纠错只靠对话；每本复盘游标在 `preference_review_state` |
 | 题目集 | **产物只有一个实体：试题集（`quiz_sets`）**。题库合并成一张 `quizzes`（`set_id` 必填，带可空 `source_chunk_ids` / `source_pages`）；做题走 `POST /api/notebooks/{id}/quizzes/{qid}/submit?quiz_type=`，提交后才回标准答案；`attempt_number` 后端自增；`GET /api/user/quiz-history` 全局统计（正确率按**每题最后一次尝试**，`?user_id=` 被忽略防越权） |
@@ -63,7 +64,7 @@
 
 ## 明确没做
 
-- **出题质量**：题目仍由模型凭常识生成（`evidence=None`），**不读课件**；主题默认「数据库系统」；答案不带来源。接缝（`evidence` 参数 + `source_*` 列）已备好但没接线
+- **知识点来自抽样，不是文档结构**：PDF 等分 5 段分层抽样、DOCX 按 `chunk_index` 抽样，再交模型提炼；`chapter` 是模型给出的章节名，不是标题层级（S1 结构线进行中，迁移 021 未落地）
 - **难度校验会误杀**：GLM 说不是目标难度就重做，3 次不符整题丢弃；`medium` 实测已出现 1/2 失败（JSON 截断）。阈值与 `max_tokens` 未调
 - **017 未执行**：旧表 `material_quiz` / `past_exam_quiz` / `quiz_generation_job` 与两个旧 FK 列都还在（016 只做加法）。旧生成端点保留并内部转发到试题集，标注 deprecated
 - 讲解视频（产物区视频条目仍是占位）；Docker/CI；评测固化（P50/P90、失败率）

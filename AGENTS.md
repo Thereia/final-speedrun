@@ -38,6 +38,29 @@ cd frontend && BASE_URL=http://localhost:5173 node e2e/quiz-history-verify.mjs
 - 本机没有 Chrome，浏览器用例用 Playwright 自带 chromium（`chromium.launch()`，不要 `channel: 'chrome'`）。
 - 服务单例在测试里必须换成测试 `session_factory`（见 `tests/notebook_test_utils.py` 的 `make_client`），否则连全局引擎那条连接绑在别的 event loop 上，报 `Event loop is closed`。
 
+## 长任务契约（新代码必须满足）
+
+新写的「多步 / 长耗时 / 后台跑」代码要逐条对得上下面 8 条。每条给的判据都是看一眼就能判真假的东西，不是原则。
+
+1. **外部调用走统一出口**：模型与 embedding 调用只经客户端方法（`llm/chat.py`、`parsers/embedding.py`，内部都包 `llm/policy.py`）；`backend/tests/test_client_structure.py` 的 S1–S6 全绿，扫描豁免表只有 `llm/chat.py` / `config.py` / `parsers/embedding.py` 三行。
+   *违反会怎样*：重试、预算、异常翻译各写一遍，某条路径静默少一种兜底；这条规则已经被违反过一次，而当时的模块注释正写着「都走这里」。
+2. **每次外部调用有绝对预算**：调用点传 `deadline_at`（必填参数），算的是「到这一轮结束还剩多少」，不是每层各自 `timeout`。六个客户端方法少了它，S5 直接红。
+   *违反会怎样*：上界变成「每层超时相乘」，实测能把一次出题拖成 90 分钟。
+3. **产物写入与「完成标记」在同一个事务**：题目行与 `generated_count` / 终态写放在同一个 `session.commit()` 里。
+   *违反会怎样*：崩在两次提交之间，库里题够数而卡片停在 `running`，前端永久转圈。
+4. **状态 / 计数写入带持有条件**：`UPDATE … WHERE status='running' AND lease_token=:token` 这类守卫；`rowcount = 0` 就停手，不重试、不补写。
+   *违反会怎样*：丢了租约的旧持有者仍能改状态，退出的人与接手的人各写一遍，计数翻倍。
+5. **长任务有租约与心跳，且心跳不与外部调用串行**：心跳在独立循环里按固定间隔续，出题 / 解析的函数体内没有心跳调用。
+   *违反会怎样*：单步卡 10 分钟等于心跳一起卡 10 分钟，活着的任务被判死行回收，同一张卡跑两遍。
+6. **后台任务异常必须落日志**：每个 `asyncio.create_task(...)` 都挂 `add_done_callback`，或包一层 `try/except` 记 `logger.exception`。
+   *违反会怎样*：Task 的异常既不打印也不传播，任务悄悄消失，日志里一个字都没有。
+7. **关停时在途任务被取消并写终态**：`except asyncio.CancelledError` 单独写（它继承 `BaseException`，`except Exception` 抓不到），在 `finally` 里写 `interrupted`。
+   *违反会怎样*：取消被漏掉，这批任务既不写终态也不回池，重启后只能干等租约过期。
+8. **批量改已有数据要幂等**：版本号或唯一约束定幂等键，先 dry-run 数一遍影响行数，再落地。
+   *违反会怎样*：重跑一次就多一批重复行，回滚还得手工删。
+
+违反这些的实例见 `docs/audit-agent-fallbacks.md`。
+
 ## graphify（代码知识图谱）
 
 查代码结构时先跑图谱，再 grep / 读源文件：
