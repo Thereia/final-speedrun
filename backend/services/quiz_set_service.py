@@ -1,15 +1,30 @@
 """试题集用例：建、列、详情、改名、补全、重练、删除 + 状态机唯一写入点。
 
-## 为什么状态只有一个写入点
+## 为什么状态只有一处写入
 
-`transition()` 是唯一能改 `status` 的地方，它做两件事：先按 domain.py 的迁移表
-判定这次迁移合不合法，再用**条件 UPDATE**（`WHERE status = ANY(允许的前态)`）落地。
-判定与写库在同一条语句里，两个调用方同时想推同一张卡时只有一个会成功，另一个
-拿到 False 而不是把状态写坏。旧的 quiz_generation_job 就是各处 `session.add(status=…)`
-各改各的，才出现「库里状态和日志对不上」。
+`transition()` 是业务与接口路径上唯一能改 `status` 的地方，它做两件事：先按
+domain.py 的迁移表判定这次迁移合不合法，再用**条件 UPDATE**（`WHERE status =
+ANY(允许的前态)`）落地。判定与写库在同一条语句里，两个调用方同时想推同一张卡时
+只有一个会成功，另一个拿到 False 而不是把状态写坏。旧的 quiz_generation_job 就是
+各处 `session.add(status=…)` 各改各的，才出现「库里状态和日志对不上」。
 
-`update_fields()` 只写非状态字段（计数、心跳、标题），传 status 进去会直接报错，
-所以「绕过 transition 改状态」这条路在代码层就断了。
+R2 之后 `quiz_sets.status` 的写入方一共**四条 SQL**，每条都在本文件里，每条都带
+自己的守卫（清单也抄在 domain.py 的迁移表旁边）：
+
+| 写入 SQL | 守卫 |
+|---|---|
+| `transition()`（业务与接口路径，含 `finish` / `_fail_quietly`） | 前态 + 租约令牌 + 租约未过期 |
+| `claim()` / `claim_next()` | 可认领前态 + 可见时间已到 + 自动重试额度未满 |
+| `reclaim_expired()` | `running` + 租约已过期（不带 owner、不带令牌） |
+| `finish_satisfied()` | `running` + 租约已过期 + 产物已够数 |
+
+四条都不接受「无条件的 `WHERE id = :id`」：那正是「状态撒谎」的形状。令牌与
+过期时间分工不同——令牌守卫持有者自己的写，过期时间守卫收敛对没人续租的行动手。
+
+`update_fields()` 只写非状态字段（计数、标题），传 status 进去会直接报错，所以
+「绕过 transition 改状态」这条路在代码层就断了。租约六列同样在
+`_WRITABLE_FIELDS` 之外，只有下文六个专用方法（claim / claim_next /
+reclaim_expired / renew_leases / expire_leases / mark_manual_retry）能写。
 
 ## 错误码口径
 
@@ -30,7 +45,9 @@ import structlog
 from sqlalchemy import select, text
 
 from domain import (
+    QUIZ_SET_CLAIMABLE,
     QUIZ_SET_COMPLETED,
+    QUIZ_SET_DISPATCHABLE,
     QUIZ_SET_FAILED,
     QUIZ_SET_INTERRUPTED,
     QUIZ_SET_PARTIAL,
@@ -45,15 +62,39 @@ from storage.models import Notebook, Quiz, QuizSet
 
 logger = structlog.get_logger()
 
+
+class LeaseLost(RuntimeError):
+    """这张卡已经不是我持有的那一次认领：租约过期，或被别人重新认领。
+
+    继承 RuntimeError 而不是 AppException：它不是给用户看的错误码（那是
+    NotFoundException 的位置），也不是上游故障（那是 UpstreamError），是「我的
+    写入被条件挡住了」这个内部竞态。静默返回不行——`for index in range(missing)`
+    会继续下一题，每题都白调一次 LLM 再被挡一次；异常是唯一能让整批停下的形状。
+    """
+
+
+# `_write` 的哨兵：见到它就往 SQL 里拼 now()，而不是绑定一个 Python 算好的时间。
+# 不能用字符串 'now()' 冒充值——那会被当成时间字面量，Postgres 直接报错或写进
+# 一个诡异的时刻。所有参与租约判据的时间都必须由 SQL 求值：app 钟与 DB 钟偏差
+# 超过租约时，「刚认领的卡被判过期」与「死卡永不过期」两种都会静默发生。
+SQL_NOW = object()
+
 # 一次出题的数量上限：每道题都要 LLM 生成 + 校验，50 是「一个章节」的量级
 MAX_REQUESTED_COUNT = 50
+
+# 「补全」接受的三个前态。用户重试的三种入口（partial / failed / interrupted）
+# 共用一份：漏一个，那一类卡就没有出路。
+_FILLABLE_STATUSES = (QUIZ_SET_PARTIAL, QUIZ_SET_FAILED, QUIZ_SET_INTERRUPTED)
 
 DIFFICULTIES = ("easy", "medium", "hard")
 
 # source → 卡片标题的前缀。「按 2023 期末卷仿写」这类语义由 title 表达（规格 §2.2）
 SOURCE_LABELS = {"material": "课件自测", "past_exam": "试卷自测"}
 
-# 允许通过 update_fields 写的列：白名单而不是过滤黑名单，避免调用方拼出任意列名
+# 允许通过 update_fields 写的列：白名单而不是过滤黑名单，避免调用方拼出任意列名。
+# 租约六列（owner / lease_token / lease_expires_at / lease_reclaims /
+# next_visible_at / manual_next_visible_at）刻意不在里面：它们只有本文件的六个
+# 专用方法能写，漏一个进来就是「无条件改租约」的洞。
 _WRITABLE_FIELDS = frozenset(
     {
         "title",
@@ -185,30 +226,335 @@ class QuizSetService:
                 "topic": row.topic,
             }
 
-    async def claimable_ids(self, auto_retry_limit: int) -> list[str]:
-        """worker 每轮要看哪些套卡：待跑的，以及「失败但自动重试还没用完」的。
+    # ------------------------------------------------------------------
+    # 认领与租约（六条专用 SQL，租约六列只有这里能写）
+    # ------------------------------------------------------------------
 
-        已经 failed 且重试额度用完的不再自动起跑——那是用户点「重试」的事。
+    async def claim(
+        self,
+        set_id: str,
+        *,
+        owner: str,
+        lease_seconds: int,
+        auto_retry_limit: int,
+        claimable: Sequence[str] = QUIZ_SET_CLAIMABLE,
+    ) -> dict | None:
+        """按 id 认领一张卡：可认领就推成 running 并拿到这一代的令牌；否则 None。
+
+        与 `claim_next()` 同一条 SQL 形状，只是按 id 定位、不要 `SKIP LOCKED`：
+        单行并发由行锁加 READ COMMITTED 的条件重检兜住——输的那一方拿到行锁后
+        重算 WHERE，status 已经不是可认领前态，影响 0 行。
+
+        令牌只能是 SQL 里的 `lease_token + 1`：由 Python 从快照算就是丢失更新
+        （两人都读到 3，都写 4，两次认领共用一个令牌，后面所有条件写一起失效）。
         """
-        async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
+        row = (
+            await self._execute(
+                """
+                UPDATE quiz_sets
+                   SET status = 'running',
+                       owner = :owner,
+                       lease_token = lease_token + 1,
+                       lease_expires_at = now() + make_interval(secs => :lease_seconds),
+                       heartbeat_at = now(),
+                       started_at = COALESCE(started_at, now()),
+                       error_message = NULL,
+                       manual_next_visible_at = NULL,
+                       auto_retries_used = CASE WHEN status = 'failed'
+                                                THEN auto_retries_used + 1
+                                                ELSE auto_retries_used END
+                 WHERE id = :set_id
+                   AND status = ANY(:claimable)
+                   AND COALESCE(manual_next_visible_at, next_visible_at, '-infinity'::timestamptz) <= now()
+                   AND (status <> 'failed' OR auto_retries_used < :auto_retry_limit)
+                RETURNING id, lease_token, requested_count, generated_count
+                """,
+                {
+                    "set_id": self._parse_uuid(set_id, "试题集不存在"),
+                    "owner": owner,
+                    "lease_seconds": int(lease_seconds),
+                    "claimable": list(claimable),
+                    "auto_retry_limit": int(auto_retry_limit),
+                },
+                fetch=True,
+            )
+            or []
+        )
+        return _claim_row(row[0]) if row else None
+
+    async def claim_next(
+        self,
+        *,
+        owner: str,
+        lease_seconds: int,
+        auto_retry_limit: int,
+        claimable: Sequence[str] = QUIZ_SET_DISPATCHABLE,
+    ) -> dict | None:
+        """从候选里挑一张认领（收敛派发用）；没有候选就是 None。
+
+        `FOR UPDATE SKIP LOCKED` 只在「从一堆候选里挑一行」时才有意义：另一个进程
+        正在抢的行直接跳过，不去等它的锁。
+
+        `claimable` 默认是 `QUIZ_SET_DISPATCHABLE`（pending + 可自动重试的 failed），
+        比 `claim()` 窄：自动派发不该替用户重跑 partial / interrupted（见 domain）。
+        """
+        rows = (
+            await self._execute(
+                """
+                UPDATE quiz_sets AS q
+                   SET status = 'running',
+                       owner = :owner,
+                       lease_token = q.lease_token + 1,
+                       lease_expires_at = now() + make_interval(secs => :lease_seconds),
+                       heartbeat_at = now(),
+                       started_at = COALESCE(q.started_at, now()),
+                       error_message = NULL,
+                       manual_next_visible_at = NULL,
+                       auto_retries_used = CASE WHEN q.status = 'failed'
+                                                THEN q.auto_retries_used + 1
+                                                ELSE q.auto_retries_used END
+                  FROM (
                         SELECT id FROM quiz_sets
-                        WHERE status = :pending
-                           OR (status = :failed AND auto_retries_used < :limit)
-                        ORDER BY created_at
-                        """
-                    ),
-                    {
-                        "pending": QUIZ_SET_PENDING,
-                        "failed": QUIZ_SET_FAILED,
-                        "limit": auto_retry_limit,
-                    },
-                )
-            ).scalars().all()
-        return [str(row) for row in rows]
+                         WHERE status = ANY(:claimable)
+                           AND COALESCE(manual_next_visible_at, next_visible_at, '-infinity'::timestamptz) <= now()
+                           AND (status <> 'failed' OR auto_retries_used < :auto_retry_limit)
+                         ORDER BY created_at, id
+                         LIMIT 1
+                           FOR UPDATE SKIP LOCKED
+                       ) AS c
+                 WHERE q.id = c.id
+                RETURNING q.id, q.lease_token, q.requested_count, q.generated_count
+                """,
+                {
+                    "owner": owner,
+                    "lease_seconds": int(lease_seconds),
+                    "claimable": list(claimable),
+                    "auto_retry_limit": int(auto_retry_limit),
+                },
+                fetch=True,
+            )
+            or []
+        )
+        return _claim_row(rows[0]) if rows else None
+
+    async def running_count(self, owner: str) -> int:
+        """本进程名下还在 running 的卡数（并发上限与停摆观测都看它）。
+
+        从库里数、不从内存集合数：收敛的判据必须来自数据（level-triggered），
+        内存集合只服务心跳。`owner = :owner` 让每个进程只数自己的。
+        """
+        return int(
+            await self._scalar(
+                "SELECT count(*) FROM quiz_sets WHERE status = 'running' AND owner = :owner",
+                {"owner": owner},
+            )
+        )
+
+    async def renew_leases(
+        self, *, owner: str, set_ids: Sequence[str], lease_seconds: int
+    ) -> list[str]:
+        """续租：本进程在途的卡里，哪些这一次真的续上了。
+
+        `owner` 用等值比较而不是 LIKE：`--reload` 与 pid 复用会让
+        `LIKE 'host:1234%'` 串到已经死掉的进程的租约上，把别人的卡续活。
+
+        `id = ANY(:set_ids)` 是必须的（只按 owner 会造出新的永久卡死）：管线协程
+        被取消时没写终态，行还是 running；只按 owner 续租的话这张卡租约永远有效，
+        收敛永远不回收，停到进程重启为止。
+        """
+        rows = (
+            await self._execute(
+                """
+                UPDATE quiz_sets
+                   SET heartbeat_at = now(),
+                       lease_expires_at = now() + make_interval(secs => :lease_seconds)
+                 WHERE status = 'running'
+                   AND owner = :owner
+                   AND id = ANY(:set_ids)
+                RETURNING id
+                """,
+                {
+                    "owner": owner,
+                    "lease_seconds": int(lease_seconds),
+                    "set_ids": _uuids(set_ids),
+                },
+                fetch=True,
+            )
+            or []
+        )
+        return [str(row["id"]) for row in rows]
+
+    async def lease_states(self, set_ids: Sequence[str]) -> dict[str, str]:
+        """按 id 读回 status：续租没续上的差集要回库确认是「正常收尾」还是「被抢」。"""
+        if not set_ids:
+            return {}
+        rows = (
+            await self._execute(
+                "SELECT id, status FROM quiz_sets WHERE id = ANY(:set_ids)",
+                {"set_ids": _uuids(set_ids)},
+                fetch=True,
+            )
+            or []
+        )
+        return {str(row["id"]): row["status"] for row in rows}
+
+    async def reclaim_expired(
+        self, *, lease_seconds: int, limit: int
+    ) -> list[dict]:
+        """回收：租约过期的 running → pending（带退避），次数到顶则 interrupted。
+
+        `SET` 里所有表达式看的是**旧行**，所以 `lease_reclaims + 1` 在四处一致；
+        `CASE` 让「回 pending 还是判死」「退避多少」「写不写 error_message」在一条
+        语句里原子决定，不需要先查后改。
+
+        过期判据不写 `lease_expires_at IS NOT NULL`：NULL 一律当「无限久以前」，
+        否则升级前在跑的 running 行既不会被收尾也不会被回收，一个字节都不动。
+        """
+        return (
+            await self._execute(
+                """
+                UPDATE quiz_sets
+                   SET status = CASE WHEN lease_reclaims + 1 >= :limit
+                                     THEN 'interrupted' ELSE 'pending' END,
+                       lease_reclaims = lease_reclaims + 1,
+                       next_visible_at = CASE WHEN lease_reclaims + 1 >= :limit
+                                              THEN next_visible_at
+                                              ELSE now() + make_interval(secs => ((:lease_seconds * (lease_reclaims + 1)) / 2)::int) END,
+                       owner = NULL,
+                       lease_expires_at = NULL,
+                       error_message = CASE WHEN lease_reclaims + 1 >= :limit
+                                            THEN '上次生成中断' ELSE error_message END,
+                       completed_at = CASE WHEN lease_reclaims + 1 >= :limit
+                                           THEN now() ELSE completed_at END
+                 WHERE status = 'running'
+                   AND COALESCE(lease_expires_at, '-infinity'::timestamptz) < now()
+                RETURNING id, status, lease_reclaims
+                """,
+                {"lease_seconds": int(lease_seconds), "limit": int(limit)},
+                fetch=True,
+            )
+            or []
+        )
+
+    async def finish_satisfied(self) -> list[dict]:
+        """收尾：租约过期但题已经出够数的 running → completed（先于回收）。
+
+        判据是 `count(*)` 不是 `generated_count` 列：列会撒谎（它在题落库之后才
+        写），产物行不会。顺便把列修正成真值。
+
+        **这个判据在 R3 之前是过宽的**：R2 没有 `UNIQUE(set_id, slot)`，查重只按
+        `(set_id, question)` 判，题干换个说法就能再进一行，于是 requested=5 的卡
+        可能真有 6 行、`6 >= 5` 成立。接受这个过渡态——它比「永远 running」好，
+        多出来的那行不会丢；`n == requested` 才收尾会让 6 行的卡永远收不了尾。
+        """
+        return (
+            await self._execute(
+                """
+                UPDATE quiz_sets AS q
+                   SET status = 'completed',
+                       generated_count = s.n,
+                       completed_at = now(),
+                       owner = NULL,
+                       lease_expires_at = NULL
+                  FROM (SELECT set_id, count(*) AS n FROM quizzes GROUP BY set_id) AS s
+                 WHERE q.id = s.set_id
+                   AND q.status = 'running'
+                   AND COALESCE(q.lease_expires_at, '-infinity'::timestamptz) < now()
+                   AND s.n >= q.requested_count
+                RETURNING q.id, s.n
+                """,
+                {},
+                fetch=True,
+            )
+            or []
+        )
+
+    async def expire_leases(self, owner: str) -> int:
+        """关停时把本进程还持有的租约置到过去；返回影响了几行。
+
+        不写终态（status 不动）：管线可能还活着，收尾由 R4 的取消路径负责。R2 只
+        保证下一个进程的第一轮收敛立刻接手，不用白等一个租约周期。
+
+        代价与措辞：单进程关停时**没有「下一轮收敛」**——置过期只是让下次启动的
+        第一轮 `reconcile_once()` 能捞到它。
+        """
+        rows = (
+            await self._execute(
+                """
+                UPDATE quiz_sets
+                   SET lease_expires_at = now() - interval '1 second'
+                 WHERE status = 'running'
+                   AND owner = :owner
+                   AND lease_expires_at > now()
+                RETURNING id
+                """,
+                {"owner": owner},
+                fetch=True,
+            )
+            or []
+        )
+        return len(rows)
+
+    async def mark_manual_retry(
+        self, set_id: str, *, fillable: Sequence[str], session=None
+    ) -> int:
+        """用户点「补全/重试」：立刻可见 + 自动回收计数归零。返回影响行数。
+
+        为什么不走 update_fields：这两列在 `_WRITABLE_FIELDS` 之外，只有本方法能写。
+
+        为什么归零：`lease_reclaims` 记的是「连续」自动回收次数。不归零的话，
+        数到 3 被判 interrupted 的卡，用户点补全后重跑又抖一次 → `3 + 1 >= 3`
+        立刻再判死，点多少次都在第 0 轮被回收，永久锁死在上限。
+
+        为什么不归零 `auto_retries_used`：那是自动重试策略的额度，与用户的点击
+        是两个数，混成一个就看不出「自动重试还剩几次」。
+
+        两条写入必须在同一条语句里：分开就出现「计数归零了但卡还看不见」，用户
+        点完没反应会再点一次。时间用 `now()`，不从 Python 传（见 SQL_NOW 的注释）。
+        """
+        return await self._rowcount(
+            """
+            UPDATE quiz_sets
+               SET manual_next_visible_at = now(),
+                   lease_reclaims = 0
+             WHERE id = :set_id
+               AND status = ANY(:fillable)
+            RETURNING id
+            """,
+            {
+                "set_id": self._parse_uuid(set_id, "试题集不存在"),
+                "fillable": list(fillable),
+            },
+            session=session,
+        )
+
+    # ------------------------------------------------------------------
+    # 单语句执行的三条通道（认领/租约专用，字段映射走 _write）
+    # ------------------------------------------------------------------
+
+    async def _execute(self, sql: str, params: dict, *, fetch: bool) -> list[dict]:
+        """发一条 SQL 并提交；`fetch=True` 时返回 RETURNING 的映射行。"""
+        async with self._session() as session:
+            result = await session.execute(text(sql), params)
+            rows = [dict(row) for row in result.mappings()] if fetch else []
+            await session.commit()
+        return rows
+
+    async def _scalar(self, sql: str, params: dict):
+        async with self._session() as session:
+            value = (await session.execute(text(sql), params)).scalar()
+            await session.commit()
+        return value
+
+    async def _rowcount(self, sql: str, params: dict, *, session=None) -> int:
+        """执行并返回受影响行数；`session` 传进来时用调用方的事务。"""
+        if session is not None:
+            result = await session.execute(text(sql), params)
+            return result.rowcount or 0
+        async with self._session() as own_session:
+            result = await own_session.execute(text(sql), params)
+            await own_session.commit()
+            return result.rowcount or 0
 
     async def stale_running_ids(self, lease_seconds: int) -> list[str]:
         """心跳（没有心跳就看开始时间/创建时间）早于租约的 running 套卡。
@@ -393,14 +739,30 @@ class QuizSetService:
     async def fill_failures(self, set_id: str, user_id: str) -> dict:
         """补全失败的题：只接受 partial / failed / interrupted。
 
-        这里只做「能不能补」的校验，不写状态：真正把套卡推成 running 的是 worker
-        接手时那一次条件 UPDATE，所以连点两次「补全」不会跑出两个生成。
+        这里不做状态迁移：真正把套卡推成 running 的是 worker 认领时那一次条件
+        UPDATE，所以连点两次「补全」不会跑出两个生成。
+
+        但要落一次「立刻可见 + 回收计数归零」（`mark_manual_retry`）：不归零的话
+        被回收判死（`lease_reclaims` 到顶）的卡用户点多少次都在第 0 轮被再判死。
+
+        已经是 `running` 时返回当前快照而不是 400：用户连点的第二次要的是「已经
+        在跑了」，一条红色报错只会让他再点一次。
         """
         async with self._session() as session:
             row = await self._load(session, set_id, user_id)
 
-        if row.status not in (QUIZ_SET_PARTIAL, QUIZ_SET_FAILED, QUIZ_SET_INTERRUPTED):
-            raise BadRequestError(f"当前状态（{row.status}）不能补全失败的题")
+            if row.status == QUIZ_SET_RUNNING:
+                return _summary(row)
+
+            if row.status not in _FILLABLE_STATUSES:
+                raise BadRequestError(f"当前状态（{row.status}）不能补全失败的题")
+
+            await self.mark_manual_retry(
+                set_id, fillable=_FILLABLE_STATUSES, session=session
+            )
+            await session.commit()
+            # 会话是 expire_on_commit=False：commit 后对象仍是旧值，读回来再拼响应
+            await session.refresh(row)
 
         return _summary(row)
 
@@ -498,6 +860,21 @@ class QuizSetService:
             return uuid.UUID(str(value))
         except (ValueError, AttributeError, TypeError):
             raise NotFoundException(message)
+
+
+def _claim_row(row: dict) -> dict:
+    """认领 SQL 的 RETURNING 行 → worker 用的形状（id 转字符串，其余原样）。"""
+    return {
+        "id": str(row["id"]),
+        "lease_token": row["lease_token"],
+        "requested_count": row["requested_count"],
+        "generated_count": row["generated_count"],
+    }
+
+
+def _uuids(values: Sequence[str]) -> list[uuid.UUID]:
+    """租约 SQL 的 id 数组参数：asyncpg 要 uuid 对象，不能给它字符串数组。"""
+    return [v if isinstance(v, uuid.UUID) else uuid.UUID(str(v)) for v in values]
 
 
 def _default_title(source: str, now: datetime) -> str:

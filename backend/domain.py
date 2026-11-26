@@ -74,14 +74,23 @@ QUIZ_SET_TRANSITIONS = frozenset(
 # 的永远是认领那一次条件 UPDATE，重复排期就自然变成空操作。
 #
 # 注意它**不等于**「收敛循环自动派发的范围」：自动派发只挑 pending 与「自动重试
-# 额度还没用完的 failed」（见 quiz_set_service.DISPATCHABLE_STATUSES）。partial 与
-# interrupted 只有用户点了「补全」才会被认领——它们的重跑要用户掏额度。
+# 额度还没用完的 failed」（见下面的 QUIZ_SET_DISPATCHABLE）。partial 与
+# interrupted 只有用户点了「补全」才会被认领——它们重跑要用户掏额度。
 QUIZ_SET_CLAIMABLE = (
     QUIZ_SET_PENDING,
     QUIZ_SET_FAILED,
     QUIZ_SET_PARTIAL,
     QUIZ_SET_INTERRUPTED,
 )
+
+# 收敛循环自己派发的范围，比 QUIZ_SET_CLAIMABLE 窄。
+#
+# 为什么不能直接把 QUIZ_SET_CLAIMABLE 交给派发：`interrupted` 是「回收次数到顶」
+# 的判死态，它的出路是用户手动补全（补全会把 lease_reclaims 归零）。若派发也认
+# 它，回收把卡判死后的下一轮就会立刻把它抢回来重跑，`lease_reclaims` 只增不减、
+# 进程被反复带走——上限 3 变成「每 30 秒烧一次额度」。`partial` 同理：按设计它等
+# 用户决定要不要补，自动重跑是没人要的额度。
+QUIZ_SET_DISPATCHABLE = (QUIZ_SET_PENDING, QUIZ_SET_FAILED)
 
 
 def quiz_set_terminal_status(generated_count: int, requested_count: int) -> str:

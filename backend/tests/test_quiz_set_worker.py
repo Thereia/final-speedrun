@@ -32,6 +32,7 @@ from notebook_test_utils import (
 )
 from domain import (
     QUIZ_SET_COMPLETED,
+    QUIZ_SET_DISPATCHABLE as DISPATCHABLE,
     QUIZ_SET_FAILED,
     QUIZ_SET_INTERRUPTED,
     QUIZ_SET_PARTIAL,
@@ -206,8 +207,20 @@ async def test_worker_ends_failed_and_auto_retries_exactly_once():
             assert row["auto_retries_used"] == 1
             assert await _quiz_count(db, set_id) == 0
 
-            # 额度封顶：轮询器不再自动起跑它（剩下只能等用户点重试）
-            assert set_id not in set(await sets.claimable_ids(auto_retry_limit=1))
+            # 额度封顶：自动派发不再起跑它（剩下只能等用户点重试）。
+            # 判据落在认领那条 SQL 的 WHERE 里：同一张卡用自动派发的可认领集合拿
+            # 不到，用用户路径的全集才拿得到。
+            assert (
+                await sets.claim(
+                    set_id,
+                    owner="test:1:aaaaaaaa",
+                    lease_seconds=60,
+                    auto_retry_limit=1,
+                    claimable=DISPATCHABLE,
+                )
+                is None
+            )
+            assert await _status(db, set_id) == QUIZ_SET_FAILED
         finally:
             await cleanup_user(db, user)
 
@@ -420,7 +433,14 @@ async def test_startup_scan_interrupts_only_stale_running_sets():
 @requires_db
 @pytest.mark.asyncio
 async def test_poll_scope_covers_pending_and_retryable_failed_only():
-    """轮询范围：待跑的 + 失败但自动重试没用完的；partial / 终态不自动起跑。"""
+    """派发范围：待跑的 + 失败但自动重试没用完的；partial / 判死的不自动起跑。
+
+    R2 之前这条用例数 `claimable_ids()` 的返回值；那个方法已经删掉（判据搬进了
+    认领 SQL 的 WHERE），所以改成直接问「这张卡能不能被认领」：
+    - `claim_next()`（收敛派发）只挑 pending 与可自动重试的 failed；
+    - `claim()`（接口排期，用户点「补全」）认全部可认领前态。
+    两条一起钉住，才说明「窄派发 + 宽用户路径」不是把用户的出路也堵了。
+    """
     user = unique_user("t_qw_poll")
     async with make_db() as db:
         try:
@@ -442,11 +462,32 @@ async def test_poll_scope_covers_pending_and_retryable_failed_only():
             await sets.transition(partial_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
             await sets.finish(partial_id, generated_count=1, requested_count=2)
 
-            claimable = set(await sets.claimable_ids(auto_retry_limit=1))
+            owner = "test:1:aaaaaaaa"
 
-            assert pending_id in claimable
-            assert retryable_id in claimable
-            assert exhausted_id not in claimable
-            assert partial_id not in claimable
+            async def _dispatchable(set_id: str) -> bool:
+                return (
+                    await sets.claim(
+                        set_id,
+                        owner=owner,
+                        lease_seconds=60,
+                        auto_retry_limit=1,
+                        claimable=DISPATCHABLE,
+                    )
+                    is not None
+                )
+
+            assert await _dispatchable(pending_id)
+            assert await _dispatchable(retryable_id)
+            assert not await _dispatchable(exhausted_id)
+            assert not await _dispatchable(partial_id)
+
+            # 用户的出路没被堵：partial 走用户路径（全量可认领前态）能拿到
+            assert (
+                await sets.claim(
+                    partial_id, owner=owner, lease_seconds=60, auto_retry_limit=1
+                )
+                is not None
+            )
+            assert await _status(db, partial_id) == QUIZ_SET_RUNNING
         finally:
             await cleanup_user(db, user)

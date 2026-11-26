@@ -2,9 +2,10 @@
 
 ## 状态怎么流动（规格 §3）
 
-worker 是唯一把套卡推成 `running` 的角色：接手时用一次条件 UPDATE
-（`transition(QUIZ_SET_CLAIMABLE → running)`）抢卡，抢不到就直接返回。所以
-「接口排期两次」「轮询器与接口同时动手」都不会跑出两个生成。
+worker 是唯一把套卡推成 `running` 的角色：认领时用**一条**条件 UPDATE
+（`quiz_set_service.claim()` / `claim_next()`）抢卡，抢不到就直接返回。所以
+「接口排期两次」「收敛派发与接口同时动手」都不会跑出两个生成。认领那条 SQL 顺带
+把令牌 `lease_token` 加一，之后持有者的每一次写都带这个令牌。
 
 收尾时按生成数判定三态（completed / partial / failed）。**某一题失败不中止整批**：
 规格 §1 要的正是「部分失败」，继续跑剩下的题，最后落成 partial 并带上失败原因。
@@ -15,9 +16,9 @@ worker 是唯一把套卡推成 `running` 的角色：接手时用一次条件 U
 - 只补 `requested_count - generated_count` 的部分：已成功的题不会重出
 - `partial` 不自动重试（等用户决定要不要补）
 - 每次自动重试写一条日志（第几次、补几道、最近一次失败原因）
-- 计数口径：从 `failed` 迁到 `running` 就把 `auto_retries_used` 加一。
-  用户点「重试」走的是同一条迁移，也计一次——自动路径靠这个数封顶，
-  用户路径不受它限制（fill-failures 只看状态）
+- 计数口径：从 `failed` 迁到 `running` 就把 `auto_retries_used` 加一（认领 SQL 里
+  的那个 CASE）。用户点「重试」走的是同一条认领，也计一次——自动路径靠这个数
+  封顶，用户路径不受它限制（fill-failures 只看状态）
 
 ## 按勾选的资料出题（docs/quiz-gen-from-materials.md §3–§4）
 
@@ -33,11 +34,28 @@ worker 是唯一把套卡推成 `running` 的角色：接手时用一次条件 U
 
 没勾资料的套卡（老卡、直接建卡的调用方）保持改造前的凭常识出题路径。
 
-## 租约与启动扫描
+## 两个数据结构，分工不同
 
-`heartbeat_at` 每生成一道题刷一次。进程被杀时管线没机会写终态，套卡就永远停在
-`running`；启动扫描只看「心跳超过 10 分钟」的行，把它们判成 `interrupted`。
-没超租约的不动：那可能是另一个进程正在跑（多 worker 的常态）。
+- `self._jobs`：本进程创建过的全部管线任务，**强引用**。它存在只为两件事：
+  `asyncio` 只对任务持弱引用（不留一份，正在跑的任务可能在 GC 时被回收），以及
+  关停时按这一个集合取消全部在途。
+- `self._leased`：已认领的卡与令牌。心跳读它的键，丢租约时按 `set_id` 取消对应
+  任务，条件写用它比对令牌。
+
+两者是**重叠**而不是互斥的：一张在跑的卡既在 `_jobs` 里（生命周期），也在
+`_leased` 里（租约账）。别把它们合并成一个，两个问题的答案不一样。读改写都在
+同一个事件循环 step 内完成，检查与写入之间没有 `await`，所以不需要锁——别加。
+
+`_leased` **不是判重用的**：判重靠认领那条 SQL 的条件（见 §7.2），内存集合在
+`--reload` 与多进程下不共享，拿它当锁就是把正确性押在会脏的缓存上。
+
+## 租约
+
+心跳回答的是「这个进程还活着」，不是「这一步在推进」：它由一个独立的全局循环
+每 `lease/4` 刷一次，与管线协程完全解耦。所以一张卡在服务端连不上模型、
+`to_thread` 里等了几十秒时，心跳照刷、租约不过期、卡不会被误判。代价是「真的
+挂住」的卡要等单步上界自然结束（出题的单步上界是 3 外层 × 2 × 3 HTTP × 300s ≈
+5400s，推算），R2 不额外装进度看门狗。
 
 启动方式：
 
@@ -50,6 +68,8 @@ worker 是唯一把套卡推成 `running` 的角色：接手时用一次条件 U
 from __future__ import annotations
 
 import asyncio
+import os
+import socket
 import sys
 import uuid
 from datetime import datetime, timezone
@@ -62,7 +82,6 @@ if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from domain import (
-    QUIZ_SET_CLAIMABLE,
     QUIZ_SET_FAILED,
     QUIZ_SET_INTERRUPTED,
     QUIZ_SET_RUNNING,
@@ -76,11 +95,23 @@ from storage.database import get_session
 
 logger = structlog.get_logger()
 
-# 租约：running 的套卡超过这么久没心跳，就认为跑它的进程已经不在了
+# 租约：running 的套卡租约过期（没人续租）就认为跑它的进程已经不在了。
+#
+# 租约越短，对时钟一致性的要求越硬：这里所有时间判据都必须在 SQL 里用 now()，
+# 不能用 datetime.now() 算好再传（app 钟比 DB 钟快一个租约，刚认领的卡下一次收敛
+# 就被判过期；慢一个租约，死了的卡永远等不到过期）。两种都静默。
+#
+# 为什么 60s 而不是单步最长（5400s）：恢复要等 90 分钟，用户早就去点「补全」，
+# 而「补全」被 running 挡住，等于没有出路。
 LEASE_SECONDS = 10 * 60
 
 # 自动重试上限：最多 1 次（规格 §7）。烧的是真额度，宁少不多。
 AUTO_RETRY_LIMIT = 1
+
+# 本进程同时跑几张卡。默认 1，与改造前等价（一张跑完再跑下一张）。
+# 默认 1 时「串行」由这个上限表达，而不是由「收敛循环里 await 管线」表达：
+# 收敛循环一秒都不能被管线挡住。
+QUIZ_WORKER_MAX_CONCURRENCY = 1
 
 # 给用户看的失败原因要短：卡片上是一条短句，不是堆栈
 _ERROR_MESSAGE_LIMIT = 200
@@ -89,6 +120,15 @@ _ERROR_MESSAGE_LIMIT = 200
 def _brief(error: object) -> str:
     text = str(error).replace("\n", " ").strip()
     return text[:_ERROR_MESSAGE_LIMIT]
+
+
+def _new_owner() -> str:
+    """本进程的租约身份：`主机名:pid:8位随机`。
+
+    pid 会被复用、`--reload` 会让新旧进程同主机同端口，那 8 位随机串保证「重启后
+    的同一个 pid」也匹配不上旧租约（心跳用等值比较，不用 LIKE）。
+    """
+    return f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
 
 
 class QuizGenerationWorker:
@@ -101,6 +141,7 @@ class QuizGenerationWorker:
         generation=None,
         poll_interval: float = 5,
         lease_seconds: int = LEASE_SECONDS,
+        max_concurrency: int = QUIZ_WORKER_MAX_CONCURRENCY,
     ) -> None:
         """
         Args:
@@ -108,36 +149,91 @@ class QuizGenerationWorker:
             sets: 套卡用例服务（默认全局单例，测试可注入）
             generation: 出题服务（默认全局单例，测试可注入替身，永不联网）
             poll_interval: 轮询间隔（秒）
-            lease_seconds: 租约秒数（启动扫描用）
+            lease_seconds: 租约秒数；心跳与收敛周期都由它推导
+            max_concurrency: 本进程同时跑几张卡
         """
         self._session = session_factory
         self._sets = sets or quiz_set_service
         self._generation = generation or quiz_generation_service
         self.poll_interval = poll_interval
         self.lease_seconds = lease_seconds
+        self.max_concurrency = max_concurrency
         self.running = False
+        # 租约身份在构造时定下、之后不再改：start() 里重算会让「已经认领但还没
+        # 交出令牌」的那批卡改主人（心跳按 owner 续不上，等于自伤）
+        self._owner = _new_owner()
+        # 管线任务的强引用（生命周期）；见模块 docstring「两个数据结构」
+        self._jobs: set[asyncio.Task] = set()
+        # 已认领的卡 → (令牌, 跑它的任务)；见模块 docstring
+        self._leased: dict[str, tuple[int, asyncio.Task | None]] = {}
 
     # ------------------------------------------------------------------
     # 单张套卡
     # ------------------------------------------------------------------
 
     async def process_quiz_set(self, set_id: str) -> None:
-        """跑一张套卡：抢卡 → 生成缺额 → 收尾 → （必要时）自动重试一次。"""
-        if not await self._claim(set_id):
+        """跑一张套卡：认领 → 生成缺额 → 收尾 → （必要时）自动重试一次。
+
+        认领返回 None 是「别人先动手了」这个正常结果，不是错误：不重试、不抛。
+        抛异常会被 `_track` 的 done 回调当成崩溃，把重复点击变成一条 ERROR 日志，
+        掩盖真的崩溃。
+        """
+        from exceptions import NotFoundException
+
+        try:
+            claim = await self._sets.claim(
+                set_id,
+                owner=self._owner,
+                lease_seconds=self.lease_seconds,
+                auto_retry_limit=AUTO_RETRY_LIMIT,
+            )
+        except NotFoundException:
+            claim = None
+        if claim is None:
             logger.info("quiz_set_not_claimable", set_id=str(set_id))
             return
 
-        await self._run_pipeline(set_id)
+        logger.info(
+            "quiz_set_claimed",
+            set_id=str(set_id),
+            lease_token=claim["lease_token"],
+            generated=claim["generated_count"] or 0,
+            requested=claim["requested_count"],
+        )
+        await self._pipeline(claim)
 
+    async def _pipeline(self, claim: dict) -> None:
+        """认领成功之后的唯一一条路：登记租约 → 跑 → 摘牌。"""
+        set_id = claim["id"]
+        task = asyncio.current_task()
+        self._leased[set_id] = (claim["lease_token"], task)
+        try:
+            await self._run_pipeline(set_id, claim["requested_count"])
+            again = await self._claim_auto_retry(set_id)
+            if again is not None:
+                self._leased[set_id] = (again["lease_token"], task)
+                await self._run_pipeline(set_id, again["requested_count"])
+        finally:
+            # 任务与租约必须一起摘：只摘任务会让心跳继续对已收尾的卡续租，
+            # renew_leases 续不上 → RETURNING 为空 → 每轮都误报一条 lease_lost
+            self._leased.pop(set_id, None)
+
+    async def _claim_auto_retry(self, set_id: str) -> dict | None:
+        """整批失败后立刻重跑一次（不退避，规格 §7）；额度用完就交给用户。"""
         snapshot = await self._snapshot(set_id)
         if snapshot is None or snapshot["status"] != QUIZ_SET_FAILED:
-            return
+            return None
         if (snapshot["auto_retries_used"] or 0) >= AUTO_RETRY_LIMIT:
-            return
+            return None
 
-        # 立刻重跑：规则要求不退避；只对 failed，partial 等用户决定
-        if not await self._claim(set_id):
-            return
+        claim = await self._sets.claim(
+            set_id,
+            owner=self._owner,
+            lease_seconds=self.lease_seconds,
+            auto_retry_limit=AUTO_RETRY_LIMIT,
+        )
+        if claim is None:
+            return None
         logger.info(
             "quiz_set_auto_retry",
             set_id=str(set_id),
@@ -145,34 +241,9 @@ class QuizGenerationWorker:
             missing=max(snapshot["requested_count"] - snapshot["generated_count"], 0),
             last_error=snapshot["error_message"],
         )
-        await self._run_pipeline(set_id)
+        return claim
 
-    async def _claim(self, set_id: str) -> bool:
-        """条件 UPDATE 抢卡；只有真的抢到才继续，重复排期在这里变成空操作。"""
-        snapshot = await self._snapshot(set_id)
-        if snapshot is None:
-            return False
-
-        now = datetime.now(timezone.utc)
-        fields: dict = {"started_at": now, "heartbeat_at": now, "error_message": None}
-        if snapshot["status"] == QUIZ_SET_FAILED:
-            # 从 failed 起跑就是一次重试（自动或用户点的），计数统一在这里加
-            fields["auto_retries_used"] = (snapshot["auto_retries_used"] or 0) + 1
-
-        claimed = await self._sets.transition(
-            set_id, QUIZ_SET_CLAIMABLE, QUIZ_SET_RUNNING, **fields
-        )
-        if claimed:
-            logger.info(
-                "quiz_set_claimed",
-                set_id=str(set_id),
-                from_status=snapshot["status"],
-                generated=snapshot["generated_count"],
-                requested=snapshot["requested_count"],
-            )
-        return claimed
-
-    async def _run_pipeline(self, set_id: str) -> None:
+    async def _run_pipeline(self, set_id: str, requested_count: int) -> None:
         """只生成缺额，逐题落库并刷计数；某题失败继续下一题。
 
         勾过资料的套卡（`source_file_ids` 非空且来源是课件）先做一次资料准备：
@@ -187,7 +258,7 @@ class QuizGenerationWorker:
             if snapshot is None:
                 return
 
-            requested = snapshot["requested_count"]
+            requested = requested_count
             generated = snapshot["generated_count"] or 0
             failed = snapshot["failed_count"] or 0
             last_error = snapshot["error_message"]
@@ -217,9 +288,6 @@ class QuizGenerationWorker:
             asked: list[str] = await self._asked_questions(set_id) if sources else []
 
             for index in range(missing):
-                await self._sets.update_fields(
-                    set_id, heartbeat_at=datetime.now(timezone.utc)
-                )
                 source = sources[index] if sources else None
                 try:
                     quiz = await self._generation.generate_quiz_with_verification(
@@ -242,7 +310,6 @@ class QuizGenerationWorker:
                         set_id,
                         failed_count=failed,
                         error_message=last_error,
-                        heartbeat_at=datetime.now(timezone.utc),
                     )
                     logger.error(
                         "quiz_set_quiz_failed",
@@ -261,7 +328,6 @@ class QuizGenerationWorker:
                 await self._sets.update_fields(
                     set_id,
                     generated_count=generated,
-                    heartbeat_at=datetime.now(timezone.utc),
                 )
                 logger.info(
                     "quiz_set_quiz_generated",
@@ -353,6 +419,49 @@ class QuizGenerationWorker:
             return None
 
     # ------------------------------------------------------------------
+    # 任务生命周期
+    # ------------------------------------------------------------------
+
+    def _track(self, task: asyncio.Task, set_id: str) -> None:
+        """登记一个管线任务：强引用 + 结束时摘引用 + 异常落日志。
+
+        回调必须做两件事，缺一不可：
+        1. 从 _jobs 摘掉，集合才不会无限增长；
+        2. 后台任务没人 await，异常不在这里落地就只剩 asyncio 的
+           "Task exception was never retrieved"，排障要的那条日志就没了。
+
+        `LeaseLost` 不会走到这里：它在 `_run_pipeline` 外层就被接住并返回，所以
+        这条 ERROR 只对应真异常。
+        """
+        self._jobs.add(task)
+
+        def _done(finished: asyncio.Task) -> None:
+            self._jobs.discard(finished)
+            if not finished.cancelled() and finished.exception() is not None:
+                logger.error(
+                    "quiz_set_generation_crashed",
+                    set_id=set_id,
+                    error=str(finished.exception()),
+                )
+
+        task.add_done_callback(_done)
+
+    def schedule(self, set_id: str) -> None:
+        """接口排期：create_task 后立刻返回。判重不在这里，在认领（一条 SQL）。
+
+        函数体没有 await，调用点是 `api/quiz_sets.py` 里的两个请求处理器：它们不该
+        在请求里等出题。按模块属性取 ``process_quiz_set``，测试里换成空实现即可
+        整体跳过生成、不联网。
+        """
+        try:
+            task = asyncio.create_task(process_quiz_set(set_id))
+        except RuntimeError:
+            # 没有事件循环（同步脚本里直接调）→ 只能靠收敛循环或调用方手动跑
+            logger.warning("quiz_set_generation_not_scheduled", set_id=set_id)
+            return
+        self._track(task, set_id)
+
+    # ------------------------------------------------------------------
     # 启动扫描 / 轮询
     # ------------------------------------------------------------------
 
@@ -375,13 +484,22 @@ class QuizGenerationWorker:
         return recovered
 
     async def poll_pending_sets(self) -> None:
-        """轮询待跑与「失败但还能自动重试」的套卡。"""
+        """轮询待跑与「失败但还能自动重试」的套卡。
+
+        判据在认领那条 SQL 的 WHERE 里（可认领前态 + 可见时间 + 自动重试额度），
+        循环只负责「一直抢到没有为止」。
+        """
         while self.running:
             try:
-                for set_id in await self._sets.claimable_ids(AUTO_RETRY_LIMIT):
-                    if not self.running:
+                while self.running:
+                    claim = await self._sets.claim_next(
+                        owner=self._owner,
+                        lease_seconds=self.lease_seconds,
+                        auto_retry_limit=AUTO_RETRY_LIMIT,
+                    )
+                    if claim is None:
                         break
-                    await self.process_quiz_set(set_id)
+                    await self._pipeline(claim)
             except Exception as exc:  # noqa: BLE001 —— 轮询出点问题不能停下循环
                 logger.error("quiz_worker_poll_error", error=str(exc))
 
@@ -431,39 +549,14 @@ async def recover_stale_sets() -> int:
     return await get_worker().recover_stale_sets()
 
 
-# asyncio 只对任务持弱引用：不自己留一份，正在跑的生成任务可能在 GC 时被回收，
-# 表现成「套卡一直 pending」。done 回调负责清理，避免集合无限增长。
-_background_jobs: set[asyncio.Task] = set()
-
-
 def schedule_generation(set_id: str) -> None:
     """把一张套卡的生成排到后台，立刻返回给调用方。
 
-    出题要调 LLM（每题最多 6 次），同步等会把请求拖到分钟级。这里按模块属性
-    取 ``process_quiz_set``，测试里把它换成空实现即可整体跳过生成、不联网。
-    真正把套卡推成 running 的仍是 worker 的条件 UPDATE，所以重复排期无害。
+    出题要调 LLM（每题最多 6 次），同步等会把请求拖到分钟级。任务登记在 worker
+    实例的 `_jobs` 上（不是模块级集合）：关停时两套集合合成一套，与「谁排的期」
+    无关，漏一套在结构上就不可能。
     """
-    try:
-        task = asyncio.create_task(process_quiz_set(set_id))
-    except RuntimeError:
-        # 没有事件循环（同步脚本里直接调）→ 只能靠轮询器或调用方手动跑
-        logger.warning("quiz_set_generation_not_scheduled", set_id=set_id)
-        return
-
-    _background_jobs.add(task)
-
-    def _done(finished: asyncio.Task) -> None:
-        _background_jobs.discard(finished)
-        # 后台任务的异常不会有人 await，必须在这里落日志，否则只会看到
-        # "Task exception was never retrieved" 而不知道是哪张套卡挂了
-        if not finished.cancelled() and finished.exception() is not None:
-            logger.error(
-                "quiz_set_generation_crashed",
-                set_id=set_id,
-                error=str(finished.exception()),
-            )
-
-    task.add_done_callback(_done)
+    get_worker().schedule(set_id)
 
 
 async def main() -> None:

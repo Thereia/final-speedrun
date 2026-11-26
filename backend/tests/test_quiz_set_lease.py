@@ -17,6 +17,7 @@ import uuid
 import pytest
 
 from domain import (
+    QUIZ_SET_COMPLETED,
     QUIZ_SET_FAILED,
     QUIZ_SET_INTERRUPTED,
     QUIZ_SET_PARTIAL,
@@ -84,3 +85,200 @@ async def _claim(sets, set_id: str, owner: str = "test:1:aaaaaaaa") -> int:
     )
     assert claim is not None, "这张卡本该可认领"
     return claim["lease_token"]
+
+
+class _RecordingLogger:
+    """记录 structlog 事件名的替身。
+
+    为什么不用 caplog：本仓库的 structlog 走 `PrintLoggerFactory`（直接写 stdout），
+    不过 stdlib logging，caplog 抓不到。断言面仍是「有没有这条事件」，只是换了
+    一个记录者。
+    """
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, str, dict]] = []
+
+    def _record(self, level: str, event: str, **kwargs) -> None:
+        self.events.append((level, event, kwargs))
+
+    def debug(self, event, **kwargs):
+        self._record("debug", event, **kwargs)
+
+    def info(self, event, **kwargs):
+        self._record("info", event, **kwargs)
+
+    def warning(self, event, **kwargs):
+        self._record("warning", event, **kwargs)
+
+    def error(self, event, **kwargs):
+        self._record("error", event, **kwargs)
+
+    def names(self) -> list[str]:
+        return [event for _, event, _ in self.events]
+
+
+# --------------------------------------------------------------------------
+# c2：认领与任务生命周期
+# --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_claim_is_single_winner():
+    """同一张卡只养一个持有者；两次排期只跑一份缺额。
+
+    第二条断言是**回归锁**（改前就绿）：`process_quiz_set` 的形状是「先认领，
+    拿不到就返回」，所以连点两次不会跑出两个生成。它证明不了本次改动，但重构
+    时丢了它会回退成「两次都跑」。
+    """
+    from test_quiz_set_worker import _StubGeneration
+
+    from services.quiz_set_service import QuizSetService
+    from workers.quiz_generation_worker import QuizGenerationWorker
+
+    user = unique_user("t_lease_claim")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=2
+            )
+
+            first, second = await asyncio.gather(
+                sets.claim(
+                    set_id, owner="a:1:aaaaaaaa", lease_seconds=60, auto_retry_limit=1
+                ),
+                sets.claim(
+                    set_id, owner="b:2:bbbbbbbb", lease_seconds=60, auto_retry_limit=1
+                ),
+            )
+            winners = [claim for claim in (first, second) if claim is not None]
+            assert len(winners) == 1
+            assert winners[0]["lease_token"] == 1
+            row = await _fetch_one(
+                db,
+                "SELECT status, lease_token, owner FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            )
+            assert row["status"] == QUIZ_SET_RUNNING
+            assert row["lease_token"] == 1
+
+            # 回归锁：两次排期只跑一份缺额（stub 的调用次数不是两倍）
+            other = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=2
+            )
+            stub = _StubGeneration(db)
+            worker = QuizGenerationWorker(
+                session_factory=db, sets=sets, generation=stub
+            )
+            await asyncio.gather(
+                worker.process_quiz_set(other), worker.process_quiz_set(other)
+            )
+            assert len(stub.calls) == 2
+            assert await _status(db, other) == QUIZ_SET_COMPLETED
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_pipeline_crash_is_logged(monkeypatch):
+    """管线真崩了必须有 `quiz_set_generation_crashed`，且 _jobs 里不留幽灵。
+
+    这是重构时的回归锁：`_track` 的 done 回调原来只做「摘引用 + 落异常」，摘
+    引用的改动很容易把第二条顺手删掉，之后就只剩 asyncio 的
+    "Task exception was never retrieved"。
+    """
+    from workers import quiz_generation_worker as worker_module
+    from workers.quiz_generation_worker import QuizGenerationWorker
+
+    from services.quiz_set_service import QuizSetService
+
+    user = unique_user("t_lease_crash")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=1
+            )
+            recorder = _RecordingLogger()
+            monkeypatch.setattr(worker_module, "logger", recorder)
+
+            worker = QuizGenerationWorker(session_factory=db, sets=sets)
+
+            async def _boom(_set_id: str, _requested: int) -> None:
+                raise RuntimeError("管线炸了")
+
+            monkeypatch.setattr(worker, "_run_pipeline", _boom)
+
+            # 模块级入口被 schedule() 按属性取：指到本用例的 worker 上，避免
+            # 拿到全局单例（它连的是全局引擎，绑在别的事件循环上）
+            async def _process(sid: str) -> None:
+                await worker.process_quiz_set(sid)
+
+            monkeypatch.setattr(worker_module, "process_quiz_set", _process)
+
+            worker.schedule(set_id)
+            for _ in range(20):
+                await asyncio.sleep(0.05)
+                if "quiz_set_generation_crashed" in recorder.names():
+                    break
+
+            assert "quiz_set_generation_crashed" in recorder.names()
+            crash = [e for e in recorder.events if e[1] == "quiz_set_generation_crashed"][0]
+            assert crash[2]["set_id"] == set_id
+            assert "管线炸了" in crash[2]["error"]
+            assert worker._jobs == set()
+            # 租约账也摘干净了，否则心跳会一直替一张没人跑的卡续租
+            assert worker._leased == {}
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_fill_failures_resets_reclaims():
+    """用户点「补全」要把回收计数归零，否则判死的卡永远回到第 0 轮。
+
+    不归零的后果：`lease_reclaims=3` 的卡重跑又抖一次 → 回收时 `3+1 >= 3`
+    立刻再判死，用户点多少次都在第 0 轮被回收。
+    """
+    from services.quiz_set_service import QuizSetService
+
+    user = unique_user("t_lease_fill")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=2
+            )
+            await execute(
+                db,
+                """
+                UPDATE quiz_sets
+                   SET status = 'interrupted', lease_reclaims = 3,
+                       next_visible_at = now() + interval '1 hour',
+                       error_message = '上次生成中断'
+                 WHERE id = :id
+                """,
+                {"id": uuid.UUID(set_id)},
+            )
+
+            summary = await sets.fill_failures(set_id, user)
+            assert summary["status"] == QUIZ_SET_INTERRUPTED
+
+            row = await _fetch_one(
+                db,
+                "SELECT lease_reclaims, manual_next_visible_at, next_visible_at "
+                "FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            )
+            assert row["lease_reclaims"] == 0
+            assert row["manual_next_visible_at"] is not None
+
+            # 计数归零 + 立刻可见 ⇒ 认领成功（退避窗口挡不住人）
+            assert await _claim(sets, set_id) == 1
+            assert await _status(db, set_id) == QUIZ_SET_RUNNING
+        finally:
+            await cleanup_user(db, user)
+
