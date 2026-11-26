@@ -5,8 +5,10 @@ import type { QuizDifficulty, QuizType } from './quizzes'
  * 试题集（quiz set）API 客户端。
  *
  * 契约来源：`docs/quiz-set-design.md` §2（实体）、§4（接口形状）。
- * 后端在另一个分支并行实现，所以这里把「前端读什么」写死在一处：
- * 响应字段缺失时统一补默认值，界面只面对一种形状（同 api/notebooks.ts 的 toSummary）。
+ * 后端在另一个分支并行实现，所以这里把「前端读什么」写死在一处：枚举与计数字段
+ * 缺失时退回安全值（同一张卡的坏字段不该让整页渲染不出来，见 toQuizSet / toAttempt），
+ * 界面只面对一种形状（同 api/notebooks.ts 的 toSummary）。统计是例外——那是后端算
+ * 出来的结论，缺了就报错，不自己补算（见 toStats）。
  *
  * 与旧接口的关系：题目不再散在笔记本上，产物区只认 `GET /quiz-sets`；
  * 做题仍走老的 submit（§4 明确 `quiz_type` 参数保留兼容，内部不再分支）。
@@ -175,19 +177,23 @@ function toQuestion(raw: Partial<QuizSetQuestion> & { id: string }): QuizSetQues
 }
 
 /**
- * 统计字段名后端还没定死（attempted / answered、correct / total_correct 都可能出现），
- * 两套写法都认；正确率缺失时用 correct / attempted 自己算，不显示 NaN。
+ * 按套统计由后端算好（`services/quiz_set_service._set_stats`），四项一直都在。
+ * 这里只把外部数字解析成类型，不补算：以前 accuracy 缺了就用 correct / attempted
+ * 现算、total 缺了就用题目列表长度顶，等于把后端口径复制了一份，两边一改就打架。
+ *
+ * 缺任何一项都说明契约破了，直接抛错——详情页的加载失败分支会显示原因与重试入口，
+ * 不会静默显示「0 题 / 0.0%」这种假数字。
  */
-function toStats(raw: Record<string, unknown> | undefined, total: number): QuizSetStats {
-  const attempted = toCount(raw?.attempted ?? raw?.answered)
-  const correct = toCount(raw?.correct ?? raw?.total_correct)
-  const given = Number(raw?.accuracy)
-  const accuracy = Number.isFinite(given)
-    ? Math.min(1, Math.max(0, given))
-    : attempted > 0
-      ? correct / attempted
-      : 0
-  return { total: total || toCount(raw?.total), attempted, correct, accuracy }
+function toStats(raw: Record<string, unknown> | undefined): QuizSetStats {
+  const total = Number(raw?.total)
+  const attempted = Number(raw?.attempted)
+  const correct = Number(raw?.correct)
+  const accuracy = Number(raw?.accuracy)
+  if (![total, attempted, correct, accuracy].every(Number.isFinite)) {
+    throw new Error('试题集详情缺少 stats 字段（后端契约已破）')
+  }
+  // 百分数只在这里夹一次，页面拿到的一定是 0–1
+  return { total, attempted, correct, accuracy: Math.min(1, Math.max(0, accuracy)) }
 }
 
 /** GET /quiz-sets?notebook_id= —— 产物区唯一数据源（后端按创建时间倒序） */
@@ -226,7 +232,7 @@ export async function getQuizSet(setId: string): Promise<QuizSetDetail> {
   return {
     ...toQuizSet(data),
     quizzes,
-    stats: toStats(data.stats as Record<string, unknown> | undefined, quizzes.length),
+    stats: toStats(data.stats as Record<string, unknown> | undefined),
   }
 }
 
