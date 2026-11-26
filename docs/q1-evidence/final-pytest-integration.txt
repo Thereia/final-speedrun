@@ -4,7 +4,7 @@ The event loop scope for asynchronous fixtures will default to the fixture scope
   warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
 ........................................................................ [ 40%]
 ........................................................................ [ 80%]
-...................................                                      [100%]
+....................................                                     [100%]
 ============================== warnings summary ===============================
 ..\..\..\..\backend\.venv\Lib\site-packages\langsmith\_internal\_beta_decorator.py:92: 13 warnings
   E:\code\final-speedrun\backend\.venv\Lib\site-packages\langsmith\_internal\_beta_decorator.py:92: DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated for removal in Python 3.16; use inspect.iscoroutinefunction() instead
@@ -39,7 +39,7 @@ tests/test_quiz.py: 4 warnings
 tests/test_quiz_generation_seam.py: 1 warning
 tests/test_quiz_materials.py: 10 warnings
 tests/test_quiz_outside_tx.py: 3 warnings
-tests/test_quiz_q1_acceptance.py: 15 warnings
+tests/test_quiz_q1_acceptance.py: 16 warnings
 tests/test_quiz_set_lease.py: 13 warnings
 tests/test_quiz_set_service.py: 10 warnings
 tests/test_quiz_set_worker.py: 7 warnings
@@ -154,4 +154,4 @@ tests/test_preference_store_db.py::test_deleting_user_cascades_both_preference_t
     now = datetime.utcnow()
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-179 passed, 396 deselected, 575 warnings in 52.71s
+180 passed, 396 deselected, 576 warnings in 52.29s

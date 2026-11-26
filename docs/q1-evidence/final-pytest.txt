@@ -18,4 +18,4 @@ tests/test_chat_history_unit.py::test_regenerate_without_trailing_answer_appends
     "created_at": datetime.utcnow(),
 
 -- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
-396 passed, 179 deselected, 14 warnings in 10.92s
+396 passed, 180 deselected, 14 warnings in 11.06s

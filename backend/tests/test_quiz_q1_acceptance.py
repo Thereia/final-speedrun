@@ -588,6 +588,53 @@ def test_short_answer_is_400():
 
 @requires_db
 @pytest.mark.asyncio
+async def test_quiz_types_400s_go_through_the_api(no_worker, monkeypatch, tmp_path):
+    """C2（接口这一层）：空列表与 `short_answer` 都是 400，并带明确文案。
+
+    纯函数那条用例只能证明规则写对了；「400 而不是 422」靠的是**不在 Pydantic 里做业务
+    判定**这一条结构决定，所以必须走一遍真接口。
+    """
+    user = unique_user("t_q1_c2_api")
+    async with make_db() as db:
+        try:
+            notebook_id = await _notebook(db, user)
+            file_id = await _seed_file(
+                db,
+                user_id=user,
+                notebook_id=notebook_id,
+                chunks=_section_chunks(3),
+            )
+            async with make_client(monkeypatch, db, tmp_path / "store") as (client, *_):
+                headers = headers_for(user)
+
+                def _body(quiz_types):
+                    return {
+                        "notebook_id": notebook_id,
+                        "requested_count": 2,
+                        "source": "material",
+                        "file_ids": [file_id],
+                        "quiz_types": quiz_types,
+                    }
+
+                empty = await client.post(
+                    "/api/quiz-sets", json=_body([]), headers=headers
+                )
+                assert empty.status_code == 400, empty.text
+                assert "至少选一种题型" in empty.text
+
+                reserved = await client.post(
+                    "/api/quiz-sets",
+                    json=_body(["single_choice", "short_answer"]),
+                    headers=headers,
+                )
+                assert reserved.status_code == 400, reserved.text
+                assert "Q2" in reserved.text
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
 async def test_quiz_types_default_both(chat):
     """C3：省略 quiz_types → 两种都出现（等于现状的可预期版）。"""
     user = unique_user("t_q1_c3")
