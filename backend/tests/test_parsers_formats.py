@@ -147,7 +147,11 @@ def test_docx_low_coverage_marks_none_but_keeps_heading_path(tmp_path):
 
 
 def test_pdf_keeps_paging_and_has_no_structure():
-    """PDF 本单只改参数：仍然按页切，structure_source 固定 none，不报错。"""
+    """1 页未标记 PDF：S3 之后仍然走 `none`，按页切、不报错。
+
+    这是 S1 立的钉子，S3 不许把它弄红：`os-ch4-deadlock.pdf` 没有结构树也没有书签，
+    所以结构提取必须在快路径上就判负，而不是"碰巧抽不到标题"。
+    """
     fixture = FIXTURES / "os-ch4-deadlock.pdf"
     if not fixture.exists():
         pytest.skip(f"缺少测试素材 {fixture}")
@@ -159,6 +163,7 @@ def test_pdf_keeps_paging_and_has_no_structure():
     assert parsed.chunks, "这份 PDF 是文本型，不该切出 0 块"
     assert all(chunk.page_number is not None for chunk in parsed.chunks)
     assert all(chunk.heading_path is None for chunk in parsed.chunks)
+    assert all(chunk.section_idx is None for chunk in parsed.chunks)
     assert all(len(chunk.content) <= CHUNK_SIZE for chunk in parsed.chunks)
 
 
