@@ -35,13 +35,14 @@ import re
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Literal
 
 import structlog
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
-from config import create_zhipu_client, get_chat_client
+from config import ZHIPU_OPENAI_BASE_URL, create_chat_client, get_chat_client, get_settings
 from domain import FILE_CATEGORY_EXAM, FILE_CATEGORY_MATERIAL
 from exceptions import (
     BadRequestError,
@@ -51,7 +52,6 @@ from exceptions import (
     UpstreamError,
     ValidationError,
 )
-from llm.policy import call_with_policy
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet, QuizSetKnowledgePoint
 
@@ -129,6 +129,23 @@ _EXTRACTION_PROMPT_TEMPLATE = """你在帮老师根据课件出题。下面是�
 
 # 难度校验用哪个模型：这是端点上的模型名，换校验模型只改这里
 _GLM_VERIFY_MODEL = "glm-4"
+
+
+@lru_cache(maxsize=1)
+def _glm_verify_client():
+    """难度校验专用的问答客户端：智谱官方端点 + `glm-4`，进程内复用一条连接池。
+
+    为什么不复用 `get_chat_client()`：它指向的可能是 opencode-zen 之类的转发通道
+    （Settings.chat_base_url），那里不一定有 `glm-4`；而校验现在打的是智谱官方
+    端点，换端点等于换故障面。
+    为什么不新写一个 `GlmVerifyClient`：智谱本身提供 OpenAI 兼容端点，
+    再包一层就是把 ChatClient 的分类/退避/预算抄一遍。
+    """
+    return create_chat_client(
+        base_url=ZHIPU_OPENAI_BASE_URL,
+        api_key=get_settings().zhipu_api_key,
+        model=_GLM_VERIFY_MODEL,
+    )
 
 # 一次难度校验的时间预算（秒）。校验只回一个单词，正常 1~3 秒；60s 是给慢网关的
 # 余量，超过就是上游出了问题，不该让一道题把整张卡的预算吃光。
@@ -1345,25 +1362,19 @@ class QuizGenerationService:
 
 请返回纯文本，仅一个单词：easy / medium / hard"""
 
-        # 走 config 的智谱客户端：它带 trust_env=False，绕开 Windows 系统代理
-        # 那个 [::1] 解析坑（见 create_zhipu_client）；自己拼 httpx 会再踩一次。
-        #
-        # 调用本身走统一边界：改前这里是**裸调 SDK**，既没有重试，也没有错误分类，
-        # 网关一个 429 就直接把这道题判失败（还带着 SDK 的异常族往上冒）。
-        # 参数顺序：整个重试循环（含退避 sleep）都在 to_thread 的线程里跑，
-        # 事件循环一毫秒都不被占。
-        client = create_zhipu_client()
-        response = await asyncio.to_thread(
-            call_with_policy,
-            client.chat.completions.create,
-            model=_GLM_VERIFY_MODEL,
-            messages=[{"role": "user", "content": prompt}],
+        # 端点 / 密钥 / 模型名显式给（见 _glm_verify_client）：校验打的是智谱官方
+        # 端点，不跟着对话通道走，换端点等于换故障面。
+        # 调用本身还是同一个 ChatClient：分类、退避、预算、形状校验都在客户端里，
+        # 这里不需要再包一层 policy（改前的裸 SDK 调用连重试都没有）。
+        content = await asyncio.to_thread(
+            _glm_verify_client().text,
+            [{"role": "user", "content": prompt}],
             temperature=0.3,
             max_tokens=50,
-            stage="glm_verify",
             deadline_at=time.monotonic() + _GLM_VERIFY_BUDGET_S,
+            stage="glm_verify",
         )
-        content = response.choices[0].message.content.strip().lower()
+        content = content.strip().lower()
 
         if "hard" in content:
             return "hard"

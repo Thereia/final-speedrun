@@ -223,16 +223,32 @@ def _with_unique_question(content: str, call_no: int) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-class _FakeZhipu:
-    """替掉 config.create_zhipu_client：难度校验一律判 medium。"""
+class _FakeVerdictChat:
+    """替掉难度校验的 ChatClient：只实现 text()，一律回 medium（不联网）。"""
 
     def __init__(self, verdict: str = "medium") -> None:
-        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
         self._verdict = verdict
+        self.calls: list[dict] = []
 
-    def _create(self, **kwargs):
-        message = SimpleNamespace(content=self._verdict, role="assistant")
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    def text(
+        self,
+        messages,
+        *,
+        session_id=None,
+        temperature=None,
+        max_tokens=None,
+        deadline_at,
+        stage,
+    ):
+        self.calls.append(
+            {
+                "prompt": messages[0]["content"],
+                "max_tokens": max_tokens,
+                "deadline_at": deadline_at,
+                "stage": stage,
+            }
+        )
+        return self._verdict
 
 
 # ==========================================================================
@@ -656,7 +672,7 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
 
             chat = _ScriptedChat([(_points_payload(), "stop"), (QUIZ_JSON, "stop")])
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-            monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
+            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
 
             sets = QuizSetService(session_factory=db)
             created = await sets.create(
@@ -825,7 +841,7 @@ async def test_truncated_generation_is_logged_apart(monkeypatch, capfd):
 
             chat = _EmptyChat()
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-            monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
+            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
 
             with pytest.raises(ValidationError):
                 await module.QuizGenerationService(
@@ -868,7 +884,7 @@ async def test_knowledge_point_failure_degrades_instead_of_failing_the_set(
             # 前两次（提炼 + 同预算重试）空正文；之后出题正常回 JSON
             chat = _ScriptedChat([("", "length"), ("", "length"), (QUIZ_JSON, "stop")])
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-            monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
+            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
 
             sets = QuizSetService(session_factory=db)
             created = await sets.create(
@@ -997,7 +1013,7 @@ async def test_knowledge_point_rate_limit_degrades_instead_of_failing_the_set(
             monkeypatch.setattr(
                 module, "get_chat_client", lambda: _rate_limited_chat(quiz_calls)
             )
-            monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
+            monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
             # 退避不真睡：这条用例只关心「重试用尽之后业务层接不接得住」
             monkeypatch.setattr(policy, "_sleep", lambda _seconds: None)
 

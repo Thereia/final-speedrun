@@ -617,7 +617,7 @@ async def test_duplicate_returns_new_entity_without_llm(
     from services import quiz_generation_service as module
 
     monkeypatch.setattr(module, "get_chat_client", _boom)
-    monkeypatch.setattr(module, "create_zhipu_client", _boom)
+    monkeypatch.setattr(module, "_glm_verify_client", _boom)
 
     user = unique_user("t_qsa_dup")
     async with make_db() as db:

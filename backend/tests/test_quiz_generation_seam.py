@@ -140,19 +140,25 @@ def _chat_client(
     )
 
 
-class _FakeZhipu:
-    """替掉 config.create_zhipu_client：记下校验 prompt，返回固定难度。"""
+class _FakeVerdictChat:
+    """替掉难度校验的 ChatClient：记下校验 prompt，返回固定难度。"""
 
     def __init__(self, verdict: str = "medium") -> None:
         self.prompts: list[str] = []
-        completions = SimpleNamespace(create=self._create)
-        self.chat = SimpleNamespace(completions=completions)
         self._verdict = verdict
 
-    def _create(self, **kwargs):
-        self.prompts.append(kwargs["messages"][0]["content"])
-        message = SimpleNamespace(content=self._verdict, role="assistant")
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    def text(
+        self,
+        messages,
+        *,
+        session_id=None,
+        temperature=None,
+        max_tokens=None,
+        deadline_at,
+        stage,
+    ):
+        self.prompts.append(messages[0]["content"])
+        return self._verdict
 
 
 # --------------------------------------------------------------------------
@@ -269,7 +275,7 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
     user = unique_user("t_quiz_seam")
     sent: list[dict] = []
     headers: list[dict] = []
-    zhipu = _FakeZhipu("medium")
+    zhipu = _FakeVerdictChat("medium")
 
     async with make_db() as db:
         try:
@@ -298,7 +304,7 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
                 "get_chat_client",
                 lambda: _chat_client(sent, headers, session_header="x-opencode-session"),
             )
-            monkeypatch.setattr(module, "create_zhipu_client", lambda: zhipu)
+            monkeypatch.setattr(module, "_glm_verify_client", lambda: zhipu)
             service = module.QuizGenerationService(session_factory=db)
 
             plain = await service.generate_quiz_with_verification(

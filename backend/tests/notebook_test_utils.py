@@ -30,17 +30,21 @@ from conftest import (  # noqa: F401
 
 
 class StubEmbedding:
-    """替换真实 embedding API，并记录调用次数用于「去重不重算」断言。"""
+    """替换真实 embedding API，并记录调用次数用于「去重不重算」断言。
+
+    `deadline_at` 是客户端契约里的必填预算（parsers/embedding.py）；替身收下它并
+    丢掉，既证明调用方真的传了，也让签名与真实现保持一致。
+    """
 
     def __init__(self) -> None:
         self.batch_calls = 0
         self.text_calls = 0
 
-    def embed_batch(self, texts):
+    def embed_batch(self, texts, *, deadline_at=None):
         self.batch_calls += 1
         return [[0.01] * 2048 for _ in texts]
 
-    def embed_text(self, text):
+    def embed_text(self, text, *, deadline_at=None):
         self.text_calls += 1
         return [0.01] * 2048
 
