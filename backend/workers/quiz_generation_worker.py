@@ -47,20 +47,40 @@ worker 是唯一把套卡推成 `running` 的角色：认领时用**一条**条�
 
 没勾资料的套卡（老卡、直接建卡的调用方）保持改造前的凭常识出题路径。
 
-## 两个数据结构，分工不同
+## 三个数据结构，分工不同
 
 - `self._jobs`：本进程创建过的全部管线任务，**强引用**。它存在只为两件事：
   `asyncio` 只对任务持弱引用（不留一份，正在跑的任务可能在 GC 时被回收），以及
   关停时按这一个集合取消全部在途。
 - `self._leased`：已认领的卡与令牌。心跳读它的键，丢租约时按 `set_id` 取消对应
   任务，条件写用它比对令牌。
+- `self._finishing`：取消路径那几次「写终态」的内层任务，同样**强引用**。它不进
+  `_jobs`：`_jobs` 里的任务关停时要被 cancel，而这一份的全部意义就是**不被**取消
+  （见下面「关停」）。
 
-两者是**重叠**而不是互斥的：一张在跑的卡既在 `_jobs` 里（生命周期），也在
+三者是**重叠**而不是互斥的：一张在跑的卡既在 `_jobs` 里（生命周期），也在
 `_leased` 里（租约账）。别把它们合并成一个，两个问题的答案不一样。读改写都在
 同一个事件循环 step 内完成，检查与写入之间没有 `await`，所以不需要锁——别加。
 
 `_leased` **不是判重用的**：判重靠认领那条 SQL 的条件（见 §7.2），内存集合在
 `--reload` 与多进程下不共享，拿它当锁就是把正确性押在会脏的缓存上。
+
+## 关停（R4：在既有 `shutdown()` 上做增量，不新增第二条关停路径）
+
+三件事，各解决一个已发生的问题：
+
+1. **取消时写终态**（`_run_pipeline` 的 `except CancelledError`）。改前取消什么都
+   不写，卡停在 `running`，要等下一个进程按租约过期回收，白烧一轮额度。终态不新
+   造：有产物 `partial`、0 产物 `failed`，全由 `COUNT(quizzes)` 推导。
+2. **这段收尾不可被打断**（`_finish_cancelled` 里的 `asyncio.shield`）。`finish` 是
+   「读一次 + 写一次」两次数据库往返，第二次取消落在中间就会回滚，而外层
+   `suppress` 又把异常吞掉——卡留在 `running` 且一个字都查不到。
+3. **等待有上限**（`shutdown()` 里的 `asyncio.wait(..., timeout=10)`）。改前
+   `gather` 没有上限，一条卡在不可取消同步调用里的管线能让进程永远不退出。
+
+进程级宽限期**不在这个文件里**：uvicorn 的 `--timeout-graceful-shutdown` 只 await
+它自己登记的 HTTP 请求任务，管不到 lifespan `yield` 之后跑的这段 drain；真正给
+宽限期的是拉起进程的人（`scripts/dev.ps1`：先发关闭信号，最多等 15 秒再 `-Force`）。
 
 ## 租约
 
@@ -136,6 +156,21 @@ AUTO_RETRY_LIMIT = 1
 # 收敛循环一秒都不能被管线挡住。
 QUIZ_WORKER_MAX_CONCURRENCY = 1
 
+# 关停时等在途管线的上限（秒）。
+#
+# 10 秒的依据：正常情况下一次「取消 → 读一次 → 写一次」是两次数据库往返，几十
+# 毫秒内结束。10 秒还没结束，说明它卡在不可取消的同步调用里（网关 SDK 的阻塞
+# recv、磁盘 IO），再等下去只是把进程吊在那里。
+#
+# 它不是进程级宽限期：uvicorn 的 `--timeout-graceful-shutdown` 只 await 它自己
+# 登记的 HTTP 请求任务，而这段 drain 跑在 lifespan 的 `yield` 之后，**不受它保护**。
+# 真正给宽限期的是拉起进程的人，见 `scripts/dev.ps1`。
+SHUTDOWN_DRAIN_SECONDS = 10
+
+# 取消路径写进 `error_message` 的说明。用户看到的是卡片上的一条短句，不是堆栈；
+# 前缀「服务关停」同时是验收用例的断言面。
+CANCELLED_ERROR_MESSAGE = "服务关停，生成已中断"
+
 # 一张卡最多被「超租约回收」几次就判死（交给用户手动重试）。
 #
 # 防的不是烧钱：回收本身不烧钱（已出的题留在库里，落库前的查重挡住重复行）。它防
@@ -196,10 +231,12 @@ class QuizGenerationWorker:
         # 租约身份在构造时定下、之后不再改：start() 里重算会让「已经认领但还没
         # 交出令牌」的那批卡改主人（心跳按 owner 续不上，等于自伤）
         self._owner = _new_owner()
-        # 管线任务的强引用（生命周期）；见模块 docstring「两个数据结构」
+        # 管线任务的强引用（生命周期）；见模块 docstring「三个数据结构」
         self._jobs: set[asyncio.Task] = set()
         # 已认领的卡 → (令牌, 跑它的任务)；见模块 docstring
         self._leased: dict[str, tuple[int, asyncio.Task | None]] = {}
+        # 取消路径的终态写入任务（强引用；不被 shutdown 取消，反而被它等）
+        self._finishing: set[asyncio.Task] = set()
         # 心跳与收敛的周期都从租约推导（见模块常量注释）。上个下限避免测试把
         # 租约缩到 0 时把事件循环打成忙等
         self.heartbeat_seconds = max(lease_seconds / 4, 0.05)
@@ -445,6 +482,20 @@ class QuizGenerationWorker:
                     generated=generated,
                     requested=requested,
                 )
+        except asyncio.CancelledError:
+            # 取消路径（R4）：关停必须在库里有痕迹，否则卡停在 running，下一个进程
+            # 要等一个租约周期才回收它，白烧一轮额度。
+            #
+            # 这一支写在 `except LeaseLost` 之前只为可读性：`CancelledError` 继承
+            # BaseException，下面的 `except Exception` 本来就抓不到它。
+            await self._finish_cancelled(set_id, token)
+            logger.warning(
+                "quiz_set_cancelled",
+                set_id=str(set_id),
+                generated=generated,
+                requested=requested,
+            )
+            raise
         except LeaseLost:
             logger.warning(
                 "quiz_set_lease_lost_spend",
@@ -527,6 +578,57 @@ class QuizGenerationWorker:
                 )
         except Exception as exc:  # noqa: BLE001
             logger.error("quiz_set_fail_quietly_error", set_id=str(set_id), error=str(exc))
+
+    async def _finish_cancelled(self, set_id: str, token: int) -> None:
+        """取消路径的收尾：写终态跑在 shield 里，外层照常把取消抛出去。
+
+        **`shield` 不是保险，是必需品。** `finish` 是「读一次 + 写一次」两次数据库
+        往返；两次取消的现实来路是「关停」与「心跳发现丢租约」撞在一起。第二次取消
+        落在读与写之间时，事务回滚，卡留在 `running`，而外层的 `suppress` 把异常也
+        吞掉了——库和日志里一个字都查不到。`shield` 让外层那个 await 被取消，内层
+        继续跑完。
+
+        内层任务自己留一份强引用（`_finishing`）：`asyncio` 对任务只持弱引用，被
+        shield 挡在前面之后，没有别的引用它就可能跑到一半被 GC 回收。`shutdown()`
+        也等这一份——不然它返回、`expire_leases` 把租约置过期之后，这次写入就注定
+        0 行（`finish` 的条件写要求 `lease_expires_at > now()`）。
+        """
+        task = asyncio.ensure_future(self._write_cancelled_status(set_id, token))
+        self._finishing.add(task)
+        task.add_done_callback(self._finishing.discard)
+        with contextlib.suppress(Exception):
+            await asyncio.shield(task)
+
+    async def _write_cancelled_status(self, set_id: str, token: int) -> None:
+        """有产物 → `partial`，0 产物 → `failed`；三态都由 `COUNT(quizzes)` 推导。
+
+        **不新造状态。** `interrupted` 在 R2 只有一个来路（超租约回收次数到顶），
+        取消路径用它会把「判死」和「服务关停」混成一个：前者要用户点重试，后者
+        等重启重跑就行。落成 partial / failed 之后，卡片上的文案与「已生成 x/y」
+        照样说得清发生了什么。
+
+        **0 产物落 `failed` 会让下次启动自动重试一次**（`failed` 在派发范围内）。
+        这是有意的取舍：部署重启时这些卡本就该自动恢复，代价是可能白烧一轮额度。
+        """
+        try:
+            written = await self._sets.finish(
+                set_id, error_message=CANCELLED_ERROR_MESSAGE, lease_token=token
+            )
+        except LeaseLost:
+            # 取消期间卡已经被别人接手：这次收尾本该被挡住，不重试
+            logger.warning(
+                "quiz_set_cancelled_lease_lost", set_id=str(set_id), lease_token=token
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 —— 关停路径不能把进程带走
+            logger.error(
+                "quiz_set_cancelled_write_failed", set_id=str(set_id), error=str(exc)
+            )
+            return
+        if not written:
+            logger.warning(
+                "quiz_set_cancelled_rejected", set_id=str(set_id), lease_token=token
+            )
 
     async def _snapshot(self, set_id: str) -> dict | None:
         """读一行套卡；被删掉的返回 None（worker 不该因为一张卡消失而崩）。"""
@@ -793,14 +895,58 @@ class QuizGenerationWorker:
         顺序不能换：先 cancel 再等，最后置过期。反过来会让还在跑的管线在下一个
         条件写上拿到 0 行并抛 LeaseLost，白写一条 lease_lost 日志，而它的收尾
         本来就该由取消路径负责（R4）。
+
+        **等待有上限**（`SHUTDOWN_DRAIN_SECONDS`）。改前 `await gather(...)` 没有
+        上限：一条卡在不可取消同步调用里的管线能让 uvicorn 永远退不出去。
+
+        上限到点之后**不再二次取消**：它们要么正卡在 shield 里写终态（再取消一次
+        只会打断那次写入），要么卡在不可取消的同步调用里（取消对它本来就没作用）。
+        所以只记日志。
+
+        **已知代价**：那种卡在同步调用里的管线，10 秒后它的租约已经被
+        `expire_leases` 置过期；它醒来再往库里写会拿到 0 行（条件写要求
+        `lease_expires_at > now()`），被现有 `except LeaseLost` 接住、只记一条
+        `quiz_set_lease_lost_spend`，不会写出脏数据，也不会覆盖下一个持有者。
+
+        `_finishing` 里那些「取消路径的终态写入」一起等，但**不取消**：它们的全部
+        意义就是跑完。等到它们（通常只有几十毫秒）才置过期，是因为 `finish` 的条件
+        写要求租约还没过期——先把租约置过期，那次写入就注定 0 行，白丢一个终态。
         """
         self.running = False
-        for task in list(self._jobs):
+        jobs = set(self._jobs)
+        for task in jobs:
             task.cancel()
-        await asyncio.gather(*self._jobs, return_exceptions=True)
+        started = time.monotonic()
+        waiting = jobs | set(self._finishing)
+        if waiting:
+            # 空集合会让 asyncio.wait 直接抛 ValueError（没有在途时是常态）
+            _, pending = await asyncio.wait(waiting, timeout=SHUTDOWN_DRAIN_SECONDS)
+        else:
+            pending = set()
+        forced = pending & jobs
+        for task in forced:
+            logger.warning("quiz_worker_shutdown_forced", set_id=self._set_id_of(task))
+        logger.info(
+            "quiz_worker_shutdown_drained",
+            drained=len(jobs) - len(forced),
+            forced=len(forced),
+            took_ms=int((time.monotonic() - started) * 1000),
+        )
         self._jobs.clear()
         self._leased.clear()
+        # `_finishing` 不清：还在跑的那几个任务靠它留着强引用
         await self._sets.expire_leases(self._owner)
+
+    def _set_id_of(self, task: asyncio.Task) -> str | None:
+        """反查一个管线任务跑的是哪张卡（只给日志用，查不到就是 None）。
+
+        不必另存一份任务 → id 的映射：`_leased` 只在管线**结束时**摘牌，所以
+        「10 秒后还没结束」的任务一定还在里面。
+        """
+        for set_id, (_token, owner) in self._leased.items():
+            if owner is task:
+                return set_id
+        return None
 
     def stop(self) -> None:
         """停止轮询（下一轮 sleep 结束时退出）。
