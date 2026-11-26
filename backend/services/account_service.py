@@ -87,6 +87,16 @@ class AccountService:
                 ),
                 params,
             )
+            # 页图的行按同一批 files 删；图的**文件**由 API 层提交后用
+            # remove_file_artifacts 删（那份会连带 pages/{file_id}/ 整个目录）
+            await session.execute(
+                text(
+                    "DELETE FROM page_images WHERE file_id IN ("
+                    "  SELECT id FROM files WHERE user_id = :username"
+                    ")"
+                ),
+                params,
+            )
             await session.execute(
                 text("DELETE FROM files WHERE user_id = :username"), params
             )

@@ -16,7 +16,7 @@ from pathlib import Path
 import structlog
 
 from exceptions import NotFoundException, ValidationError
-from services.file_store import FILE_STORE_DIR, delete_orphaned_file, remove_stored_file
+from services.file_store import FILE_STORE_DIR, delete_orphaned_file, remove_file_artifacts
 from storage.database import get_session
 from storage.notebook_repository import NotebookRepository
 
@@ -267,7 +267,7 @@ class NotebookService:
                     orphan_paths.append(file_path)
 
         for path in orphan_paths:
-            remove_stored_file(path, self.file_store_dir)
+            remove_file_artifacts(path, self.file_store_dir)
 
         logger.info(
             "notebook_deleted",
