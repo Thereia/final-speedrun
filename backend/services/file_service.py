@@ -137,6 +137,8 @@ class FileService:
                     sha256=sha256,
                     size=len(content),
                     category=category,
+                    # 图跟着本服务的落盘根走：测试注入 tmp_path 时不会写进仓库
+                    file_store_dir=self.file_store_dir,
                 )
             except IntegrityError:
                 # 并发上传同一份内容：另一个请求先写了 files 行（唯一约束挡住）
