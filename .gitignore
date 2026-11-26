@@ -33,3 +33,6 @@ Thumbs.db
 .agents/worktrees/
 .agents/*.log
 .agents/*-evidence/
+
+# Windows 保留设备名（误用重定向时会生成）
+CON
