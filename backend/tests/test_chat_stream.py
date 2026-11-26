@@ -551,6 +551,43 @@ def test_error_frame_continues_the_sequence(client, redis, deps, monkeypatch):
     assert [frame["seq"] for frame in frames] == [1, 2]
 
 
+def test_json_endpoint_renders_upstream_failure_as_503_without_the_payload(
+    client, redis, deps, monkeypatch
+):
+    """非流式端点的上游故障：**503**（不是 500），正文仍是统一失败说明。
+
+    契约变更（docs/spec-r15-unified-model-calls.md §7 风险 2）：改前这里把所有
+    非 HTTP 异常折成 500 + `failure_message`；改后 `UpstreamError` 自带 503，
+    状态码更诚实。但正文不能因此变成客户端异常的 detail——policy 会把上游报文
+    （`str(exc)[:200]`，经常是整段 JSON）拼进 detail，那是给日志看的。
+    """
+    import api.chat as chat_module
+    from exceptions import UpstreamError
+
+    class _UpstreamErrorGraph:
+        PAYLOAD = '{"error":"invalid api key","trace":"secret-trace"}'
+
+        async def astream(self, *args, **kwargs):
+            raise UpstreamError(f"chat_stream 调用失败（已尝试 3 次）：{self.PAYLOAD}")
+            yield  # pragma: no cover - 让它成为异步生成器
+
+    notebook_id = deps.notebook()
+    monkeypatch.setattr(chat_module, "graph", _UpstreamErrorGraph())
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat",
+        json={"message": "hi"},
+        headers=headers_for("alice"),
+    )
+
+    assert resp.status_code == 503
+    assert resp.json()["code"] == 503
+    body = resp.json()["message"]
+    assert body == "生成失败：上游服务返回错误，请稍后重试"
+    assert "invalid api key" not in body
+    assert "secret-trace" not in body
+
+
 def test_json_endpoint_still_reports_500_envelope(client, redis, deps, monkeypatch):
     """一次性 JSON 端点失败：仍是 500 envelope，但失败轮同样留痕（同一条执行路径）。"""
     import api.chat as chat_module

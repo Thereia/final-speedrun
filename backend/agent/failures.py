@@ -13,7 +13,8 @@
 对外只暴露三个码（ADR-002 切片三 B1 的契约）：
 
     upstream_error     上游模型服务返回错误（5xx / 连接失败 / 鉴权失败 …）
-    upstream_timeout   上游超时（含未来用 asyncio.timeout 包出来的 TimeoutError）
+    upstream_timeout   上游超时（含未来用 asyncio.timeout 包出来的 TimeoutError，
+                       以及客户端自己的 DeadlineExceeded：用户看到的都是「等太久了」）
     internal           本进程内的异常（节点 bug、数据库、序列化 …）
 
 判断顺序必须是「先超时、再上游、最后内部」：httpx.ReadTimeout 是 httpx 模块的
@@ -21,6 +22,8 @@
 """
 
 from __future__ import annotations
+
+from exceptions import DeadlineExceeded, UpstreamError
 
 ERROR_CODE_UPSTREAM = "upstream_error"
 ERROR_CODE_UPSTREAM_TIMEOUT = "upstream_timeout"
@@ -101,6 +104,18 @@ def _exception_chain(exc: BaseException, depth: int = 3) -> list[BaseException]:
 
 def _classify_single(exc: BaseException) -> str | None:
     """单个异常的分类；认不出来返回 None，交给链上的下一层。"""
+    if isinstance(exc, DeadlineExceeded):
+        # 我们自己的预算到点：是「等太久了」，不是「上游回错了」。它继承
+        # AppException，既不是内建 TimeoutError 也不属于任何上游模块，不在链上
+        # 单认一次就会按 __cause__ 落进两种错桶——调用前就没时间时 cause 为空，
+        # 用户看到「处理时出现内部错误」（把超时说成我们的 bug）；重试耗尽才超时
+        # 时 cause 是 SDK 异常，用户被建议去「检查服务」而不是「重试」。
+        return ERROR_CODE_UPSTREAM_TIMEOUT
+    if isinstance(exc, UpstreamError):
+        # 客户端抛给业务层的唯一「上游坏了」类型：类型本身就是结论，不用翻 cause。
+        # 形状校验用尽时 cause 是 ValueError（上游回了个没有 choices 的响应），
+        # 只看 cause 会把「上游协议坏了」说成「我们的 bug」。
+        return ERROR_CODE_UPSTREAM
     if isinstance(exc, TimeoutError):
         return ERROR_CODE_UPSTREAM_TIMEOUT
     module = type(exc).__module__.split(".", 1)[0]

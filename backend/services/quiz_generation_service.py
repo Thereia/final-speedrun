@@ -45,8 +45,10 @@ from config import create_zhipu_client, get_chat_client
 from domain import FILE_CATEGORY_EXAM, FILE_CATEGORY_MATERIAL
 from exceptions import (
     BadRequestError,
+    DeadlineExceeded,
     NotFoundException,
     PermissionException,
+    UpstreamError,
     ValidationError,
 )
 from llm.policy import call_with_policy
@@ -945,7 +947,13 @@ class QuizGenerationService:
                     topic=topic,
                     session_context=context,
                 )
-            except ValidationError as exc:
+            except (ValidationError, UpstreamError, DeadlineExceeded) as exc:
+                # 三个都要接住：模型回了不成形的 JSON（ValidationError）、网关 429/5xx
+                # 用尽重试（UpstreamError）、预算到点（DeadlineExceeded）。少接一个，
+                # 一次限流就从「已降级」变成整张卡 0 道题。
+                #
+                # 为什么不写 except Exception：那样数据库错、编程错也会被吃成
+                # 「已降级」，真 bug 变成界面上的一句提示。
                 logger.error(
                     "quiz_knowledge_points_failed",
                     set_id=str(set_id),

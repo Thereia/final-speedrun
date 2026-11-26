@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field
 from agent import events
 from agent.failures import error_code_for, failure_message
 from auth.dependencies import get_current_user
+from exceptions import DeadlineExceeded, UpstreamError
 from services.chat_service import (
     ChatTurn,
     default_graph as graph,  # 模块级持有，测试可整体替换
@@ -137,6 +138,13 @@ async def chat(
             preferences=preferences,
             scheduler=scheduler,
         )
+    except (UpstreamError, DeadlineExceeded) as e:
+        # 上游故障：状态码按异常类型走（503 / 504），正文仍是统一失败说明。
+        # 不能让它落进下面的 `except HTTPException: raise`——那会把 policy 拼进去的
+        # 上游报文（`str(exc)[:200]`，经常是整段 JSON）当 message 渲染给用户，
+        # 而改前这条路是 failure_message 洗过的。
+        logger.error("chat_failed", error=str(e), notebook_id=notebook_id)
+        raise HTTPException(status_code=e.status_code, detail=failure_message(e)) from e
     except HTTPException:
         # 401 / 403 / 404 等业务异常自带 status 与 envelope，不能被折叠成 500
         raise

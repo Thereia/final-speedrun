@@ -68,6 +68,49 @@ def test_failure_message_for_timeout_is_generic():
 
     assert text == "生成失败：上游响应超时，请稍后重试"
 
+
+def test_upstream_error_is_an_upstream_error_even_when_caused_by_shape():
+    """客户端抛出的 UpstreamError 本身就是结论，不用翻 cause。
+
+    形状校验用尽（上游回了个没有 choices 的响应）时 cause 是 ValueError，
+    只看 cause 会让用户看到「处理时出现内部错误」——把上游协议坏了说成我们的 bug。
+    """
+    from exceptions import UpstreamError
+
+    try:
+        try:
+            raise ValueError("上游返回的 choices 为空")
+        except Exception as shape:
+            raise UpstreamError("chat 调用失败（已尝试 3 次）：choices 为空") from shape
+    except UpstreamError as wrapped:
+        assert error_code_for(wrapped) == ERROR_CODE_UPSTREAM
+        assert failure_message(wrapped) == "生成失败：上游服务返回错误，请稍后重试"
+
+
+def test_deadline_exceeded_is_a_timeout_not_an_internal_error():
+    """客户端自己的预算到点（DeadlineExceeded）→ upstream_timeout。
+
+    改前它不属于上游模块也不继承内建 TimeoutError，链上认不出来：预算在调用前
+    就没了（cause 为空）落进 internal，用户看到「处理时出现内部错误」——把
+    「等太久了」说成我们的 bug；重试耗尽才超时（cause 是 SDK 异常）又被判成
+    upstream_error，建议从「重试」变成「检查服务」。两种都是错标签。
+    """
+    from exceptions import DeadlineExceeded
+
+    # 预算在第一次调用前就没了：cause 为空
+    bare = DeadlineExceeded("chat_stream 调用超出时间预算（已尝试 0 次，剩余 -0.30s）")
+    assert error_code_for(bare) == ERROR_CODE_UPSTREAM_TIMEOUT
+    assert failure_message(bare) == "生成失败：上游响应超时，请稍后重试"
+
+    # 重试耗尽才超时：cause 是 SDK 异常，仍要按超时报
+    try:
+        try:
+            raise httpx.ConnectError("boom")
+        except Exception as upstream:
+            raise DeadlineExceeded("chat_stream 调用超出时间预算") from upstream
+    except DeadlineExceeded as wrapped:
+        assert error_code_for(wrapped) == ERROR_CODE_UPSTREAM_TIMEOUT
+
 def test_error_code_follows_explicit_cause():
     """显式 from 链：节点把上游异常包一层，仍按上游分类。"""
     import httpx

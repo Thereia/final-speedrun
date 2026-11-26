@@ -925,6 +925,116 @@ async def test_knowledge_point_failure_degrades_instead_of_failing_the_set(
             await cleanup_user(db, user)
 
 
+def _rate_limited_chat(quiz_calls: list[int]):
+    """真 ChatClient + MockTransport：提炼的请求一律 429，出题的请求回 JSON。
+
+    为什么用真客户端而不是替身：这条用例要钉的正是「网关 429 用尽重试之后抛哪种
+    异常」，替身抛什么由用例自己决定，测不出异常族换了之后业务分支还接不接得住。
+    """
+    import httpx
+
+    from llm.chat import ChatClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        prompt = json.loads(request.content)["messages"][0]["content"]
+        if "knowledge_points" in prompt:
+            return httpx.Response(429, json={"error": {"message": "限流"}})
+        quiz_calls.append(1)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": QUIZ_JSON},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    return ChatClient(
+        base_url="https://provider.invalid/v1",
+        api_key="test-key",
+        model="test-model",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_knowledge_point_rate_limit_degrades_instead_of_failing_the_set(
+    monkeypatch, capfd
+):
+    """提炼被网关一直 429 → 重试用尽后仍**降级**，套卡 completed +「已降级」。
+
+    改前红：`prepare_quiz_sources` 只 `except ValidationError`，而 429 重试用尽后
+    冒上来的是 UpstreamError（改前是 openai.APIStatusError），于是整张卡 failed、
+    0 道题——比改造前更糟（改造前这条 429 还能降级）。
+    """
+    from llm import policy
+
+    user = unique_user("t_qm_429_degrade")
+    async with make_db() as db:
+        try:
+            notebook_id = await _notebook(db, user)
+            file_id = await _seed_file(
+                db,
+                user_id=user,
+                notebook_id=notebook_id,
+                filename="Chapter 03--词法分析.pdf",
+                chunks=[
+                    ("正则表达式到 NFA 的 Thompson 构造", 2, True),
+                    ("DFA 最小化：划分等价类", 5, True),
+                ],
+            )
+
+            quiz_calls: list[int] = []
+            monkeypatch.setattr(
+                module, "get_chat_client", lambda: _rate_limited_chat(quiz_calls)
+            )
+            monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
+            # 退避不真睡：这条用例只关心「重试用尽之后业务层接不接得住」
+            monkeypatch.setattr(policy, "_sleep", lambda _seconds: None)
+
+            sets = QuizSetService(session_factory=db)
+            created = await sets.create(
+                notebook_id=notebook_id,
+                user_id=user,
+                requested_count=2,
+                difficulty="medium",
+                source="material",
+                file_ids=[file_id],
+            )
+            set_id = created["id"]
+
+            worker = QuizGenerationWorker(
+                session_factory=db,
+                sets=sets,
+                generation=QuizGenerationService(session_factory=db),
+            )
+            await worker.process_quiz_set(set_id)
+
+            row = (
+                await fetch_all(
+                    db,
+                    "SELECT status, generated_count, error_message FROM quiz_sets "
+                    "WHERE id = :id",
+                    {"id": uuid.UUID(set_id)},
+                )
+            )[0]
+            assert row["status"] == "completed"
+            assert row["generated_count"] == 2
+            assert row["error_message"] == "知识点提炼失败，已降级"
+            assert "quiz_knowledge_points_degraded" in capfd.readouterr().out
+        finally:
+            await cleanup_user(db, user)
+
+
 # ==========================================================================
 # 纯函数：轮流出题计划 / 知识点归一 / 会话上下文
 # ==========================================================================
