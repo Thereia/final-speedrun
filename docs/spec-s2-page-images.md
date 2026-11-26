@@ -24,12 +24,12 @@
 | 5 | 怎么挂页码 | 图属于（文件, 页），不挂 chunk；`page_images` 一页多行 | 探针实测一页最多 23 次引用（第4章 p70），过滤后本单仍有一页 13 张；一页还可能多个块 |
 | 6 | 入库顺序 | 抽图在**解析阶段**（同一个打开着的 doc）、落盘在**写库之前**、单页失败降级不失败整份 | 顺序反了就是「行在、盘上没有」的静默 404 |
 | 7 | 前端 | **做一个最小展示**：原文预览页头写「第 N 页 · 2 张图」，只读不点开 | 不做的话这个事实对用户和验收都不可见（§10） |
-| 8 | 迁移 | **022**，纯加法，可重复执行 | 021 已被 S1 占用 |
+| 8 | 迁移 | **023**，纯加法，可重复执行 | 021 被 S1 占用、**022 被 Q1 占用（先到先得，Q1 先合）** |
 | 9 | 老文件 | **本单不回填**，留给 S4 重切 | 回填要重开 26 份 PDF、写 15MB 图，而 S4 本来就要整份重切 |
 
 ---
 
-## 3. 迁移 022（纯加法，可重复执行）
+## 3. 迁移 023（纯加法，可重复执行）
 
 > **评审后补：依赖必须锁版本。** 本单所有实测都在 `pymupdf 2.1`（MuPDF 1.28.6）上做的；
 > `requirements.txt` 现在是 `PyMuPDF>=1.24.0`，只设下限。代码是 `import pymupdf as fitz`（2.x 入口），
@@ -65,13 +65,13 @@ ALTER TABLE files ADD COLUMN IF NOT EXISTS image_extraction_version smallint;
 - **为什么存 `source_width/source_height`**：评审指出 §8「将来凭 source/width/height 筛重抽」是空话——
   `width/height` 存的是**缩略后**的尺寸（长边 >512 已被 clamp），源分辨率信息丢了，筛不出"哪些该重抽高清"。
   加这两列是纯元数据、零渲染成本，把「重抽锚点」从空话变成真凭据。
-- **部署顺序**：先跑 022，再起新代码。`models.py` 里有的表/列、库里没有，任何 `SELECT page_images` / `SELECT files` 都会 `UndefinedTable` / `UndefinedColumn`；`create_all` 只补表不补列。
+- **部署顺序**：先跑 023，再起新代码。`models.py` 里有的表/列、库里没有，任何 `SELECT page_images` / `SELECT files` 都会 `UndefinedTable` / `UndefinedColumn`；`create_all` 只补表不补列。
 
 用法（先备份，再执行）：
 
 ```
 cd backend
-.venv\Scripts\python.exe migrations/022_page_images.py
+.venv\Scripts\python.exe migrations/023_page_images.py
 ```
 
 ---
@@ -383,7 +383,7 @@ Chapter 03--词法分析.pdf    第 12 页 · 2 张图        ×
 
 | 用例 | 断言 |
 |---|---|
-| 迁移 022 幂等 | 连跑两次，第二次 `columns`/`tables` 报告为空 |
+| 迁移 023 幂等 | 连跑两次，第二次 `columns`/`tables` 报告为空 |
 | `page_images` 与 `models.py` 逐列对齐 | 走 `create_all` 的新库与走迁移的老库得到同一套列与索引名（照 `test_generation_runs.py` 的做法） |
 | 落盘路径 | 抽完一份 PDF，`uploads/files/pages/{file_id}/` 下文件名与库里 `(page_number, image_index, ext)` 一一对应，数量相等；直存的 PNG 扩展名是 `.png` 而不是 `.jpg` |
 | 删除 | 从笔记本删掉唯一引用 → `page_images` 行、图目录、原文件三者都没了；还有别的引用时三者都在 |
@@ -417,7 +417,7 @@ Chapter 03--词法分析.pdf    第 12 页 · 2 张图        ×
 
 ## 14. 提交顺序
 
-1. **c1** 迁移 022 + `models.py`（`PageImage` + `files.image_extraction_version`）+ 建表/迁移对齐用例
+1. **c1** 迁移 023 + `models.py`（`PageImage` + `files.image_extraction_version`）+ 建表/迁移对齐用例
 2. **c2** `parsers/pdf_images.py`（三条路线 + 两条过滤 + 缩略 + 失败降级）与 `ParsedDocument.images`，纯单测（夹具页：整页位图 / 页内小图 / 纯矢量 / 88 页同背景 / 无图）
 3. **c3** `PDFParser` 两个入口接上抽图 + `FileIngestionService` 落盘与写库 + 解析改 `to_thread`
 4. **c4** 存储与删除：`file_store.py` 的 `page_image_dir` / `write_page_images` / `remove_file_artifacts` / 孤儿清扫，两个删除入口改调用
