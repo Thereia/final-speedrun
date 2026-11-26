@@ -655,6 +655,9 @@ class UserQuizHistory(Base):
     两个旧 FK 留空；旧行（016 回填过的）两者都有。约束是「三者至少有一个」，
     与迁移里的 user_quiz_history_has_quiz 一致。
     attempt_number 由后端自动计算，每次重做递增（不由前端传入）。
+
+    024 起，「作答」与「判出对错」可以分开：`judge_status` 不是 `done` 的行
+    `is_correct` 为 NULL，所有正确率统计都只认 `done` 的那些行。
     """
     __tablename__ = "user_quiz_history"
 
@@ -689,9 +692,19 @@ class UserQuizHistory(Base):
     )
     # 答题内容
     user_answer = Column(Text, nullable=False)
-    correct_answer = Column(Text, nullable=False)
-    # 结果
-    is_correct = Column(Boolean, nullable=False)
+    # 简答题可能没有可逐字比对的标准答案串（Q4 由模型读参考要点判卷），这时留 NULL
+    correct_answer = Column(Text, nullable=True)
+    # 结果：判卷是异步的，`pending` / `failed` 的行还没有对错，`is_correct` 为 NULL
+    is_correct = Column(Boolean, nullable=True)
+    # 判卷状态机：pending → done（判成）/ failed（判卷失败，可重判）。
+    # 默认 'done' 就是 024 之前的老数据语义：那些行都是提交时当场判的，无「未判」态。
+    # server_default 与 024 迁移的 `DEFAULT 'done'` 逐字一致：老库走迁移、新库走
+    # create_all，两条路必须得到同一个默认值。
+    judge_status = Column(
+        String(10), nullable=False, default="done", server_default="done"
+    )
+    judge_reason = Column(Text, nullable=True)  # 判卷理由
+    judge_confidence = Column(SmallInteger, nullable=True)  # 0-100，判卷自报把握
     # 时间数据
     time_spent_seconds = Column(Integer, nullable=False)
     attempt_number = Column(Integer, nullable=False)  # 第 1、2、3... 次做

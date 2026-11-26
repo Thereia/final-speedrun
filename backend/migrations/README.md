@@ -5,7 +5,7 @@
 ## 两种库
 
 - **新库 / 清库重建**：不要跑这些脚本。启动后端时 `init_db()` 的 `create_all` 会直接按 `storage/models.py` 建好当前形状。
-- **已有数据的旧库**：从 001 起按序跑到 **021**。**011 之前必须备份**（例如 `CREATE DATABASE final_speedrun_backup … TEMPLATE final_speedrun`）。
+- **已有数据的旧库**：从 001 起按序跑到 **024**。**011 之前必须备份**（例如 `CREATE DATABASE final_speedrun_backup … TEMPLATE final_speedrun`）。
 
 **019 / 020 必须先跑迁移再起新代码。** `models.py` 里有列、库里没有，任何 `SELECT quiz_sets` / `INSERT INTO quizzes` 都会 `UndefinedColumn`；`create_all` 只补表不补列。测试库就是共享库，跑 `-m integration` 之前也要先把 020 应用过去。
 
@@ -26,6 +26,9 @@
 | 019 | 幂等 | 租约：`quiz_sets` 加 `owner` / `lease_token` / `lease_expires_at` / `lease_reclaims` / `next_visible_at` / `manual_next_visible_at`。六列全可空，一行 UPDATE 都没有，NULL 按「无限久以前」读 |
 | 020 | 幂等，**含一条回填 UPDATE** | 题目加逻辑位置 `quizzes.slot`（可空）+ `ux_quizzes_set_slot` 唯一索引 + 非负 CHECK；把已有题目按 `(created_at, id)` 回填成 `0 … n-1`。重复执行回填 0 行 |
 | 021 | 幂等 | 结构：`chunks.section_idx` / `heading_path`、`files.chunker_version` / `structure_source`。四列纯加法、不回填（老行留 NULL，读侧当「没有节」） |
+| 022 | 幂等 | 出题重设：`quiz_set_knowledge_points.section_idx`、`quizzes.explanation`、`quiz_sets.quiz_types`（三列加列，老行留 NULL 或走列默认） |
+| 023 | 幂等 | 页图：建 `page_images`；`files.image_extraction_version`（老数据留 NULL = 没抽过） |
+| 024 | 幂等 | 判卷口径：`user_quiz_history` 加 `judge_status`（默认 `done`）/ `judge_reason` / `judge_confidence`，并放松 `is_correct` / `correct_answer` 的 NOT NULL（未判时 `is_correct` 为 NULL） |
 
 ## 011 之后不要重跑 006/007/008
 
