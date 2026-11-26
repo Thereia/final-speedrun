@@ -23,6 +23,11 @@ const props = defineProps<{
   quizType: QuizType
   /** 第几题（从 1 开始），只用于显示 */
   index: number
+  /**
+   * 这题对应的知识点短语（由页面按 `knowledge_point_id` 查好传进来）。
+   * null 就是没有：题目照旧显示，不多一行灰字。
+   */
+  knowledgePoint?: string | null
 }>()
 
 const emit = defineEmits<{ answered: [] }>()
@@ -90,6 +95,10 @@ function retry(): void {
       <span class="quiz-set-question__index">第 {{ index }} 题</span>
       <span class="quiz-set-question__tag">{{ difficultyLabel(question.difficulty) }}</span>
       <span class="quiz-set-question__tag">{{ isChoice ? '选择题' : '填空题' }}</span>
+      <!-- 这一题考的是哪个知识点：小字，缺了就不显示（老套卡没有） -->
+      <span v-if="props.knowledgePoint" class="quiz-set-question__kp">
+        {{ props.knowledgePoint }}
+      </span>
     </header>
 
     <p class="quiz-set-question__text">{{ question.question }}</p>
@@ -182,6 +191,12 @@ function retry(): void {
   color: var(--color-text-muted);
   font-size: 11px;
   line-height: 1.55;
+}
+
+/* 知识点短语：比标签还轻一档，只在扫题时提供「这题考点」的定位 */
+.quiz-set-question__kp {
+  color: var(--color-text-faint);
+  font-size: 11px;
 }
 
 .quiz-set-question__text {

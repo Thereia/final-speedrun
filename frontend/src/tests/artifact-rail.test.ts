@@ -239,6 +239,47 @@ describe('产物区：生成', () => {
     expect(wrapper.get('.artifact-rail__error').text()).toContain('笔记本上没有可用资料')
     expect(wrapper.find('.artifact-rail__card--generating').exists()).toBe(false)
   })
+
+  it('生成表单里的资料来自当前笔记本（默认全选，取消一份就只提交剩下那份）', async () => {
+    quizSetsApi.createQuizSet.mockResolvedValue(
+      set({ id: 'set-new', status: 'pending', generated_count: 0, completed_at: null }),
+    )
+
+    const { wrapper } = mountRail()
+    await flushPromises()
+    // 笔记本详情里的文件是唯一来源（不再额外拉一次接口）
+    useNotebooksStore().currentNotebook = {
+      notebook_id: 'nb-1',
+      title: '编译原理复习',
+      created_at: '2026-11-25T10:00:00Z',
+      files: [
+        { file_id: 'f-lex', title: 'Chapter 02--词法分析.pdf', doc_type: 'pdf', chunk_count: 8, added_at: '2026-11-25T10:00:00Z' },
+        { file_id: 'f-parse', title: 'Chapter 03--语法分析.pdf', doc_type: 'pdf', chunk_count: 6, added_at: '2026-11-25T10:00:00Z' },
+      ],
+    }
+    await flushPromises()
+
+    await wrapper.get('.artifact-rail__head .artifact-rail__generate').trigger('click')
+    await flushPromises()
+
+    const boxes = Array.from(
+      document.querySelectorAll<HTMLInputElement>('.quiz-generate__file-input'),
+    )
+    expect(boxes.map((node) => node.dataset.fileId)).toEqual(['f-lex', 'f-parse'])
+    expect(boxes.every((node) => node.checked)).toBe(true)
+
+    boxes[1]!.click()
+    await flushPromises()
+    el<HTMLButtonElement>('.quiz-generate__confirm').click()
+    await flushPromises()
+
+    expect(quizSetsApi.createQuizSet).toHaveBeenCalledWith('nb-1', {
+      count: 5,
+      difficulty: 'medium',
+      source: 'material',
+      fileIds: ['f-lex'],
+    })
+  })
 })
 
 describe('产物区：卡片操作打对接口', () => {

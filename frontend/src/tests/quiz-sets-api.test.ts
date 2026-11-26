@@ -117,6 +117,44 @@ describe('POST /quiz-sets', () => {
     // 建完就是 pending：前端立刻渲染灰卡，不等生成
     expect(created.status).toBe('pending')
   })
+
+  it('选了资料与方向就带上 file_ids / topic', async () => {
+    http.post.mockResolvedValue({ data: { ...RAW_SET } })
+
+    await createQuizSet('nb-1', {
+      count: 3,
+      difficulty: 'hard',
+      source: 'material',
+      fileIds: ['f-lex', 'f-parse'],
+      topic: '第 3 章 LR 分析',
+    })
+
+    expect(http.post).toHaveBeenCalledWith('/quiz-sets', {
+      notebook_id: 'nb-1',
+      requested_count: 3,
+      difficulty: 'hard',
+      source: 'material',
+      file_ids: ['f-lex', 'f-parse'],
+      topic: '第 3 章 LR 分析',
+    })
+  })
+
+  it('约定：省略 file_ids 与空数组同义（= 全部可用资料），所以空数组一律不发', async () => {
+    http.post.mockResolvedValue({ data: { ...RAW_SET } })
+
+    await createQuizSet('nb-1', {
+      count: 2,
+      difficulty: 'easy',
+      source: 'past_exam',
+      fileIds: [],
+      // 空串也不该出现：留空就是「按整份资料覆盖」
+      topic: '   ',
+    })
+
+    const body = http.post.mock.calls[0]?.[1] as Record<string, unknown>
+    expect('file_ids' in body).toBe(false)
+    expect('topic' in body).toBe(false)
+  })
 })
 
 describe('GET /quiz-sets/{id}', () => {
@@ -199,6 +237,76 @@ describe('GET /quiz-sets/{id}', () => {
       data: { ...RAW_SET, quizzes: [{ id: 'q-1', question: '题干', options: null }] },
     })
     await expect(getQuizSet('set-1')).rejects.toThrow('stats')
+  })
+
+  it('知识点与每题的 knowledge_point_id 读得出来', async () => {
+    http.get.mockResolvedValue({
+      data: {
+        ...RAW_SET,
+        quizzes: [
+          { id: 'q-1', question: '题干一', options: null, knowledge_point_id: 'kp-1' },
+          { id: 'q-2', question: '题干二', options: null },
+        ],
+        knowledge_points: [
+          { id: 'kp-1', file_id: 'f-parse', page: 3, chapter: '语法分析', point: 'LL(1) 判定条件' },
+          // 页码可能没有（DOCX）：null 就是 null，不编一个 0
+          { id: 'kp-2', file_id: 'f-lex', page: null, chapter: '词法分析', point: '正规式到 NFA' },
+        ],
+        stats: { total: 2, attempted: 0, correct: 0, accuracy: 0 },
+      },
+    })
+
+    const detail = await getQuizSet('set-1')
+
+    expect(detail.knowledge_points).toHaveLength(2)
+    expect(detail.knowledge_points[0]).toEqual({
+      id: 'kp-1',
+      file_id: 'f-parse',
+      page: 3,
+      chapter: '语法分析',
+      point: 'LL(1) 判定条件',
+    })
+    expect(detail.knowledge_points[1]?.page).toBeNull()
+    expect(detail.quizzes[0]?.knowledge_point_id).toBe('kp-1')
+    // 没挂知识点的题：null，不是 undefined（模板里少一层判断）
+    expect(detail.quizzes[1]?.knowledge_point_id).toBeNull()
+  })
+
+  it('知识点是增强字段：缺失 / 脏数据只降级，不抛错（与 stats 的处理相反）', async () => {
+    http.get.mockResolvedValue({
+      data: {
+        ...RAW_SET,
+        quizzes: [{ id: 'q-1', question: '题干', options: null }],
+        // 老套卡根本没有这个字段
+        stats: { total: 1, attempted: 0, correct: 0, accuracy: 0 },
+      },
+    })
+    expect((await getQuizSet('set-1')).knowledge_points).toEqual([])
+
+    http.get.mockResolvedValueOnce({
+      data: {
+        ...RAW_SET,
+        quizzes: [{ id: 'q-1', question: '题干', options: null }],
+        knowledge_points: [
+          // 没有短语 / 不是对象 / 整条不是数组：都跳过，不让一块坏数据白屏
+          { id: 'kp-1', chapter: '语法分析' },
+          'oops',
+          null,
+        ],
+        stats: { total: 1, attempted: 0, correct: 0, accuracy: 0 },
+      },
+    })
+    expect((await getQuizSet('set-1')).knowledge_points).toEqual([])
+
+    http.get.mockResolvedValueOnce({
+      data: {
+        ...RAW_SET,
+        quizzes: [{ id: 'q-1', question: '题干', options: null }],
+        knowledge_points: { id: 'kp-1' },
+        stats: { total: 1, attempted: 0, correct: 0, accuracy: 0 },
+      },
+    })
+    expect((await getQuizSet('set-1')).knowledge_points).toEqual([])
   })
 })
 

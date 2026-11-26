@@ -5,17 +5,26 @@ let dialogIdSeed = 0
 
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
+import type { NotebookFile } from '../../api/notebooks'
 import type { CreateQuizSetOptions, QuizSetSource } from '../../api/quiz-sets'
 import type { QuizDifficulty } from '../../api/quizzes'
 import { QUIZ_SET_MAX_COUNT, QUIZ_SET_MIN_COUNT } from '../../stores/quizSets'
 
 /**
- * 生成试题集表单：只有「数量 / 难度 / 来源」三项（§4 的 POST /quiz-sets 入参）。
+ * 生成试题集表单：数量 / 难度 / 来源 + 资料多选 + 可选方向。
  *
  * 用「来源」而不是「类型」：合表后题目不再分类，课件题 / 试卷题的区别落在套卡上；
  * 少了这一项就永远生成不出试卷题，那条路径等于死的。
+ *
+ * 「资料」这一项只管这一次出题用哪几份（§2.1）：它和右栏那份 `is_enabled`
+ * （问答检索范围）是两套勾选，不能复用——为出题取消勾选不该连带改掉问答范围。
  */
-const props = defineProps<{ open: boolean; submitting: boolean }>()
+const props = defineProps<{
+  open: boolean
+  submitting: boolean
+  /** 当前笔记本的文件（未按来源过滤）：表单自己按「来源」筛出这次能选的那一批 */
+  files?: NotebookFile[]
+}>()
 const emit = defineEmits<{ confirm: [options: CreateQuizSetOptions]; cancel: [] }>()
 
 interface Option<T> {
@@ -42,6 +51,63 @@ const titleId = `${uid}-title`
 const count = ref<number>(DEFAULT_COUNT)
 const difficulty = ref<QuizDifficulty>('medium')
 const source = ref<QuizSetSource>('material')
+/** 可选方向：空串 = 按整份资料覆盖（提交时不带 topic） */
+const topic = ref('')
+
+/**
+ * 勾选状态存**没勾的**那几个，而不是勾了的。
+ *
+ * 「默认全选」于是不需要初始化动作：一个空集合就是全选，晚到的文件也自动算上；
+ * 只有用户主动取消才往里加一条。反过来存「已选」，打开时就要把当时的文件抄一遍，
+ * 文件晚到或换来源时还得重抄，容易抄漏。
+ */
+const deselectedIds = ref<string[]>([])
+
+/** 本次来源对应的文件：试卷只列 exam，课件列其余（与 FilePanel / 产物区同一口径） */
+const candidates = computed<NotebookFile[]>(() => {
+  const files = props.files ?? []
+  return source.value === 'past_exam'
+    ? files.filter((file) => file.category === 'exam')
+    : files.filter((file) => file.category !== 'exam')
+})
+
+/**
+ * 有切片才能出题。现有「笔记本详情」只给 `chunk_count`，看不到 embedding 是否回填，
+ * 所以这里只能拦住「根本没有切片」这一种；向量缺失由后端 400 兜底（§2.2 规则 5）。
+ *
+ * 只对课件判定：试卷走「读卷 → 仿写」，本来就整份不切片
+ * （库里试卷的 chunk_count 一直是 0），照抄这条会把整条试卷路径锁死。
+ */
+function isUsable(file: NotebookFile): boolean {
+  if (source.value === 'past_exam') {
+    return true
+  }
+  return Number(file.chunk_count) > 0
+}
+
+/** 这批里真正能出题的 id：提交只带它们，禁用项永远进不了 file_ids */
+const usableIds = computed(() =>
+  candidates.value.filter((file) => isUsable(file)).map((file) => file.file_id),
+)
+
+function isSelected(fileId: string): boolean {
+  return !deselectedIds.value.includes(fileId)
+}
+
+/**
+ * 勾选框显示状态 = 能出题 且 没被取消。
+ * 不可用的文件必须显示成未勾：显示「勾上了但灰着」会让人以为它也算在这次范围里，
+ * 而它其实进不了 file_ids。
+ */
+function checkedOf(file: NotebookFile): boolean {
+  return isUsable(file) && isSelected(file.file_id)
+}
+
+function toggle(fileId: string, event: Event): void {
+  const checked = (event.target as HTMLInputElement).checked
+  const rest = deselectedIds.value.filter((id) => id !== fileId)
+  deselectedIds.value = checked ? rest : [...rest, fileId]
+}
 
 /**
  * 输入框里可能是空串或超界值（用户正在打字），提交时再夹到区间，
@@ -59,12 +125,25 @@ function onConfirm(): void {
   if (props.submitting) {
     return
   }
+  const picked = usableIds.value.filter(isSelected)
+  // 契约（§2.1）：`file_ids` 省略或空数组都等于「该来源下全部已启用课件」。
+  // 既然同义就只留一种写法：全选不传（后端走默认路径），一份都不勾按契约也是
+  // 「全部可用资料」，同样不传——绝不发一个会被读成「什么都没选」的空数组。
+  const fileIds =
+    picked.length === 0 || picked.length === usableIds.value.length ? undefined : picked
   emit('confirm', {
     count: normalizedCount.value,
     difficulty: difficulty.value,
     source: source.value,
+    ...(fileIds ? { fileIds } : {}),
+    ...(topic.value.trim() ? { topic: topic.value.trim() } : {}),
   })
 }
+
+// 换来源就是换一批文件：上一批的取消勾选不该跟过来（新一批默认全选）
+watch(source, () => {
+  deselectedIds.value = []
+})
 
 // 每次打开都回到默认值：上次关掉时的选择不该偷偷留着
 watch(
@@ -76,6 +155,8 @@ watch(
     count.value = DEFAULT_COUNT
     difficulty.value = 'medium'
     source.value = 'material'
+    topic.value = ''
+    deselectedIds.value = []
     void nextTick(() => {
       const input = document.getElementById(`${uid}-count`)
       if (input instanceof HTMLInputElement) {
@@ -138,6 +219,41 @@ watch(
             {{ option.label }}
           </button>
         </div>
+
+        <label class="quiz-generate__label" :for="`${uid}-topic`">方向（可选）</label>
+        <input
+          :id="`${uid}-topic`"
+          v-model="topic"
+          class="quiz-generate__topic"
+          type="text"
+          placeholder="第 3 章 LR 分析"
+        />
+
+        <span class="quiz-generate__label">资料</span>
+        <ul v-if="candidates.length > 0" class="quiz-generate__files" role="group" aria-label="资料">
+          <li v-for="file in candidates" :key="file.file_id" class="quiz-generate__file">
+            <label class="quiz-generate__file-label">
+              <input
+                type="checkbox"
+                class="quiz-generate__file-input"
+                :data-file-id="file.file_id"
+                :checked="checkedOf(file)"
+                :disabled="!isUsable(file)"
+                @change="toggle(file.file_id, $event)"
+              />
+              <span class="quiz-generate__file-title">{{ file.title }}</span>
+            </label>
+            <span v-if="!isUsable(file)" class="quiz-generate__file-reason">
+              该文件没有切片，无法出题
+            </span>
+          </li>
+        </ul>
+        <p v-else class="quiz-generate__note">
+          {{ source === 'past_exam' ? '这个笔记本还没有试卷资料' : '这个笔记本还没有课件资料' }}
+        </p>
+        <p v-if="candidates.length > 0" class="quiz-generate__note">
+          默认全选；一份都不勾等于用全部可用资料出题。
+        </p>
 
         <div class="quiz-generate__actions">
           <button type="button" class="quiz-generate__button" @click="emit('cancel')">
@@ -210,6 +326,74 @@ watch(
 .quiz-generate__count:focus {
   border-color: var(--color-accent);
   outline: none;
+}
+
+.quiz-generate__topic {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-bg);
+  color: var(--color-text);
+  font-size: var(--font-size-ui);
+}
+
+.quiz-generate__topic:focus {
+  border-color: var(--color-accent);
+  outline: none;
+}
+
+/* 资料可能十几份：给个上限，弹层本身不要长到出屏（不做美化，只保证不挤爆） */
+.quiz-generate__files {
+  max-height: 148px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+}
+
+.quiz-generate__file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 3px 0;
+}
+
+.quiz-generate__file-label {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--font-size-ui);
+}
+
+.quiz-generate__file-input {
+  flex: none;
+  margin: 0;
+}
+
+.quiz-generate__file-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 禁用项：连标题一起压暗，别让人以为是漏了勾 */
+.quiz-generate__file-input:disabled + .quiz-generate__file-title {
+  color: var(--color-text-faint);
+}
+
+.quiz-generate__file-reason {
+  color: var(--color-text-faint);
+  font-size: var(--font-size-aux);
+}
+
+.quiz-generate__note {
+  margin: 6px 0 0;
+  color: var(--color-text-faint);
+  font-size: var(--font-size-aux);
+  line-height: 1.6;
 }
 
 .quiz-generate__row {

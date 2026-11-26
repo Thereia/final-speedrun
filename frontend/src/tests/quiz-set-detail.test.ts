@@ -47,6 +47,7 @@ function detail(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
         difficulty: 'medium',
         options: ['向前看符集合不同', '状态数不同'],
         latest_attempt: null,
+        knowledge_point_id: null,
       },
       {
         id: 'q-fill',
@@ -54,10 +55,13 @@ function detail(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
         difficulty: 'hard',
         options: null,
         latest_attempt: null,
+        knowledge_point_id: null,
       },
     ],
     // 已做 1 道、那道答对：正确率就是 1.0（1/1）
     stats: { total: 2, attempted: 1, correct: 1, accuracy: 1 },
+    // 知识点是增强字段：默认这份详情没有它（老套卡），要它的用例自己传
+    knowledge_points: [],
     ...patch,
   }
 }
@@ -274,6 +278,7 @@ describe('试题集页：刷新后仍是已答状态', () => {
             difficulty: 'medium',
             options: ['向前看符集合不同', '状态数不同'],
             latest_attempt: attempt(),
+            knowledge_point_id: null,
           },
           {
             id: 'q-fill',
@@ -281,6 +286,7 @@ describe('试题集页：刷新后仍是已答状态', () => {
             difficulty: 'hard',
             options: null,
             latest_attempt: null,
+            knowledge_point_id: null,
           },
         ],
       }),
@@ -313,6 +319,7 @@ describe('试题集页：刷新后仍是已答状态', () => {
             difficulty: 'medium',
             options: ['向前看符集合不同', '状态数不同'],
             latest_attempt: attempt(),
+            knowledge_point_id: null,
           },
         ],
       }),
@@ -347,6 +354,124 @@ describe('试题集页：刷新后仍是已答状态', () => {
     expect(quizzesApi.submitQuizAnswer.mock.calls[0]?.[2].answer).toBe('状态数不同')
     expect(first.get('.quiz-set-question__verdict').text()).toContain('答错了')
     expect(first.get('.quiz-set-question__facts').text()).toContain('第 3 次')
+  })
+})
+
+describe('试题集页：本套覆盖的知识点', () => {
+  /** 两个章节、三个知识点；题只挂了其中两个 */
+  const POINTS = [
+    { id: 'kp-1', file_id: 'f-parse', page: 3, chapter: '语法分析', point: 'LL(1) 判定条件' },
+    { id: 'kp-2', file_id: 'f-parse', page: 7, chapter: '语法分析', point: 'LR(1) 项目集闭包' },
+    { id: 'kp-3', file_id: 'f-lex', page: 12, chapter: '词法分析', point: '正规式到 NFA' },
+  ]
+
+  it('按章节分组列出短语，不显示页码', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({
+        knowledge_points: POINTS,
+        quizzes: [
+          {
+            id: 'q-choice',
+            question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+            difficulty: 'medium',
+            options: ['向前看符集合不同', '状态数不同'],
+            latest_attempt: null,
+            knowledge_point_id: 'kp-1',
+          },
+          {
+            id: 'q-fill',
+            question: '写出消除左递归的通用形式',
+            difficulty: 'hard',
+            options: null,
+            latest_attempt: null,
+            knowledge_point_id: null,
+          },
+        ],
+      }),
+    )
+    const wrapper = await mountPage()
+
+    const block = wrapper.get('[data-block="knowledge-points"]')
+    expect(block.get('.quiz-set-page__kps-title').text()).toBe('本套覆盖的知识点')
+
+    // 章节各一组，短语落在自己那一组下面
+    const groups = block.findAll('.quiz-set-page__kp-group')
+    expect(groups).toHaveLength(2)
+    expect(groups[0]?.get('.quiz-set-page__kp-chapter').text()).toBe('语法分析')
+    expect(groups[0]?.findAll('.quiz-set-page__kp-point').map((node) => node.text())).toEqual([
+      'LL(1) 判定条件',
+      'LR(1) 项目集闭包',
+    ])
+    expect(groups[1]?.get('.quiz-set-page__kp-chapter').text()).toBe('词法分析')
+    expect(groups[1]?.get('.quiz-set-page__kp-point').text()).toBe('正规式到 NFA')
+
+    // 页码跟着数据来了，但界面不显示（§5：不显示页码角标）
+    expect(block.text()).not.toContain('页')
+  })
+
+  it('有 knowledge_point_id 的题旁边显示短语，没挂的不显示', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({
+        knowledge_points: POINTS,
+        quizzes: [
+          {
+            id: 'q-choice',
+            question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+            difficulty: 'medium',
+            options: ['向前看符集合不同', '状态数不同'],
+            latest_attempt: null,
+            knowledge_point_id: 'kp-2',
+          },
+          {
+            id: 'q-fill',
+            question: '写出消除左递归的通用形式',
+            difficulty: 'hard',
+            options: null,
+            latest_attempt: null,
+            knowledge_point_id: null,
+          },
+        ],
+      }),
+    )
+    const wrapper = await mountPage()
+
+    const questions = wrapper.findAll('.quiz-set-question')
+    expect(questions[0]?.get('.quiz-set-question__kp').text()).toBe('LR(1) 项目集闭包')
+    expect(questions[1]?.find('.quiz-set-question__kp').exists()).toBe(false)
+  })
+
+  it('没有知识点时整块不渲染（老套卡没这份数据，页面照常）', async () => {
+    // 默认 fixture 就是 knowledge_points: []
+    const wrapper = await mountPage()
+
+    expect(wrapper.find('[data-block="knowledge-points"]').exists()).toBe(false)
+    // 题目照旧，没有多出来的小字
+    expect(wrapper.findAll('.quiz-set-question')).toHaveLength(2)
+    expect(wrapper.findAll('.quiz-set-question__kp')).toHaveLength(0)
+  })
+
+  it('题目挂了一个不存在的知识点时，只是不显示小字，不影响做题', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({
+        // 知识点清单里没有 kp-ghost（知识点被删 / 老数据），题目却还指着它
+        knowledge_points: [],
+        quizzes: [
+          {
+            id: 'q-choice',
+            question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+            difficulty: 'medium',
+            options: ['向前看符集合不同', '状态数不同'],
+            latest_attempt: null,
+            knowledge_point_id: 'kp-ghost',
+          },
+        ],
+      }),
+    )
+    const wrapper = await mountPage()
+
+    expect(wrapper.find('[data-block="knowledge-points"]').exists()).toBe(false)
+    expect(wrapper.findAll('.quiz-set-question__kp')).toHaveLength(0)
+    expect(wrapper.findAll('.quiz-set-question__option')).toHaveLength(2)
   })
 })
 
