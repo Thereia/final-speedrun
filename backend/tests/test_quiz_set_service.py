@@ -69,6 +69,20 @@ async def _set_status(db, set_id: str) -> str:
     )
 
 
+async def _claim(service: QuizSetService, set_id: str) -> int:
+    """认领一张卡并拿回令牌：收尾/计数写都必须带它（§6.4）。
+
+    收尾之前必须真的持有一次认领：`finish()` / `update_fields()` 的条件写要求
+    「status 仍是 running、令牌相同、租约没过期」。手工 `transition` 推成 running
+    的行没有租约，写不进去——这不是测试的麻烦，而是「没有租约就没有持有者」。
+    """
+    claim = await service.claim(
+        set_id, owner="test:1:aaaaaaaa", lease_seconds=60, auto_retry_limit=1
+    )
+    assert claim is not None, "这张卡本该可认领"
+    return claim["lease_token"]
+
+
 async def _add_quiz(db, set_id: str, question: str, answer: str = "答案") -> str:
     """直接塞一道题（重练/补全用不到 LLM，题行用 SQL 造更快也更明确）。"""
     from sqlalchemy import text
@@ -149,8 +163,11 @@ async def test_transition_rejects_illegal_edge_and_keeps_status():
                 await _create_set(db, service, await _notebook(db, user), user)
             )["id"]
 
-            assert await service.transition(set_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
-            assert await service.finish(set_id, generated_count=3, requested_count=3)
+            assert await service.transition(set_id, (QUIZ_SET_PENDING,), QUIZ_SET_COMPLETED) is False
+            token = await _claim(service, set_id)
+            assert await service.finish(
+                set_id, generated_count=3, requested_count=3, lease_token=token
+            )
             assert await _set_status(db, set_id) == QUIZ_SET_COMPLETED
 
             # 表外迁移：即便调用方自己把 completed 放进 allowed_from 也不放行
@@ -222,17 +239,18 @@ async def test_finish_picks_partial_and_failed_verdicts():
             partial_id = (
                 await _create_set(db, service, notebook_id, user, requested_count=3)
             )["id"]
-            await service.transition(partial_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+            partial_token = await _claim(service, partial_id)
             await service.finish(partial_id, generated_count=1, requested_count=3,
-                                 error_message="第 2/3 道题生成失败")
+                                 error_message="第 2/3 道题生成失败",
+                                 lease_token=partial_token)
             assert await _set_status(db, partial_id) == QUIZ_SET_PARTIAL
 
             failed_id = (
                 await _create_set(db, service, notebook_id, user, requested_count=3)
             )["id"]
-            await service.transition(failed_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+            failed_token = await _claim(service, failed_id)
             await service.finish(failed_id, generated_count=0, requested_count=3,
-                                 error_message="全部失败")
+                                 error_message="全部失败", lease_token=failed_token)
             assert await _set_status(db, failed_id) == QUIZ_SET_FAILED
         finally:
             await cleanup_user(db, user)
@@ -255,10 +273,11 @@ async def test_duplicate_copies_quizzes_without_touching_llm(monkeypatch):
             service = QuizSetService(session_factory=db)
             notebook_id = await _notebook(db, user)
             origin = await _create_set(db, service, notebook_id, user, requested_count=2)
-            await service.transition(origin["id"], (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+            origin_token = await _claim(service, origin["id"])
             await _add_quiz(db, origin["id"], "LL(1) 的判定条件？", "无左递归且无公共左因子")
             await _add_quiz(db, origin["id"], "第一范式要求什么？", "属性值原子")
-            await service.finish(origin["id"], generated_count=2, requested_count=2)
+            await service.finish(origin["id"], generated_count=2, requested_count=2,
+                                 lease_token=origin_token)
 
             clone = await service.duplicate(origin["id"], user)
 
@@ -359,10 +378,9 @@ async def test_fill_failures_only_accepts_retryable_states():
             completed_id = (
                 await _create_set(db, service, notebook_id, user, requested_count=1)
             )["id"]
-            await service.transition(
-                completed_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING
-            )
-            await service.finish(completed_id, generated_count=1, requested_count=1)
+            completed_token = await _claim(service, completed_id)
+            await service.finish(completed_id, generated_count=1, requested_count=1,
+                                 lease_token=completed_token)
             with pytest.raises(BadRequestError):
                 await service.fill_failures(completed_id, user)
         finally:
@@ -450,9 +468,10 @@ async def test_delete_cascades_quizzes_and_history():
             set_id = (
                 await _create_set(db, service, notebook_id, user, requested_count=1)
             )["id"]
-            await service.transition(set_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+            token = await _claim(service, set_id)
             quiz_id = await _add_quiz(db, set_id, "题")
-            await service.finish(set_id, generated_count=1, requested_count=1)
+            await service.finish(set_id, generated_count=1, requested_count=1,
+                                 lease_token=token)
 
             await _record_history(db, quiz_id, set_id, notebook_id, user)
 

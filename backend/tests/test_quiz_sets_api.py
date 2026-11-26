@@ -564,12 +564,18 @@ async def test_fill_failures_accepts_retryable_states_only(
                     ("interrupted", 0),
                 ):
                     created = await _new_set()
-                    await sets.transition(created["id"], ("pending",), "running")
+                    claim = await sets.claim(
+                        created["id"],
+                        owner="test:1:aaaaaaaa",
+                        lease_seconds=60,
+                        auto_retry_limit=1,
+                    )
                     await sets.finish(
                         created["id"],
                         generated_count=generated,
                         requested_count=created["requested_count"],
                         error_message="上次生成中断" if state == "interrupted" else None,
+                        lease_token=claim["lease_token"],
                     )
                     if state == "interrupted":
                         await sets.transition(
@@ -583,8 +589,14 @@ async def test_fill_failures_accepts_retryable_states_only(
 
                 # completed：题都出成了，没什么可补
                 done = await _new_set(requested_count=1)
-                await sets.transition(done["id"], ("pending",), "running")
-                await sets.finish(done["id"], generated_count=1, requested_count=1)
+                done_claim = await sets.claim(
+                    done["id"], owner="test:1:aaaaaaaa", lease_seconds=60,
+                    auto_retry_limit=1,
+                )
+                await sets.finish(
+                    done["id"], generated_count=1, requested_count=1,
+                    lease_token=done_claim["lease_token"],
+                )
                 resp = await client.post(
                     f"/api/quiz-sets/{done['id']}/fill-failures", headers=headers
                 )

@@ -128,12 +128,18 @@ class QuizSetService:
         set_id: str,
         allowed_from: Sequence[str],
         to: str,
+        *,
+        lease_token: int | None = None,
         **fields,
     ) -> bool:
         """把套卡从 `allowed_from` 中的某个状态迁到 `to`；返回是否迁移成功。
 
         `allowed_from` 只是「我接受这些前态」，不合法迁移仍按 domain 的迁移表拒绝：
         否则调用方传 allowed_from=("completed",), to="running" 就能绕过状态机。
+
+        `lease_token` 非空时额外要求「这一行仍是我的那一次认领」（status 仍是
+        running、令牌相同、租约没过期）。持有者收尾必须传它，否则一个已经丢了租约
+        的管线能把别人的卡改成终态——那就是审计 §2.2 说的「状态撒谎」。
         """
         from_states = tuple(allowed_from)
         if any(
@@ -148,7 +154,11 @@ class QuizSetService:
             return False
 
         changed = await self._write(
-            set_id, fields, status=to, allowed_from=from_states
+            set_id,
+            fields,
+            status=to,
+            allowed_from=from_states,
+            lease_token=lease_token,
         )
         if changed:
             logger.info(
@@ -157,11 +167,21 @@ class QuizSetService:
                 allowed_from=list(from_states),
                 to=to,
             )
-        return changed
+        return bool(changed)
 
-    async def update_fields(self, set_id: str, **fields) -> None:
-        """改非状态字段（计数、心跳、标题）。状态只能走 transition。"""
-        await self._write(set_id, fields)
+    async def update_fields(
+        self, set_id: str, *, lease_token: int | None = None, **fields
+    ) -> int:
+        """改非状态字段（计数、标题），返回受影响行数。状态只能走 transition。
+
+        传了 `lease_token` 就是「持有者的写入」：影响 0 行意味着这张卡已经不归我
+        了（被回收后重认领、或被判死），必须立刻抛 `LeaseLost` 让调用方停手，而不是
+        继续写下一题。不传令牌的调用（改名、测试装配）保持原来的无条件写入。
+        """
+        changed = await self._write(set_id, fields, lease_token=lease_token)
+        if lease_token is not None and changed == 0:
+            raise LeaseLost(f"租约已失效：{set_id}（令牌 {lease_token}）")
+        return changed
 
     async def _write(
         self,
@@ -170,12 +190,16 @@ class QuizSetService:
         *,
         status: str | None = None,
         allowed_from: Sequence[str] | None = None,
+        lease_token: int | None = None,
         session=None,
     ) -> int:
         """一条 UPDATE 落地；返回受影响行数（0 表示条件没命中）。
 
         `session` 传进来时用调用方的事务（调用方自己 commit），否则自己开一个会话
-        并提交：计数与心跳是单语句写入，不需要与别的写组成事务。
+        并提交：计数是单语句写入，不需要与别的写组成事务。
+
+        三个可选条件，各守一件事（见 domain 的迁移表旁的表）：
+        `allowed_from` 守前态，`lease_token` 守「这一行还是我的」。
         """
         if status is None and "status" in fields:
             raise ValueError("状态只能通过 transition() 修改")
@@ -190,6 +214,10 @@ class QuizSetService:
         for key, value in fields.items():
             if key not in _WRITABLE_FIELDS:
                 raise ValueError(f"不允许改写的列：{key}")
+            if value is SQL_NOW:
+                # 时间由数据库求值，不绑定 Python 算好的值（见 SQL_NOW 的注释）
+                assignments.append(f"{key} = now()")
+                continue
             assignments.append(f"{key} = :{key}")
             params[key] = value
 
@@ -200,6 +228,15 @@ class QuizSetService:
         if allowed_from:
             sql += " AND status = ANY(:allowed_from)"
             params["allowed_from"] = list(allowed_from)
+        if lease_token is not None:
+            # 无租约（lease_expires_at IS NULL）时这个比较求值是 NULL，不成立：
+            # 「没有租约就没有持有者」，正是想要的语义，不需要 COALESCE。
+            sql += (
+                " AND status = 'running'"
+                " AND lease_token = :lease_token"
+                " AND lease_expires_at > now()"
+            )
+            params["lease_token"] = int(lease_token)
 
         if session is not None:
             result = await session.execute(text(sql), params)
@@ -578,16 +615,31 @@ class QuizSetService:
             ).scalars().all()
         return [str(row) for row in rows]
 
-    async def finish(self, set_id: str, generated_count: int, requested_count: int,
-                     error_message: str | None = None) -> bool:
-        """管线收尾：按生成数判定三态并落库（running → completed/partial/failed）。"""
+    async def finish(
+        self,
+        set_id: str,
+        generated_count: int,
+        requested_count: int,
+        error_message: str | None = None,
+        *,
+        lease_token: int,
+    ) -> bool:
+        """管线收尾：按生成数判定三态并落库（running → completed/partial/failed）。
+
+        `lease_token` 必填且没有默认值：默认值等于留一个「忘了传 = 无条件写」的洞。
+        返回 False 表示这次收尾被条件挡住（卡已经不是我的了）——调用方只记日志，
+        不再重试：重试注定 0 行，收敛循环会接手这张卡。
+
+        `completed_at` 由 SQL 的 now() 求值（只给前端展示，不参与租约判据）。
+        """
         return await self.transition(
             set_id,
             (QUIZ_SET_RUNNING,),
             quiz_set_terminal_status(generated_count, requested_count),
             generated_count=generated_count,
             error_message=error_message,
-            completed_at=datetime.now(timezone.utc),
+            completed_at=SQL_NOW,
+            lease_token=lease_token,
         )
 
     # ------------------------------------------------------------------

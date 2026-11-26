@@ -205,7 +205,7 @@ async def test_pipeline_crash_is_logged(monkeypatch):
 
             worker = QuizGenerationWorker(session_factory=db, sets=sets)
 
-            async def _boom(_set_id: str, _requested: int) -> None:
+            async def _boom(_set_id: str, _token: int, _requested: int) -> None:
                 raise RuntimeError("管线炸了")
 
             monkeypatch.setattr(worker, "_run_pipeline", _boom)
@@ -283,8 +283,82 @@ async def test_fill_failures_resets_reclaims():
 
 
 # --------------------------------------------------------------------------
-# c3：心跳解耦与关停
+# c4：条件写
 # --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_old_holder_writes_are_rejected_after_interrupt():
+    """旧持有者写不进任何计数/终态；新持有者写同一个字段成功。
+
+    第二条断言是关键：只证明「抛了异常」不够，必须证明**库里没变**——否则条件写
+    可能只是抛了异常但仍然写进去了。
+    """
+    from services.quiz_set_service import LeaseLost, QuizSetService
+
+    user = unique_user("t_lease_old")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=2
+            )
+            old_token = await _claim(sets, set_id)  # lease_token = 1
+            assert old_token == 1
+
+            # 模拟收敛判死：状态离开 running，租约置到过去
+            await execute(
+                db,
+                """
+                UPDATE quiz_sets
+                   SET status = 'interrupted',
+                       lease_expires_at = now() - interval '1 second'
+                 WHERE id = :id
+                """,
+                {"id": uuid.UUID(set_id)},
+            )
+
+            with pytest.raises(LeaseLost):
+                await sets.update_fields(
+                    set_id, lease_token=old_token, generated_count=99
+                )
+            row = await _fetch_one(
+                db,
+                "SELECT generated_count FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            )
+            assert row["generated_count"] == 0, "条件写抛了异常却仍然写进去了"
+
+            # 收尾同样被挡：返回 False，且不把别人的卡改成终态
+            assert (
+                await sets.finish(
+                    set_id,
+                    generated_count=1,
+                    requested_count=1,
+                    lease_token=old_token,
+                )
+                is False
+            )
+            assert await _status(db, set_id) == QUIZ_SET_INTERRUPTED
+
+            # 新持有者（lease_token = 2）写同一个字段成功
+            new_token = await _claim(sets, set_id)
+            assert new_token == old_token + 1
+            assert (
+                await sets.update_fields(
+                    set_id, lease_token=new_token, generated_count=99
+                )
+                == 1
+            )
+            row = await _fetch_one(
+                db,
+                "SELECT generated_count FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            )
+            assert row["generated_count"] == 99
+        finally:
+            await cleanup_user(db, user)
 
 
 class _SlowStub(_StubGeneration):

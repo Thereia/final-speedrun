@@ -92,7 +92,7 @@ from services.quiz_generation_service import (
     MAX_QUIZZES_PER_POINT,
     quiz_generation_service,
 )
-from services.quiz_set_service import quiz_set_service
+from services.quiz_set_service import LeaseLost, SQL_NOW, quiz_set_service
 from storage.database import get_session
 
 logger = structlog.get_logger()
@@ -223,11 +223,15 @@ class QuizGenerationWorker:
         task = asyncio.current_task()
         self._leased[set_id] = (claim["lease_token"], task)
         try:
-            await self._run_pipeline(set_id, claim["requested_count"])
+            await self._run_pipeline(
+                set_id, claim["lease_token"], claim["requested_count"]
+            )
             again = await self._claim_auto_retry(set_id)
             if again is not None:
                 self._leased[set_id] = (again["lease_token"], task)
-                await self._run_pipeline(set_id, again["requested_count"])
+                await self._run_pipeline(
+                    set_id, again["lease_token"], again["requested_count"]
+                )
         finally:
             # 任务与租约必须一起摘：只摘任务会让心跳继续对已收尾的卡续租，
             # renew_leases 续不上 → RETURNING 为空 → 每轮都误报一条 lease_lost
@@ -258,7 +262,9 @@ class QuizGenerationWorker:
         )
         return claim
 
-    async def _run_pipeline(self, set_id: str, requested_count: int) -> None:
+    async def _run_pipeline(
+        self, set_id: str, token: int, requested_count: int
+    ) -> None:
         """只生成缺额，逐题落库并刷计数；某题失败继续下一题。
 
         勾过资料的套卡（`source_file_ids` 非空且来源是课件）先做一次资料准备：
@@ -267,13 +273,22 @@ class QuizGenerationWorker:
         收尾时按实际生成数落成 partial 并带上原因。
 
         没勾资料的套卡（老卡、直接建卡的调用方）保持改造前的凭常识出题。
+
+        **每一次计数/终态写入都带 `token`**：写不进去说明这张卡已经不归我了，
+        `LeaseLost` 穿出单题循环，整批立刻停——不重试、不写终态、不继续下一题。
+        那一轮已经花的 LLM 调用不记账（写了就是替新的持有者撒谎），只记一条
+        `quiz_set_lease_lost_spend` 让浪费可观测。
         """
+        # 这几项要活到 except 分支里（`quiz_set_lease_lost_spend` 要报「停在哪、
+        # 这次认领期间白花了多少」），所以在 try 之前先定下来
+        requested = requested_count
+        generated = 0
+        stage = "start"
         try:
             snapshot = await self._snapshot(set_id)
             if snapshot is None:
                 return
 
-            requested = requested_count
             generated = snapshot["generated_count"] or 0
             failed = snapshot["failed_count"] or 0
             last_error = snapshot["error_message"]
@@ -315,14 +330,19 @@ class QuizGenerationWorker:
                         evidence=source["evidence"] if source else None,
                         avoid_questions=asked,
                     )
+                except LeaseLost:
+                    # 兜底路径也不能把「租约没了」当成「这一题生成失败」吞掉
+                    raise
                 except Exception as exc:  # noqa: BLE001 —— 单题失败不该中止整批
                     failed += 1
                     last_error = (
                         f"第 {generated + failed}/{requested} 道题生成失败："
                         f"{_brief(exc)}"
                     )
+                    stage = "failed_count_write"
                     await self._sets.update_fields(
                         set_id,
+                        lease_token=token,
                         failed_count=failed,
                         error_message=last_error,
                     )
@@ -340,8 +360,10 @@ class QuizGenerationWorker:
                 if question:
                     # 已生成的题干进下一题的 prompt：同一批题不能换个说法再出一遍
                     asked.append(question)
+                stage = "generated_count_write"
                 await self._sets.update_fields(
                     set_id,
+                    lease_token=token,
                     generated_count=generated,
                 )
                 logger.info(
@@ -351,7 +373,8 @@ class QuizGenerationWorker:
                     requested=requested,
                 )
 
-            await self._sets.finish(
+            stage = "finish"
+            finished = await self._sets.finish(
                 set_id,
                 generated_count=generated,
                 requested_count=requested,
@@ -361,12 +384,32 @@ class QuizGenerationWorker:
                     if generated >= requested
                     else f"{note}；{last_error}" if note else last_error
                 ),
+                lease_token=token,
+            )
+            if not finished:
+                # 不抛：卡已经是别人的终态了，抛出去只会在外层再失败一次。
+                # 这里也不重试——重试注定 0 行，收敛循环会接手这张卡。
+                logger.warning(
+                    "quiz_set_finish_rejected",
+                    set_id=str(set_id),
+                    lease_token=token,
+                    generated=generated,
+                    requested=requested,
+                )
+        except LeaseLost:
+            logger.warning(
+                "quiz_set_lease_lost_spend",
+                set_id=str(set_id),
+                lease_token=token,
+                generated_this_claim=generated,
+                requested=requested,
+                stage=stage,
             )
         except Exception as exc:  # noqa: BLE001 —— 收尾异常也要给套卡一个终态
             logger.error(
                 "quiz_set_pipeline_crashed", set_id=str(set_id), error=str(exc)
             )
-            await self._fail_quietly(set_id, exc)
+            await self._fail_quietly(set_id, token, exc)
 
     async def _prepare_sources(
         self, set_id: str, snapshot: dict, missing: int
@@ -411,16 +454,27 @@ class QuizGenerationWorker:
             ).scalars().all()
         return [row for row in rows if row]
 
-    async def _fail_quietly(self, set_id: str, error: object) -> None:
-        """兜底：把还在 running 的套卡记成 failed。失败也不抛，worker 不能因此停摆。"""
+    async def _fail_quietly(self, set_id: str, token: int, error: object) -> None:
+        """兜底：把还在 running 的套卡记成 failed。失败也不抛，worker 不能因此停摆。
+
+        终态写入同样带令牌：卡已经被别人接手时，这次兜底也应该被挡住（记一条
+        `quiz_set_fail_rejected`），否则会替新持有者写一个假终态。
+        """
         try:
-            await self._sets.transition(
+            written = await self._sets.transition(
                 set_id,
                 (QUIZ_SET_RUNNING,),
                 QUIZ_SET_FAILED,
                 error_message=_brief(error),
-                completed_at=datetime.now(timezone.utc),
+                completed_at=SQL_NOW,
+                lease_token=token,
             )
+            if not written:
+                logger.warning(
+                    "quiz_set_fail_rejected",
+                    set_id=str(set_id),
+                    lease_token=token,
+                )
         except Exception as exc:  # noqa: BLE001
             logger.error("quiz_set_fail_quietly_error", set_id=str(set_id), error=str(exc))
 

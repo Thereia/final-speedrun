@@ -133,6 +133,15 @@ async def _quiz_count(db, set_id: str) -> int:
     )
 
 
+async def _claim_token(sets: QuizSetService, set_id: str) -> int:
+    """认领一次拿回令牌：收尾/计数写都必须带它（§6.4）。"""
+    claim = await sets.claim(
+        set_id, owner="test:1:aaaaaaaa", lease_seconds=60, auto_retry_limit=1
+    )
+    assert claim is not None, "这张卡本该可认领"
+    return claim["lease_token"]
+
+
 # --------------------------------------------------------------------------
 # 三态收尾
 # --------------------------------------------------------------------------
@@ -235,7 +244,7 @@ async def test_worker_only_fills_the_deficit():
             sets = QuizSetService(session_factory=db)
             notebook_id = await _notebook(db, user)
             set_id = await _set(db, sets, notebook_id, user, requested_count=3)
-            await sets.transition(set_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+            token = await _claim_token(sets, set_id)
 
             # 先造一道「已经成功」的题，并把套卡落成 1/3 的 partial
             kept_id = uuid.uuid4()
@@ -253,7 +262,7 @@ async def test_worker_only_fills_the_deficit():
                 )
                 await session.commit()
             await sets.finish(set_id, generated_count=1, requested_count=3,
-                              error_message="第 2/3 道题生成失败")
+                              error_message="第 2/3 道题生成失败", lease_token=token)
             assert await _status(db, set_id) == QUIZ_SET_PARTIAL
 
             stub = _StubGeneration(db)
@@ -294,8 +303,9 @@ async def test_terminal_set_is_not_claimed():
             set_id = await _set(
                 db, sets, await _notebook(db, user), user, requested_count=1
             )
-            await sets.transition(set_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
-            await sets.finish(set_id, generated_count=1, requested_count=1)
+            token = await _claim_token(sets, set_id)
+            await sets.finish(set_id, generated_count=1, requested_count=1,
+                              lease_token=token)
 
             stub = _StubGeneration(db)
             worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
@@ -450,17 +460,20 @@ async def test_poll_scope_covers_pending_and_retryable_failed_only():
             pending_id = await _set(db, sets, notebook_id, user, requested_count=1)
 
             retryable_id = await _set(db, sets, notebook_id, user, requested_count=1)
-            await sets.transition(retryable_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
-            await sets.finish(retryable_id, generated_count=0, requested_count=1)
+            retryable_token = await _claim_token(sets, retryable_id)
+            await sets.finish(retryable_id, generated_count=0, requested_count=1,
+                              lease_token=retryable_token)
 
             exhausted_id = await _set(db, sets, notebook_id, user, requested_count=1)
-            await sets.transition(exhausted_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
+            exhausted_token = await _claim_token(sets, exhausted_id)
             await sets.update_fields(exhausted_id, auto_retries_used=1)
-            await sets.finish(exhausted_id, generated_count=0, requested_count=1)
+            await sets.finish(exhausted_id, generated_count=0, requested_count=1,
+                              lease_token=exhausted_token)
 
             partial_id = await _set(db, sets, notebook_id, user, requested_count=2)
-            await sets.transition(partial_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
-            await sets.finish(partial_id, generated_count=1, requested_count=2)
+            partial_token = await _claim_token(sets, partial_id)
+            await sets.finish(partial_id, generated_count=1, requested_count=2,
+                              lease_token=partial_token)
 
             owner = "test:1:aaaaaaaa"
 
