@@ -22,17 +22,21 @@
 闸门 2 是唯一「只否掉一条、不否否整份」的：一条超长标题不能证明整份文档没有结构，
 但能证明那一段是正文。其余三道都是整份级别的判断。
 
-## structure_source 的三个值
+## structure_source 的五个值
 
 | 值 | 含义 | 谁来写 |
 |---|---|---|
 | `heading` | 标题来自文档标记本身（Markdown 的 `#`） | `extract_markdown_sections` |
 | `outline` | 标题来自 DOCX 的大纲级别（`w:outlineLvl`） | `extract_docx_sections` |
-| `none` | 没有结构，按长度切 | 闸门判负 / TXT / PDF |
+| `tree` | 标题来自 PDF 的结构树（`H1..H6` 角色） | `parsers.pdf_structure` |
+| `toc` | 标题来自 PDF 的书签 | `parsers.pdf_structure` |
+| `none` | 没有结构，按长度切 | 闸门判负 / TXT / PDF 无结构 |
 
-「有结构」的两种来源分开记，是因为它们的可信度不同：Markdown 的 `#` 是作者手写的
-标记，不会有误判；DOCX 的大纲级别依赖写文档的人真的按大纲标题排版，误判概率高得多。
-将来要按来源做 A/B 时，这一列就是分组键。
+「有结构」的来源分开记，是因为它们的可信度不同：Markdown 的 `#` 是作者手写的
+标记，不会有误判；DOCX 的大纲级别依赖写文档的人真的按大纲标题排版，误判概率高得多；
+PDF 的两种来源都是作者在导出工具里声明的（tagged 角色 / 书签），但 PDF 侧还要多过
+一道「标题不能只有 1 个字」的下限（`◼` 这类项目符号）。将来要按来源做 A/B 时，
+这一列就是分组键。
 """
 
 from __future__ import annotations
@@ -49,6 +53,8 @@ logger = structlog.get_logger()
 # 结构来源
 SOURCE_HEADING = "heading"
 SOURCE_OUTLINE = "outline"
+SOURCE_TREE = "tree"
+SOURCE_TOC = "toc"
 SOURCE_NONE = "none"
 
 # 闸门参数。改任何一个都要同步 docs/spec-s1-structured-chunking.md §3。
