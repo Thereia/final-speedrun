@@ -83,12 +83,22 @@ async def _claim(service: QuizSetService, set_id: str) -> int:
 
 
 async def _add_quiz(
-    db, set_id: str, question: str, answer: str = "答案", slot: int = 0
+    db,
+    set_id: str,
+    question: str,
+    answer: str = "答案",
+    slot: int = 0,
+    *,
+    explanation: str | None = None,
+    knowledge_point_id: str | None = None,
 ) -> str:
     """直接塞一道题（重练/补全用不到 LLM，题行用 SQL 造更快也更明确）。
 
     `slot` 必须给：位置是「这套还缺几道」的唯一口径，两行占同一个位置会被
     `ux_quizzes_set_slot` 当场拒绝。
+
+    `explanation` / `knowledge_point_id` 默认为空：只有「重练要抄哪些列」那类
+    用例才需要它们，其它用例少传就是老题的真实形状（老题没有解析也没有知识点）。
     """
     from sqlalchemy import text
 
@@ -97,8 +107,11 @@ async def _add_quiz(
         await session.execute(
             text(
                 """
-                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
-                VALUES (:id, :set_id, :slot, :q, :a, 'medium')
+                INSERT INTO quizzes
+                    (id, set_id, slot, question, correct_answer, difficulty,
+                     explanation, knowledge_point_id)
+                VALUES (:id, :set_id, :slot, :q, :a, 'medium',
+                        :explanation, :kp)
                 """
             ),
             {
@@ -107,10 +120,55 @@ async def _add_quiz(
                 "slot": int(slot),
                 "q": question,
                 "a": answer,
+                "explanation": explanation,
+                "kp": uuid.UUID(knowledge_point_id) if knowledge_point_id else None,
             },
         )
         await session.commit()
     return str(quiz_id)
+
+
+async def _add_knowledge_point(db, set_id: str, user: str) -> str:
+    """给这套卡塞一个真知识点行，返回它的 id。
+
+    题目的 `knowledge_point_id` 是有外键的列，要断言「重练把它抄过去了」就得先有
+    一行真数据；`file_id` 同样是外键，所以顺带建一行最简 `files`。
+    """
+    from sqlalchemy import text
+
+    file_id = uuid.uuid4()
+    point_id = uuid.uuid4()
+    async with db() as session:
+        await session.execute(
+            text(
+                """
+                INSERT INTO files
+                    (id, user_id, sha256, original_filename, doc_type, category,
+                     file_path, size, created_at)
+                VALUES (:id, :user_id, :sha256, '编译原理.pdf', 'pdf', 'material',
+                        '/tmp/quiz-set-service.pdf', 1, now() AT TIME ZONE 'UTC')
+                """
+            ),
+            {
+                "id": file_id,
+                "user_id": user,
+                # 同一用户同一用途下 sha256 唯一：每个用例给一个新值
+                "sha256": uuid.uuid4().hex + uuid.uuid4().hex,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO quiz_set_knowledge_points
+                    (id, set_id, file_id, page, section_idx, chapter, point, created_at)
+                VALUES (:id, :set_id, :file_id, 7, 2, '第3章 语法分析',
+                        'LR(1) 项目集', now() AT TIME ZONE 'UTC')
+                """
+            ),
+            {"id": point_id, "set_id": uuid.UUID(set_id), "file_id": file_id},
+        )
+        await session.commit()
+    return str(point_id)
 
 
 async def _record_history(db, quiz_id: str, set_id: str, notebook_id: str, user: str,
@@ -333,6 +391,72 @@ async def test_duplicate_copies_quizzes_without_touching_llm(monkeypatch):
             assert clone_detail["stats"]["attempted"] == 1
             assert clone_detail["stats"]["correct"] == 1
             assert clone_detail["stats"]["accuracy"] == 1.0
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_duplicate_copies_knowledge_point_explanation_and_quiz_types(monkeypatch):
+    """重练要把「考哪个知识点 / 解析 / 允许哪几种题型」一起搬过去。
+
+    这三样各有一个用户能撞到的后果，少一样就不是重练，而是换了一套题：
+
+    - `knowledge_point_id` 是空的：重练答错进不了薄弱节统计（`_weak_sections`
+      靠它连到 `(file_id, section_idx)`）；
+    - `explanation` 是空的：重练答错看不到解析，和「解析只在作答后返回」的规则
+      自相矛盾；
+    - 套卡 `quiz_types` 落到库默认：源卡只勾了填空，重练卡会突然变成两种题型。
+    """
+    user = unique_user("t_qset_dup3")
+    _forbid_llm(monkeypatch)
+
+    async with make_db() as db:
+        try:
+            service = QuizSetService(session_factory=db)
+            notebook_id = await _notebook(db, user)
+            origin = await _create_set(
+                db,
+                service,
+                notebook_id,
+                user,
+                requested_count=2,
+                quiz_types=["fill_blank"],
+            )
+            token = await _claim(service, origin["id"])
+            point_id = await _add_knowledge_point(db, origin["id"], user)
+            await _add_quiz(
+                db,
+                origin["id"],
+                "关系模式至少要满足第几范式才没有部分函数依赖？",
+                "第二范式",
+                slot=0,
+                explanation="部分依赖是候选码的真子集决定非主属性，2NF 才排除它。",
+                knowledge_point_id=point_id,
+            )
+            await _add_quiz(db, origin["id"], "另一道题", slot=1)
+            await service.finish(origin["id"], lease_token=token)
+
+            clone = await service.duplicate(origin["id"], user)
+
+            rows = await fetch_all(
+                db,
+                "SELECT slot, explanation, knowledge_point_id FROM quizzes "
+                "WHERE set_id = :s ORDER BY slot",
+                {"s": uuid.UUID(clone["id"])},
+            )
+            assert [row["slot"] for row in rows] == [0, 1]
+            assert rows[0]["explanation"] == (
+                "部分依赖是候选码的真子集决定非主属性，2NF 才排除它。"
+            )
+            assert str(rows[0]["knowledge_point_id"]) == point_id
+            # 源卡本来没有解析和知识点的位置，副本也不许凭空长出来
+            assert rows[1]["explanation"] is None
+            assert rows[1]["knowledge_point_id"] is None
+
+            # 套卡级题型按源卡复制：worker 读重练卡时拿到的仍是「只允许填空」
+            cloned_snapshot = await service.snapshot(clone["id"])
+            assert cloned_snapshot["quiz_types"] == ["fill_blank"]
         finally:
             await cleanup_user(db, user)
 

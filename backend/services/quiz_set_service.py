@@ -953,6 +953,11 @@ class QuizSetService:
 
         题行是**新 id** 的副本，所以两套的做题历史天然分开（history 按 quiz_id 计）；
         新套直接 completed，没有生成过程。
+
+        已知边界：题目的 `knowledge_point_id` 指向**源卡**那一行知识点，而外键是
+        `ON DELETE SET NULL`。所以删掉源卡之后，重练卡的错答不再进薄弱节统计。
+        要把这条也修掉得连知识点行一起复制，那会改变重练卡的「覆盖知识点」清单
+        （另一个功能），不属于「重练复制哪些列」这个改动。
         """
         # 同样是新行的创建时间，不参与任何租约判据（见 create 的注释）
         now = datetime.now(timezone.utc)
@@ -972,6 +977,9 @@ class QuizSetService:
                 user_id=user_id,
                 title=_cloned_title(origin.title),
                 source=origin.source,
+                # 允许哪些题型要跟着源卡走：落成库默认值的话，只勾了填空的卡重练一次
+                # 就变成两种题型，用户看到的是「我勾的东西被改了」。
+                quiz_types=list(origin.quiz_types or DEFAULT_QUIZ_TYPES),
                 difficulty=origin.difficulty,
                 requested_count=len(quizzes),
                 generated_count=len(quizzes),
@@ -999,6 +1007,15 @@ class QuizSetService:
                         correct_answer=quiz.correct_answer,
                         options=quiz.options,
                         difficulty=quiz.difficulty,
+                        # 解析与知识点必须一起抄，否则重练卡不是「同一批题再做一遍」：
+                        # - 没有 explanation：重练答错看不到解析，与「解析作答后返回」
+                        #   的规则自相矛盾；
+                        # - 没有 knowledge_point_id：答题历史的节关联断了，
+                        #   `_weak_sections` 看不见这些错答，薄弱节统计会漏掉重练。
+                        # 知识点行本身**不复制**（那会让重练卡凭空多出一份知识点清单，
+                        # 是另一件事）；指向源卡的代价见本方法 docstring 的已知边界。
+                        explanation=quiz.explanation,
+                        knowledge_point_id=quiz.knowledge_point_id,
                         source_chunk_ids=quiz.source_chunk_ids,
                         source_pages=quiz.source_pages,
                         created_at=now,
