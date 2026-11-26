@@ -31,7 +31,7 @@
 | `title` | 自动生成（如「课件自测 · 11-25 22:03」），**可编辑** |
 | `source` | `material` / `past_exam`（原来两张表的那点差异收敛到这里） |
 | `difficulty` | 本次出题的目标难度 |
-| `requested_count` / `generated_count` / `failed_count` | 计数，用于卡片文案与 `partial` 判定 |
+| `requested_count` / `generated_count` / `failed_count` | 计数，用于卡片文案与 `partial` 判定。`generated_count` 是**缓存**（判据与读路径都用 `COUNT(quizzes)`）；`failed_count` 只数「这一次跑失败了几道」，认领时归零 |
 | `status` | 见 §3 |
 | `origin` | `generated`（LLM 出的）/ `cloned`（重练复制出来的） |
 | `error_message` | 最后一条失败原因（给用户看的短句） |
@@ -82,9 +82,17 @@ running ──租约 10 分钟内没有心跳──> interrupted（由启动扫�
 
 | 状态 | 条件 |
 |---|---|
-| `completed` | `generated_count == requested_count` |
-| `partial` | `0 < generated_count < requested_count` |
-| `failed` | `generated_count == 0` |
+| `completed` | `COUNT(quizzes) == requested_count` |
+| `partial` | `0 < COUNT(quizzes) < requested_count` |
+| `failed` | `COUNT(quizzes) == 0` |
+
+判据是**产物行数**，不是 `generated_count` 列：那一列在题落库之后才写，崩溃窗口里
+是陈旧的（「题已写、计数未写」）。列留着只当缓存，三个终态写入口
+（`finish` / `finish_satisfied` / `reclaim_expired`）会把它刷成真值。读路径同样不信
+列：列表与详情返回的 `generated_count` 都由 `COUNT(quizzes)` 现算。
+
+`failed_count` **不是**派生值，也不表示「还差几道」：它只数「这一次跑失败了几道」，
+认领时归零。缺额由卡片上的 `已生成 x/y` 与 `error_message` 表达。
 
 **允许的迁移（集中在一个 `transition()` 里，条件 UPDATE）**：
 
@@ -135,7 +143,7 @@ DELETE /api/quiz-sets/{id}                 删除
 **两个动作端点为什么分开**（用户 2026-11-25 明确）：
 
 - 「重新出题」= 用户再点一次出题按钮（`POST /api/quiz-sets`），不是在这张卡上做
-- 「补全失败的题」= `fill-failures`，只补 `requested_count - generated_count` 那部分，已成功的题不重出
+- 「补全失败的题」= `fill-failures`，只补**空着的位置**（`quizzes.slot` 里 `0 … requested_count-1` 没被占的那些，见 `QuizSetService.free_slots`），已成功的题不重出
 - 「重练同一套」= `duplicate`，复制现有题目成新套卡，不调 LLM，历史各自独立
 
 **创建失败的错误码**：
@@ -199,7 +207,7 @@ DELETE /api/quiz-sets/{id}                 删除
 用户确认「轮询失败的实体并重新生成」。为避免烧额度：
 
 - 自动重试**立刻**触发（不退避），**最多 1 次**，只对 `failed` 生效（`partial` 不自动重试，等用户决定要不要补）
-- 只补 `generated_count < requested_count` 的部分，成功的题不重出
+- 只补**空着的位置**（`quizzes.slot` 的补集），成功的题不重出；「还缺几道」不来自任何计数列
 - 超过上限标 `failed`，改由用户点「重试」
 - 自动重试解决不了「JSON 被 `max_tokens=1000` 截断」这类根因，那是出题流程问题，另议
 - 每次重试写一条日志（第几次、补了几道、失败原因），供事后分析

@@ -24,6 +24,7 @@ from notebook_test_utils import (
     cleanup_user,
     db_available,
     docx_bytes,
+    execute,
     fetch_scalar,
     headers_for,
     make_client,
@@ -217,13 +218,14 @@ async def test_detail_returns_quizzes_and_stats(no_worker, monkeypatch, tmp_path
                             text(
                                 f"""
                                 INSERT INTO quizzes
-                                    (id, set_id, question, correct_answer, difficulty, options)
-                                VALUES (:id, :set_id, :q, '答案', 'medium', {options_sql})
+                                    (id, set_id, slot, question, correct_answer, difficulty, options)
+                                VALUES (:id, :set_id, :slot, :q, '答案', 'medium', {options_sql})
                                 """
                             ),
                             {
                                 "id": uuid.uuid4(),
                                 "set_id": uuid.UUID(created["id"]),
+                                "slot": index,
                                 "q": question,
                             },
                         )
@@ -292,20 +294,23 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
                 first_at = datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc)
 
                 async with db() as session:
-                    for quiz_id, question in (
-                        (answered_quiz, "答过的题"),
-                        (untouched_quiz, "没答过的题"),
+                    for slot, (quiz_id, question) in enumerate(
+                        (
+                            (answered_quiz, "答过的题"),
+                            (untouched_quiz, "没答过的题"),
+                        )
                     ):
                         await session.execute(
                             text(
                                 """
-                                INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
-                                VALUES (:id, :set_id, :q, '标准答案', 'medium')
+                                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                                VALUES (:id, :set_id, :slot, :q, '标准答案', 'medium')
                                 """
                             ),
                             {
                                 "id": quiz_id,
                                 "set_id": uuid.UUID(created["id"]),
+                                "slot": slot,
                                 "q": question,
                             },
                         )
@@ -403,21 +408,24 @@ async def test_stats_is_projection_of_latest_attempts(no_worker, monkeypatch, tm
                 base = datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc)
 
                 async with db() as session:
-                    for quiz_id, question in (
-                        (answered_thrice, "答三次的题"),
-                        (answered_once, "答一次的题"),
-                        (untouched, "没答过的题"),
+                    for slot, (quiz_id, question) in enumerate(
+                        (
+                            (answered_thrice, "答三次的题"),
+                            (answered_once, "答一次的题"),
+                            (untouched, "没答过的题"),
+                        )
                     ):
                         await session.execute(
                             text(
                                 """
-                                INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
-                                VALUES (:id, :set_id, :q, '标准答案', 'medium')
+                                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                                VALUES (:id, :set_id, :slot, :q, '标准答案', 'medium')
                                 """
                             ),
                             {
                                 "id": quiz_id,
                                 "set_id": uuid.UUID(created["id"]),
+                                "slot": slot,
                                 "q": question,
                             },
                         )
@@ -570,10 +578,17 @@ async def test_fill_failures_accepts_retryable_states_only(
                         lease_seconds=60,
                         auto_retry_limit=1,
                     )
+                    # 终态按产物行数判（R3）：partial 要真有题，failed 才是一道没有
+                    if generated:
+                        await execute(
+                            db,
+                            "INSERT INTO quizzes (id, set_id, slot, question, "
+                            "correct_answer, difficulty) VALUES "
+                            "(:id, :set_id, 0, '半套里的题', '答案', 'medium')",
+                            {"id": uuid.uuid4(), "set_id": uuid.UUID(created["id"])},
+                        )
                     await sets.finish(
                         created["id"],
-                        generated_count=generated,
-                        requested_count=created["requested_count"],
                         error_message="上次生成中断" if state == "interrupted" else None,
                         lease_token=claim["lease_token"],
                     )
@@ -593,9 +608,15 @@ async def test_fill_failures_accepts_retryable_states_only(
                     done["id"], owner="test:1:aaaaaaaa", lease_seconds=60,
                     auto_retry_limit=1,
                 )
+                await execute(
+                    db,
+                    "INSERT INTO quizzes (id, set_id, slot, question, "
+                    "correct_answer, difficulty) VALUES "
+                    "(:id, :set_id, 0, '唯一的一题', '答案', 'medium')",
+                    {"id": uuid.uuid4(), "set_id": uuid.UUID(done["id"])},
+                )
                 await sets.finish(
-                    done["id"], generated_count=1, requested_count=1,
-                    lease_token=done_claim["lease_token"],
+                    done["id"], lease_token=done_claim["lease_token"]
                 )
                 resp = await client.post(
                     f"/api/quiz-sets/{done['id']}/fill-failures", headers=headers
@@ -632,17 +653,18 @@ async def test_duplicate_returns_new_entity_without_llm(
                 from sqlalchemy import text
 
                 async with db() as session:
-                    for question in ("第一道题", "第二道题"):
+                    for slot, question in enumerate(("第一道题", "第二道题")):
                         await session.execute(
                             text(
                                 """
-                                INSERT INTO quizzes (id, set_id, question, correct_answer)
-                                VALUES (:id, :set_id, :q, '答案')
+                                INSERT INTO quizzes (id, set_id, slot, question, correct_answer)
+                                VALUES (:id, :set_id, :slot, :q, '答案')
                                 """
                             ),
                             {
                                 "id": uuid.uuid4(),
                                 "set_id": uuid.UUID(created["id"]),
+                                "slot": slot,
                                 "q": question,
                             },
                         )
@@ -691,8 +713,8 @@ async def test_delete_returns_204_and_cascades(no_worker, monkeypatch, tmp_path)
                     await session.execute(
                         text(
                             """
-                            INSERT INTO quizzes (id, set_id, question, correct_answer)
-                            VALUES (:id, :set_id, '题', '答案')
+                            INSERT INTO quizzes (id, set_id, slot, question, correct_answer)
+                            VALUES (:id, :set_id, 0, '题', '答案')
                             """
                         ),
                         {"id": uuid.uuid4(), "set_id": uuid.UUID(created["id"])},

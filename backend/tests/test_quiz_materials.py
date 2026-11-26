@@ -844,13 +844,23 @@ async def test_truncated_generation_is_logged_apart(monkeypatch, capfd):
 
             chat = _EmptyChat()
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
+<<<<<<< HEAD
             monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
+=======
+            monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
+            claim = await sets.claim(
+                created["id"], owner="test:1:aaaaaaaa", lease_seconds=60, auto_retry_limit=1
+            )
+>>>>>>> r3-slot
 
             with pytest.raises(ValidationError):
                 await module.QuizGenerationService(
                     session_factory=db
                 ).generate_quiz_with_verification(
-                    set_id=created["id"], difficulty="medium"
+                    set_id=created["id"],
+                    difficulty="medium",
+                    slot=0,
+                    lease_token=claim["lease_token"],
                 )
 
             # 每次生成 = 一次调用 + 一次同预算重试；3 次生成尝试 → 6 次，预算不变

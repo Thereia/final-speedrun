@@ -64,10 +64,20 @@ class _StubGeneration:
         self.calls: list[dict] = []
 
     async def generate_quiz_with_verification(
-        self, set_id: str, difficulty: str, session_id: str | None = None, **_: object
+        self,
+        set_id: str,
+        difficulty: str,
+        session_id: str | None = None,
+        slot: int | None = None,
+        **_: object,
     ) -> dict:
         self.calls.append(
-            {"set_id": set_id, "difficulty": difficulty, "session_id": session_id}
+            {
+                "set_id": set_id,
+                "difficulty": difficulty,
+                "session_id": session_id,
+                "slot": slot,
+            }
         )
         if len(self.calls) in self.fail_calls:
             raise RuntimeError("LLM 返回不是有效 JSON（被截断）")
@@ -76,16 +86,19 @@ class _StubGeneration:
         async with self._session() as session:
             from sqlalchemy import text
 
+            # 必须真的写 slot：R3 的缺额是「空位的补集」，不写位置等于空位一个都没
+            # 少，「只补缺额」的用例会多调好几次替身
             await session.execute(
                 text(
                     """
-                    INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
-                    VALUES (:id, :set_id, :q, '答案', :d)
+                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                    VALUES (:id, :set_id, :slot, :q, '答案', :d)
                     """
                 ),
                 {
                     "id": quiz_id,
                     "set_id": uuid.UUID(set_id),
+                    "slot": slot,
                     "q": f"第 {len(self.calls)} 次生成出来的题",
                     "d": difficulty,
                 },
@@ -95,6 +108,7 @@ class _StubGeneration:
         return {
             "id": str(quiz_id),
             "set_id": set_id,
+            "slot": slot,
             "question": f"第 {len(self.calls)} 次生成出来的题",
             "correct_answer": "答案",
             "difficulty": difficulty,
@@ -212,7 +226,8 @@ async def test_worker_ends_failed_and_auto_retries_exactly_once():
                 )
             )[0]
             assert row["generated_count"] == 0
-            assert row["failed_count"] == 2
+            # 认领把 failed_count 归零（R3）：两轮各失败 1 次，只反映最近一次跑
+            assert row["failed_count"] == 1
             assert row["auto_retries_used"] == 1
             assert await _quiz_count(db, set_id) == 0
 
@@ -254,15 +269,14 @@ async def test_worker_only_fills_the_deficit():
                 await session.execute(
                     text(
                         """
-                        INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
-                        VALUES (:id, :set_id, '已经出好的题', '答案', 'medium')
+                        INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                        VALUES (:id, :set_id, 0, '已经出好的题', '答案', 'medium')
                         """
                     ),
                     {"id": kept_id, "set_id": uuid.UUID(set_id)},
                 )
                 await session.commit()
-            await sets.finish(set_id, generated_count=1, requested_count=3,
-                              error_message="第 2/3 道题生成失败", lease_token=token)
+            await sets.finish(set_id, error_message="第 2/3 道题生成失败", lease_token=token)
             assert await _status(db, set_id) == QUIZ_SET_PARTIAL
 
             stub = _StubGeneration(db)
@@ -304,8 +318,21 @@ async def test_terminal_set_is_not_claimed():
                 db, sets, await _notebook(db, user), user, requested_count=1
             )
             token = await _claim_token(sets, set_id)
-            await sets.finish(set_id, generated_count=1, requested_count=1,
-                              lease_token=token)
+            # 终态按产物行数判（R3）：先真写一道题，收尾才会是 completed
+            from sqlalchemy import text
+
+            async with db() as session:
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                        VALUES (:id, :set_id, 0, '唯一的一题', '答案', 'medium')
+                        """
+                    ),
+                    {"id": uuid.uuid4(), "set_id": uuid.UUID(set_id)},
+                )
+                await session.commit()
+            await sets.finish(set_id, lease_token=token)
 
             stub = _StubGeneration(db)
             worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
@@ -458,19 +485,30 @@ async def test_poll_scope_covers_pending_and_retryable_failed_only():
 
             retryable_id = await _set(db, sets, notebook_id, user, requested_count=1)
             retryable_token = await _claim_token(sets, retryable_id)
-            await sets.finish(retryable_id, generated_count=0, requested_count=1,
-                              lease_token=retryable_token)
+            await sets.finish(retryable_id, lease_token=retryable_token)
 
             exhausted_id = await _set(db, sets, notebook_id, user, requested_count=1)
             exhausted_token = await _claim_token(sets, exhausted_id)
             await sets.update_fields(exhausted_id, auto_retries_used=1)
-            await sets.finish(exhausted_id, generated_count=0, requested_count=1,
-                              lease_token=exhausted_token)
+            await sets.finish(exhausted_id, lease_token=exhausted_token)
 
             partial_id = await _set(db, sets, notebook_id, user, requested_count=2)
             partial_token = await _claim_token(sets, partial_id)
-            await sets.finish(partial_id, generated_count=1, requested_count=2,
-                              lease_token=partial_token)
+            # partial 需要一道真的产物行：终态按行数判（R3）
+            from sqlalchemy import text
+
+            async with db() as session:
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                        VALUES (:id, :set_id, 0, '半套里的唯一一题', '答案', 'medium')
+                        """
+                    ),
+                    {"id": uuid.uuid4(), "set_id": uuid.UUID(partial_id)},
+                )
+                await session.commit()
+            await sets.finish(partial_id, lease_token=partial_token)
 
             owner = "test:1:aaaaaaaa"
 

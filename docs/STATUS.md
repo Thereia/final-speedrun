@@ -1,6 +1,6 @@
 # 当前状态（唯一事实源）
 
-> 最后更新：2026-11-26（R1.5 与 R2 已合并，基线 355 / 144；题目集与前端 vue-router 于 11-25 上线）。
+> 最后更新：2026-11-26（R1.5、R2、R3 均已合并，基线 355 / 154；题目集与前端 vue-router 于 11-25 上线）。
 > 本文只写「现在是什么样」；历史过程见 git 提交。
 
 ## 一句话
@@ -25,11 +25,12 @@
 | 可靠性 | 成功/失败/已中断三种终态都落库；取消留「已中断」并写运行记录；重新生成失败保留旧回答 |
 | 超时/重试 | 整轮 240s、首字 90s、分片 90s 不变，但**每次模型调用另有自己的预算**（必填的 `deadline_at`，由调用方给：对话单次流 210s / 加工工具 50s / 复盘 120s / 出题单次 150s、单题总闸 540s / 检索 embedding 30s、入库 120s），每次请求都带与预算对齐的 `timeout`。分类/退避/异常翻译只在 `llm.policy` 一处：429/5xx/超时重试 3 次尝试，4xx 不重试；流式**首字前**可重试、**首字后不重放**。业务层只会看到 `UpstreamError`(503) 与 `DeadlineExceeded`(504)。**契约变更**：非流式 `/chat` 的上游故障从 500 变 503（`docs/spec-r15-unified-model-calls.md` §7 风险 2） |
 | 事件 | SSE 每帧 `seq`，`done` 带 `last_seq`；新增 `tool_call` / `tool_result`；前端校验完整性 |
-| 长任务兜底（R 线） | R1（外部调用出事务 + `UpstreamError` 503 / `DeadlineExceeded` 504）、R1.5（策略下沉进客户端：`deadline_at` 必填 + AST 白名单挡绕过，`backend/tests/test_client_structure.py` S1–S6）、R2（租约 + 收敛，`kill -9` 后 67 秒自动恢复）均已合并；R3（`quizzes.slot` 唯一约束）进行中，迁移 020 未落地 |
+| 长任务兜底（R 线） | R1（外部调用出事务 + `UpstreamError` 503 / `DeadlineExceeded` 504）、R1.5（策略下沉进客户端：`deadline_at` 必填 + AST 白名单挡绕过，`backend/tests/test_client_structure.py` S1–S6）、R2（租约 + 收敛，`kill -9` 后 67 秒自动恢复）均已合并；R3（`quizzes.slot` 唯一约束 + 计数改推导，迁移 020 已落地） |
 | 学习模式 | A 深度理解 / B 考试专注 / C 日常解释；**目前只改变回答结构**，检索与工具相同 |
 | 偏好 | 每 6 个用户回合后台复盘一次；整份 Markdown 存 `preference_docs`（乐观锁 + 游标同事务）；每轮冻结注入 system；无 API/UI，纠错只靠对话；每本复盘游标在 `preference_review_state` |
 | 题目集 | **产物只有一个实体：试题集（`quiz_sets`）**。题库合并成一张 `quizzes`（`set_id` 必填，带可空 `source_chunk_ids` / `source_pages`）；做题走 `POST /api/notebooks/{id}/quizzes/{qid}/submit?quiz_type=`，提交后才回标准答案；`attempt_number` 后端自增；`GET /api/user/quiz-history` 全局统计（正确率按**每题最后一次尝试**，`?user_id=` 被忽略防越权） |
-| 试题集状态机 | `pending → running → completed / partial / failed`。`running` 带 60s 租约：心跳 15s 由**独立全局循环**续（与 LLM 调用解耦，单步卡多久都不会被误判），收敛 30s 一轮，把租约过期的卡先**收尾**（题已够数 → completed）再**回收**（→ pending 带 30/60/90s 退避；第 3 次回收判 `interrupted`）；`failed / partial / interrupted` 都能被用户重试，用户点「补全」会把回收计数归零。**三态判定写死**：`generated==requested`→completed、`0<x<requested`→partial、`0`→failed。`status` 只有四条带守卫的写入 SQL（`transition` / `claim` / `reclaim_expired` / `finish_satisfied`），持有者的每一次计数/终态写都带租约令牌 |
+| 试题集状态机 | `pending → running → completed / partial / failed`。`running` 带 60s 租约：心跳 15s 由**独立全局循环**续（与 LLM 调用解耦，单步卡多久都不会被误判），收敛 30s 一轮，把租约过期的卡先**收尾**（题已够数 → completed）再**回收**（→ pending 带 30/60/90s 退避；第 3 次回收判 `interrupted`）；`failed / partial / interrupted` 都能被用户重试，用户点「补全」会把回收计数归零。**三态判定按产物行数**：`COUNT(quizzes)==requested`→completed、`0<x<requested`→partial、`0`→failed（`generated_count` 只是缓存，终态那一次刷成真值）。`status` 只有四条带守卫的写入 SQL（`transition` / `claim` / `reclaim_expired` / `finish_satisfied`），持有者的每一次计数/终态写都带租约令牌 |
+| 试题集幂等 | 每道题占一个**逻辑位置** `quizzes.slot`（`0 … requested_count-1`）+ `UNIQUE(set_id, slot)`。「还缺几道」= 空位的补集（`free_slots`），不由任何计数列算，所以重试、补缺额、连点、杀进程都收敛到同一终态且不会多出题（行数上界 `<= requested_count`）。产物行写入带租约条件：**撞槽**返回 `None`（这一位算完成）、**丢租约**抛 `LeaseLost` 立刻停手。`failed_count` 只数「这一次跑失败了几道」，认领时归零 |
 | 试题集接口 | `GET/POST /api/quiz-sets`、`GET/PATCH/DELETE /api/quiz-sets/{id}`、`POST …/fill-failures`（补缺额，partial/failed/interrupted 可用）、`POST …/duplicate`（重练：复制题目成新套，不调 LLM）。创建立刻返回 `pending` 实体，生成交给常驻轮询器；`failed` 自动重试 1 次（立刻，只补缺额） |
 | 产物区 | 只渲染套卡：灰卡（生成中，带 `已生成 x/y`）/ 完成卡 / 部分失败卡（带「y 道失败」+「补全」）/ 失败卡（原因 + 重试）+ 视频占位。列表 2 秒轮询，全终结即停。点卡进 `/quiz-sets/:id` |
 | 试题集页 | `/quiz-sets/:id`：标题可改、按套统计（题数/已做/正确率）、逐题作答（选择点选项、填空输入），提交后显示对错/标准答案/第几次。**详情按题带回 `latest_attempt`**（该用户最后一次作答，没答过是 `null`），所以刷新后答过的题仍是已答状态，「再答一次」才回答题表单 |
@@ -44,7 +45,7 @@
 
 ## 数字
 
-- 后端：默认 `pytest` **355 passed / ~12s**；`-m integration` **144 passed / ~36s**（全绿，无已知 flake）
+- 后端：默认 `pytest` **355 passed / ~12s**；`-m integration` **154 passed / ~37s**（全绿，无已知 flake）
 - 前端：39 文件 / **328 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
 - 浏览器用例：
   - `frontend/e2e/quiz-history-verify.mjs` 13 项（做题历史页）

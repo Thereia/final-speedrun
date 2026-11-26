@@ -204,7 +204,7 @@ async def test_pipeline_crash_is_logged(monkeypatch):
 
             worker = QuizGenerationWorker(session_factory=db, sets=sets)
 
-            async def _boom(_set_id: str, _token: int, _requested: int) -> None:
+            async def _boom(_set_id: str, _token: int) -> None:
                 raise RuntimeError("管线炸了")
 
             monkeypatch.setattr(worker, "_run_pipeline", _boom)
@@ -331,12 +331,7 @@ async def test_old_holder_writes_are_rejected_after_interrupt():
 
             # 收尾同样被挡：返回 False，且不把别人的卡改成终态
             assert (
-                await sets.finish(
-                    set_id,
-                    generated_count=1,
-                    requested_count=1,
-                    lease_token=old_token,
-                )
+                await sets.finish(set_id, lease_token=old_token)
                 is False
             )
             assert await _status(db, set_id) == QUIZ_SET_INTERRUPTED
@@ -701,12 +696,13 @@ async def test_reconcile_finishes_satisfied_card():
                 await execute(
                     db,
                     """
-                    INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
-                    VALUES (:id, :set_id, :q, '答案', 'medium')
+                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                    VALUES (:id, :set_id, :slot, :q, '答案', 'medium')
                     """,
                     {
                         "id": uuid.uuid4(),
                         "set_id": uuid.UUID(set_id),
+                        "slot": index,
                         "q": f"第 {index + 1} 题",
                     },
                 )
@@ -755,8 +751,8 @@ async def test_reconcile_finishes_null_lease_card():
             await execute(
                 db,
                 """
-                INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
-                VALUES (:id, :set_id, '唯一的一题', '答案', 'medium')
+                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                VALUES (:id, :set_id, 0, '唯一的一题', '答案', 'medium')
                 """,
                 {"id": uuid.uuid4(), "set_id": uuid.UUID(set_id)},
             )

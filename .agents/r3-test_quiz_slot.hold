@@ -1,0 +1,309 @@
+"""R3：槽位 + 唯一约束 + 计数改推导 + 产物行条件写（真实 PostgreSQL）。
+
+施工单 `docs/spec-r3-slot-idempotency.md` §8.1 的 12 条用例。其中 4 条是「改前红」：
+它们今天就能写在 R2 的代码上并今天就失败，钉住的正是 R3 要杀的四个缺陷。
+
+LLM 一条都不发：`_StubGeneration` 只写 `quizzes` 行。
+"""
+
+from __future__ import annotations
+
+import uuid
+
+import pytest
+from sqlalchemy import text
+
+from domain import (
+    QUIZ_SET_COMPLETED,
+    QUIZ_SET_FAILED,
+    QUIZ_SET_PARTIAL,
+    QUIZ_SET_RUNNING,
+)
+from notebook_test_utils import (
+    cleanup_user,
+    db_available,
+    fetch_all,
+    fetch_scalar,
+    make_db,
+    requires_db,
+    unique_user,
+)
+from services.notebook_service import NotebookService
+from services.quiz_set_service import QuizSetService
+from workers.quiz_generation_worker import QuizGenerationWorker
+
+pytestmark = [
+    pytest.mark.integration,
+    pytest.mark.skipif(
+        not db_available(), reason="需要真实 PostgreSQL（唯一约束与计数要看真库）"
+    ),
+]
+
+
+class _StubGeneration:
+    """替身出题服务：成功时真的往 `quizzes` 写一行，并按剧本失败。
+
+    `fail_calls` 里的序号（从 1 起）抛异常，模拟「LLM 返回不是有效 JSON」这类单题
+    失败。`prepare_error` 非空时资料准备直接抛，用来触发管线的崩溃兜底路径。
+    """
+
+    def __init__(
+        self,
+        session_factory,
+        fail_calls: set[int] | None = None,
+        prepare_error: Exception | None = None,
+    ) -> None:
+        self._session = session_factory
+        self.fail_calls = fail_calls or set()
+        self.prepare_error = prepare_error
+        self.calls: list[dict] = []
+        self.prepare_calls = 0
+
+    async def generate_quiz_with_verification(self, set_id: str, difficulty: str, **_: object) -> dict:
+        self.calls.append({"set_id": set_id, "difficulty": difficulty})
+        if len(self.calls) in self.fail_calls:
+            raise RuntimeError("LLM 返回不是有效 JSON（被截断）")
+
+        quiz_id = uuid.uuid4()
+        async with self._session() as session:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
+                    VALUES (:id, :set_id, :q, '答案', :d)
+                    """
+                ),
+                {
+                    "id": quiz_id,
+                    "set_id": uuid.UUID(set_id),
+                    "q": f"第 {len(self.calls)} 次生成出来的题",
+                    "d": difficulty,
+                },
+            )
+            await session.commit()
+
+        return {
+            "id": str(quiz_id),
+            "set_id": set_id,
+            "question": f"第 {len(self.calls)} 次生成出来的题",
+            "correct_answer": "答案",
+            "difficulty": difficulty,
+            "options": None,
+        }
+
+    async def prepare_quiz_sources(self, **_: object) -> None:
+        self.prepare_calls += 1
+        if self.prepare_error is not None:
+            raise self.prepare_error
+        return None
+
+
+async def _notebook(db, user: str) -> str:
+    return (
+        await NotebookService(session_factory=db).create(
+            user_id=user, title="槽位"
+        )
+    )["notebook_id"]
+
+
+async def _set(db, sets: QuizSetService, notebook_id: str, user: str, **kwargs) -> str:
+    created = await sets.create(
+        notebook_id=notebook_id,
+        user_id=user,
+        requested_count=kwargs.pop("requested_count", 1),
+        difficulty=kwargs.pop("difficulty", "medium"),
+        **kwargs,
+    )
+    return created["id"]
+
+
+async def _insert_quiz(db, set_id: str, question: str) -> uuid.UUID:
+    quiz_id = uuid.uuid4()
+    async with db() as session:
+        await session.execute(
+            text(
+                """
+                INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
+                VALUES (:id, :set_id, :q, '答案', 'medium')
+                """
+            ),
+            {"id": quiz_id, "set_id": uuid.UUID(set_id), "q": question},
+        )
+        await session.commit()
+    return quiz_id
+
+
+async def _status(db, set_id: str) -> str:
+    return await fetch_scalar(
+        db, "SELECT status FROM quiz_sets WHERE id = :id", {"id": uuid.UUID(set_id)}
+    )
+
+
+async def _quiz_count(db, set_id: str) -> int:
+    return await fetch_scalar(
+        db, "SELECT COUNT(*) FROM quizzes WHERE set_id = :id", {"id": uuid.UUID(set_id)}
+    )
+
+
+async def _claim(sets: QuizSetService, set_id: str) -> int:
+    claim = await sets.claim(
+        set_id, owner="test:1:aaaaaaaa", lease_seconds=60, auto_retry_limit=1
+    )
+    assert claim is not None, "这张卡本该可认领"
+    return claim["lease_token"]
+
+
+async def _patch_counts(db, set_id: str, **fields) -> None:
+    """直接改计数列：模拟「题已写、计数未写」的崩溃窗口。"""
+    assignments = ", ".join(f"{key} = :{key}" for key in fields)
+    async with db() as session:
+        await session.execute(
+            text(f"UPDATE quiz_sets SET {assignments} WHERE id = :id"),
+            {**fields, "id": uuid.UUID(set_id)},
+        )
+        await session.commit()
+
+
+# --------------------------------------------------------------------------
+# §8.1 用例 1（改前红）：陈旧计数不加题
+# --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_stale_generated_count_does_not_add_quizzes():
+    """请求 2 道、库里已有 2 行、`generated_count` 却还是 1（崩溃窗口）。
+
+    缺额必须由**空位**算，不能由那个陈旧的列算。今天 `missing = 2 - 1 = 1`，
+    管线会多出一道题（3 行、超过 requested_count）。
+    """
+    user = unique_user("t_qs_stale")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=2
+            )
+            await _insert_quiz(db, set_id, "已经出好的第 1 题")
+            await _insert_quiz(db, set_id, "已经出好的第 2 题")
+            await _patch_counts(db, set_id, generated_count=1)
+
+            stub = _StubGeneration(db)
+            worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
+            await worker.process_quiz_set(set_id)
+
+            assert stub.calls == [], "位置已经全满，替身一次都不该被调用"
+            assert await _quiz_count(db, set_id) == 2
+            assert await _status(db, set_id) == QUIZ_SET_COMPLETED
+        finally:
+            await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
+# §8.1 用例 2（改前红）：终态由行数定
+# --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_finish_derives_status_from_row_count():
+    """请求 3 道、库里已有 3 行：收尾必须落 `completed`。
+
+    今天 `finish` 用**调用方传的**计数判三态，传 1 就落 `partial`（撒谎）。
+    """
+    user = unique_user("t_qs_finish")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=3
+            )
+            token = await _claim(sets, set_id)
+            for index in range(3):
+                await _insert_quiz(db, set_id, f"已经出好的第 {index + 1} 题")
+
+            await sets.finish(
+                set_id, generated_count=1, requested_count=3, lease_token=token
+            )
+
+            assert await _status(db, set_id) == QUIZ_SET_COMPLETED
+        finally:
+            await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
+# §8.1 用例 3（改前红）：崩溃兜底也走推导
+# --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_fail_quietly_derives_status_and_skips_auto_retry():
+    """请求 3 道、已有 2 行，资料准备抛异常触发 `_fail_quietly`。
+
+    有产物就落 `partial`（诚实），于是自动重试不触发（它只认 `failed`）。
+    今天兜底写死 `failed`，自动重试会从头再跑一轮。
+    """
+    user = unique_user("t_qs_quiet")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db,
+                sets,
+                await _notebook(db, user),
+                user,
+                requested_count=3,
+                file_ids=[str(uuid.uuid4())],
+            )
+            await _insert_quiz(db, set_id, "已经出好的第 1 题")
+            await _insert_quiz(db, set_id, "已经出好的第 2 题")
+
+            stub = _StubGeneration(db, prepare_error=RuntimeError("抽样失败"))
+            worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
+            await worker.process_quiz_set(set_id)
+
+            assert await _status(db, set_id) == QUIZ_SET_PARTIAL
+            assert stub.prepare_calls == 1, "partial 不进自动重试，管线只该跑一轮"
+        finally:
+            await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
+# §8.1 用例 4（改前红）：failed_count 不跨认领累积
+# --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_failed_count_resets_on_claim():
+    """`failed_count` 只数「这一次跑失败了几道」，认领时归零。
+
+    今天它跨认领累积：一张 5 道的卡重试两轮各失败 2 次会显示「4 道失败」。
+    """
+    user = unique_user("t_qs_reset")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=1
+            )
+            token = await _claim(sets, set_id)
+            await sets.finish(
+                set_id, generated_count=0, requested_count=1, lease_token=token
+            )
+            assert await _status(db, set_id) == QUIZ_SET_FAILED
+            await _patch_counts(db, set_id, failed_count=4)
+
+            claim = await sets.claim(
+                set_id, owner="test:2:bbbbbbbb", lease_seconds=60, auto_retry_limit=1
+            )
+            assert claim is not None
+
+            assert await fetch_scalar(
+                db,
+                "SELECT failed_count FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            ) == 0
+        finally:
+            await cleanup_user(db, user)

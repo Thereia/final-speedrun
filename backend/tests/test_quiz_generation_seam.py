@@ -285,19 +285,29 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
             ]
             sets = QuizSetService(session_factory=db)
 
-            async def _new_set(source: str) -> str:
+            async def _new_set(source: str, requested_count: int = 1) -> tuple[str, int]:
+                """建一张套卡并**认领一次**：产物行写入要求「我还持有这张卡的租约」。
+
+                位置同理：`slot` 是必填的（裁决 3），同一套里两行不能占同一个位置。
+                """
                 created = await sets.create(
                     notebook_id=notebook_id,
                     user_id=user,
-                    requested_count=1,
+                    requested_count=requested_count,
                     difficulty="medium",
                     source=source,
                 )
-                await sets.transition(created["id"], ("pending",), "running")
-                return created["id"]
+                claim = await sets.claim(
+                    created["id"],
+                    owner="test:1:aaaaaaaa",
+                    lease_seconds=60,
+                    auto_retry_limit=1,
+                )
+                assert claim is not None, "这张卡本该可认领"
+                return created["id"], claim["lease_token"]
 
-            material_set = await _new_set("material")
-            exam_set = await _new_set("past_exam")
+            material_set, material_token = await _new_set("material", requested_count=2)
+            exam_set, exam_token = await _new_set("past_exam")
 
             monkeypatch.setattr(
                 module,
@@ -308,13 +318,24 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
             service = module.QuizGenerationService(session_factory=db)
 
             plain = await service.generate_quiz_with_verification(
-                set_id=material_set, difficulty="medium"
+                set_id=material_set,
+                difficulty="medium",
+                slot=0,
+                lease_token=material_token,
             )
             grounded = await service.generate_quiz_with_verification(
-                set_id=material_set, difficulty="medium", evidence=EVIDENCE
+                set_id=material_set,
+                difficulty="medium",
+                evidence=EVIDENCE,
+                slot=1,
+                lease_token=material_token,
             )
             exam = await service.generate_quiz_with_verification(
-                set_id=exam_set, difficulty="medium", evidence=EVIDENCE
+                set_id=exam_set,
+                difficulty="medium",
+                evidence=EVIDENCE,
+                slot=0,
+                lease_token=exam_token,
             )
 
             assert plain["question"].startswith("时间片轮转")
