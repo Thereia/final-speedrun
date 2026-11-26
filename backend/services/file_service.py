@@ -255,6 +255,69 @@ class FileService:
         )
 
     # ------------------------------------------------------------------
+    # 页图（S2）：这一页有几张
+    # ------------------------------------------------------------------
+
+    async def page_image_counts(
+        self, *, notebook_id: str, user_id: str, file_id: str
+    ) -> dict:
+        """本笔记本内某份 PDF「哪些页有图、各几张」。
+
+        Returns:
+            {"scanned": bool, "pages": [{"page_number": int, "count": int}, ...]}
+
+        `scanned=False` 表示这份文件**没抽过图**（`image_extraction_version IS NULL`
+        的老文件）。此时 `pages` 是空列表，前端什么都不显示——「没抽过」和「抽过、
+        这页没图」是两件事，拿 0 张冒充后者是在撒谎。
+
+        归属校验与 `open_for_download` 同一条：笔记本不存在、不是自己的、文件不在
+        这个笔记本里，一律 404「文件不存在」，不给跨笔记本探测留信道。
+        """
+        await self.notebook_service.require_notebook(notebook_id, user_id)
+
+        nid = _uuid_or_none(notebook_id)
+        fid = _uuid_or_none(file_id)
+        if nid is None or fid is None:
+            raise NotFoundException("文件不存在")
+
+        async with self._session() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT f.image_extraction_version "
+                        "FROM files f "
+                        "JOIN notebook_files nf ON nf.file_id = f.id "
+                        "WHERE nf.notebook_id = :notebook_id AND f.id = :file_id"
+                    ),
+                    {"notebook_id": nid, "file_id": fid},
+                )
+            ).first()
+
+            if row is None:
+                raise NotFoundException("文件不存在")
+            if row[0] is None:
+                # 文件在，只是没抽过图（S2 之前入库的老文件）
+                return {"scanned": False, "pages": []}
+
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT page_number, count(*) AS image_count "
+                        "FROM page_images WHERE file_id = :file_id "
+                        "GROUP BY page_number ORDER BY page_number"
+                    ),
+                    {"file_id": fid},
+                )
+            ).all()
+
+        return {
+            "scanned": True,
+            "pages": [
+                {"page_number": page[0], "count": page[1]} for page in rows
+            ],
+        }
+
+    # ------------------------------------------------------------------
     # 取原文件
     # ------------------------------------------------------------------
 

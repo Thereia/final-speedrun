@@ -87,6 +87,9 @@ async def cleanup_user(session_factory, user_id: str) -> None:
         "(SELECT id FROM notebooks WHERE user_id = :uid)",
         "DELETE FROM chunks WHERE file_id IN "
         "(SELECT id FROM files WHERE user_id = :uid)",
+        # 页图（S2）：外键带 CASCADE，但显式删不依赖建表时的 DDL
+        "DELETE FROM page_images WHERE file_id IN "
+        "(SELECT id FROM files WHERE user_id = :uid)",
         "DELETE FROM files WHERE user_id = :uid",
         "DELETE FROM notebooks WHERE user_id = :uid",
     ]

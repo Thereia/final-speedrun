@@ -30,6 +30,24 @@ class UploadFileResponse(BaseModel):
     category: str
 
 
+class PageImagePage(BaseModel):
+    """某一页有几张图（页号 1 起，与 chunks.page_number 同一口径）。"""
+
+    page_number: int
+    count: int
+
+
+class PageImagesResponse(BaseModel):
+    """原文预览页头那一行：`第 12 页 · 2 张图`。
+
+    `scanned=False` 表示这份文件没抽过图（S2 之前入库的老文件）：前端什么都不显示，
+    不许把「没抽过」演成「0 张图」。
+    """
+
+    scanned: bool
+    pages: list[PageImagePage]
+
+
 @router.post("/{notebook_id}/files", response_model=UploadFileResponse)
 async def upload_file_to_notebook(
     notebook_id: str,
@@ -72,6 +90,25 @@ async def get_file_raw(
         media_type=raw["media_type"],
         filename=raw["filename"],
         content_disposition_type="inline",
+    )
+
+
+@router.get(
+    "/{notebook_id}/files/{file_id}/page-images",
+    response_model=PageImagesResponse,
+)
+async def get_file_page_images(
+    notebook_id: str,
+    file_id: str,
+    current_user: str = Depends(get_current_user),
+):
+    """这份 PDF 哪些页有图、各几张（只读，不返回图片字节）。
+
+    S2 只把「这一页有图」变成可查询的事实：原文预览页头拿它写一行
+    「第 12 页 · 2 张图」。归属校验在服务层，非本笔记本的文件一律 404。
+    """
+    return await file_service.page_image_counts(
+        notebook_id=notebook_id, user_id=current_user, file_id=file_id
     )
 
 
