@@ -1156,6 +1156,11 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
         "question": quiz.question,
         "difficulty": quiz.difficulty,
         "options": quiz.options,
+        # 位置（`0 … requested_count-1`）。题型按**绝对 slot** 取模轮转
+        # （`allowed[slot % len(allowed)]`），不给这个数，API 层就没法验证「同一位置
+        # 的题型为什么是它」，补缺额之后也看不出某道题原本占哪一格。
+        # 可空是库里的第三态（回滚到 R2 之后的行没有位置），不在这里编一个 0。
+        "slot": quiz.slot,
         # 解析只在答过之后给：与 correct_answer 同一口径（它本身就在 latest_attempt 里）
         "explanation": quiz.explanation if latest_attempt else None,
         "latest_attempt": latest_attempt,

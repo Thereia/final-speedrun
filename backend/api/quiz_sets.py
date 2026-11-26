@@ -142,12 +142,16 @@ class QuizSetQuizItem(BaseModel):
     `latest_attempt` 是「这题答过没有」的唯一依据（null 即没答过）。页面刷新后
     靠它恢复结果面板，不再依赖前端内存里的上一次提交结果。
     `knowledge_point_id` 指向本响应里的 `knowledge_points`，老题是 null。
+    `slot` 是这道题在套卡里的**绝对位置**（`quizzes.slot`，0 起）：题型由
+    `slot % len(quiz_types)` 决定，接口不给这个数，轮转在 API 层就无法取证。
+    可空与库列一致：回滚到 R2 之后插入的老行没有位置。
     """
 
     id: str
     question: str
     difficulty: str | None = None
     options: list[str] | None = None
+    slot: int | None = None
     # 解析：**只在已作答时返回**（与 correct_answer 同一口径）。解析会说答案，作答前给
     # 就等于泄题
     explanation: str | None = None

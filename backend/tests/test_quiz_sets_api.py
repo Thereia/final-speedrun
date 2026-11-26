@@ -381,6 +381,87 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
 
 
 @pytest.mark.asyncio
+async def test_detail_returns_slot_matching_quiz_type_rotation(
+    no_worker, monkeypatch, tmp_path
+):
+    """详情每题带 `slot`，且它就是题型轮转的那把尺子。
+
+    「题型按**绝对 slot** 取模」（`allowed[slot % len(allowed)]`）决定了每道题的
+    题型，但详情原来不返回 slot，API 层根本没法取证「这两道题为什么一个选择一个
+    填空」。这里按真实轮转规则反推：`slot % len(quiz_types)` 决定题型，选择题有
+    options、填空题没有（题型不落列，从 options 推）。
+    """
+    from sqlalchemy import text
+
+    user = unique_user("t_qsa_slot")
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, tmp_path / "store") as (client, *_):
+                headers = headers_for(user)
+                notebook_id = await _create_notebook(client, headers)
+                created = (
+                    await _create_set(
+                        client,
+                        headers,
+                        notebook_id,
+                        requested_count=4,
+                        quiz_types=["single_choice", "fill_blank"],
+                    )
+                ).json()
+
+                # 造 4 道题：偶数位是选择题（有选项），奇数位是填空题（options 为 NULL），
+                # 与 worker 按 slot 轮转落库的形状一致
+                async with db() as session:
+                    for slot in range(4):
+                        options_sql = (
+                            "'[\"A\", \"B\", \"C\", \"D\"]'::jsonb"
+                            if slot % 2 == 0
+                            else "NULL"
+                        )
+                        await session.execute(
+                            text(
+                                f"""
+                                INSERT INTO quizzes
+                                    (id, set_id, slot, question, correct_answer,
+                                     difficulty, options)
+                                VALUES (:id, :set_id, :slot, :q, '答案', 'medium',
+                                        {options_sql})
+                                """
+                            ),
+                            {
+                                "id": uuid.uuid4(),
+                                "set_id": uuid.UUID(created["id"]),
+                                "slot": slot,
+                                "q": f"第 {slot + 1} 题",
+                            },
+                        )
+                    await session.commit()
+
+                detail = await client.get(
+                    f"/api/quiz-sets/{created['id']}", headers=headers
+                )
+                assert detail.status_code == 200, detail.text
+                quizzes = detail.json()["quizzes"]
+
+                # slot 是本套的绝对位置：0 … n-1 一个不缺、一个不重
+                assert sorted(quiz["slot"] for quiz in quizzes) == [0, 1, 2, 3]
+
+                # 题型轮转：slot % len(quiz_types) 决定题型，卷面表现就是有没有选项
+                allowed = await fetch_scalar(
+                    db,
+                    "SELECT quiz_types FROM quiz_sets WHERE id = :id",
+                    {"id": uuid.UUID(created["id"])},
+                )
+                assert list(allowed) == ["single_choice", "fill_blank"]
+                for quiz in quizzes:
+                    quiz_type = allowed[quiz["slot"] % len(allowed)]
+                    has_options = quiz["options"] is not None
+                    assert has_options is (quiz_type == "single_choice"), quiz
+        finally:
+            await cleanup_user(db, user)
+
+
+@pytest.mark.asyncio
 async def test_stats_is_projection_of_latest_attempts(no_worker, monkeypatch, tmp_path):
     """stats 与题目列表同源：统计里的每个数都能在 latest_attempt 里逐条数出来。
 

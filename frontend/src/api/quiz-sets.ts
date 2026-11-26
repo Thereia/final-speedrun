@@ -81,6 +81,14 @@ export interface QuizSetQuestion {
   difficulty: QuizDifficulty | null
   options: string[] | null
   /**
+   * 这道题在套卡里的**绝对位置**（后端 `quizzes.slot`，0 起）。
+   *
+   * 题型按 `slot % quiz_types.length` 轮转，所以它是「这题为什么是选择题」的唯一
+   * 依据。界面不显示它；标成可选是因为后端列本身可空（回滚到 R2 后插入的老行
+   * 没有位置），别处引用时按 null 处理，不要编一个 0。
+   */
+  slot?: number | null
+  /**
    * 解析：**只在已作答时**有值（后端口径，与最新一次作答同时给）。
    * 作答前给解析等于泄题，所以它跟 `latest_attempt` 一起出现。
    */
@@ -221,6 +229,10 @@ function toQuestion(raw: Partial<QuizSetQuestion> & { id: string }): QuizSetQues
     question: raw.question ?? '',
     difficulty: raw.difficulty ?? null,
     options: Array.isArray(raw.options) && raw.options.length > 0 ? raw.options : null,
+    // 位置是取证字段，不是展示字段：只做「是不是整数」这一层解析，
+    // null / 缺字段都按 null（老行没有位置，编个 0 会让轮转看起来对得上）
+    slot:
+      typeof raw.slot === 'number' && Number.isFinite(raw.slot) ? Math.trunc(raw.slot) : null,
     explanation:
       typeof raw.explanation === 'string' && raw.explanation.trim()
         ? raw.explanation

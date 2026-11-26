@@ -268,6 +268,25 @@ describe('GET /quiz-sets/{id}', () => {
     expect(detail.quizzes[1]?.knowledge_point_id).toBeNull()
   })
 
+  it('每题的 slot 读得出来；缺字段按 null，不编成 0', async () => {
+    http.get.mockResolvedValueOnce({
+      data: {
+        ...RAW_SET,
+        quizzes: [
+          { id: 'q-1', question: '题干一', options: ['A', 'B'], slot: 0 },
+          { id: 'q-2', question: '题干二', options: null, slot: 3 },
+          // 回滚到 R2 之后插入的老行没有位置
+          { id: 'q-3', question: '题干三', options: null },
+        ],
+        stats: { total: 3, attempted: 0, correct: 0, accuracy: 0 },
+      },
+    })
+
+    const detail = await getQuizSet('set-1')
+
+    expect(detail.quizzes.map((quiz) => quiz.slot)).toEqual([0, 3, null])
+  })
+
   it('知识点是增强字段：缺失 / 脏数据只降级，不抛错（与 stats 的处理相反）', async () => {
     http.get.mockResolvedValue({
       data: {
