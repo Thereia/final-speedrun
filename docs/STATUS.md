@@ -32,23 +32,31 @@
 | 试题集接口 | `GET/POST /api/quiz-sets`、`GET/PATCH/DELETE /api/quiz-sets/{id}`、`POST …/fill-failures`（补缺额，partial/failed/interrupted 可用）、`POST …/duplicate`（重练：复制题目成新套，不调 LLM）。创建立刻返回 `pending` 实体，生成交给常驻轮询器；`failed` 自动重试 1 次（立刻，只补缺额） |
 | 产物区 | 只渲染套卡：灰卡（生成中，带 `已生成 x/y`）/ 完成卡 / 部分失败卡（带「y 道失败」+「补全」）/ 失败卡（原因 + 重试）+ 视频占位。列表 2 秒轮询，全终结即停。点卡进 `/quiz-sets/:id` |
 | 试题集页 | `/quiz-sets/:id`：标题可改、按套统计（题数/已做/正确率）、逐题作答（选择点选项、填空输入），提交后显示对错/标准答案/第几次。**详情按题带回 `latest_attempt`**（该用户最后一次作答，没答过是 `null`），所以刷新后答过的题仍是已答状态，「再答一次」才回答题表单 |
-| 出题层接缝 | prompt 是模块级模板；`_generate_quiz_by_llm(difficulty, topic, evidence=None)` 的 `evidence` 是「输入材料」的唯一入口（None 时与旧行为逐字等价，有快照测试钉住）；模型调用走 `get_chat_client()` / `create_zhipu_client()`，不再有硬编码 key；出题请求带 `x-opencode-session`（`quiz-{job_id}`），否则网关注回 400 |
+| 出题接资料 | 出题请求带 `file_ids`（勾选子集；缺省=全部可用）与可选 `topic`。服务层校验五件事（归属/启用/类别/向量/存在），越权与不存在分别 403/404，非法一律 400 且不回显 id。**课件要求有向量，试卷（exam）不查 chunks**（试卷本来不切块） |
+| 知识点 | 抽样按页码分层（PDF 等分 5 段，DOCX 按 chunk_index）→ 模型提炼 → 落 `quiz_set_knowledge_points`（含 chapter/page），`quizzes.knowledge_point_id` 指向它。**模型用「片段编号」定位**而不是回显 file_id（它没见过 UUID，只能编）。一题一知识点，同点最多 2 题 |
+| 降级 | 知识点提炼两次失败 → 跳过知识点、按片段直接出题（`knowledge_point_id` 为 NULL），`error_message` 记「已降级」，套卡照常完成 |
+| 出题预算 | `max_tokens=32000`（一次给够，不翻倍）；空正文或 JSON 解析失败同预算重试一次；每次调用记 `quiz_llm_call`（finish_reason / content_len），截断另记事件 |
+| 出题 prompt | 片段进 prompt 前截断到 1500 字；带知识点、支撑片段（含页码）、难度、已出题干（防同批重复）；**不写来源角标**；出处数据照存（`source_file_id`/`source_pages`/`source_chunk_ids`） |
 | 产物区 | 左栏「产物」已从写死占位换成真实题目列表：拉 `GET /api/quizzes`、生成按钮 + 2s 轮询进度、点题做题并显示对错/标准答案/第几次；空态/加载/失败重试都有；视频那一条仍是占位 |
 | 做题历史页 | 前端有独立全局页 `/user/quiz-history`（统计卡片 + 难度分组 + 筛选 + 可展开的多次尝试）；入口在账户菜单「做题历史」；`vue-router` 只有两条路由：`/`（工作台）与 `/user/quiz-history` |
 | 账号 | 双 token + Redis 黑名单、改密、注销、限流、trace_id |
 
 ## 数字
 
-- 后端：默认 `pytest` **285 passed / ~7s**；`-m integration` **115 passed / ~25s**
-- 前端：38 文件 / **311 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
+- 后端：默认 `pytest` **290 passed / ~13s**；`-m integration` **126 passed / ~47s**
+- 前端：39 文件 / **328 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
 - 浏览器用例：
   - `frontend/e2e/quiz-history-verify.mjs` 13 项（做题历史页）
   - `frontend/e2e/quiz-sets-verify.mjs` 29 项（试题集，契约 mock 验全部卡片分支 + 刷新后仍是已答）
+  - `frontend/e2e/quiz-gen-materials-verify.mjs` 17 项（出题表单勾资料 + 知识点展示，契约 mock）
   - **`frontend/e2e/quiz-sets-real.mjs` 12 项（真后端 + 真 LLM，零 mock）**
-- 真链路实测（2026-11-25 晚，`.env` 指向 opencode zen 网关）：
+- 真链路实测（2026-11-26，真 embedding + 真 LLM，只勾 1 份课件）：
+  - 上传 `Chapter 03--词法分析.pdf` → 58 块，1.6s
+  - 出题 2 道 easy：**40.5s 完成 2/2**；知识点 **9 个**，章节名有意义（词法分析程序的输出：记号 / 无符号数的正规文法 / 词法分析程序的实现 / 文法及其形式定义），页码铺开到 1/13/24/36/47；两道题都挂了 `knowledge_point_id`
+  - 上一轮失败暴露两个只有真链路能看见的缺陷：预算被思考吃光（`finish_reason=length`、正文 0 字）、模型回显它没见过的 `file_id` 只能编（9 条知识点全被过滤）
+- 真链路实测（2026-11-25 晚，API 层）：
   - UI「点生成 × 1 道 easy」：**8.5s** 灰卡 → 完成卡 → 进详情页答题 → 统计变「已做 1 / 0.0%」
   - API `easy × 2`：12.1s 完成 2/2；先错后对 → `attempt_number` 1→2、`accuracy=1.0`
-  - `medium × 2`：1 成 1 败（LLM 返回被 `max_tokens=1000` 截断的 JSON），job 按设计置终态
 - 偏好 A/B：见 `experiment-report-preference-ab.md`（GLM-4 评分，3.0 → 9.33；口径是手写对照组，不是端到端系统效果）
 - Phase 0 审计复跑：**6/6 通过**，基线 3/6；「材料明写却答没有」0 次（基线 3 次）
 - 首字：**2.9–7.7s**（基线 28.8–40.9s）
