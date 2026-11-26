@@ -96,6 +96,40 @@ MAX_REQUESTED_COUNT = 50
 # 共用一份：漏一个，那一类卡就没有出路。
 _FILLABLE_STATUSES = (QUIZ_SET_PARTIAL, QUIZ_SET_FAILED, QUIZ_SET_INTERRUPTED)
 
+# 真正能生成的题型。**顺序就是轮转顺序**（`allowed[slot % len(allowed)]`）：同一张
+# 套卡重跑、补缺额时题型必须可复现，所以归一化时按这个顺序排，不按用户勾选顺序。
+QUIZ_TYPES = ("single_choice", "fill_blank")
+
+# 枚举留位、本单不启用（Q2 才做简答 + AI 判卷）。用就 400，错误文案写「Q2」。
+QUIZ_TYPES_RESERVED = ("short_answer",)
+
+# 省略 `quiz_types` 时两种都允许：与改造前「模型自己挑」的产物类型集合一致，区别只
+# 在改造后是**可预期**的轮转（§6.6）。
+DEFAULT_QUIZ_TYPES = list(QUIZ_TYPES)
+
+
+def normalize_quiz_types(values: Sequence[str] | None) -> list[str]:
+    """请求里的题型 → 可落库的顺序（去重 + 按 `QUIZ_TYPES` 固定顺序）。
+
+    三条判定，缺一条就会让「勾了什么」与实际产物脱钩：
+    - 省略 / None → 两种都要（等于现状）
+    - 空列表 → 400「至少选一种题型」（一个都不勾就没有题型可出）
+    - 含 `short_answer` → 400「暂不支持简答题（Q2）」
+
+    未知值由 Pydantic 的枚举兜住（422），这里再判一次只是防御：本函数也被内部调用方用。
+    """
+    if values is None:
+        return list(DEFAULT_QUIZ_TYPES)
+    picked = set(values)
+    if not picked:
+        raise BadRequestError("至少选一种题型")
+    if picked & set(QUIZ_TYPES_RESERVED):
+        raise BadRequestError("暂不支持简答题（Q2 才做，判分链路要先改成模型判卷）")
+    ordered = [quiz_type for quiz_type in QUIZ_TYPES if quiz_type in picked]
+    if not ordered:
+        raise BadRequestError("至少选一种题型")
+    return ordered
+
 # source → 卡片标题的前缀。「按 2023 期末卷仿写」这类语义由 title 表达（规格 §2.2）
 SOURCE_LABELS = {"material": "课件自测", "past_exam": "试卷自测"}
 
@@ -273,6 +307,9 @@ class QuizSetService:
                 "user_id": row.user_id,
                 "source_file_ids": row.source_file_ids,
                 "topic": row.topic,
+                # 题型是**生成前的输入**：生成跑在另一个进程里（worker 只认库里这一份），
+                # 不在这里带出去，worker 就拿不到「这套允许哪些」
+                "quiz_types": list(row.quiz_types or DEFAULT_QUIZ_TYPES),
             }
 
     async def free_slots(self, set_id: str) -> list[int]:
@@ -736,6 +773,7 @@ class QuizSetService:
         title: str | None = None,
         file_ids: list[str] | None = None,
         topic: str | None = None,
+        quiz_types: Sequence[str] | None = None,
     ) -> dict:
         """落一条 pending 套卡并立刻返回；生成交给后台（规格 §4）。
 
@@ -752,6 +790,9 @@ class QuizSetService:
             )
         if source not in SOURCE_LABELS:
             raise BadRequestError(f"无效的来源：{source}")
+        # 题型校验在落库前（与原来的难度校验同一位置，§6.3）：空列表 / short_answer 是
+        # 业务判定，不该塞进 Pydantic 让它变成 422
+        allowed_types = normalize_quiz_types(quiz_types)
         cleaned_topic = (topic or "").strip()
         if len(cleaned_topic) > 200:
             raise BadRequestError("方向不能超过 200 字")
@@ -775,6 +816,7 @@ class QuizSetService:
                 user_id=user_id,
                 title=title or _default_title(source, now),
                 source=source,
+                quiz_types=allowed_types,
                 requested_count=requested_count,
                 generated_count=0,
                 failed_count=0,
@@ -796,6 +838,7 @@ class QuizSetService:
             notebook_id=notebook_id,
             requested_count=requested_count,
             source=source,
+            quiz_types=allowed_types,
             files=len(file_ids or []),
         )
         return summary

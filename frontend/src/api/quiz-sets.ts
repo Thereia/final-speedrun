@@ -2,6 +2,13 @@ import http from './index'
 import type { QuizDifficulty, QuizType } from './quizzes'
 
 /**
+ * 这套**允许哪些**题型。与 `QuizType`（老 submit 的 `material_quiz` 兼容参数）是
+ * 两件事，别混：那个说的是「题从哪来」，这个说的是「出成什么样」。
+ * `short_answer` 留在枚举里但 Q1 不启用（后端 400，Q2 才做）。
+ */
+export type QuizKind = 'single_choice' | 'fill_blank' | 'short_answer'
+
+/**
  * 试题集（quiz set）API 客户端。
  *
  * 契约来源：`docs/quiz-set-design.md` §2（实体）、§4（接口形状）。
@@ -128,7 +135,7 @@ export interface CreateQuizSetOptions {
    * 这套**允许**哪些题型（至少一项）。省略 = 两种都允许（与后端默认一致）。
    * Q1 把难度整条删了：请求里没有 `difficulty`，多说一句「适中」也是假信息。
    */
-  quizTypes?: QuizType[]
+  quizTypes?: QuizKind[]
   source: QuizSetSource
   /** 这次出题用哪几份资料；不传 = 全部可用资料 */
   fileIds?: string[]

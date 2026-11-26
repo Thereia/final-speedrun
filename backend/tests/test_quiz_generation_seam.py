@@ -36,23 +36,25 @@ from services import quiz_generation_service as module
 from services.notebook_service import NotebookService
 from services.quiz_set_service import QuizSetService
 
-# 「凭常识出题」这条路径的 prompt 快照（无 topic / 知识点 / 材料）。
+# 「凭常识出题」这条路径的 prompt 快照（无 topic / 知识点 / 材料，题型默认单选）。
 # 逐字抄录当前模板，不做任何「顺手修一下」的改动。
 PLAIN_PROMPT = """生成一道 数据库系统 题目。
 
 要求：
-1. 题目是选择题或填空题
-2. 返回 JSON 格式，必须包含以下字段：
+1. 出单选题
+2. 固定 4 个选项，options 里必须有一项与 correct_answer 逐字相同
+3. options 每一项都是纯内容，不要写 A) / B) / 1. 这类前缀
+4. 返回 JSON 格式，必须包含以下字段：
    - question: 题目文本
-   - correct_answer: 标准答案
-   - options: 选项列表（如果是选择题）或 null（如果是填空题）
+   - correct_answer: 标准答案（与 options 里某一项逐字相同）
+   - options: 4 个选项的字符串列表
    - explanation: 解答过程或为什么这是正确答案
 
 示例：
 {
   "question": "关系数据库中，第一范式（1NF）要求...",
-  "correct_answer": "属性值必须是原子的，不能再分割",
-  "options": ["A) 属性值必须是原子的", "B) 任何字段都不能为空", "C) 所有字段都是主键", "D) 表必须有外键"],
+  "correct_answer": "属性值必须是原子的",
+  "options": ["属性值必须是原子的", "任何字段都不能为空", "所有字段都是主键", "表必须有外键"],
   "explanation": "1NF 的定义就是要求所有属性值都是原子的..."
 }
 

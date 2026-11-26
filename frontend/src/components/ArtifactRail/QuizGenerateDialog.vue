@@ -6,7 +6,7 @@ let dialogIdSeed = 0
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import type { NotebookFile } from '../../api/notebooks'
-import type { CreateQuizSetOptions, QuizSetSource } from '../../api/quiz-sets'
+import type { CreateQuizSetOptions, QuizKind, QuizSetSource } from '../../api/quiz-sets'
 import { QUIZ_SET_MAX_COUNT, QUIZ_SET_MIN_COUNT } from '../../stores/quizSets'
 
 /**
@@ -39,6 +39,34 @@ const SOURCES: Option<QuizSetSource>[] = [
   { value: 'past_exam', label: '试卷' },
 ]
 
+/**
+ * 题型是「选择有什么」，不是「选择只要什么」（用户原话，§6）：勾了两种就应该两种
+ * 都出现，后端按**绝对 slot** 轮转让它们交替。
+ *
+ * 简答置灰而不是不渲染：枚举里已经有这一项，用户看得到进度预期；Q1 不打开是因为
+ * 判分链路还是文本全等（简答要模型判卷）。
+ */
+interface TypeOption {
+  value: QuizKind
+  label: string
+  disabled?: boolean
+  hint?: string
+}
+
+const QUIZ_TYPES: TypeOption[] = [
+  { value: 'single_choice', label: '单选题' },
+  { value: 'fill_blank', label: '填空题' },
+  {
+    value: 'short_answer',
+    label: '简答题',
+    disabled: true,
+    hint: '简答题与 AI 判卷在 Q2',
+  },
+]
+
+/** 勾选顺序不重要，提交前按后端那份固定顺序归一（轮转序列才可复现） */
+const TYPE_ORDER: QuizKind[] = ['single_choice', 'fill_blank']
+
 const DEFAULT_COUNT = 5
 
 const uid = `quiz-generate-${++dialogIdSeed}`
@@ -46,6 +74,8 @@ const titleId = `${uid}-title`
 
 const count = ref<number>(DEFAULT_COUNT)
 const source = ref<QuizSetSource>('material')
+/** 默认两种都要：与后端省略时的默认一致，所以省略也等价（这里显式带上更好读） */
+const quizTypes = ref<QuizKind[]>(['single_choice', 'fill_blank'])
 /** 可选方向：空串 = 按整份资料覆盖（提交时不带 topic） */
 const topic = ref('')
 
@@ -116,8 +146,23 @@ const normalizedCount = computed(() => {
   return Math.min(QUIZ_SET_MAX_COUNT, Math.max(QUIZ_SET_MIN_COUNT, value))
 })
 
+function hasType(type: QuizKind): boolean {
+  return quizTypes.value.includes(type)
+}
+
+/** 一种都不勾就没有题型可出：后端会 400，本地先拦住（按钮也置灰） */
+const canSubmit = computed(() => quizTypes.value.length > 0)
+
+function toggleType(type: QuizKind, event: Event): void {
+  const checked = (event.target as HTMLInputElement).checked
+  const rest = quizTypes.value.filter((item) => item !== type)
+  quizTypes.value = TYPE_ORDER.filter((item) =>
+    checked ? item === type || rest.includes(item) : rest.includes(item),
+  )
+}
+
 function onConfirm(): void {
-  if (props.submitting) {
+  if (props.submitting || !canSubmit.value) {
     return
   }
   const picked = usableIds.value.filter(isSelected)
@@ -126,9 +171,12 @@ function onConfirm(): void {
   // 「全部可用资料」，同样不传——绝不发一个会被读成「什么都没选」的空数组。
   const fileIds =
     picked.length === 0 || picked.length === usableIds.value.length ? undefined : picked
+  // 按后端固定顺序归一：勾选顺序不该影响轮转序列
+  const types = TYPE_ORDER.filter((type) => quizTypes.value.includes(type))
   emit('confirm', {
     count: normalizedCount.value,
     source: source.value,
+    quizTypes: types,
     ...(fileIds ? { fileIds } : {}),
     ...(topic.value.trim() ? { topic: topic.value.trim() } : {}),
   })
@@ -148,6 +196,7 @@ watch(
     }
     count.value = DEFAULT_COUNT
     source.value = 'material'
+    quizTypes.value = ['single_choice', 'fill_blank']
     topic.value = ''
     deselectedIds.value = []
     void nextTick(() => {
@@ -182,6 +231,27 @@ watch(
           :max="QUIZ_SET_MAX_COUNT"
           step="1"
         />
+
+        <span class="quiz-generate__label">题型</span>
+        <div class="quiz-generate__row" role="group" aria-label="题型">
+          <label
+            v-for="option in QUIZ_TYPES"
+            :key="option.value"
+            class="quiz-generate__type"
+            :title="option.hint"
+          >
+            <input
+              type="checkbox"
+              class="quiz-generate__type-input"
+              :data-type="option.value"
+              :checked="hasType(option.value)"
+              :disabled="option.disabled"
+              @change="toggleType(option.value, $event)"
+            />
+            <span class="quiz-generate__type-label">{{ option.label }}</span>
+          </label>
+        </div>
+        <p v-if="!canSubmit" class="quiz-generate__note">至少选一种题型。</p>
 
         <span class="quiz-generate__label">来源</span>
         <div class="quiz-generate__row" role="group" aria-label="来源">
@@ -240,7 +310,7 @@ watch(
           <button
             type="button"
             class="quiz-generate__button quiz-generate__button--confirm quiz-generate__confirm"
-            :disabled="props.submitting"
+            :disabled="props.submitting || !canSubmit"
             @click="onConfirm"
           >
             {{ props.submitting ? '提交中…' : '开始生成' }}
@@ -377,6 +447,22 @@ watch(
 .quiz-generate__row {
   display: flex;
   gap: 8px;
+}
+
+/* 题型：勾选框 + 文案，简答那一项置灰（Q2 才做） */
+.quiz-generate__type {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--font-size-ui);
+}
+
+.quiz-generate__type-input {
+  margin: 0;
+}
+
+.quiz-generate__type-input:disabled + .quiz-generate__type-label {
+  color: var(--color-text-faint);
 }
 
 .quiz-generate__choice {

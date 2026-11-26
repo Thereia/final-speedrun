@@ -35,6 +35,7 @@
 | 产物区 | 只渲染套卡：灰卡（生成中，带 `已生成 x/y`）/ 完成卡 / 部分失败卡（带「y 道失败」+「补全」）/ 失败卡（原因 + 重试）+ 视频占位。列表 2 秒轮询，全终结即停。点卡进 `/quiz-sets/:id` |
 | 试题集页 | `/quiz-sets/:id`：标题可改、按套统计（题数/已做/正确率）、逐题作答（选择点选项、填空输入），提交后显示对错/标准答案/第几次。**详情按题带回 `latest_attempt`**（该用户最后一次作答，没答过是 `null`），所以刷新后答过的题仍是已答状态，「再答一次」才回答题表单 |
 | 出题接资料 | 出题请求带 `file_ids`（勾选子集；缺省=全部可用）与可选 `topic`。服务层校验五件事（归属/启用/类别/向量/存在），越权与不存在分别 403/404，非法一律 400 且不回显 id。**课件要求有向量，试卷（exam）不查 chunks**（试卷本来不切块） |
+| 题型 | `quiz_sets.quiz_types`（JSONB，库级默认 `["single_choice","fill_blank"]`）是**生成前的输入**，worker 按**绝对 `slot`** 取模轮转（`allowed[slot % len(allowed)]`），所以「勾两种 → 5 题」是 选/填/选/填/选，补缺额时同一个位置仍是同一个题型。模型给的题与请求不符时**降级不丢弃**（要选择却回 `options=null` → 当填空存；要填空却回了选项 → 当选择存），记 `quiz_type_degraded`。`short_answer` 在枚举里留位，用就 400（Q2 才做简答 + AI 判卷）。每道题的题型**不落列**：从 `options` 有无就能推 |
 | 知识点 | 抽样按页码分层（PDF 等分 5 段，DOCX 按 chunk_index）→ 模型提炼 → 落 `quiz_set_knowledge_points`（含 chapter/page），`quizzes.knowledge_point_id` 指向它。**模型用「片段编号」定位**而不是回显 file_id（它没见过 UUID，只能编）。一题一知识点，同点最多 2 题 |
 | 降级 | 知识点提炼两次失败 → 跳过知识点、按片段直接出题（`knowledge_point_id` 为 NULL），`error_message` 记「已降级」，套卡照常完成 |
 | 出题预算 | `max_tokens=32000`（一次给够，不翻倍）；空正文或 JSON 解析失败同预算重试一次；每次调用记 `quiz_llm_call`（finish_reason / content_len），截断另记事件 |

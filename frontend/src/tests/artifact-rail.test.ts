@@ -276,8 +276,8 @@ describe('产物区：生成', () => {
 
     expect(quizSetsApi.createQuizSet).toHaveBeenCalledWith('nb-1', {
       count: 5,
-      difficulty: 'medium',
       source: 'material',
+      quizTypes: ['single_choice', 'fill_blank'],
       fileIds: ['f-lex'],
     })
   })

@@ -124,7 +124,11 @@ from services.quiz_generation_service import (
     MAX_QUIZZES_PER_POINT,
     quiz_generation_service,
 )
-from services.quiz_set_service import LeaseLost, quiz_set_service
+from services.quiz_set_service import (
+    DEFAULT_QUIZ_TYPES,
+    LeaseLost,
+    quiz_set_service,
+)
 from storage.database import get_session
 
 logger = structlog.get_logger()
@@ -393,11 +397,17 @@ class QuizGenerationWorker:
             # 保持改造前的形状，不为它多查一次库
             asked: list[str] = await self._asked_questions(set_id) if sources else []
 
+            # 题型按**绝对 slot** 取模（不是 enumerate 的 index）：补缺额时空位是稀疏的
+            # （例如只剩 3、4 两格），用 index 会让这两格拿到 allowed[0]、allowed[1]，
+            # 违背「位置不变 → 题型不变」。allowed 为空时退回默认两种（防御）。
+            allowed = list(snapshot.get("quiz_types") or DEFAULT_QUIZ_TYPES)
             for index, slot in enumerate(slots):
                 source = sources[index] if sources else None
+                quiz_type = allowed[slot % len(allowed)]
                 try:
                     quiz = await self._generation.generate_quiz_with_verification(
                         set_id=set_id,
+                        quiz_type=quiz_type,
                         # 一套题 = 网关侧一个会话：同一批共用标识，网关才可能复用上下文
                         session_id=f"quiz-{set_id}",
                         # 有知识点就有支撑片段；没有就是凭常识出题（evidence=None）

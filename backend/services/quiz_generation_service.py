@@ -76,34 +76,74 @@ logger = structlog.get_logger()
 # 没给主题时的兜底值。它是 prompt 的一部分（模型据此选题材），不是空串。
 _DEFAULT_TOPIC = "数据库系统"
 
-# 各块为空时渲染结果与改造前只差两处「按规格改过的」：材料里不再要求给来源编号
-# （§4 明确不要角标），末尾要求只返回 JSON。
+# 题型是「允许哪些」：每一道题由 worker 按**绝对 slot** 取一个类型传进来，prompt 的
+# 要求段按这个类型分支，产物就不必再靠模型自觉（§6.7）。
 #
-# `{example_block}` 是那段 JSON 示例：凭常识出题时它是唯一的题材提示，有用；
-# 按知识点出题时不带——那个示例写的是「关系数据库 1NF」，放进操作系统/编译原理
-# 的题里只会把模型往数据库上带。
+# 要求段的条数随题型变，所以「接地要求」的编号由调用方算好传进来（`grounding_start`），
+# 不再用 `len(lines)+3` 那种猜。
 _QUIZ_PROMPT_TEMPLATE = """生成一道 {topic_hint} 题目。
 {knowledge_point_block}{evidence_block}{avoid_block}
 要求：
-1. 题目是选择题或填空题
-2. 返回 JSON 格式，必须包含以下字段：
-   - question: 题目文本
-   - correct_answer: 标准答案
-   - options: 选项列表（如果是选择题）或 null（如果是填空题）
-   - explanation: 解答过程或为什么这是正确答案
-{grounding_requirement}{example_block}现在生成题目（只返回 JSON，不要任何解释）："""
+{requirement_block}{grounding_requirement}{example_block}现在生成题目（只返回 JSON，不要任何解释）："""
 
-# 凭常识出题时那段示例（与改造前逐字一致，末尾的空行就是模板里「示例」后面那一行）
-_QUIZ_EXAMPLE_BLOCK = """
+# 选择题的要求段（第 2、3 条是**判分要求**，不是审美：选项与 correct_answer 必须能逐字
+# 对上，否则选对了也会判错——见 §8 那个真踩到的 bug）。
+_QUIZ_CHOICE_REQUIREMENTS = """1. 出单选题
+2. 固定 4 个选项，options 里必须有一项与 correct_answer 逐字相同
+3. options 每一项都是纯内容，不要写 A) / B) / 1. 这类前缀
+4. 返回 JSON 格式，必须包含以下字段：
+   - question: 题目文本
+   - correct_answer: 标准答案（与 options 里某一项逐字相同）
+   - options: 4 个选项的字符串列表
+   - explanation: 解答过程或为什么这是正确答案
+"""
+
+_QUIZ_FILL_REQUIREMENTS = """1. 出填空题
+2. options 必须是 null，correct_answer 是一个可逐字比对的短语
+3. 返回 JSON 格式，必须包含以下字段：
+   - question: 题目文本
+   - correct_answer: 标准答案（一个短语）
+   - options: null
+   - explanation: 解答过程或为什么这是正确答案
+"""
+
+_QUIZ_REQUIREMENTS = {
+    "single_choice": _QUIZ_CHOICE_REQUIREMENTS,
+    "fill_blank": _QUIZ_FILL_REQUIREMENTS,
+}
+
+# 示例块按题型分开，两个都**不带 `A) ` 前缀**：改造前那段示例教的正是错误写法
+# （options 带前缀、correct_answer 裸文本），模型照抄就制造出「选中正确选项判错」。
+_QUIZ_EXAMPLE_CHOICE = """
 示例：
 {
   "question": "关系数据库中，第一范式（1NF）要求...",
-  "correct_answer": "属性值必须是原子的，不能再分割",
-  "options": ["A) 属性值必须是原子的", "B) 任何字段都不能为空", "C) 所有字段都是主键", "D) 表必须有外键"],
+  "correct_answer": "属性值必须是原子的",
+  "options": ["属性值必须是原子的", "任何字段都不能为空", "所有字段都是主键", "表必须有外键"],
   "explanation": "1NF 的定义就是要求所有属性值都是原子的..."
 }
 
 """
+
+_QUIZ_EXAMPLE_FILL = """
+示例：
+{
+  "question": "关系数据库中，第一范式（1NF）要求所有属性值都是____。",
+  "correct_answer": "原子的",
+  "options": null,
+  "explanation": "1NF 的定义就是要求所有属性值都是原子的..."
+}
+
+"""
+
+_QUIZ_EXAMPLES = {
+    "single_choice": _QUIZ_EXAMPLE_CHOICE,
+    "fill_blank": _QUIZ_EXAMPLE_FILL,
+}
+
+# 允许生成的题型。顺序与 `services/quiz_set_service.QUIZ_TYPES` 一致（同一份语义只写
+# 一份名字）；这里再列一次是因为 prompt 渲染属于本文件，不该为一个常量反向依赖。
+QUIZ_TYPES = ("single_choice", "fill_blank")
 
 # 知识点提炼 prompt（§3.2 的草稿 + 两条可选引导：出题方向、学生最近在学什么）。
 # 「必须出自片段、不许造词」是硬约束：纯关键词枚举会漏掉「讲了但没写进标题」的概念，
@@ -291,7 +331,7 @@ def _render_avoid_block(avoid_questions: list[str] | None) -> str:
 
 
 def _render_grounding_requirement(
-    items: list[dict], knowledge_point: dict | None
+    items: list[dict], knowledge_point: dict | None, start: int = 4
 ) -> str:
     """材料/知识点在场时追加的要求。
 
@@ -304,21 +344,24 @@ def _render_grounding_requirement(
     lines: list[str] = []
     if knowledge_point:
         lines.append(
-            f"{len(lines) + 3}. 题目必须直接考「{knowledge_point.get('point')}」这个知识点，不要扩展到别的知识点"
+            f"{start + len(lines)}. 题目必须直接考「{knowledge_point.get('point')}」这个知识点，不要扩展到别的知识点"
         )
     if items:
         lines.append(
-            f"{len(lines) + 3}. 题干与答案里不要出现来源编号（不要写 [1] 这类角标），也不要写「根据片段」"
+            f"{start + len(lines)}. 题干与答案里不要出现来源编号（不要写 [1] 这类角标），也不要写「根据片段」"
         )
         if not knowledge_point:
             lines.append(
-                f"{len(lines) + 3}. 题目必须落在上面片段讲到的内容上，不要用课件之外的知识凑题"
+                f"{start + len(lines)}. 题目必须落在上面片段讲到的内容上，不要用课件之外的知识凑题"
             )
     return "\n".join(lines) + "\n" if lines else ""
 
 
 def _render_topic_hint(
-    topic: str | None, knowledge_point: dict | None, items: list[dict]
+    topic: str | None,
+    knowledge_point: dict | None,
+    items: list[dict],
+    source: str = "material",
 ) -> str:
     """开头那句「生成一道 … 的 ?? 题目」里的 ??。
 
@@ -328,6 +371,14 @@ def _render_topic_hint(
     有片段时绝不能落回「数据库系统」：真实链路上就是这样给编译原理的课件出了一道
     「关系数据库中主键约束」的题。
     """
+    # 试卷先判：它的知识点 chapter 固定「未标注」（§4.2），落到下面那支会写成
+    # 「课件」，而 prompt 里另一个模型会照抄成「生成一道 课件 题目」
+    if source == "past_exam":
+        page = next(
+            (item["page_number"] for item in items if item["page_number"] is not None),
+            None,
+        )
+        return f"试卷第 {page} 页" if page is not None else "这套试卷"
     if knowledge_point:
         chapter = (knowledge_point.get("chapter") or "").strip()
         return chapter if chapter and chapter != "未标注" else "课件"
@@ -344,16 +395,26 @@ def _render_quiz_prompt(
     evidence: list[dict] | None,
     knowledge_point: dict | None = None,
     avoid_questions: list[str] | None = None,
+    quiz_type: str = "single_choice",
+    source: str = "material",
 ) -> str:
-    """渲染出题 prompt。纯函数：同样的入参永远得到同一段文字。"""
+    """渲染出题 prompt。纯函数：同样的入参永远得到同一段文字。
+
+    `quiz_type` 决定要求段与示例块（§6.7）；`source` 只影响开头那句题材提示
+    （试卷写成「这套试卷 / 试卷第 N 页」，不落回「数据库系统」）。
+    """
     items = _evidence_items(evidence)
+    requirement = _QUIZ_REQUIREMENTS.get(quiz_type, _QUIZ_CHOICE_REQUIREMENTS)
     return _QUIZ_PROMPT_TEMPLATE.format(
-        topic_hint=_render_topic_hint(topic, knowledge_point, items),
+        topic_hint=_render_topic_hint(topic, knowledge_point, items, source),
         knowledge_point_block=_render_knowledge_point_block(knowledge_point),
         evidence_block=_render_evidence_block(items),
         avoid_block=_render_avoid_block(avoid_questions),
-        grounding_requirement=_render_grounding_requirement(items, knowledge_point),
-        example_block="" if knowledge_point else _QUIZ_EXAMPLE_BLOCK,
+        requirement_block=requirement,
+        grounding_requirement=_render_grounding_requirement(
+            items, knowledge_point, start=requirement.count("\n") + 1
+        ),
+        example_block="" if knowledge_point else _QUIZ_EXAMPLES.get(quiz_type, ""),
     )
 
 
@@ -444,6 +505,31 @@ def _parse_json_payload(
     raise ValidationError(
         f"LLM 返回不是有效 JSON（{stage} attempt {attempt}）：{text_body[:100]}"
     )
+
+
+def _coerce_quiz_type(generated: dict, wanted: str) -> dict:
+    """模型给的题与请求类型不符时**降级，不丢弃**（§6.5）。
+
+    判据只有一条：`options` 是不是 ≥2 个的字符串列表（能不能当选择题做）。
+    降级后的题仍然是可判分的合法题，只是题型可能不在勾选集合里——这比空一个位置好：
+    重问要多烧一次 150s 调用，丢弃要让用户看到 4/5。
+    """
+    options = generated.get("options")
+    as_choice = isinstance(options, list) and len(options) >= 2
+    produced = "single_choice" if as_choice else "fill_blank"
+    if produced != wanted:
+        logger.info(
+            "quiz_type_degraded",
+            wanted=wanted,
+            produced=produced,
+            question_len=len(str(generated.get("question") or "")),
+        )
+    if not as_choice:
+        # 选择缺少可用选项（空列表 / 只有 1 个）→ 当填空题存
+        return {**generated, "options": None}
+    # 要填空却拿回选项：**保留 options 当选择题存**。丢掉它就变成填空题，与「当选择
+    # 存」自相矛盾（施工单 §6.5 那格的措辞如此，这里按语义取「选择题」这一半）。
+    return generated
 
 
 def _page_from_raw(value: object) -> int | None:
@@ -1160,6 +1246,8 @@ class QuizGenerationService:
         max_retries: int = 3,
         knowledge_point: dict | None = None,
         avoid_questions: list[str] | None = None,
+        quiz_type: str = "single_choice",
+        source: str = "material",
         *,
         slot: int,
         lease_token: int,
@@ -1235,8 +1323,12 @@ class QuizGenerationService:
                     session_id=session_id,
                     knowledge_point=knowledge_point,
                     avoid_questions=avoid_questions,
+                    quiz_type=quiz_type,
+                    source=source,
                     step_deadline_at=step_deadline_at,
                 )
+                # 落库前定型：模型给了什么不算，**这套允许什么**才算（§6.5）
+                generated = _coerce_quiz_type(generated, quiz_type)
                 logger.info(
                     "quiz_generated",
                     attempt=attempt + 1,
@@ -1298,6 +1390,8 @@ class QuizGenerationService:
         session_id: str | None = None,
         knowledge_point: dict | None = None,
         avoid_questions: list[str] | None = None,
+        quiz_type: str = "single_choice",
+        source: str = "material",
         step_deadline_at: float | None = None,
     ) -> dict:
         """调用 LLM 生成题目。
@@ -1321,6 +1415,8 @@ class QuizGenerationService:
             evidence=evidence,
             knowledge_point=knowledge_point,
             avoid_questions=avoid_questions,
+            quiz_type=quiz_type,
+            source=source,
         )
 
         # 端点 / 模型 / 私有请求头全部来自配置，与问答链路共用同一个客户端：
