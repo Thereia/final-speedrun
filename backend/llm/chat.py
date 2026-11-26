@@ -25,9 +25,12 @@ asyncio.to_thread 会），隐式注头会在同步节点里静默失效。
 异常翻译、协议形状校验都在那里，业务层只会看到 `UpstreamError`(503) 与
 `DeadlineExceeded`(504)，看不到 SDK 的异常族。
 
-`deadline_at` 是**调用方**给的绝对预算（`time.monotonic()` 域，keyword-only）。
-预算的表达者是调用方，只有它知道「这次是用户在等还是后台在跑」，客户端读配置
-等于把「对话 240s」写死给复盘任务。
+`deadline_at` 是**调用方**给的绝对预算（`time.monotonic()` 域，keyword-only，
+**无默认值**）。预算的表达者是调用方，只有它知道「这次是用户在等还是后台在跑」，
+客户端读配置等于把「对话 240s」写死给复盘任务。
+无默认值是刻意的：可选就等于「下一个人可以不传」，漏传的那一处会安静地退回改造前
+的样子（一次 429 让整轮失败），而行为测试拦不住——`tests/test_client_structure.py`
+的 S5 用反射问「这个方法收不收预算」，S6 用 AST 问「谁 import 了 SDK」。
 
 每次请求都带 `timeout=max(1.0, deadline_at - time.monotonic())`：policy 只能在
 调用前后检查预算，管不到「已经卡在 socket 读上」的那一次；只有交给 SDK 的
@@ -147,7 +150,7 @@ class ChatClient:
     def _request(
         self,
         *,
-        deadline_at: float | None,
+        deadline_at: float,
         stage: str,
         validate: Any = None,
         **payload: Any,
@@ -159,9 +162,6 @@ class ChatClient:
         """
 
         def attempt() -> Any:
-            if deadline_at is None:
-                # 没给预算：单个请求仍由 SDK 的 CHAT_TIMEOUT 兜住
-                return self._client.chat.completions.create(**payload)
             return self._client.chat.completions.create(
                 **payload,
                 timeout=max(1.0, deadline_at - time.monotonic()),
@@ -178,8 +178,8 @@ class ChatClient:
         session_id: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
-        deadline_at: float | None = None,
-        stage: str = "chat",
+        deadline_at: float,
+        stage: str,
     ) -> str:
         """调用 LLM 返回纯文本。
 
@@ -204,8 +204,8 @@ class ChatClient:
         session_id: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
-        deadline_at: float | None = None,
-        stage: str = "chat",
+        deadline_at: float,
+        stage: str,
     ) -> tuple[str, str | None]:
         """同 text()，但同时返回 finish_reason。
 
@@ -236,9 +236,9 @@ class ChatClient:
         tools: list[dict],
         *,
         session_id: str | None = None,
-        deadline_at: float | None = None,
+        deadline_at: float,
         first_token_deadline_at: float | None = None,
-        stage: str = "chat",
+        stage: str,
     ) -> Iterator[tuple[str, object]]:
         """边流式出字、边收集工具调用。
 
@@ -256,12 +256,11 @@ class ChatClient:
         已吐出的字累进 `draft_text`，重放会让同一句话在界面上和入库正文里各出现两次。
         """
         # 首字闸与整段预算取小：两个都是「最晚到什么时候」，不能只认一个
-        if deadline_at is None:
-            first_deadline = first_token_deadline_at
-        elif first_token_deadline_at is None:
-            first_deadline = deadline_at
-        else:
-            first_deadline = min(first_token_deadline_at, deadline_at)
+        first_deadline = (
+            deadline_at
+            if first_token_deadline_at is None
+            else min(first_token_deadline_at, deadline_at)
+        )
 
         started_at = time.monotonic()
         attempts = 0
@@ -274,16 +273,15 @@ class ChatClient:
             """
             nonlocal attempts
             attempts += 1
-            payload: dict[str, Any] = {
-                "model": self._model,
-                "messages": messages,
-                "stream": True,
-                "tools": tools,
-                "extra_headers": self._session_headers(session_id),
-            }
-            if deadline_at is not None:
-                payload["timeout"] = max(1.0, deadline_at - time.monotonic())
-            response = self._client.chat.completions.create(**payload)
+            response = self._client.chat.completions.create(
+                model=self._model,
+                messages=messages,
+                stream=True,
+                tools=tools,
+                extra_headers=self._session_headers(session_id),
+                # 与整段预算对齐：卡在 socket 读上的那一次也有上界
+                timeout=max(1.0, deadline_at - time.monotonic()),
+            )
             iterator = _iter_events(response)
             for event in iterator:
                 return iterator, event
@@ -320,8 +318,8 @@ class ChatClient:
         messages: list | str,
         *,
         session_id: str | None = None,
-        deadline_at: float | None = None,
-        stage: str = "chat",
+        deadline_at: float,
+        stage: str,
     ) -> dict[str, Any]:
         """调用 LLM 并要求返回 JSON 对象，直接解析成 dict。
 

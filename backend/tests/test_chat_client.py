@@ -64,7 +64,7 @@ def test_same_session_id_sends_same_header_on_every_call():
         client.text(
             [{"role": "user", "content": "问"}],
             session_id="sess-A",
-            deadline_at=time.monotonic() + 5,
+            deadline_at=time.monotonic() + 5, stage="chat",
         )
 
     assert seen == ["sess-A", "sess-A"]
@@ -78,7 +78,7 @@ def test_different_session_id_sends_different_header():
         client.text(
             [{"role": "user", "content": "问"}],
             session_id=session_id,
-            deadline_at=time.monotonic() + 5,
+            deadline_at=time.monotonic() + 5, stage="chat",
         )
 
     assert seen == ["sess-A", "sess-B", "sess-A"]
@@ -88,7 +88,7 @@ def test_no_header_when_session_id_missing():
     """没传 session_id 时不能凭空造一个头，否则 provider 会把不同请求混作一谈。"""
     client, seen = _client()
 
-    client.text([{"role": "user", "content": "无会话"}], deadline_at=time.monotonic() + 5)
+    client.text([{"role": "user", "content": "无会话"}], deadline_at=time.monotonic() + 5, stage="chat")
 
     assert seen == [None]
 
@@ -100,7 +100,7 @@ def test_no_header_when_provider_does_not_need_one():
     client.text(
         [{"role": "user", "content": "官方端点"}],
         session_id="sess-A",
-        deadline_at=time.monotonic() + 5,
+        deadline_at=time.monotonic() + 5, stage="chat",
     )
 
     assert seen == [None]
@@ -123,7 +123,7 @@ def test_json_call_also_carries_session_header():
     )
 
     result = client.json(
-        "提取知识点", session_id="sess-J", deadline_at=time.monotonic() + 5
+        "提取知识点", session_id="sess-J", deadline_at=time.monotonic() + 5, stage="chat"
     )
 
     assert result == {"knowledge_points": ["进程调度"]}
@@ -172,7 +172,7 @@ def test_text_retries_5xx_then_succeeds(sleeps):
 
     assert (
         client.text(
-            [{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10
+            [{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10, stage="chat"
         )
         == "ok"
     )
@@ -191,7 +191,7 @@ def test_text_gives_up_after_three_attempts(sleeps):
     client = _scripted_client(handler)
 
     with pytest.raises(UpstreamError) as raised:
-        client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10)
+        client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10, stage="chat")
 
     assert len(attempts) == 3
     assert raised.value.status_code == 503
@@ -213,7 +213,7 @@ def test_text_does_not_retry_4xx(sleeps):
     client = _scripted_client(handler)
 
     with pytest.raises(UpstreamError) as raised:
-        client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10)
+        client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10, stage="chat")
 
     assert len(attempts) == 1
     assert isinstance(raised.value.__cause__, openai.BadRequestError)
@@ -234,7 +234,7 @@ def test_text_retries_429_then_succeeds(sleeps):
 
     assert (
         client.text(
-            [{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10
+            [{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10, stage="chat"
         )
         == "ok"
     )
@@ -254,7 +254,7 @@ def test_retry_exhaustion_raises_upstream_error(sleeps):
     client = _scripted_client(handler)
 
     with pytest.raises(UpstreamError) as raised:
-        client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10)
+        client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10, stage="chat")
 
     assert len(attempts) == 3
     assert isinstance(raised.value.__cause__, openai.APIStatusError)
@@ -274,7 +274,7 @@ def test_empty_choices_is_retried_as_a_shape_error(sleeps):
     client = _scripted_client(handler)
 
     with pytest.raises(UpstreamError) as raised:
-        client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10)
+        client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 10, stage="chat")
 
     assert len(attempts) == 3
     assert "choices" in str(raised.value.detail)
@@ -292,7 +292,7 @@ def test_budget_already_gone_sends_no_request(sleeps):
 
     with pytest.raises(DeadlineExceeded):
         client.text(
-            [{"role": "user", "content": "问"}], deadline_at=time.monotonic() - 1
+            [{"role": "user", "content": "问"}], deadline_at=time.monotonic() - 1, stage="chat"
         )
 
     assert attempts == []
@@ -310,7 +310,7 @@ def test_backoff_does_not_sleep_past_the_budget(sleeps):
 
     with pytest.raises(DeadlineExceeded):
         client.text(
-            [{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 0.1
+            [{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 0.1, stage="chat"
         )
 
     assert len(attempts) == 1
@@ -331,7 +331,7 @@ def test_request_timeout_follows_the_remaining_budget(sleeps):
 
     client = _scripted_client(handler)
 
-    client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 2)
+    client.text([{"role": "user", "content": "问"}], deadline_at=time.monotonic() + 2, stage="chat")
 
     assert len(seen_timeouts) == 1
     assert 0 < seen_timeouts[0] <= 2.0, f"请求 timeout={seen_timeouts[0]}s，预算 2s"
@@ -412,7 +412,7 @@ def test_stream_with_tools_accumulates_tool_call_arguments():
                     },
                 }
             ],
-            deadline_at=time.monotonic() + 10,
+            deadline_at=time.monotonic() + 10, stage="chat",
         )
     )
 
@@ -443,7 +443,7 @@ def test_stream_with_tools_yields_text_incrementally():
         client.stream_with_tools(
             [{"role": "user", "content": "hi"}],
             [{"type": "function", "function": {"name": "noop", "parameters": {}}}],
-            deadline_at=time.monotonic() + 10,
+            deadline_at=time.monotonic() + 10, stage="chat",
         )
     )
 
@@ -486,7 +486,7 @@ def test_stream_retries_before_the_first_token(sleeps):
         client.stream_with_tools(
             [{"role": "user", "content": "hi"}],
             [],
-            deadline_at=time.monotonic() + 10,
+            deadline_at=time.monotonic() + 10, stage="chat",
         )
     )
 
@@ -518,7 +518,7 @@ def test_stream_does_not_replay_after_the_first_token(sleeps):
         for event in client.stream_with_tools(
             [{"role": "user", "content": "hi"}],
             [],
-            deadline_at=time.monotonic() + 10,
+            deadline_at=time.monotonic() + 10, stage="chat",
         ):
             events.append(event)
 
@@ -542,7 +542,7 @@ def test_stream_stops_when_the_first_token_budget_is_gone(sleeps):
             client.stream_with_tools(
                 [{"role": "user", "content": "hi"}],
                 [],
-                deadline_at=time.monotonic() + 0.15,
+                deadline_at=time.monotonic() + 0.15, stage="chat",
             )
         )
 
