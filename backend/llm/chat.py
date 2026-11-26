@@ -77,6 +77,38 @@ def _expect_message(response: Any) -> None:
         raise ValueError("上游返回的正文为 None")
 
 
+def _iter_events(response: Any) -> Iterator[tuple[str, object]]:
+    """把 SDK 的分片流解析成两种事件：("text", str) 与 ("tool_calls", list)。
+
+    单独抽成生成器，是因为流式调用要在**第一个事件之前**重试：开流与取首事件
+    必须能被同一个函数一起交给 policy，剩下的流再由调用方继续迭代。
+    """
+    calls: dict[int, dict[str, str]] = {}
+    for chunk in response:
+        if not chunk.choices:
+            # usage-only 分片：没有内容可产出
+            continue
+        delta = chunk.choices[0].delta
+        text = getattr(delta, "content", None)
+        if text:
+            yield "text", text
+        for tc in getattr(delta, "tool_calls", None) or []:
+            index = getattr(tc, "index", 0) or 0
+            acc = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
+            if getattr(tc, "id", None):
+                acc["id"] = tc.id
+            fn = getattr(tc, "function", None)
+            if fn is not None:
+                # name 是「设置」不是「追加」：个别网关每片都重发 name，
+                # 累加会得到 search_evidencesearch_evidence
+                if getattr(fn, "name", None):
+                    acc["name"] = fn.name
+                if getattr(fn, "arguments", None):
+                    acc["arguments"] += fn.arguments
+    if calls:
+        yield "tool_calls", [calls[i] for i in sorted(calls)]
+
+
 class ChatClient:
     """OpenAI 兼容协议的问答客户端。
 
@@ -198,35 +230,6 @@ class ChatClient:
         choice = response.choices[0]
         return choice.message.content, getattr(choice, "finish_reason", None)
 
-    def stream(
-        self, messages: list, *, session_id: str | None = None
-    ) -> Iterator[str]:
-        """流式调用 LLM，逐块产出**增量文本**。
-
-        只产出真正的内容分片，调用方拿到什么就能直接拼什么：
-        - 真实端点会在末尾补一个 usage 分片，它的 choices 是空数组（不是 None），
-          直接取 choices[0] 会 IndexError，所以先判空再取；
-        - 首尾还有只带 role / finish_reason、content 为 None 的分片，一并跳过。
-
-        返回同步生成器（不是 async）：与 text() / json() 一样，SDK 的底层是阻塞
-        I/O。异步节点用 asyncio.to_thread 取下一个分片，避免把事件循环一起阻塞。
-        """
-        response = self._client.chat.completions.create(
-            model=self._model,
-            messages=messages,
-            stream=True,
-            extra_headers=self._session_headers(session_id),
-        )
-        for chunk in response:
-            if not chunk.choices:
-                # usage-only 分片：没有内容可产出
-                continue
-            choice = chunk.choices[0]
-            delta = getattr(choice, "delta", None)
-            text = getattr(delta, "content", None) if delta is not None else None
-            if text:
-                yield text
-
     def stream_with_tools(
         self,
         messages: list,
@@ -246,38 +249,71 @@ class ChatClient:
 
         OpenAI 兼容协议里工具调用是分片到达的（index 对同一个调用做累加），
         所以必须按 index 聚合，不能看到一块就当完整调用。
-        流式不重试：重放会让用户看到重复正文（重试策略只给 text/json）。
+
+        重试只发生在**首字之前**：「开流 + 读到第一个事件」整段交给 policy，
+        失败了重发最多 3 次。此时一个字都没交出去，重发不产生用户可见的副作用。
+        首字之后任何失败都只翻译不重发：前端 `appendToken` 只追加不清空，节点也把
+        已吐出的字累进 `draft_text`，重放会让同一句话在界面上和入库正文里各出现两次。
         """
-        response = self._client.chat.completions.create(
-            model=self._model,
-            messages=messages,
-            stream=True,
-            tools=tools,
-            extra_headers=self._session_headers(session_id),
+        # 首字闸与整段预算取小：两个都是「最晚到什么时候」，不能只认一个
+        if deadline_at is None:
+            first_deadline = first_token_deadline_at
+        elif first_token_deadline_at is None:
+            first_deadline = deadline_at
+        else:
+            first_deadline = min(first_token_deadline_at, deadline_at)
+
+        started_at = time.monotonic()
+        attempts = 0
+
+        def open_and_pull_first() -> tuple[Iterator[tuple[str, object]], tuple[str, object] | None]:
+            """开流并读到第一个事件；返回（剩下的流，首事件）。
+
+            包成零参函数是为了让 policy 的重试语义成立：一次「尝试」= 一次开流 +
+            拿到第一个事件。空流返回 None（调用方自己决定要不要报错）。
+            """
+            nonlocal attempts
+            attempts += 1
+            payload: dict[str, Any] = {
+                "model": self._model,
+                "messages": messages,
+                "stream": True,
+                "tools": tools,
+                "extra_headers": self._session_headers(session_id),
+            }
+            if deadline_at is not None:
+                payload["timeout"] = max(1.0, deadline_at - time.monotonic())
+            response = self._client.chat.completions.create(**payload)
+            iterator = _iter_events(response)
+            for event in iterator:
+                return iterator, event
+            return iterator, None
+
+        iterator, first = policy.call_with_policy(
+            open_and_pull_first, deadline_at=first_deadline, stage=stage
         )
-        calls: dict[int, dict[str, str]] = {}
-        for chunk in response:
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta
-            text = getattr(delta, "content", None)
-            if text:
-                yield "text", text
-            for tc in getattr(delta, "tool_calls", None) or []:
-                index = getattr(tc, "index", 0) or 0
-                acc = calls.setdefault(index, {"id": "", "name": "", "arguments": ""})
-                if getattr(tc, "id", None):
-                    acc["id"] = tc.id
-                fn = getattr(tc, "function", None)
-                if fn is not None:
-                    # name 是「设置」不是「追加」：个别网关每片都重发 name，
-                    # 累加会得到 search_evidencesearch_evidence
-                    if getattr(fn, "name", None):
-                        acc["name"] = fn.name
-                    if getattr(fn, "arguments", None):
-                        acc["arguments"] += fn.arguments
-        if calls:
-            yield "tool_calls", [calls[i] for i in sorted(calls)]
+
+        outcome = "ok"
+        try:
+            if first is not None:
+                yield first
+            yield from iterator
+        except Exception as exc:  # noqa: BLE001 —— 首字之后没有第二次机会
+            outcome = "error"
+            policy.translate(exc, stage=stage, attempts=attempts)
+        except BaseException:
+            # 调用方提前关掉流（用户点取消）：不是失败，但也不是「完整跑完」，
+            # 混进 P99 会让「单次流要多久」这个数偏大
+            outcome = "closed"
+            raise
+        finally:
+            policy.observe_span(
+                stage=stage,
+                started_at=started_at,
+                outcome=outcome,
+                attempts=attempts,
+                deadline_at=deadline_at,
+            )
 
     def json(
         self,

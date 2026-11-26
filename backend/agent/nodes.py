@@ -50,20 +50,6 @@ def _emit(writer: StreamWriter | None, event: dict[str, Any]) -> None:
         writer(event)
 
 
-def _llm_json(prompt: str, session_id: str | None = None) -> dict:
-    """调用 LLM 返回 JSON。
-
-    session_id 会作为会话级请求头带到 provider（若该端点需要），
-    同一对话的多次调用必须传同一个值，才能命中同一份 provider 侧缓存。
-    """
-    return _llm.json(prompt, session_id=session_id)
-
-
-def _llm_text(messages: list, session_id: str | None = None) -> str:
-    """调用 LLM 返回文本"""
-    return _llm.text(messages, session_id=session_id)
-
-
 # ──────────────────────────────────────────────
 # 节点函数
 # ──────────────────────────────────────────────

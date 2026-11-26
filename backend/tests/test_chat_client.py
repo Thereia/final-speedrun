@@ -448,3 +448,104 @@ def test_stream_with_tools_yields_text_incrementally():
     )
 
     assert events == [("text", "你"), ("text", "好")]
+
+
+# --------------------------------------------------------------------------
+# 流式：首字前可重试，首字后不能重放
+# --------------------------------------------------------------------------
+
+
+def _sse_bytes(texts: list[str]) -> bytes:
+    body = "".join(
+        f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': t}}]})}\n\n"
+        for t in texts
+    )
+    return (body + "data: [DONE]\n\n").encode()
+
+
+def test_stream_retries_before_the_first_token(sleeps):
+    """首字前 429 两次后成功：一共 3 次请求，正文完整且不重复。
+
+    改前红：`stream_with_tools` 一次都不重试，第一片就是 429 时整轮立刻失败，
+    而这期间用户一个字都没看到——这段时间重试不增加任何用户可见的副作用。
+    """
+    attempts: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        if len(attempts) < 3:
+            return httpx.Response(429, json={"error": {"message": "slow down"}})
+        return httpx.Response(
+            200,
+            content=_sse_bytes(["你", "好"]),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client = _scripted_client(handler)
+    events = list(
+        client.stream_with_tools(
+            [{"role": "user", "content": "hi"}],
+            [],
+            deadline_at=time.monotonic() + 10,
+        )
+    )
+
+    assert len(attempts) == 3
+    assert events == [("text", "你"), ("text", "好")]
+    assert len(sleeps) == 2
+
+
+def test_stream_does_not_replay_after_the_first_token(sleeps):
+    """首字之后连接断掉：只发一次请求、已吐出的字不重复、抛可读的 503。"""
+    attempts: list[int] = []
+
+    def broken_body():
+        yield f"data: {json.dumps({'choices': [{'index': 0, 'delta': {'content': '半截'}}]})}\n\n".encode()
+        raise httpx.ReadError("连接中断")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        attempts.append(1)
+        return httpx.Response(
+            200,
+            content=broken_body(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    client = _scripted_client(handler)
+
+    events: list[tuple[str, object]] = []
+    with pytest.raises(UpstreamError):
+        for event in client.stream_with_tools(
+            [{"role": "user", "content": "hi"}],
+            [],
+            deadline_at=time.monotonic() + 10,
+        ):
+            events.append(event)
+
+    assert len(attempts) == 1, "首字之后不许重放：重放会让界面上出现两遍同一句话"
+    assert events == [("text", "半截")]
+
+
+def test_stream_stops_when_the_first_token_budget_is_gone(sleeps):
+    """首字预算在第 1 次尝试期间用光：不再发第 2 次请求，抛 504。"""
+    requests: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(1)
+        time.sleep(0.2)  # 把预算吃掉
+        return httpx.Response(503, json={"error": {"message": "boom"}})
+
+    client = _scripted_client(handler)
+
+    with pytest.raises(DeadlineExceeded):
+        list(
+            client.stream_with_tools(
+                [{"role": "user", "content": "hi"}],
+                [],
+                deadline_at=time.monotonic() + 0.15,
+            )
+        )
+
+    assert len(requests) == 1
+    assert sleeps == []
+
