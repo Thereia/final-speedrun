@@ -28,3 +28,7 @@ frontend/e2e/shots/
 *.swp
 .DS_Store
 Thumbs.db
+
+# 代理工作区与临时日志（.agents/skills 另算，仍入库）
+.agents/worktrees/
+.agents/*.log
