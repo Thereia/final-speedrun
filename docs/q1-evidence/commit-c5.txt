@@ -1,0 +1,30 @@
+feat(q1-c5): 按节分题（缺省回退）+ 试卷按页出题
+
+出题的选题单位从「抽样片段」换成「文档里的节」。抽样按页码分层只能保证位置均匀，
+不能保证概念均匀：一段 3 页 1 个概念、另一段 3 页 4 个概念，权重一样。
+
+- `list_sections` 一条只读 SQL 拿 `(file_id, section_idx)` 的块数 / 字数 / 首块，**不过滤
+  embedding**（节是结构不是向量；加了它，正在回填向量的文件会「少几节能出题」），
+  SQL 按 (file, section) 排、Python 再按用户勾选顺序重排。0 行 → 退回现状路径，一行不改。
+- `sample_section_chunks` 每节取首段 + 中间段（`VALUES` 连接而不是两个 `ANY`，否则会取到
+  「文件 A 第 3 节 + 文件 B 第 3 节」的交叉配对）。
+- `_plan_section_quotas`（纯函数）：每份文件先占 1 节 → 薄弱节上限 `ceil(N/2)` → 其余等距
+  铺开 → 不够再按「薄弱优先、`char_total` 降序」补第 2 题；每节上限 2；填满 2 题的节不再
+  入选（补缺额不会又填满前几节）。等距用两端都取到的式子（施工单的 `floor(k*S/M)` 永远
+  取不到最后一个，而这条规则存在的理由正是「别把题挤在开头」）。
+- `_plan_quizzes_by_section` 把节配额摊成题计划：一节内轮流用自己的知识点，点用完就少出题。
+- `prepare_quiz_sources` 改成**先选节、再只对入选的节提炼**：提炼输入随题数走（5–10 段），
+  不随节数走。已有知识点的节不重复提炼（同一张卡只提炼一次的经济性不变）。
+- 提炼 prompt 分三种模式：material（现状）/ section（不问 chapter，章节名从 `heading_path`
+  取）/ exam（阅卷老师措辞、chapter 固定未标注）。知识点落库带 `section_idx`。
+- 知识点「每片段最多 2 个」的上限改按**单元**算：原来按 (文件, 页) 算，DOCX 没有页码，
+  等于「每个文件最多 2 个点」——按节分题直接出不了题。
+- 试卷：`sample_exam_pages` 按页取原文（`f.category='exam'` 写死在 SQL 里），配额共用，
+  `_prepare_sources` 不再对 `source != material` 早退（改前试卷 prompt 落回兜底主题
+  「数据库系统」）。`_render_topic_hint` 按 source 返回「这套试卷 / 试卷第 N 页」。
+
+A6 真链路取证（`docs/q1-evidence/a6-real-link*.txt`）：上传 `os-ch3-scheduling.docx` →
+8 个非空节 → 5 道题落在 **5 个不同** section_idx（0/1/3/5/7），状态 completed。只有模型
+被替掉，选节与配额全是生产代码算的。
+
+两套测试：默认 395 通过、integration 174 通过；A1–A4 / C1 / C3 / C5 / E1 / E2 转绿。

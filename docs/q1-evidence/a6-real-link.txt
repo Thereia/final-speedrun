@@ -1,0 +1,55 @@
+{"notebook_id": "d40e62a9-342f-4276-8793-64dccb526073", "user_id": "q1_a6_4955eff2d7", "event": "notebook_created", "level": "info", "timestamp": "2026-11-26T12:19:52.807698Z"}
+{"trace_id": "345b3935-c4ae-4721-9a2d-a603a891aa61", "method": "POST", "path": "/api/notebooks", "status_code": 200, "latency_ms": 21}
+{"file": "cef83e3a-4a7b-42b9-b9d1-19556ef9d77e.docx", "sections": 8, "chunks": 8, "structure_source": "outline", "event": "docx_parsed", "level": "info", "timestamp": "2026-11-26T12:19:52.851072Z"}
+{"file_id": "cef83e3a-4a7b-42b9-b9d1-19556ef9d77e", "user_id": "q1_a6_4955eff2d7", "original_filename": "os-ch3-scheduling.docx", "chunks": 8, "category": "material", "structure_source": "outline", "sha256": "6831afe5487a", "event": "file_ingested", "level": "info", "timestamp": "2026-11-26T12:19:52.983009Z"}
+{"trace_id": "d6d06b8d-d9f7-45f4-aa76-3ac8592fc1df", "method": "POST", "path": "/api/notebooks/d40e62a9-342f-4276-8793-64dccb526073/files", "status_code": 200, "latency_ms": 195}
+夹具切出的节：8 个；非空节 8 个
+  - section_idx= 0  块数=1   字数=46    操作系统 第 3 章 进程调度
+  - section_idx= 1  块数=1   字数=239   操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念
+  - section_idx= 2  块数=1   字数=250   操作系统 第 3 章 进程调度 > 3.2 先来先服务 FCFS
+  - section_idx= 3  块数=1   字数=262   操作系统 第 3 章 进程调度 > 3.3 短作业优先 SJF 与 SRTF
+  - section_idx= 4  块数=1   字数=198   操作系统 第 3 章 进程调度 > 3.4 时间片轮转 RR
+  - section_idx= 5  块数=1   字数=236   操作系统 第 3 章 进程调度 > 3.5 优先级调度与多级反馈队列
+  - section_idx= 6  块数=1   字数=184   操作系统 第 3 章 进程调度 > 3.6 上下文切换的开销
+  - section_idx= 7  块数=1   字数=132   操作系统 第 3 章 进程调度 > 3.7 本章要点回顾
+{"set_id": "ab21de5f-27a6-4137-a547-b026038df663", "notebook_id": "d40e62a9-342f-4276-8793-64dccb526073", "requested_count": 5, "source": "material", "quiz_types": ["single_choice", "fill_blank"], "files": 1, "event": "quiz_set_created", "level": "info", "timestamp": "2026-11-26T12:19:53.038175Z"}
+{"set_id": "ab21de5f-27a6-4137-a547-b026038df663", "lease_token": 1, "event": "quiz_set_claimed", "level": "info", "timestamp": "2026-11-26T12:19:53.049386Z"}
+{"set_id": "ab21de5f-27a6-4137-a547-b026038df663", "requested": 5, "filled": 0, "free": 5, "event": "quiz_set_pipeline_started", "level": "info", "timestamp": "2026-11-26T12:19:53.074741Z"}
+{"set_id": "ab21de5f-27a6-4137-a547-b026038df663", "requested": 5, "sections": [["cef83e3a-4a7b-42b9-b9d1-19556ef9d77e", 0], ["cef83e3a-4a7b-42b9-b9d1-19556ef9d77e", 1], ["cef83e3a-4a7b-42b9-b9d1-19556ef9d77e", 3], ["cef83e3a-4a7b-42b9-b9d1-19556ef9d77e", 5], ["cef83e3a-4a7b-42b9-b9d1-19556ef9d77e", 7]], "quotas": {"['cef83e3a-4a7b-42b9-b9d1-19556ef9d77e', 0]": 1, "['cef83e3a-4a7b-42b9-b9d1-19556ef9d77e', 1]": 1, "['cef83e3a-4a7b-42b9-b9d1-19556ef9d77e', 3]": 1, "['cef83e3a-4a7b-42b9-b9d1-19556ef9d77e', 5]": 1, "['cef83e3a-4a7b-42b9-b9d1-19556ef9d77e', 7]": 1}, "event": "quiz_sections_planned", "level": "info", "timestamp": "2026-11-26T12:19:53.102502Z"}
+{"stage": "knowledge_points", "attempt": 1, "max_tokens": 32000, "finish_reason": "stop", "content_len": 442, "duration_ms": 0.2, "event": "quiz_llm_call", "level": "info", "timestamp": "2026-11-26T12:19:53.133607Z"}
+{"chunks": 5, "returned": 12, "points": 10, "event": "quiz_knowledge_points_extracted", "level": "info", "timestamp": "2026-11-26T12:19:53.133687Z"}
+{"set_id": "ab21de5f-27a6-4137-a547-b026038df663", "count": 10, "event": "quiz_knowledge_points_saved", "level": "info", "timestamp": "2026-11-26T12:19:53.146006Z"}
+{"set_id": "ab21de5f-27a6-4137-a547-b026038df663", "requested": 5, "free": 5, "capped": false, "event": "quiz_slots_selected", "level": "info", "timestamp": "2026-11-26T12:19:53.156632Z"}
+{"stage": "quiz", "attempt": 1, "max_tokens": 32000, "finish_reason": "stop", "content_len": 131, "duration_ms": 0.1, "event": "quiz_llm_call", "level": "info", "timestamp": "2026-11-26T12:19:53.177178Z"}
+{"attempt": 1, "question_len": 15, "event": "quiz_generated", "level": "info", "timestamp": "2026-11-26T12:19:53.177222Z"}
+{"quiz_id": "6cd3f346-74f5-4957-9941-6d4320414715", "set_id": "ab21de5f-27a6-4137-a547-b026038df663", "slot": 0, "knowledge_point_id": "23568275-a95a-4dbb-ae9d-064c0caeb335", "event": "quiz_persisted", "level": "info", "timestamp": "2026-11-26T12:19:53.190105Z"}
+{"set_id": "ab21de5f-27a6-4137-a547-b026038df663", "slot": 0, "generated": 1, "requested": 5, "event": "quiz_set_quiz_generated", "level": "info", "timestamp": "2026-11-26T12:19:53.190159Z"}
+{"stage": "quiz", "attempt": 1, "max_tokens": 32000, "finish_reason": "stop", "content_len": 131, "duration_ms": 0.1, "event": "quiz_llm_call", "level": "info", "timestamp": "2026-11-26T12:19:53.200277Z"}
+{"wanted": "fill_blank", "produced": "single_choice", "question_len": 15, "event": "quiz_type_degraded", "level": "info", "timestamp": "2026-11-26T12:19:53.200322Z"}
+{"attempt": 1, "question_len": 15, "event": "quiz_generated", "level": "info", "timestamp": "2026-11-26T12:19:53.200338Z"}
+{"quiz_id": "4950d302-4333-4f1a-b37f-1a5f932443b9", "set_id": "ab21de5f-27a6-4137-a547-b026038df663", "slot": 1, "knowledge_point_id": "e17120e3-ff4a-4dee-85f0-640fc6544467", "event": "quiz_persisted", "level": "info", "timestamp": "2026-11-26T12:19:53.212220Z"}
+{"set_id": "ab21de5f-27a6-4137-a547-b026038df663", "slot": 1, "generated": 2, "requested": 5, "event": "quiz_set_quiz_generated", "level": "info", "timestamp": "2026-11-26T12:19:53.212265Z"}
+{"stage": "quiz", "attempt": 1, "max_tokens": 32000, "finish_reason": "stop", "content_len": 131, "duration_ms": 0.1, "event": "quiz_llm_call", "level": "info", "timestamp": "2026-11-26T12:19:53.222348Z"}
+{"attempt": 1, "question_len": 15, "event": "quiz_generated", "level": "info", "timestamp": "2026-11-26T12:19:53.222387Z"}
+{"quiz_id": "d77dfb40-2e12-4086-aac0-67338770ebd6", "set_id": "ab21de5f-27a6-4137-a547-b026038df663", "slot": 2, "knowledge_point_id": "679b7e65-9bae-4779-b5ae-c09376568e19", "event": "quiz_persisted", "level": "info", "timestamp": "2026-11-26T12:19:53.234632Z"}
+{"set_id": "ab21de5f-27a6-4137-a547-b026038df663", "slot": 2, "generated": 3, "requested": 5, "event": "quiz_set_quiz_generated", "level": "info", "timestamp": "2026-11-26T12:19:53.234671Z"}
+{"stage": "quiz", "attempt": 1, "max_tokens": 32000, "finish_reason": "stop", "content_len": 131, "duration_ms": 0.1, "event": "quiz_llm_call", "level": "info", "timestamp": "2026-11-26T12:19:53.244793Z"}
+{"wanted": "fill_blank", "produced": "single_choice", "question_len": 15, "event": "quiz_type_degraded", "level": "info", "timestamp": "2026-11-26T12:19:53.244833Z"}
+{"attempt": 1, "question_len": 15, "event": "quiz_generated", "level": "info", "timestamp": "2026-11-26T12:19:53.244849Z"}
+{"quiz_id": "7a5361c6-25ca-491b-87c0-0f2cac6c415e", "set_id": "ab21de5f-27a6-4137-a547-b026038df663", "slot": 3, "knowledge_point_id": "60558f58-9d1f-417c-b1fc-55ac9ad77811", "event": "quiz_persisted", "level": "info", "timestamp": "2026-11-26T12:19:53.257723Z"}
+{"set_id": "ab21de5f-27a6-4137-a547-b026038df663", "slot": 3, "generated": 4, "requested": 5, "event": "quiz_set_quiz_generated", "level": "info", "timestamp": "2026-11-26T12:19:53.257766Z"}
+{"stage": "quiz", "attempt": 1, "max_tokens": 32000, "finish_reason": "stop", "content_len": 131, "duration_ms": 0.1, "event": "quiz_llm_call", "level": "info", "timestamp": "2026-11-26T12:19:53.267690Z"}
+{"attempt": 1, "question_len": 15, "event": "quiz_generated", "level": "info", "timestamp": "2026-11-26T12:19:53.267734Z"}
+{"quiz_id": "743c3a6b-ae34-4acd-95d3-8d00bcf519b3", "set_id": "ab21de5f-27a6-4137-a547-b026038df663", "slot": 4, "knowledge_point_id": "5c7c0fe8-2de6-4558-9cbe-2f79ca4d604e", "event": "quiz_persisted", "level": "info", "timestamp": "2026-11-26T12:19:53.281156Z"}
+{"set_id": "ab21de5f-27a6-4137-a547-b026038df663", "slot": 4, "generated": 5, "requested": 5, "event": "quiz_set_quiz_generated", "level": "info", "timestamp": "2026-11-26T12:19:53.281203Z"}
+
+取证 SQL：
+  SELECT q.slot, kp.section_idx, kp.chapter FROM quizzes q JOIN quiz_set_knowledge_points kp ON kp.id = q.knowledge_point_id WHERE q.set_id = 'ab21de5f-27a6-4137-a547-b026038df663' ORDER BY q.slot;
+  slot=0  section_idx= 0  chapter=操作系统 第 3 章 进程调度  point=考点1-1
+  slot=1  section_idx= 1  chapter=操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念  point=考点2-1
+  slot=2  section_idx= 3  chapter=操作系统 第 3 章 进程调度 > 3.3 短作业优先 SJF 与 SRTF  point=考点3-1
+  slot=3  section_idx= 5  chapter=操作系统 第 3 章 进程调度 > 3.5 优先级调度与多级反馈队列  point=考点4-1
+  slot=4  section_idx= 7  chapter=操作系统 第 3 章 进程调度 > 3.7 本章要点回顾  point=考点5-1
+
+题目数 5 / 请求 5；COUNT(DISTINCT section_idx) = 5（要求 >= 4）；套卡状态 completed（None）
+A6 通过

@@ -188,7 +188,11 @@ def _quiz_payload(
     answer: str | None = None,
     question: str | None = None,
 ) -> str:
-    """一道题的 JSON。kind 只影响默认选项形状（选择给 4 项，填空给 null）。"""
+    """一道题的 JSON。kind 只影响默认选项形状（选择给 4 项，填空给 null）。
+
+    题干默认带随机尾巴：同一张卡重跑（补缺额）时，`_save_quiz` 会按题干原文查重，
+    固定题干会让第二条用例（C5）变成在验查重而不是在验题型稳定性。
+    """
     if kind == "choice":
         options = CHOICE_OPTIONS if options is None else options
         answer = CHOICE_OPTIONS[0] if answer is None else answer
@@ -197,7 +201,7 @@ def _quiz_payload(
         answer = "属性值必须是原子的" if answer is None else answer
     return json.dumps(
         {
-            "question": question or f"第 {number} 道：这个知识点要求什么？",
+            "question": question or f"第 {number} 道（{uuid.uuid4().hex[:6]}）：这个知识点要求什么？",
             "correct_answer": answer,
             "options": options,
             "explanation": "因为定义就是这么写的",
@@ -983,7 +987,7 @@ def test_weak_section_share_capped():
 
     sections = _units("f1", 12)
     weak = {
-        ("f1", index): {"attempted": 4, "wrong": 4 - index, "heading_path": ""}
+        ("f1", index): {"attempted": 4, "wrong": 2, "heading_path": ""}
         for index in range(6)
     }
     quotas = _plan_section_quotas(sections, 4, {}, weak)

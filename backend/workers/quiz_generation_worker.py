@@ -408,6 +408,7 @@ class QuizGenerationWorker:
                     quiz = await self._generation.generate_quiz_with_verification(
                         set_id=set_id,
                         quiz_type=quiz_type,
+                        source=snapshot.get("source") or "material",
                         # 一套题 = 网关侧一个会话：同一批共用标识，网关才可能复用上下文
                         session_id=f"quiz-{set_id}",
                         # 有知识点就有支撑片段；没有就是凭常识出题（evidence=None）
@@ -525,10 +526,14 @@ class QuizGenerationWorker:
     ) -> dict | None:
         """勾过资料的套卡 → 出题计划（`{"sources", "note"}`）；否则 None（凭常识出题）。
 
+        **试卷也走这里**（Q1 c5）：早退条件原来是 `source != "material"`，于是试卷拿
+        `evidence=None` 去出题，prompt 落到兜底主题「数据库系统」——生成的题目与那张
+        卷子无关。试卷不是没数据，是没有向量：它的页早就在 `chunks` 里。
+
         `note` 非空表示知识点提炼失败、已降级为按片段出题（题目没有知识点指向）。
         """
         file_ids = snapshot.get("source_file_ids") or []
-        if snapshot.get("source") != "material" or not file_ids:
+        if snapshot.get("source") not in ("material", "past_exam") or not file_ids:
             return None
 
         # 出题服务可能被替换成只实现 generate_* 的替身（测试、定制部署）：
@@ -545,6 +550,7 @@ class QuizGenerationWorker:
             file_ids=list(file_ids),
             count=missing,
             topic=snapshot.get("topic"),
+            source=snapshot.get("source") or "material",
         )
 
     async def _asked_questions(self, set_id: str) -> list[str]:
