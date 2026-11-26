@@ -414,7 +414,7 @@ class QuizSet(Base):
     source_file_ids = Column(JSONB)
     # 用户给的出题方向（如「第 3 章 LR 分析」）。生成在另一个进程里跑，必须落库
     topic = Column(String(200))
-    # 这套**允许**哪些题型（`single_choice` / `fill_blank`，Q2 再加 `short_answer`）。
+    # 这套**允许**哪些题型（`single_choice` / `fill_blank`，Q4 再加 `short_answer`）。
     # 它是生成前的输入：worker 在另一个进程里只认库里这一份，不落库就传不过去。
     # 每道题的题型**不落列**——从 `options` 有无就能推出来，落一列就是第二份真相。
     # `server_default` 与迁移 022 的 DEFAULT 逐字一致：走迁移的老库拿库级默认，

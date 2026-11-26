@@ -100,7 +100,7 @@ _FILLABLE_STATUSES = (QUIZ_SET_PARTIAL, QUIZ_SET_FAILED, QUIZ_SET_INTERRUPTED)
 # 套卡重跑、补缺额时题型必须可复现，所以归一化时按这个顺序排，不按用户勾选顺序。
 QUIZ_TYPES = ("single_choice", "fill_blank")
 
-# 枚举留位、本单不启用（Q2 才做简答 + AI 判卷）。用就 400，错误文案写「Q2」。
+# 枚举留位、本单不启用（Q4 才做简答 + AI 判卷）。用就 400。
 QUIZ_TYPES_RESERVED = ("short_answer",)
 
 # 省略 `quiz_types` 时两种都允许：与改造前「模型自己挑」的产物类型集合一致，区别只
@@ -114,7 +114,7 @@ def normalize_quiz_types(values: Sequence[str] | None) -> list[str]:
     三条判定，缺一条就会让「勾了什么」与实际产物脱钩：
     - 省略 / None → 两种都要（等于现状）
     - 空列表 → 400「至少选一种题型」（一个都不勾就没有题型可出）
-    - 含 `short_answer` → 400「暂不支持简答题（Q2）」
+    - 含 `short_answer` → 400「暂不支持简答题」
 
     未知值由 Pydantic 的枚举兜住（422），这里再判一次只是防御：本函数也被内部调用方用。
     """
@@ -124,7 +124,7 @@ def normalize_quiz_types(values: Sequence[str] | None) -> list[str]:
     if not picked:
         raise BadRequestError("至少选一种题型")
     if picked & set(QUIZ_TYPES_RESERVED):
-        raise BadRequestError("暂不支持简答题（Q2 才做，判分链路要先改成模型判卷）")
+        raise BadRequestError("暂不支持简答题（判分链路要先改成模型判卷）")
     ordered = [quiz_type for quiz_type in QUIZ_TYPES if quiz_type in picked]
     if not ordered:
         raise BadRequestError("至少选一种题型")

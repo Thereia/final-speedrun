@@ -703,7 +703,7 @@ def _normalize_points(
     - 同**一个单元**（节 / 页）最多 2 个（§3.2 的硬约束），同 (文件, 短语) 去重
     - `mode` 决定 `chapter` 与 `section_idx` 从哪来：`section` 用片段的
       `heading_path`（不信模型给的章节名），`exam` 固定「未标注」且 `section_idx`
-      留 NULL（页级薄弱点留给 Q2，不拿 page 冒充节）
+      留 NULL（页级薄弱点留给 Q3，不拿 page 冒充节）
     """
     by_fragment = {
         number: chunk for number, chunk in enumerate(chunks, start=1)
@@ -1793,7 +1793,7 @@ class QuizGenerationService:
     ) -> dict:
         """按节（或按页）出题：配额 → 只取入选单元的证据 → 只补缺的知识点 → 排题。
 
-        薄弱节只在**节**这条路上参与（`mode == "section"`）：试卷的页级薄弱点留给 Q2，
+        薄弱节只在**节**这条路上参与（`mode == "section"`）：试卷的页级薄弱点留给 Q3，
         而拿 `page` 偷偷当 `section_idx` 是两个语义（§7.5）。
         """
         used_sections = await self._section_usage(set_id)

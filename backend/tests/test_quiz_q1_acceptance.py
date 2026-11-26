@@ -577,13 +577,13 @@ def test_quiz_types_empty_is_400():
 
 @pytest.mark.unit
 def test_short_answer_is_400():
-    """C2：`short_answer` 枚举留位但用就 400（Q2 才做）。"""
+    """C2：`short_answer` 枚举留位但用就 400（Q4 才做）。"""
     from exceptions import BadRequestError
     from services.quiz_set_service import normalize_quiz_types
 
     with pytest.raises(BadRequestError) as error:
         normalize_quiz_types(["single_choice", "short_answer"])
-    assert "Q2" in str(error.value)
+    assert "暂不支持简答题" in str(error.value)
 
 
 @requires_db
@@ -628,7 +628,7 @@ async def test_quiz_types_400s_go_through_the_api(no_worker, monkeypatch, tmp_pa
                     headers=headers,
                 )
                 assert reserved.status_code == 400, reserved.text
-                assert "Q2" in reserved.text
+                assert "暂不支持简答题" in reserved.text
         finally:
             await cleanup_user(db, user)
 
