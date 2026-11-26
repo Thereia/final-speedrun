@@ -465,13 +465,22 @@ async def test_upload_rejects_unsupported_and_empty(monkeypatch, tmp_path):
                 headers = headers_for(user)
                 notebook_id = await _create_notebook(client, headers)
 
-                txt = await client.post(
+                # .txt / .md 现在是被接受的了（无结构也要能进知识库），
+                # 所以这里换一个真的不在白名单里的后缀
+                unsupported = await client.post(
                     f"/api/notebooks/{notebook_id}/files",
                     headers=headers,
-                    files={"file": ("notes.txt", b"hello", "text/plain")},
+                    files={
+                        "file": (
+                            "slides.pptx",
+                            b"PK\x03\x04",
+                            "application/vnd.openxmlformats-officedocument"
+                            ".presentationml.presentation",
+                        )
+                    },
                 )
-                assert txt.status_code == 422, txt.text
-                assert txt.json()["code"] == 422
+                assert unsupported.status_code == 422, unsupported.text
+                assert unsupported.json()["code"] == 422
 
                 empty = await client.post(
                     f"/api/notebooks/{notebook_id}/files",
