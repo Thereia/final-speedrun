@@ -283,10 +283,21 @@ source = resolve_source(structure.source,
 | `tests/test_pdf_structure_snapshot.py` | 快照回归（§4.4） | 新文件 | ~60 |
 | `tests/fixtures/pdf-tagged-deck.pdf` | 新夹具（§4.2，待评审 R1） | 新二进制 | 516 KB |
 | `tests/fixtures/pdf-structure-snapshot.json` | 快照（含 `pymupdf` 版本） | 新文件 | ~40 |
-| `scripts/evidence_s3_pdf.py` | 新增语料证据 | 新文件 | ~80 |
-| `scripts/evidence_s1_pdf.py` | 改断言：S1 的「语料全部 `structure_source=none`」已被 S3 取代 | 55、59-74 | ~10 |
+| `backend/scripts/evidence_s3_pdf.py` | 新增语料证据 | 新文件 | ~80 |
+| `backend/scripts/evidence_s1_pdf.py` | 改断言：S1 的「语料全部 `structure_source=none`」已被 S3 取代 | 55、59-74 | ~10 |
 
 不动的文件（明确写出来，防止顺手改）：`parsers/base.py`（参数与 `CHUNKER_VERSION` 都不动）、`parsers/ingestion.py`、`storage/models.py`、`storage/vector_store.py`、`services/*`、`migrations/*`、`docs/interface-chunks-to-quiz.md`（`tree`/`toc` 早在取值表里，本单是兑现而不是变更）。
+
+---
+
+## 2.12 【必修】页码只能来自 enumerate 下标，禁止用结构块的 number
+
+评审实测：`691a521c` 的 31 个 `/H1` 结构块，`number` 属性几乎全是 `8`，**不是真实页码**（真实在页 7-40）。若实现方图省事用 `block["number"]` 当页码：
+
+- `section_idx` 的页范围会静默错位
+- 「块数 / content / page_number 逐块等于今天」这条核心承诺被击穿，而且**测试不会红**（看起来都合理）
+
+**规定**：`_tree_headings` / `_toc_headings` 返回的 `page` 一律来自 `enumerate(doc)` 的页下标（+1），并在函数 docstring 里写明「禁止使用 StructureBlock.number」。
 
 ---
 
@@ -341,7 +352,7 @@ source = resolve_source(structure.source,
 | `test_pdf_with_structure_keeps_chunk_contents` | `[c.content for c in chunks]` 与今天逐页 `_split_text` 的结果**逐块相等**；`page_number` 逐块相等 | 红（新路径不存在） |
 | `test_pdf_tagged_without_heading_roles_is_none` | monkeypatch `_tree_headings → []` 且无书签 → `none`、`section_idx` 全 NULL、块与今天逐块相等 | 红（`gate` 字段不存在） |
 
-### 4.3 真实语料（`scripts/evidence_s3_pdf.py`，只读，30 份）
+### 4.3 真实语料（`backend/scripts/evidence_s3_pdf.py`，只读，30 份）
 
 | # | 文件 | 断言 |
 |---|---|---|
@@ -367,7 +378,7 @@ source = resolve_source(structure.source,
 断言两条：
 
 1. 现跑结果与快照逐项相等；
-2. `snapshot["pymupdf"] == fitz.__version__`，不等就失败，消息写清「升级 PyMuPDF 后跑 `scripts/snapshot_pdf_structure.py` 重生成并人工 diff」。
+2. `snapshot["pymupdf"] == fitz.__version__`，不等就失败，消息写清「升级 PyMuPDF 后跑 `backend/scripts/snapshot_pdf_structure.py` 重生成并人工 diff」。
 
 为什么写版本号进快照：`TEXT_COLLECT_STRUCTURE` 官方无成文说明，而且**已经漂过一次**（§5.1）。版本号相等这一条把「静默漂移」变成「一次明确的失败」。
 
@@ -379,7 +390,7 @@ source = resolve_source(structure.source,
 
 **今天就是绿的、本单必须继续绿**（它们是回归钉子，不是红用例）：§4.3 的 b/c 两组（无结构文件行为不变）、`test_parsers_formats.py:149-162` 的 `test_pdf_keeps_paging_and_has_no_structure`（夹具 `os-ch4-deadlock.pdf` 是 1 页未标记 PDF，S3 后仍 `none`，断言照旧绿）、`test_page_images.py:341/352` 的抽图用例。
 
-**已经会红、必须在本单改掉的**：`scripts/evidence_s1_pdf.py:55` 断言语料里「全部 `structure_source=none`」，S3 之后 30 条记录里有 19 条不是。它不在 pytest 里，但它是 S1 的验收证据，必须更新成「11 条才是 none（6 条 tagged 但无标题角色 + 5 条未标记）」，否则下一个人跑它就会以为 S3 把 S1 弄坏了。
+**已经会红、必须在本单改掉的**：`backend/scripts/evidence_s1_pdf.py:55` 断言语料里「全部 `structure_source=none`」，S3 之后 30 条记录里有 19 条不是。它不在 pytest 里，但它是 S1 的验收证据，必须更新成「11 条才是 none（6 条 tagged 但无标题角色 + 5 条未标记）」，否则下一个人跑它就会以为 S3 把 S1 弄坏了。
 
 ### 4.6 一条测试设计上的提醒
 
@@ -433,8 +444,8 @@ source = resolve_source(structure.source,
 |---|---|---|
 | c1 | `parsers/pdf_structure.py` + `tests/test_pdf_structure.py`（无真实 PDF，全 monkeypatch） | 16 条单测绿；不碰任何现有文件 |
 | c2 | 接线 `PDFParser.parse` + `_split_pages_by_section` + `PDF_CHUNKER_VERSION=3` + `structure.py` 两个常量 | §4.2 三条绿；无结构不变性用例绿 |
-| c3 | 夹具 + 快照 + `scripts/snapshot_pdf_structure.py` | 快照用例绿；含版本号 |
-| c4 | `scripts/evidence_s3_pdf.py` + 更新 `scripts/evidence_s1_pdf.py:55` | 30 份语料表打印出来，§4.3 断言全绿 |
+| c3 | 夹具 + 快照 + `backend/scripts/snapshot_pdf_structure.py` | 快照用例绿；含版本号 |
+| c4 | `backend/scripts/evidence_s3_pdf.py` + 更新 `backend/scripts/evidence_s1_pdf.py:55` | 30 份语料表打印出来，§4.3 断言全绿 |
 | c5 | 文档（本单 + `ROADMAP.md` 的 S3 行 + `STATUS.md`） | —— |
 
 ---
@@ -444,7 +455,7 @@ source = resolve_source(structure.source,
 | # | 待定事项 | 我的倾向与理由 |
 |---|---|---|
 | R1 | 要不要把 516 KB 的真实 tagged PDF 提交进 `tests/fixtures/` | 倾向提交一份。不提交就只能让树档测试依赖 `backend/uploads/` 并 skip，而 skip 掉的快照回归等于没有——`TEXT_COLLECT_STRUCTURE` 恰恰是最需要快照的那个 API |
-| R2 | `chunker_version=3` 只给 PDF，还是全局升 3 | 只给 PDF。全局升会让 S4 重切一批没变的文件；不升则 S4 分不开新老 PDF（§2.9） |
+| R2 | `chunker_version=3` 只给 PDF，还是全局升 3 | 只给 PDF。全局升会让 S4 重切一批没变的文件；写 3 的真理由不是「区分新老」（`section_idx IS NULL` 本身就能区分），而是**给 PDF 这个格式的切块配方一个独立版本号**，与 S1 的 2 语义对齐（§2.9） |
 | R3 | 同名相邻页合并（52 节）还是严格一页一节（57 节） | 合并。`phase0` 的 1.1 页/节就是按合并算的；不合并会让同一知识点占掉 2–3 个出题配额（§2.6） |
 | R4 | 同页多条书签取最后一条 | 取最后（最深）。取第一条会把整页归给「第1章」（§2.5） |
 | R5 | `Slide N:` 之外还要不要剥别的前缀（`P12`、`第12页`、Keynote 的 `Slide N`） | 先只剥 `Slide|幻灯片 + 数字 + 冒号`。语料里只有这一种；加臆测的规则会吃掉真标题 |
