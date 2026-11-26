@@ -433,6 +433,8 @@ ALTER_STATEMENTS = (
 
 每步跑两套测试（`pytest` / `-m integration`）。
 
+合并后把本文件移进 `docs/archive/`，并在 `docs/archive/README.md` 的表里登记一行（与 R1–S1 同一口径）。`STATUS.md` / `ROADMAP.md` 的改动在 c3（难度）与 c6（产物）两次提交里落地，不单独开一提交。
+
 ---
 
 ## 9. 验收

@@ -26,7 +26,6 @@
 | 019 | 幂等 | 租约：`quiz_sets` 加 `owner` / `lease_token` / `lease_expires_at` / `lease_reclaims` / `next_visible_at` / `manual_next_visible_at`。六列全可空，一行 UPDATE 都没有，NULL 按「无限久以前」读 |
 | 020 | 幂等，**含一条回填 UPDATE** | 题目加逻辑位置 `quizzes.slot`（可空）+ `ux_quizzes_set_slot` 唯一索引 + 非负 CHECK；把已有题目按 `(created_at, id)` 回填成 `0 … n-1`。重复执行回填 0 行 |
 | 021 | 幂等 | 结构：`chunks.section_idx` / `heading_path`、`files.chunker_version` / `structure_source`。四列纯加法、不回填（老行留 NULL，读侧当「没有节」） |
-| 021 | 幂等 | 结构化切分：`chunks.section_idx` / `chunks.heading_path` / `files.chunker_version` / `files.structure_source`，纯加法不回填 |
 
 ## 011 之后不要重跑 006/007/008
 
