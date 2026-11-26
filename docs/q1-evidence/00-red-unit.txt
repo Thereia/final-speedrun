@@ -1,0 +1,157 @@
+E:\code\final-speedrun\backend\.venv\Lib\site-packages\pytest_asyncio\plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+FFFFFFFFFFFFF                                                            [100%]
+================================== FAILURES ===================================
+_____________________ test_section_quota_caps_two_quizzes _____________________
+
+    @pytest.mark.unit
+    def test_section_quota_caps_two_quizzes():
+        """A3：8 节、要 20 题 → 每节最多 2 题，计划只有 16 道（不硬造）。"""
+>       from services.quiz_generation_service import (
+            _plan_quizzes_by_section,
+            _plan_section_quotas,
+        )
+E       ImportError: cannot import name '_plan_quizzes_by_section' from 'services.quiz_generation_service' (E:\code\final-speedrun\.agents\worktrees\q1\backend\services\quiz_generation_service.py)
+
+tests\test_quiz_q1_acceptance.py:414: ImportError
+_________________ test_section_rerun_skips_saturated_sections _________________
+
+    @pytest.mark.unit
+    def test_section_rerun_skips_saturated_sections():
+        """A4：已经出满 2 题的节，补缺额时不再入选（否则后面的节永远没题）。"""
+>       from services.quiz_generation_service import _plan_section_quotas
+E       ImportError: cannot import name '_plan_section_quotas' from 'services.quiz_generation_service' (E:\code\final-speedrun\.agents\worktrees\q1\backend\services\quiz_generation_service.py)
+
+tests\test_quiz_q1_acceptance.py:439: ImportError
+________________________ test_quiz_types_empty_is_400 _________________________
+
+    @pytest.mark.unit
+    def test_quiz_types_empty_is_400():
+        """C2：`quiz_types: []` → 400「至少选一种题型」。"""
+        from exceptions import BadRequestError
+>       from services.quiz_set_service import normalize_quiz_types
+E       ImportError: cannot import name 'normalize_quiz_types' from 'services.quiz_set_service' (E:\code\final-speedrun\.agents\worktrees\q1\backend\services\quiz_set_service.py)
+
+tests\test_quiz_q1_acceptance.py:568: ImportError
+__________________________ test_short_answer_is_400 ___________________________
+
+    @pytest.mark.unit
+    def test_short_answer_is_400():
+        """C2：`short_answer` 枚举留位但用就 400（Q2 才做）。"""
+        from exceptions import BadRequestError
+>       from services.quiz_set_service import normalize_quiz_types
+E       ImportError: cannot import name 'normalize_quiz_types' from 'services.quiz_set_service' (E:\code\final-speedrun\.agents\worktrees\q1\backend\services\quiz_set_service.py)
+
+tests\test_quiz_q1_acceptance.py:578: ImportError
+_________________________ test_type_mismatch_degrades _________________________
+
+    @pytest.mark.unit
+    def test_type_mismatch_degrades():
+        """C4：要选择、模型回 options=null → 当填空题存；反过来当选择题存。"""
+>       from services.quiz_generation_service import _coerce_quiz_type
+E       ImportError: cannot import name '_coerce_quiz_type' from 'services.quiz_generation_service' (E:\code\final-speedrun\.agents\worktrees\q1\backend\services\quiz_generation_service.py)
+
+tests\test_quiz_q1_acceptance.py:619: ImportError
+_______________________ test_weak_section_share_capped ________________________
+
+    @pytest.mark.unit
+    def test_weak_section_share_capped():
+        """F2：6 个薄弱节、要 4 题 → 薄弱节最多占 ceil(4/2)=2 个名额。"""
+>       from services.quiz_generation_service import _plan_section_quotas
+E       ImportError: cannot import name '_plan_section_quotas' from 'services.quiz_generation_service' (E:\code\final-speedrun\.agents\worktrees\q1\backend\services\quiz_generation_service.py)
+
+tests\test_quiz_q1_acceptance.py:982: ImportError
+__________________ test_min_attempts_filters_single_attempt ___________________
+
+    @pytest.mark.unit
+    def test_min_attempts_filters_single_attempt():
+        """F3：只做过 1 题的节不参与薄弱排序（一次手滑不算证据）。"""
+>       from services.quiz_generation_service import _plan_section_quotas
+E       ImportError: cannot import name '_plan_section_quotas' from 'services.quiz_generation_service' (E:\code\final-speedrun\.agents\worktrees\q1\backend\services\quiz_generation_service.py)
+
+tests\test_quiz_q1_acceptance.py:998: ImportError
+_______________________ test_cold_start_plan_matches_v1 _______________________
+
+    @pytest.mark.unit
+    def test_cold_start_plan_matches_v1():
+        """F4：没有任何历史 → 计划与不带 weak 入参逐项相等（冷启动不改行为）。"""
+>       from services.quiz_generation_service import _plan_section_quotas
+E       ImportError: cannot import name '_plan_section_quotas' from 'services.quiz_generation_service' (E:\code\final-speedrun\.agents\worktrees\q1\backend\services\quiz_generation_service.py)
+
+tests\test_quiz_q1_acceptance.py:1010: ImportError
+________________ test_file_priority_with_weak_sections_n_ge_f _________________
+
+    @pytest.mark.unit
+    def test_file_priority_with_weak_sections_n_ge_f():
+        """§7.4 例子 1：F=3、N=5、薄弱节在文件 2 → 三份文件都有题，薄弱节占 1 个名额。"""
+>       from services.quiz_generation_service import _plan_section_quotas
+E       ImportError: cannot import name '_plan_section_quotas' from 'services.quiz_generation_service' (E:\code\final-speedrun\.agents\worktrees\q1\backend\services\quiz_generation_service.py)
+
+tests\test_quiz_q1_acceptance.py:1021: ImportError
+________________ test_file_priority_with_weak_sections_n_lt_f _________________
+
+    @pytest.mark.unit
+    def test_file_priority_with_weak_sections_n_lt_f():
+        """§7.4 例子 2：F=3、N=2、薄弱节在文件 2 → 文件 2 靠薄弱节入选，文件 3 没题。"""
+>       from services.quiz_generation_service import _plan_section_quotas
+E       ImportError: cannot import name '_plan_section_quotas' from 'services.quiz_generation_service' (E:\code\final-speedrun\.agents\worktrees\q1\backend\services\quiz_generation_service.py)
+
+tests\test_quiz_q1_acceptance.py:1036: ImportError
+______________ test_file_priority_with_weak_sections_single_file ______________
+
+    @pytest.mark.unit
+    def test_file_priority_with_weak_sections_single_file():
+        """§7.4 例子 3：F=1、N=5、薄弱节是第 3 节 → 第 0 节先占位，第 3 节再占 1 个名额。"""
+>       from services.quiz_generation_service import _plan_section_quotas
+E       ImportError: cannot import name '_plan_section_quotas' from 'services.quiz_generation_service' (E:\code\final-speedrun\.agents\worktrees\q1\backend\services\quiz_generation_service.py)
+
+tests\test_quiz_q1_acceptance.py:1055: ImportError
+______________ test_normalize_answer_strips_prefix_only_at_start ______________
+
+    @pytest.mark.unit
+    def test_normalize_answer_strips_prefix_only_at_start():
+        """G2：行首的 `A)` 剥掉，中缀的 `（A）` 不动。"""
+>       from services.answer_text import normalize_answer, strip_option_prefix
+E       ModuleNotFoundError: No module named 'services.answer_text'
+
+tests\test_quiz_q1_acceptance.py:1134: ModuleNotFoundError
+___________________ test_prompt_requirements_are_judgeable ____________________
+
+    @pytest.mark.unit
+    def test_prompt_requirements_are_judgeable():
+        """H3：选择题的 prompt 三条硬要求都在（4 个选项 / 合理干扰项 / 不写前缀）。"""
+        from services.quiz_generation_service import _render_quiz_prompt
+    
+>       prompt = _render_quiz_prompt(
+            topic=None,
+            evidence=None,
+            knowledge_point=None,
+            quiz_type="single_choice",
+            source="material",
+        )
+E       TypeError: _render_quiz_prompt() got an unexpected keyword argument 'quiz_type'
+
+tests\test_quiz_q1_acceptance.py:1239: TypeError
+============================== warnings summary ===============================
+..\..\..\..\backend\.venv\Lib\site-packages\langsmith\_internal\_beta_decorator.py:92: 13 warnings
+  E:\code\final-speedrun\backend\.venv\Lib\site-packages\langsmith\_internal\_beta_decorator.py:92: DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated for removal in Python 3.16; use inspect.iscoroutinefunction() instead
+    if asyncio.iscoroutinefunction(func):
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_quiz_q1_acceptance.py::test_section_quota_caps_two_quizzes
+FAILED tests/test_quiz_q1_acceptance.py::test_section_rerun_skips_saturated_sections
+FAILED tests/test_quiz_q1_acceptance.py::test_quiz_types_empty_is_400 - Impor...
+FAILED tests/test_quiz_q1_acceptance.py::test_short_answer_is_400 - ImportErr...
+FAILED tests/test_quiz_q1_acceptance.py::test_type_mismatch_degrades - Import...
+FAILED tests/test_quiz_q1_acceptance.py::test_weak_section_share_capped - Imp...
+FAILED tests/test_quiz_q1_acceptance.py::test_min_attempts_filters_single_attempt
+FAILED tests/test_quiz_q1_acceptance.py::test_cold_start_plan_matches_v1 - Im...
+FAILED tests/test_quiz_q1_acceptance.py::test_file_priority_with_weak_sections_n_ge_f
+FAILED tests/test_quiz_q1_acceptance.py::test_file_priority_with_weak_sections_n_lt_f
+FAILED tests/test_quiz_q1_acceptance.py::test_file_priority_with_weak_sections_single_file
+FAILED tests/test_quiz_q1_acceptance.py::test_normalize_answer_strips_prefix_only_at_start
+FAILED tests/test_quiz_q1_acceptance.py::test_prompt_requirements_are_judgeable
+13 failed, 15 deselected, 13 warnings in 0.95s

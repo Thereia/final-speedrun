@@ -1,0 +1,1 @@
+ProgrammingError (sqlalchemy.dialects.postgresql.asyncpg.ProgrammingError) 列 kp.section_idx 不存在
