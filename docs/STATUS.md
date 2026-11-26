@@ -45,7 +45,7 @@
 
 ## 数字
 
-- 后端：默认 `pytest` **355 passed / ~12s**；`-m integration` **155 passed / ~38s**（全绿，无已知 flake）
+- 后端：默认 `pytest` **385 passed / ~13s**；`-m integration` **158 passed / ~39s**（全绿，无已知 flake）
 - 前端：39 文件 / **328 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
 - 浏览器用例：
   - `frontend/e2e/quiz-history-verify.mjs` 13 项（做题历史页）
