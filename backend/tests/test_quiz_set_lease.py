@@ -4,8 +4,8 @@
 「某个内部方法被调了几次」。参数一律按比例缩小：`lease_seconds=2`，于是
 心跳 0.5s、收敛 1s，整条用例不到十秒，CI 里不必等 90 秒。
 
-LLM 全在进程内替掉（`_StubGeneration`，与 `test_quiz_set_worker.py` 同形），
-一条网络请求都不发。
+LLM 全在进程内替掉（直接复用 `test_quiz_set_worker.py` 的 `_StubGeneration`，
+真写 `quizzes` 行、一条网络请求都不发）。
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from notebook_test_utils import (
     requires_db,
     unique_user,
 )
+from test_quiz_set_worker import _StubGeneration
 
 
 @pytest.mark.unit
@@ -131,8 +132,6 @@ async def test_claim_is_single_winner():
     拿不到就返回」，所以连点两次不会跑出两个生成。它证明不了本次改动，但重构
     时丢了它会回退成「两次都跑」。
     """
-    from test_quiz_set_worker import _StubGeneration
-
     from services.quiz_set_service import QuizSetService
     from workers.quiz_generation_worker import QuizGenerationWorker
 
@@ -281,4 +280,167 @@ async def test_fill_failures_resets_reclaims():
             assert await _status(db, set_id) == QUIZ_SET_RUNNING
         finally:
             await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
+# c3：心跳解耦与关停
+# --------------------------------------------------------------------------
+
+
+class _SlowStub(_StubGeneration):
+    """生成慢到超过租约的替身：心跳必须由循环负责，管线里一个心跳都不写。"""
+
+    def __init__(self, session_factory, delay: float) -> None:
+        super().__init__(session_factory)
+        self.delay = delay
+
+    async def generate_quiz_with_verification(self, **kwargs) -> dict:
+        await asyncio.sleep(self.delay)
+        return await super().generate_quiz_with_verification(**kwargs)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_heartbeat_keeps_lease_alive_while_step_hangs():
+    """单步跑 3 个租约时长，租约仍被续着（心跳与 LLM 调用解耦）。
+
+    缩小版：lease=2s（心跳 0.5s），替身睡 6s，观察点在 4.5s——超过 2 个租约。
+    改前红：把心跳循环停掉（不启动它）跑同一段，`lease_expires_at` 在 2 秒后就
+    停在过去，收敛会把这张卡当成「没人续租」。
+    """
+    from workers.quiz_generation_worker import QuizGenerationWorker
+
+    from services.quiz_set_service import QuizSetService
+
+    user = unique_user("t_lease_beat")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=1
+            )
+            worker = QuizGenerationWorker(
+                session_factory=db,
+                sets=sets,
+                generation=_SlowStub(db, delay=6.0),
+                poll_interval=0.2,
+                lease_seconds=2,
+            )
+
+            worker_task = asyncio.create_task(worker.start())
+            try:
+                await asyncio.sleep(4.5)  # 超过 2 个租约，单步还没走完
+                row = await _fetch_one(
+                    db,
+                    "SELECT status, lease_expires_at, lease_reclaims, "
+                    "lease_expires_at > now() AS alive FROM quiz_sets WHERE id = :id",
+                    {"id": uuid.UUID(set_id)},
+                )
+                assert row["status"] == QUIZ_SET_RUNNING
+                assert row["alive"] is True, "租约没被心跳续上"
+                assert row["lease_reclaims"] == 0, "这张卡被误判成超租约而回收了"
+            finally:
+                await worker.shutdown()
+                worker_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await worker_task
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_heartbeat_loop_survives_a_db_error(monkeypatch):
+    """心跳循环里一次 DB 抖动不能让循环退出：退出等于全部在途租约一起过期。"""
+    from workers.quiz_generation_worker import QuizGenerationWorker
+
+    from services.quiz_set_service import QuizSetService
+
+    user = unique_user("t_lease_beat_err")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=1
+            )
+            worker = QuizGenerationWorker(
+                session_factory=db, sets=sets, lease_seconds=2
+            )
+            token = await _claim(sets, set_id, owner=worker._owner)
+            worker._leased[set_id] = (token, None)
+
+            real = sets.renew_leases
+            calls: list[int] = []
+
+            async def _flaky(**kwargs):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise RuntimeError("连接池抖了一下")
+                return await real(**kwargs)
+
+            monkeypatch.setattr(sets, "renew_leases", _flaky)
+
+            worker.running = True
+            loop_task = asyncio.create_task(worker._heartbeat_loop())
+            try:
+                await asyncio.sleep(1.8)  # 3 个心跳周期
+            finally:
+                worker.running = False
+                loop_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await loop_task
+
+            assert len(calls) >= 2, "第一次失败后循环退出了"
+            row = await _fetch_one(
+                db,
+                "SELECT lease_expires_at > now() AS alive FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            )
+            assert row["alive"] is True
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_shutdown_expires_own_leases():
+    """关停把本进程的租约置到过去：下一个进程的第一轮收敛立刻能接手。
+
+    不写终态（status 仍 running、owner 不变）：管线可能还活着，收尾归 R4。
+    """
+    from workers.quiz_generation_worker import QuizGenerationWorker
+
+    from services.quiz_set_service import QuizSetService
+
+    user = unique_user("t_lease_shutdown")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=1
+            )
+            worker = QuizGenerationWorker(
+                session_factory=db, sets=sets, lease_seconds=60
+            )
+            await _claim(sets, set_id, owner=worker._owner)
+
+            await worker.shutdown()
+
+            row = await _fetch_one(
+                db,
+                "SELECT status, owner, lease_expires_at < now() AS expired "
+                "FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            )
+            assert row["status"] == QUIZ_SET_RUNNING
+            assert row["owner"] == worker._owner
+            assert row["expired"] is True
+
+            # 置过期之后，回收立刻能接手（不必等租约自然到期）
+            reclaimed = await sets.reclaim_expired(lease_seconds=60, limit=3)
+            assert [str(r["id"]) for r in reclaimed] == [set_id]
+            assert await _status(db, set_id) == QUIZ_SET_PENDING
+        finally:
+            await cleanup_user(db, user)
+
 

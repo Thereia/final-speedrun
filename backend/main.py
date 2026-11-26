@@ -45,8 +45,9 @@ async def lifespan(app: FastAPI):
     except Exception as exc:  # 清扫失败不能拖垮启动
         logger.warning("orphan_file_sweep_unavailable", error=str(exc))
     # 出题 worker：先扫超租约的 running 再进轮询。进程被杀时管线来不及写终态，
-    # 只有启动时的这一次扫描能把它判成 interrupted（规格 §3）。
+    # 只有扫描能把它捞回来（规格 §3）。
     # 起不来（连不上库、开关关着）只记一条日志，不影响接口本身可用。
+    worker = None
     worker_task = None
     settings = get_settings()
     if settings.quiz_worker_enabled:
@@ -54,7 +55,9 @@ async def lifespan(app: FastAPI):
             from workers.quiz_generation_worker import QuizGenerationWorker
 
             worker = QuizGenerationWorker(
-                poll_interval=settings.quiz_worker_poll_interval_s
+                poll_interval=settings.quiz_worker_poll_interval_s,
+                lease_seconds=settings.quiz_worker_lease_seconds,
+                max_concurrency=settings.quiz_worker_max_concurrency,
             )
             worker_task = asyncio.create_task(worker.start())
         except Exception as exc:  # pragma: no cover - 装配失败才走到
@@ -67,6 +70,13 @@ async def lifespan(app: FastAPI):
         worker_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await worker_task
+    # 在途管线：取消 + 等它们真停下 + 把本进程的租约置过期（下次启动立刻接手）。
+    # 必须赶在 close_db() 之前——置过期要用连接。
+    if worker is not None:
+        try:
+            await worker.shutdown()
+        except Exception as exc:  # pragma: no cover - 关停失败不该拖住退出
+            logger.warning("quiz_worker_shutdown_failed", error=str(exc))
     # 取消触发的「已中断」写库是独立任务，退出前等它落地
     from agent.runner import drain_background_writes
 

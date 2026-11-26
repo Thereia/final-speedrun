@@ -75,6 +75,12 @@ class Settings(BaseSettings):
     quiz_worker_enabled: bool = True
     # 轮询间隔（秒）：出题一道要十几秒，5 秒的粒度足够，也不至于空转太多
     quiz_worker_poll_interval_s: float = 5
+    # 租约（秒）：这是唯一的旋钮，心跳（lease/4）与收敛周期（lease/2）都由它推导，
+    # 不单独配——三个数各配一次，改一个忘一个就是整批误判。默认 60s 对应恢复上界
+    # 90s；调大打性价比的是「卡挂住时别的卡等多久」，不是「恢复多快」。
+    quiz_worker_lease_seconds: int = 60
+    # 本进程同时跑几张卡。默认 1 与改造前等价；翻倍就是翻倍的上游并发。
+    quiz_worker_max_concurrency: int = 1
 
 
 @lru_cache()

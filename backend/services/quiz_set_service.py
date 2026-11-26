@@ -107,7 +107,8 @@ _WRITABLE_FIELDS = frozenset(
         "auto_retries_used",
         "started_at",
         "completed_at",
-        "heartbeat_at",
+        # heartbeat_at 不在这里：它只由 renew_leases 写（心跳循环）。删掉这个入口
+        # 就是「心跳与管线解耦」的结构保障——管线想顺手刷一下也写不进去。
     }
 )
 

@@ -68,9 +68,11 @@ worker 是唯一把套卡推成 `running` 的角色：认领时用**一条**条�
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import socket
 import sys
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -103,7 +105,16 @@ logger = structlog.get_logger()
 #
 # 为什么 60s 而不是单步最长（5400s）：恢复要等 90 分钟，用户早就去点「补全」，
 # 而「补全」被 running 挡住，等于没有出路。
-LEASE_SECONDS = 10 * 60
+LEASE_SECONDS = 60
+
+# 心跳周期与收敛周期都由租约推导，不进配置：三个数各配一次，改租约时忘了改心跳，
+# 结果就是「租约 60s、心跳 60s」，第一次漏刷就整批误判。
+#
+# 心跳取 lease/4：连续漏刷 3 次才过期。漏刷的现实来源是 DB 连接池等待
+# （pool_timeout 取 SQLAlchemy 默认 30s），一次 30s 的抖动在 lease/4 下有 3 次
+# 机会，在 lease/2 下只有 1 次。收敛取 lease/2：恢复上界 = lease + reconcile。
+HEARTBEAT_SECONDS = LEASE_SECONDS // 4
+RECONCILE_SECONDS = LEASE_SECONDS // 2
 
 # 自动重试上限：最多 1 次（规格 §7）。烧的是真额度，宁少不多。
 AUTO_RETRY_LIMIT = 1
@@ -166,6 +177,10 @@ class QuizGenerationWorker:
         self._jobs: set[asyncio.Task] = set()
         # 已认领的卡 → (令牌, 跑它的任务)；见模块 docstring
         self._leased: dict[str, tuple[int, asyncio.Task | None]] = {}
+        # 心跳与收敛的周期都从租约推导（见模块常量注释）。上个下限避免测试把
+        # 租约缩到 0 时把事件循环打成忙等
+        self.heartbeat_seconds = max(lease_seconds / 4, 0.05)
+        self.reconcile_seconds = max(lease_seconds / 2, 0.05)
 
     # ------------------------------------------------------------------
     # 单张套卡
@@ -462,6 +477,79 @@ class QuizGenerationWorker:
         self._track(task, set_id)
 
     # ------------------------------------------------------------------
+    # 心跳（独立全局循环，与管线协程解耦）
+    # ------------------------------------------------------------------
+
+    async def _heartbeat_loop(self) -> None:
+        """每 lease/4 续一次租约。与管线协程没有任何耦合：管线卡多久都不影响它。
+
+        循环里 `try/except` 必须继续：一次 DB 抖动把循环带走，全部在途卡的租约就
+        一起过期，下一次收敛会把它们全判成超租约并重跑（烧真额度）。
+        """
+        while self.running:
+            expected = time.monotonic() + self.heartbeat_seconds
+            await asyncio.sleep(self.heartbeat_seconds)
+            late = time.monotonic() - expected
+            if late > self.heartbeat_seconds:
+                # 事件循环被同步调用冻结时唯一的信号：这一次晚了一个完整心跳周期，
+                # 说明有别的协程把 loop 占住了（租约 60s 只容得下这次漏刷）
+                logger.warning(
+                    "heartbeat_lag_ms",
+                    lag_ms=int(late * 1000),
+                    leased=len(self._leased),
+                )
+            if not self._leased:
+                # 在途集合为空就不发 SQL：空闲时每 15 秒一条空 UPDATE 是白噪音
+                continue
+            try:
+                await self._heartbeat_once()
+            except Exception as exc:  # noqa: BLE001 —— 心跳循环不能因一次抖动退出
+                logger.error("quiz_worker_heartbeat_error", error=str(exc))
+                continue
+
+    async def _heartbeat_once(self) -> None:
+        """续租一次；续不上的卡分两种，必须回库确认才分得清。
+
+        `RETURNING` 是本进程「续成功」的集合，差集只是**候选**：管线正常 `finish()`
+        之后行已经是终态，`WHERE status='running'` 续不上，`RETURNING` 为空。把差集
+        直接当「被抢」会让每次正常收尾都打一条 ERROR，日志立刻失去信用。所以差集
+        回库读一次 status：不是 running 就是正常收尾（debug），还是 running 才是真
+        被抢（warning + 取消任务）。
+        """
+        # 先拍快照再发 SQL：`renew_leases` 是一次 DB 往返，期间收敛循环可能刚刚
+        # 认领了一张新卡并登记进 `_leased`。用「await 之后的集合」算差集，会把那张
+        # 新卡当成「续不上」→ 误报 lease_lost + cancel 一个健康的管线。
+        leased_ids = set(self._leased)
+        renewed = await self._sets.renew_leases(
+            owner=self._owner,
+            set_ids=list(leased_ids),
+            lease_seconds=self.lease_seconds,
+        )
+        lost = leased_ids - set(renewed)
+        if not lost:
+            return
+
+        rows = await self._sets.lease_states(list(lost))
+        for set_id, status in rows.items():
+            token, task = self._leased.pop(set_id, (None, None))
+            if status != QUIZ_SET_RUNNING:
+                logger.debug("quiz_set_lease_released", set_id=set_id, status=status)
+                continue
+            logger.warning(
+                "quiz_set_lease_lost",
+                set_id=set_id,
+                owner=self._owner,
+                lease_token=token,
+            )
+            if task is not None and not task.done():
+                # 粗粒度止血：让管线在下一个 await 点停下，别再写任何东西。
+                # 细粒度那道闸在条件写上（每次计数写都会拿到 0 行并抛 LeaseLost）。
+                # 不能「重试一次再停」：租约丢了就是丢了，重试只会写出脏数据。
+                task.cancel()
+        for set_id in set(lost) - set(rows):  # 行被删了
+            self._leased.pop(set_id, None)
+
+    # ------------------------------------------------------------------
     # 启动扫描 / 轮询
     # ------------------------------------------------------------------
 
@@ -506,9 +594,16 @@ class QuizGenerationWorker:
             await asyncio.sleep(self.poll_interval)
 
     async def start(self) -> None:
-        """启动：先扫超租约的残留，再进轮询。"""
+        """启动：心跳循环 + 先扫超租约的残留，再进轮询。"""
         self.running = True
-        logger.info("quiz_worker_started", poll_interval=self.poll_interval)
+        logger.info(
+            "quiz_worker_started",
+            poll_interval=self.poll_interval,
+            lease_seconds=self.lease_seconds,
+            heartbeat_seconds=self.heartbeat_seconds,
+            owner=self._owner,
+        )
+        heartbeat = asyncio.create_task(self._heartbeat_loop())
 
         try:
             await self.recover_stale_sets()
@@ -517,10 +612,36 @@ class QuizGenerationWorker:
             logger.info("quiz_worker_interrupted")
         finally:
             self.running = False
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat
             logger.info("quiz_worker_stopped")
 
+    async def shutdown(self) -> None:
+        """关停：停循环 → 取消在途管线 → 等它们真停下 → 把自己的租约置过期。
+
+        只认 `_jobs` 一个集合，与「谁排的期」无关：接口排期的任务也在里面，所以
+        「漏一套」在结构上不可能（旧文档只取消了 `worker_task`，模块级
+        `_background_jobs` 既不取消也不 await）。
+
+        顺序不能换：先 cancel 再等，最后置过期。反过来会让还在跑的管线在下一个
+        条件写上拿到 0 行并抛 LeaseLost，白写一条 lease_lost 日志，而它的收尾
+        本来就该由取消路径负责（R4）。
+        """
+        self.running = False
+        for task in list(self._jobs):
+            task.cancel()
+        await asyncio.gather(*self._jobs, return_exceptions=True)
+        self._jobs.clear()
+        self._leased.clear()
+        await self._sets.expire_leases(self._owner)
+
     def stop(self) -> None:
-        """停止轮询（下一轮 sleep 结束时退出）。"""
+        """停止轮询（下一轮 sleep 结束时退出）。
+
+        同步、可被测试与脚本直接调用，只翻一个标志；需要等待在途收尾与租约作废
+        的请用 `shutdown()`。两者不要合并。
+        """
         self.running = False
 
 
