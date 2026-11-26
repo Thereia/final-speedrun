@@ -1,7 +1,10 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import TYPE_CHECKING, List, Optional, Sequence
+
+if TYPE_CHECKING:  # 只用于类型标注：pdf_images 不依赖本模块，反向 import 会成环
+    from parsers.pdf_images import PageImage
 
 # 切法版本，写进 files.chunker_version。
 # 1 = 老参数（800/100/300、任意字符处切）；2 = 结构化切分（400/0/120、标点对齐）。
@@ -43,6 +46,12 @@ class ParsedDocument:
     structure_source: str = "none"
     chunker_version: int = CHUNKER_VERSION
     metadata: dict = field(default_factory=dict)
+    # PDF 每页抽出来的图（字节在内存，落盘与写库在 parsers/ingestion.py）。
+    # 非 PDF、抽图整体失败都是空列表。
+    images: List["PageImage"] = field(default_factory=list)
+    # 抽图版本：None = 没抽过（非 PDF / 整体失败），1 = 按 S2 的抽法抽过。
+    # 与 chunks 无关，所以失败也写不清 0 和「没有图」的区别——这一列就是那个区别。
+    image_extraction_version: Optional[int] = None
 
     @property
     def total_chunks(self) -> int:

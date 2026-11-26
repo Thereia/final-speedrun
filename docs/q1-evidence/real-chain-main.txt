@@ -1,0 +1,535 @@
+# Q1 真链路取证：真后端 + 真 LLM + 真 DOCX
+# 时间：2026-11-26 20:52–21:0x（本地）/ 12:52–13:0x UTC
+# 后端：backend/.venv/Scripts/python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000（真 worker）
+# 模型：CHAT_MODEL=deepseek-v4.1-flash（https://opencode.ai/zen/go/v1）；embedding 走 ZHIPU（真实上传入库）
+# 夹具：backend/tests/fixtures/os-ch3-scheduling.docx（8 节：H1×1 + H2×7）
+# 请求：requested_count=3、quiz_types=["single_choice","fill_blank"]、不传 difficulty
+# 脚本：%TEMP%\q1-verify\real_chain.py + continue_run.py（逐步输出，无改写）
+# 说明：run2 因脚本自身 bug（SELECT 漏了 q.id）在第 1 套生成完后中断，
+#       套卡 1 已落库且状态 completed，续跑脚本接着做作答/重练/第二套，故分两段贴。
+
+==================== 第 1 段：创建套卡 1（run2.txt，脚本崩在这一段之后）====================
+register: 201
+user = q1_real_20261126125329
+create notebook: 200 {"notebook_id":"0e2a7d19-7053-42d3-b9b8-ab901eccea42","title":"Q1 真链路取证","created_at":"2026-11-26T12:53:30.091732","updated_at":"2026-11-26T12:53:30.091732","last_message_at":null,"file_count":0,"mess
+notebook_id = 0e2a7d19-7053-42d3-b9b8-ab901eccea42
+upload: 200 {"file_id":"b3c7274b-0bca-4d71-a286-43a8d7537611","title":"os-ch3-scheduling.docx","chunk_count":8,"deduped":false,"category":"material"}
+file_id = b3c7274b-0bca-4d71-a286-43a8d7537611  chunk_count = 8  deduped = False
+
+================ 套卡 1：quiz_types=[single_choice, fill_blank]，3 题，不传 difficulty ================
+POST /api/quiz-sets  body = {"notebook_id": "0e2a7d19-7053-42d3-b9b8-ab901eccea42", "requested_count": 3, "source": "material", "file_ids": ["b3c7274b-0bca-4d71-a286-43a8d7537611"], "quiz_types": ["single_choice", "fill_blank"]}
+create set: 201 {"id":"eaa6a10d-aa73-445b-8445-5bcad75d188c","notebook_id":"0e2a7d19-7053-42d3-b9b8-ab901eccea42","title":"课件自测 · 11-26 20:53","source":"material","difficulty":null,"requested_count":3,"generated_count":0,"failed_count":0,"status":"pending","origin":"generated","error_message":null,"auto_retries_used":0,"created_at":"2026-11-26T12:53:30.432787+00:00","started_at":null,"completed_at":null}
+set_id = eaa6a10d-aa73-445b-8445-5bcad75d188c  status(创建时) = pending  difficulty = None
+set1 终结用时 40.1s  status = completed  generated_count = 3 / requested 3  failed_count = 0  error = None
+
+-- GET /api/quiz-sets/{id} 原始响应 --
+detail1: {
+  "id": "eaa6a10d-aa73-445b-8445-5bcad75d188c",
+  "notebook_id": "0e2a7d19-7053-42d3-b9b8-ab901eccea42",
+  "title": "课件自测 · 11-26 20:53",
+  "source": "material",
+  "difficulty": null,
+  "requested_count": 3,
+  "generated_count": 3,
+  "failed_count": 0,
+  "status": "completed",
+  "origin": "generated",
+  "error_message": null,
+  "auto_retries_used": 0,
+  "created_at": "2026-11-26T12:53:30.432787+00:00",
+  "started_at": "2026-11-26T12:53:29.999846+00:00",
+  "completed_at": "2026-11-26T12:54:08.930221+00:00",
+  "quizzes": [
+    {
+      "id": "a345de63-6fa3-4382-9bef-c3c8153175eb",
+      "question": "在进程调度中，进程的周转时间是指（ ）。",
+      "difficulty": null,
+      "options": [
+        "从进程到达系统到其完成所经历的时间",
+        "从进程提交到其第一次获得CPU所经历的时间",
+        "从进程开始执行到其完成所经历的时间",
+        "进程在就绪队列中等待CPU所经历的时间"
+      ],
+      "explanation": null,
+      "latest_attempt": null,
+      "knowledge_point_id": "390aa567-7ddf-482a-b2ba-bd86f974b24f"
+    },
+    {
+      "id": "d46a5e99-0e56-48e7-8271-2eb281b1eeda",
+      "question": "某进程的服务时间为 4 ms，周转时间为 10 ms，则该进程的带权周转时间为____。",
+      "difficulty": null,
+      "options": null,
+      "explanation": null,
+      "latest_attempt": null,
+      "knowledge_point_id": "1f4dfff9-791a-48d3-b1ce-047671729368"
+    },
+    {
+      "id": "1b7bb8d7-08d6-4161-9fcf-cb6d4959075b",
+      "question": "某系统在 500 ms 的观察时间内有 50 ms CPU 空闲，其余时间 CPU 处于忙状态，则该系统的 CPU 利用率为（ ）。",
+      "difficulty": null,
+      "options": [
+        "90%",
+        "10%",
+        "80%",
+        "81.8%"
+      ],
+      "explanation": null,
+      "latest_attempt": null,
+      "knowledge_point_id": "93bed0af-a3ba-4b58-a0c4-111348fcd258"
+    }
+  ],
+  "stats": {
+    "total": 3,
+    "attempted": 0,
+    "correct": 0,
+    "accuracy": 0.0
+  },
+  "knowledge_points": [
+    {
+      "id": "390aa567-7ddf-482a-b2ba-bd86f974b24f",
+      "file_id": "b3c7274b-0bca-4d71-a286-43a8d7537611",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度",
+      "point": "进程调度",
+      "section_idx": 0
+    },
+    {
+      "id": "f171ea66-b06e-4030-a780-667a22c99c93",
+      "file_id": "b3c7274b-0bca-4d71-a286-43a8d7537611",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度",
+      "point": "上下文切换的开销",
+      "section_idx": 0
+    },
+    {
+      "id": "1f4dfff9-791a-48d3-b1ce-047671729368",
+      "file_id": "b3c7274b-0bca-4d71-a286-43a8d7537611",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念",
+      "point": "带权周转时间",
+      "section_idx": 1
+    },
+    {
+      "id": "d3c316f7-29db-4325-88c5-c23da6c5facd",
+      "file_id": "b3c7274b-0bca-4d71-a286-43a8d7537611",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念",
+      "point": "抢占式调度",
+      "section_idx": 1
+    },
+    {
+      "id": "93bed0af-a3ba-4b58-a0c4-111348fcd258",
+      "file_id": "b3c7274b-0bca-4d71-a286-43a8d7537611",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.7 本章要点回顾",
+      "point": "CPU 利用率",
+      "section_idx": 7
+    },
+    {
+      "id": "499bb3d1-4fe2-455d-8f6a-9103c868f1fb",
+      "file_id": "b3c7274b-0bca-4d71-a286-43a8d7537611",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.7 本章要点回顾",
+      "point": "护航效应",
+      "section_idx": 7
+    }
+  ]
+}
+
+-- chunks 的节（真 DOCX 解析结果）--
+  section_idx= 0  chunks=1  heading=操作系统 第 3 章 进程调度
+  section_idx= 1  chunks=1  heading=操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念
+  section_idx= 2  chunks=1  heading=操作系统 第 3 章 进程调度 > 3.2 先来先服务 FCFS
+  section_idx= 3  chunks=1  heading=操作系统 第 3 章 进程调度 > 3.3 短作业优先 SJF 与 SRTF
+  section_idx= 4  chunks=1  heading=操作系统 第 3 章 进程调度 > 3.4 时间片轮转 RR
+  section_idx= 5  chunks=1  heading=操作系统 第 3 章 进程调度 > 3.5 优先级调度与多级反馈队列
+  section_idx= 6  chunks=1  heading=操作系统 第 3 章 进程调度 > 3.6 上下文切换的开销
+  section_idx= 7  chunks=1  heading=操作系统 第 3 章 进程调度 > 3.7 本章要点回顾
+
+-- quizzes（DB 视角：slot / options / section_idx / chapter）--
+  slot=0  type=single_choice  options=90  section_idx=0  chapter=操作系统 第 3 章 进程调度  point=进程调度
+    options = "[\"从进程到达系统到其完成所经历的时间\", \"从进程提交到其第一次获得CPU所经历的时间\", \"从进程开始执行到其完成所经历的时间\", \"进程在就绪队列中等待CPU所经历的时间\"]"
+    correct_answer = '从进程到达系统到其完成所经历的时间'
+    explanation    = '周转时间衡量一个进程从到达系统到最终完成所花费的总时间，通常计算为完成时间减去到达时间。选项二描述的是响应时间，选项三描述的是进程实际运行时间，选项四描述的是等'
+  slot=1  type=fill_blank  options=0  section_idx=1  chapter=操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念  point=带权周转时间
+    correct_answer = '2.5'
+    explanation    = '带权周转时间 = 周转时间 / 服务时间 = 10 ms / 4 ms = 2.5。'
+  slot=2  type=single_choice  options=30  section_idx=7  chapter=操作系统 第 3 章 进程调度 > 3.7 本章要点回顾  point=CPU 利用率
+    options = "[\"90%\", \"10%\", \"80%\", \"81.8%\"]"
+    correct_answer = '90%'
+    explanation    = 'CPU 忙时间为 500 ms - 50 ms = 450 ms，因此 CPU 利用率 = CPU 忙时间 / 总观察时间 = 450 ms / 500 ms '
+Traceback (most recent call last):
+  File "C:\Users\Administrator\AppData\Local\Temp\q1-verify\real_chain.py", line 432, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "C:\Users\Administrator\AppData\Local\Temp\q1-verify\real_chain.py", line 245, in main
+    db_by_id = {str(q["id"]): q for q in ev1["quizzes"]}
+                    ~^^^^^^
+KeyError: 'id'
+
+（脚本在第 1 段末尾崩于 KeyError: 'id'，套卡  已 completed；以下由 continue_run.py 续跑）
+
+==================== 第 2 段：详情 / 判分 / 重练 / 第二套 / 清理（run3.txt）====================
+
+login: 200
+
+套卡 1：status=completed generated_count=3/3 failed_count=0 difficulty=None error=None
+detail1: {
+  "id": "eaa6a10d-aa73-445b-8445-5bcad75d188c",
+  "notebook_id": "0e2a7d19-7053-42d3-b9b8-ab901eccea42",
+  "title": "课件自测 · 11-26 20:53",
+  "source": "material",
+  "difficulty": null,
+  "requested_count": 3,
+  "generated_count": 3,
+  "failed_count": 0,
+  "status": "completed",
+  "origin": "generated",
+  "error_message": null,
+  "auto_retries_used": 0,
+  "created_at": "2026-11-26T12:53:30.432787+00:00",
+  "started_at": "2026-11-26T12:53:29.999846+00:00",
+  "completed_at": "2026-11-26T12:54:08.930221+00:00",
+  "quizzes": [
+    {
+      "id": "a345de63-6fa3-4382-9bef-c3c8153175eb",
+      "question": "在进程调度中，进程的周转时间是指（ ）。",
+      "difficulty": null,
+      "options": [
+        "从进程到达系统到其完成所经历的时间",
+        "从进程提交到其第一次获得CPU所经历的时间",
+        "从进程开始执行到其完成所经历的时间",
+        "进程在就绪队列中等待CPU所经历的时间"
+      ],
+      "explanation": null,
+      "latest_attempt": null,
+      "knowledge_point_id": "390aa567-7ddf-482a-b2ba-bd86f974b24f"
+    },
+    {
+      "id": "d46a5e99-0e56-48e7-8271-2eb281b1eeda",
+      "question": "某进程的服务时间为 4 ms，周转时间为 10 ms，则该进程的带权周转时间为____。",
+      "difficulty": null,
+      "options": null,
+      "explanation": null,
+      "latest_attempt": null,
+      "knowledge_point_id": "1f4dfff9-791a-48d3-b1ce-047671729368"
+    },
+    {
+      "id": "1b7bb8d7-08d6-4161-9fcf-cb6d4959075b",
+      "question": "某系统在 500 ms 的观察时间内有 50 ms CPU 空闲，其余时间 CPU 处于忙状态，则该系统的 CPU 利用率为（ ）。",
+      "difficulty": null,
+      "options": [
+        "90%",
+        "10%",
+        "80%",
+        "81.8%"
+      ],
+      "explanation": null,
+      "latest_attempt": null,
+      "knowledge_point_id": "93bed0af-a3ba-4b58-a0c4-111348fcd258"
+    }
+  ],
+  "stats": {
+    "total": 3,
+    "attempted": 0,
+    "correct": 0,
+    "accuracy": 0.0
+  },
+  "knowledge_points": [
+    {
+      "id": "390aa567-7ddf-482a-b2ba-bd86f974b24f",
+      "file_id": "b3c7274b-0bca-4d71-a286-43a8d7537611",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度",
+      "point": "进程调度",
+      "section_idx": 0
+    },
+    {
+      "id": "f171ea66-b06e-4030-a780-667a22c99c93",
+      "file_id": "b3c7274b-0bca-4d71-a286-43a8d7537611",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度",
+      "point": "上下文切换的开销",
+      "section_idx": 0
+    },
+    {
+      "id": "1f4dfff9-791a-48d3-b1ce-047671729368",
+      "file_id": "b3c7274b-0bca-4d71-a286-43a8d7537611",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念",
+      "point": "带权周转时间",
+      "section_idx": 1
+    },
+    {
+      "id": "d3c316f7-29db-4325-88c5-c23da6c5facd",
+      "file_id": "b3c7274b-0bca-4d71-a286-43a8d7537611",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念",
+      "point": "抢占式调度",
+      "section_idx": 1
+    },
+    {
+      "id": "93bed0af-a3ba-4b58-a0c4-111348fcd258",
+      "file_id": "b3c7274b-0bca-4d71-a286-43a8d7537611",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.7 本章要点回顾",
+      "point": "CPU 利用率",
+      "section_idx": 7
+    },
+    {
+      "id": "499bb3d1-4fe2-455d-8f6a-9103c868f1fb",
+      "file_id": "b3c7274b-0bca-4d71-a286-43a8d7537611",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.7 本章要点回顾",
+      "point": "护航效应",
+      "section_idx": 7
+    }
+  ]
+}
+
+-- 套卡 1（DB 视角：slot / options / section_idx / chapter / 答案）--
+  slot=0  type=single_choice  options=4  section_idx=0  chapter=操作系统 第 3 章 进程调度  point=进程调度
+    options = ["从进程到达系统到其完成所经历的时间", "从进程提交到其第一次获得CPU所经历的时间", "从进程开始执行到其完成所经历的时间", "进程在就绪队列中等待CPU所经历的时间"]
+    带 A) 式前缀的选项：无
+    correct_answer = '从进程到达系统到其完成所经历的时间'
+    explanation(DB) = '周转时间衡量一个进程从到达系统到最终完成所花费的总时间，通常计算为完成时间减去到达时间。选项二描述的是响应时间，选项三描'
+  slot=1  type=fill_blank  options=0  section_idx=1  chapter=操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念  point=带权周转时间
+    correct_answer = '2.5'
+    explanation(DB) = '带权周转时间 = 周转时间 / 服务时间 = 10 ms / 4 ms = 2.5。'
+  slot=2  type=single_choice  options=4  section_idx=7  chapter=操作系统 第 3 章 进程调度 > 3.7 本章要点回顾  point=CPU 利用率
+    options = ["90%", "10%", "80%", "81.8%"]
+    带 A) 式前缀的选项：无
+    correct_answer = '90%'
+    explanation(DB) = 'CPU 忙时间为 500 ms - 50 ms = 450 ms，因此 CPU 利用率 = CPU 忙时间 / 总观察时'
+quiz_sets 行: {
+  "status": "completed",
+  "requested_count": 3,
+  "generated_count": 3,
+  "failed_count": 0,
+  "difficulty": null,
+  "quiz_types": [
+    "single_choice",
+    "fill_blank"
+  ],
+  "error_message": null,
+  "started_at": "2026-11-26 12:53:29.999846+00:00",
+  "completed_at": "2026-11-26 12:54:08.930221+00:00"
+}
+每题的 chapter（经 knowledge_point_id 关联）: {
+  "a345de63-6fa3-4382-9bef-c3c8153175eb": "操作系统 第 3 章 进程调度",
+  "d46a5e99-0e56-48e7-8271-2eb281b1eeda": "操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念",
+  "1b7bb8d7-08d6-4161-9fcf-cb6d4959075b": "操作系统 第 3 章 进程调度 > 3.7 本章要点回顾"
+}
+
+================ 判分（承诺 3）================
+目标题 a345de63-6fa3-4382-9bef-c3c8153175eb（slot=0）
+  question = 在进程调度中，进程的周转时间是指（ ）。
+  options  = ["从进程到达系统到其完成所经历的时间", "从进程提交到其第一次获得CPU所经历的时间", "从进程开始执行到其完成所经历的时间", "进程在就绪队列中等待CPU所经历的时间"]
+  correct_answer(DB) = '从进程到达系统到其完成所经历的时间'
+  提交「正确选项原文」（模型原生前缀：无）= '从进程到达系统到其完成所经历的时间'
+
+提交正确选项 → HTTP 200
+submit_correct: {
+  "is_correct": true,
+  "correct_answer": "从进程到达系统到其完成所经历的时间",
+  "user_answer": "从进程到达系统到其完成所经历的时间",
+  "attempt_number": 1,
+  "quiz": {
+    "id": "a345de63-6fa3-4382-9bef-c3c8153175eb",
+    "type": "material_quiz",
+    "question": "在进程调度中，进程的周转时间是指（ ）。",
+    "difficulty": null,
+    "options": [
+      "从进程到达系统到其完成所经历的时间",
+      "从进程提交到其第一次获得CPU所经历的时间",
+      "从进程开始执行到其完成所经历的时间",
+      "进程在就绪队列中等待CPU所经历的时间"
+    ],
+    "explanation": "周转时间衡量一个进程从到达系统到最终完成所花费的总时间，通常计算为完成时间减去到达时间。选项二描述的是响应时间，选项三描述的是进程实际运行时间，选项四描述的是等待时间。"
+  }
+}
+
+提交错误选项 → HTTP 200
+submit_wrong: {
+  "is_correct": false,
+  "correct_answer": "从进程到达系统到其完成所经历的时间",
+  "user_answer": "从进程提交到其第一次获得CPU所经历的时间",
+  "attempt_number": 2,
+  "quiz": {
+    "id": "a345de63-6fa3-4382-9bef-c3c8153175eb",
+    "type": "material_quiz",
+    "question": "在进程调度中，进程的周转时间是指（ ）。",
+    "difficulty": null,
+    "options": [
+      "从进程到达系统到其完成所经历的时间",
+      "从进程提交到其第一次获得CPU所经历的时间",
+      "从进程开始执行到其完成所经历的时间",
+      "进程在就绪队列中等待CPU所经历的时间"
+    ],
+    "explanation": "周转时间衡量一个进程从到达系统到最终完成所花费的总时间，通常计算为完成时间减去到达时间。选项二描述的是响应时间，选项三描述的是进程实际运行时间，选项四描述的是等待时间。"
+  }
+}
+
+提交「A) + 正确选项」（模型这次没写前缀，手工补前缀验归一化）→ HTTP 200
+submit_prefixed: {
+  "is_correct": true,
+  "correct_answer": "从进程到达系统到其完成所经历的时间",
+  "user_answer": "A) 从进程到达系统到其完成所经历的时间",
+  "attempt_number": 3,
+  "quiz": {
+    "id": "a345de63-6fa3-4382-9bef-c3c8153175eb",
+    "type": "material_quiz",
+    "question": "在进程调度中，进程的周转时间是指（ ）。",
+    "difficulty": null,
+    "options": [
+      "从进程到达系统到其完成所经历的时间",
+      "从进程提交到其第一次获得CPU所经历的时间",
+      "从进程开始执行到其完成所经历的时间",
+      "进程在就绪队列中等待CPU所经历的时间"
+    ],
+    "explanation": "周转时间衡量一个进程从到达系统到最终完成所花费的总时间，通常计算为完成时间减去到达时间。选项二描述的是响应时间，选项三描述的是进程实际运行时间，选项四描述的是等待时间。"
+  }
+}
+作答后每题的 explanation: {
+  "a345de63-6fa3-4382-9bef-c3c8153175eb": "周转时间衡量一个进程从到达系统到最终完成所花费的总时间，通常计算为完成时间减去到达时间。选项二描述的是响应时间，选项三描述的是进程实际运行时间，选项四描述的是等待时间。",
+  "d46a5e99-0e56-48e7-8271-2eb281b1eeda": null,
+  "1b7bb8d7-08d6-4161-9fcf-cb6d4959075b": null
+}
+
+================ 薄弱节（可选支线）================
+duplicate: HTTP 201
+  新卡 48bcd59f-1ebc-429d-a6cd-2d6eca8c13ff  status=completed  quizzes=3
+dup_detail_quizzes: [
+  {
+    "id": "2c6703a9-8420-4e5a-9ee4-7dd249b8041e",
+    "options": true,
+    "knowledge_point_id": null,
+    "explanation": null,
+    "latest_attempt": null
+  },
+  {
+    "id": "590a199b-756b-4df4-bc6b-5b352641b16d",
+    "options": true,
+    "knowledge_point_id": null,
+    "explanation": null,
+    "latest_attempt": null
+  },
+  {
+    "id": "738079dc-bd78-41e0-9957-4e9c5882d109",
+    "options": false,
+    "knowledge_point_id": null,
+    "explanation": null,
+    "latest_attempt": null
+  }
+]
+
+-- 重练出来的套卡（DB 视角：slot / options / section_idx / chapter / 答案）--
+  slot=0  type=single_choice  options=4  section_idx=None  chapter=None  point=None
+    options = ["从进程到达系统到其完成所经历的时间", "从进程提交到其第一次获得CPU所经历的时间", "从进程开始执行到其完成所经历的时间", "进程在就绪队列中等待CPU所经历的时间"]
+    带 A) 式前缀的选项：无
+    correct_answer = '从进程到达系统到其完成所经历的时间'
+    explanation(DB) = ''
+  slot=1  type=fill_blank  options=0  section_idx=None  chapter=None  point=None
+    correct_answer = '2.5'
+    explanation(DB) = ''
+  slot=2  type=single_choice  options=4  section_idx=None  chapter=None  point=None
+    options = ["90%", "10%", "80%", "81.8%"]
+    带 A) 式前缀的选项：无
+    correct_answer = '90%'
+    explanation(DB) = ''
+  重练卡的知识点数 = 0
+  答错 2c6703a9-8420-4e5a-9ee4-7dd249b8041e（粗体：选择）→ 200 is_correct=False
+  答错 590a199b-756b-4df4-bc6b-5b352641b16d（粗体：选择）→ 200 is_correct=False
+  答错 738079dc-bd78-41e0-9957-4e9c5882d109（粗体：填空）→ 200 is_correct=False
+
+-- 薄弱节聚合（与 _weak_sections 同一条 SQL 同口径）--
+  section_idx=0  attempted=1  wrong=0  操作系统 第 3 章 进程调度
+  达到薄弱门槛（attempted>=2 且 wrong>0）的节：无
+
+-- 再出 3 题（同一份资料、同样的 quiz_types）--
+create set2: HTTP 201
+set2 终结用时 44.2s  status=completed generated=3 error=None
+
+-- 套卡 2（DB 视角：slot / options / section_idx / chapter / 答案）--
+  slot=0  type=single_choice  options=4  section_idx=0  chapter=操作系统 第 3 章 进程调度  point=四类经典调度算法
+    options = ["SJF算法有利于短作业，但可能导致长作业饥饿", "时间片轮转调度中，时间片越大，系统上下文切换开销越大", "FCFS算法对短作业有利，适合分时交互式系统", "优先级调度算法不会产生低优先级进程饥饿"]
+    带 A) 式前缀的选项：无
+    correct_answer = 'SJF算法有利于短作业，但可能导致长作业饥饿'
+    explanation(DB) = 'SJF算法优先选择估计运行时间最短的进程，因此短作业周转时间较短，但长作业可能长期得不到调度而饥饿。时间片轮转中时间片越'
+  slot=1  type=fill_blank  options=0  section_idx=1  chapter=操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念  point=非抢占式调度
+    correct_answer = '不会被其他进程抢占'
+    explanation(DB) = '非抢占式调度不允许正在运行的进程被其他就绪进程强行剥夺 CPU，只有该进程主动放弃 CPU（如等待 I/O）或运行结束时'
+  slot=2  type=single_choice  options=4  section_idx=7  chapter=操作系统 第 3 章 进程调度 > 3.7 本章要点回顾  point=护航效应
+    options = ["护航效应", "饥饿现象", "优先级反转", "上下文切换开销"]
+    带 A) 式前缀的选项：无
+    correct_answer = '护航效应'
+    explanation(DB) = '护航效应是指在使用 FCFS 调度时，先到达的长 CPU 型进程使后面到达的短进程不得不等待较长时间，从而抬高短进程的平'
+
+-- 两套的 chapter 分布对比 --
+  第 1 套：['操作系统 第 3 章 进程调度', '操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念', '操作系统 第 3 章 进程调度 > 3.7 本章要点回顾']
+  第 2 套：['操作系统 第 3 章 进程调度', '操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念', '操作系统 第 3 章 进程调度 > 3.7 本章要点回顾']
+  第 2 套题型 by slot：{0: 'single_choice', 1: 'fill_blank', 2: 'single_choice'}
+
+================ 清理 ================
+  delete eaa6a10d-aa73-445b-8445-5bcad75d188c → 204
+  delete 48bcd59f-1ebc-429d-a6cd-2d6eca8c13ff → 204
+  delete bc6ffe4b-b637-40f9-a1c8-a12bc417c538 → 204
+注销前该用户的套卡：[]
+delete account → 204
+cleanup: {
+  "quiz_sets(user)": {
+    "n": 0
+  },
+  "notebooks(user)": {
+    "n": 0
+  },
+  "history(user)": {
+    "n": 0
+  },
+  "quizzes(全局 running/pending)": []
+}
+
+================ 结论 ================
+[PASS] 状态 completed 且 generated_count == 3   -- status=completed generated=3/3
+[PASS] 难度被忽略：新卡 difficulty = null   -- None
+[PASS] 落库的 quiz_types 就是请求的那两项   -- ['single_choice', 'fill_blank']
+[PASS] 勾两种 → 两种题型都出现   -- types_by_slot={0: 'single_choice', 1: 'fill_blank', 2: 'single_choice'}
+[PASS] 题型按绝对 slot 轮转（slot%2：0=选择 1=填空 2=选择）   -- 实际={0: 'single_choice', 1: 'fill_blank', 2: 'single_choice'} 期望={0: 'single_choice', 1: 'fill_blank', 2: 'single_choice'}
+[PASS] chapter 来自真实 heading_path（非「未标注」）   -- {'a345de63-6fa3-4382-9bef-c3c8153175eb': '操作系统 第 3 章 进程调度', 'd46a5e99-0e56-48e7-8271-2eb281b1eeda': '操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念', '1b7bb8d7-08d6-4161-9fcf-cb6d4959075b': '操作系统 第 3 章 进程调度 > 3.7 本章要点回顾'}
+[PASS] 作答前详情不返回 explanation   -- {'a345de63': None, 'd46a5e99': None, '1b7bb8d7': None}
+[PASS] 选中正确选项判对（is_correct=true）   -- user_answer='从进程到达系统到其完成所经历的时间' correct_answer='从进程到达系统到其完成所经历的时间'
+[PASS] 选中错误选项判错（is_correct=false）   -- user_answer='从进程提交到其第一次获得CPU所经历的时间'
+[PASS] 用户答案带 'A) ' 前缀、库里的答案是裸文本 → 仍判对   -- user_answer='A) 从进程到达系统到其完成所经历的时间'
+[PASS] 作答后详情返回 explanation   -- 周转时间衡量一个进程从到达系统到最终完成所花费的总时间，通常计算为完成时间减去到达时间。选项二描述的是响应时间，选项三描
+
+汇总：全部 PASS
+
+==================== 汇总（从上面原始输出里抄的，未加工数值）====================
+
+套卡 1（set_id eaa6a10d，8 节 DOCX，requested_count=3，quiz_types=["single_choice","fill_blank"]，不传 difficulty）：
+  slot=0  single_choice（options 4 项）  section_idx=0  chapter=操作系统 第 3 章 进程调度
+  slot=1  fill_blank（options=null）      section_idx=1  chapter=操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念
+  slot=2  single_choice（options 4 项）  section_idx=7  chapter=操作系统 第 3 章 进程调度 > 3.7 本章要点回顾
+  → 题型 = 选/填/选，与 allowed[slot % 2] 完全一致；两种都出现
+  → 3 题落在 3 个不同的节，chapter 全部是 heading_path 原文（无「未标注」）
+  → DB 里 quiz_sets.quiz_types = ["single_choice","fill_blank"]，difficulty = NULL
+
+判分（同一道选择题 a345de63，options 无 A) 前缀，correct_answer 是裸文本）：
+  1) 提交正确选项原文            → is_correct=true ，attempt_number=1
+  2) 提交错误选项                → is_correct=false，attempt_number=2
+  3) 提交 "A) " + 正确选项原文    → is_correct=true （归一化剥前缀生效；模型这次自己没写前缀，
+     所以第 3 条是手工补前缀测同一条 normalize_answer 路径，不是模型原生形态）
+  explanation：作答前 3 题全 null；作答后该题返回解析（见 detail1 / 作答后每题的 explanation）
+
+第二套（set_id bc6ffe4b，同请求、同一份资料、无薄弱节历史）：
+  题型 by slot = {0: single_choice, 1: fill_blank, 2: single_choice}
+  节分布 = [0, 1, 7]，与第 1 套完全相同（冷启动时计划是确定的）
+
+成本（从 backend.log 里数 quiz_llm_call 事件）：
+  总 44 次 = knowledge_points 7 次 + 单题 37 次
+  落到我这几张卡上的：7 + 33（33 道题全部落库）= 40 次
+  另外 4 次花在**另一个代理（S2）的 pending 卡**上（我起的 8000 worker 与它的 worker 共用同一个库），
+  结果因丢租约被丢弃：见 real-chain-backend-log.txt 里 quiz_set_lease_lost_spend 的
+  0c16224f（1 次）与 6644d1d8（3 次）
+  重试 0 次、截断 0 次、题型降级 0 次、选项不匹配降级 0 次、知识点提炼失败 0 次
+  实际落库题数：ff579987(3) + eaa6a10d(3) + bc6ffe4b(3) + ae9393bf(9) + 9222f62e(3) + c913cdd4(9) + df4a4fb8(3) = 33

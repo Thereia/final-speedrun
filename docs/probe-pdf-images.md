@@ -1,6 +1,6 @@
 # S2 探针：PDF 抽图可行性（只读实测）
 
-> 2026-11-26。样本是 `backend/uploads/files` 里 10 份真实 PDF、1030 页，用 PyMuPDF 1.28.6（`backend/.venv`）实测。
+> 2026-11-26。样本是 `backend/uploads/files` 里 10 份真实 PDF、1030 页，用 pymupdf 2.1（引擎 MuPDF 1.28.6，`backend/.venv`）实测。
 > 不写库、不起服务、不改代码；脚本放 `%TEMP%\s2probe\`，跑完已删。上游：`docs/research-pdf-industry-practice.md`。
 
 ---

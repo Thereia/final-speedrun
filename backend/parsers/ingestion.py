@@ -5,8 +5,9 @@ from parsers.txt_parser import TxtParser
 from parsers.embedding import EmbeddingService
 from parsers.base import ParsedDocument
 from storage.database import get_session
-from storage.models import DocumentFile, Chunk
+from storage.models import Chunk, DocumentFile, PageImage
 from storage.vector_store import PgVectorStore, VectorStore
+from services.file_store import FILE_STORE_DIR, write_page_images
 from domain import FILE_CATEGORY_EXAM, FILE_CATEGORY_MATERIAL
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,7 @@ import asyncio
 import time
 import uuid
 import structlog
+from sqlalchemy import text
 
 from exceptions import UpstreamError, ValidationError
 
@@ -89,6 +91,7 @@ class FileIngestionService:
         sha256: str,
         size: int,
         category: str = FILE_CATEGORY_MATERIAL,
+        file_store_dir: str | Path | None = None,
     ) -> FileIngestResult:
         """解析文档并写入新表。
 
@@ -97,15 +100,20 @@ class FileIngestionService:
         - exam（试卷/作业）：按页/整份存原文，不 embedding，供 read_document 读取
         文件物理落盘由调用方（FileService）负责；这里只负责解析与入库，
         让「内容寻址去重」可以在落盘/解析之前短路。
+
+        **页图是例外：图由这里落盘**，在写库之前。顺序反了就是「行在、盘上没有」
+        的静默 404；而图又必须和 files/chunks/page_images 行在同一个调用栈里，
+        才能保证「落盘在前、写库在后」。`file_store_dir` 就是调用方的落盘根（默认
+        `FILE_STORE_DIR`，页图落在它下面的 `pages/{file_id}/`），测试注入 tmp_path
+        时图跟着走，不会往仓库里写图。
         """
         doc_type = Path(file_path).suffix.lower().lstrip(".")
         parser = self._get_parser(doc_type)
+        # 解析（含 PDF 抽图）是同步的、毫秒到秒级：441 页的教材正文 + 抽图约 4.4 秒。
+        # 直接在协程里跑会把整个事件循环按住，所以统一丢进线程池。
+        parse = parser.parse_pages if category == FILE_CATEGORY_EXAM else parser.parse
         try:
-            parsed: ParsedDocument = (
-                parser.parse_pages(file_path)
-                if category == FILE_CATEGORY_EXAM
-                else parser.parse(file_path)
-            )
+            parsed: ParsedDocument = await asyncio.to_thread(parse, file_path)
         except Exception as exc:
             # 解析器对损坏文件/改名的 zip 会抛各自的格式异常（PyMuPDF 的
             # FzErrorFormat、python-docx 的 BadZipFile 等）。它们不是 AppException
@@ -118,6 +126,10 @@ class FileIngestionService:
                 "文件无法解析，可能已损坏或格式不符"
                 "（仅支持文本型 PDF、DOCX、Markdown 与 TXT）"
             ) from exc
+
+        # 图先落盘：写库在下面那个事务里，反过来会留下「行在、盘上没有」
+        store_root = Path(file_store_dir) if file_store_dir is not None else FILE_STORE_DIR
+        write_page_images(store_root, file_id, parsed.images)
 
         texts = [chunk.content for chunk in parsed.chunks]
         # 试卷不向量化：省掉一次 embed_batch（大文件可能几十段）。
@@ -153,12 +165,35 @@ class FileIngestionService:
                     size=size,
                     chunker_version=parsed.chunker_version,
                     structure_source=parsed.structure_source,
+                    # NULL = 没抽成/没抽过，1 = 按 S2 的抽法抽过（单页失败不影响它）
+                    image_extraction_version=parsed.image_extraction_version,
                 )
             )
             # 必须先 flush 出 files 行：Chunk 有外键指向 files，而两个 ORM 类之间
             # 没有 relationship，SQLAlchemy 的 flush 顺序按表名排序（chunks 在前），
             # 直接批量 add 会撞 chunks_file_id_fkey。
             await session.flush()
+            # 页图按 file_id 幂等：S4 重切会在同一个 file_id 上再走一遍 ingest，
+            # 先把旧行删干净再写，否则张数会翻倍（目录同理，在写盘那一步清了）
+            await session.execute(
+                text("DELETE FROM page_images WHERE file_id = :file_id"),
+                {"file_id": file_id},
+            )
+            for image in parsed.images:
+                session.add(
+                    PageImage(
+                        file_id=file_id,
+                        page_number=image.page_number,
+                        image_index=image.image_index,
+                        width=image.width,
+                        height=image.height,
+                        source_width=image.source_width,
+                        source_height=image.source_height,
+                        bytes=len(image.data),
+                        ext=image.ext,
+                        source=image.source,
+                    )
+                )
             for chunk, embedding in zip(parsed.chunks, embeddings):
                 session.add(
                     Chunk(
@@ -179,6 +214,7 @@ class FileIngestionService:
             user_id=user_id,
             original_filename=original_filename,
             chunks=parsed.total_chunks,
+            images=len(parsed.images),
             category=category,
             structure_source=parsed.structure_source,
             sha256=sha256[:12],

@@ -158,6 +158,10 @@ class DocumentFile(Base):
     # 结构从哪来：heading（Markdown 的 #）/ outline（DOCX 的 w:outlineLvl）/ none。
     # NULL 表示「这份文件没做过结构提取」（迁移 021 之前的老数据），与 none 不同。
     structure_source = Column(String(16))
+    # 页图抽过没有：NULL = 没抽过（S2 之前的老数据），1 = 按 S2 的抽法抽过。
+    # 与 structure_source 同一个理由：图在 page_images 里，0 行既可能是「这页没图」，
+    # 也可能是「这份文件没做过这件事」，靠这一列区分（老文件不许假装 0 张图）。
+    image_extraction_version = Column(SmallInteger)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (
@@ -205,6 +209,45 @@ class Chunk(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (Index("ix_chunks_file", "file_id"),)
+
+
+class PageImage(Base):
+    """PDF 某页里的一张图（S2）。文件删除时由外键级联删除。
+
+    为什么不是 `chunks.image_count`：图像型页切出 **0 块**（441 页教材里 432 页），
+    `chunks` 上没有行可以挂张数；一页还可能有多块，同一个数字写进每一块会重复计数。
+    所以图属于（文件, 页），一页 N 行，`page_number` 的口径与 `chunks.page_number`
+    和 `quizzes.source_pages` 一致（1 起）。
+
+    `width/height` 是**落盘**尺寸（长边 >512 已被 clamp），`source_width/height` 是
+    源图像的像素尺寸（未缩放）——少了后两列，「哪些图该重抽高清」就筛不出来。
+    `bytes` 是列名，与迁移 023 逐字一致（`bytes` 是 SQL 里的普通标识符）。
+    """
+
+    __tablename__ = "page_images"
+
+    file_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("files.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    page_number = Column(Integer, primary_key=True)
+    # 该页内的下标，0 起，只用来区分同一页的多张
+    image_index = Column(SmallInteger, primary_key=True)
+    width = Column(SmallInteger, nullable=False)
+    height = Column(SmallInteger, nullable=False)
+    source_width = Column(Integer, nullable=False)
+    source_height = Column(Integer, nullable=False)
+    bytes = Column(Integer, nullable=False)
+    # 落盘扩展名：png / jpeg / jpx / jpg。原字节直存时跟着源走，渲染出来的一律 jpg
+    ext = Column(String(10), nullable=False)
+    # 这条图是怎么来的：page-bitmap / bitmap-region / vector-region
+    source = Column(String(16), nullable=False)
+
+    __table_args__ = (
+        # 与 migrations/023 的索引名逐字一致：老库走迁移、新库走 create_all
+        Index("ix_page_images_file", "file_id", "page_number"),
+    )
 
 
 class NotebookFile(Base):

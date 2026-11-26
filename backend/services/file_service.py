@@ -24,8 +24,9 @@ from exceptions import NotFoundException, ValidationError
 from parsers.ingestion import FileIngestionService
 from services.file_store import (
     FILE_STORE_DIR,
+    PAGE_IMAGE_SUBDIR,
     delete_orphaned_file,
-    remove_stored_file,
+    remove_file_artifacts,
 )
 from services.notebook_service import NotebookService, notebook_service
 from storage.database import get_session
@@ -137,6 +138,8 @@ class FileService:
                     sha256=sha256,
                     size=len(content),
                     category=category,
+                    # 图跟着本服务的落盘根走：测试注入 tmp_path 时不会写进仓库
+                    file_store_dir=self.file_store_dir,
                 )
             except IntegrityError:
                 # 并发上传同一份内容：另一个请求先写了 files 行（唯一约束挡住）
@@ -250,6 +253,69 @@ class FileService:
             user_id=user_id,
             file_deleted=orphan_path is not None,
         )
+
+    # ------------------------------------------------------------------
+    # 页图（S2）：这一页有几张
+    # ------------------------------------------------------------------
+
+    async def page_image_counts(
+        self, *, notebook_id: str, user_id: str, file_id: str
+    ) -> dict:
+        """本笔记本内某份 PDF「哪些页有图、各几张」。
+
+        Returns:
+            {"scanned": bool, "pages": [{"page_number": int, "count": int}, ...]}
+
+        `scanned=False` 表示这份文件**没抽过图**（`image_extraction_version IS NULL`
+        的老文件）。此时 `pages` 是空列表，前端什么都不显示——「没抽过」和「抽过、
+        这页没图」是两件事，拿 0 张冒充后者是在撒谎。
+
+        归属校验与 `open_for_download` 同一条：笔记本不存在、不是自己的、文件不在
+        这个笔记本里，一律 404「文件不存在」，不给跨笔记本探测留信道。
+        """
+        await self.notebook_service.require_notebook(notebook_id, user_id)
+
+        nid = _uuid_or_none(notebook_id)
+        fid = _uuid_or_none(file_id)
+        if nid is None or fid is None:
+            raise NotFoundException("文件不存在")
+
+        async with self._session() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT f.image_extraction_version "
+                        "FROM files f "
+                        "JOIN notebook_files nf ON nf.file_id = f.id "
+                        "WHERE nf.notebook_id = :notebook_id AND f.id = :file_id"
+                    ),
+                    {"notebook_id": nid, "file_id": fid},
+                )
+            ).first()
+
+            if row is None:
+                raise NotFoundException("文件不存在")
+            if row[0] is None:
+                # 文件在，只是没抽过图（S2 之前入库的老文件）
+                return {"scanned": False, "pages": []}
+
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT page_number, count(*) AS image_count "
+                        "FROM page_images WHERE file_id = :file_id "
+                        "GROUP BY page_number ORDER BY page_number"
+                    ),
+                    {"file_id": fid},
+                )
+            ).all()
+
+        return {
+            "scanned": True,
+            "pages": [
+                {"page_number": page[0], "count": page[1]} for page in rows
+            ],
+        }
 
     # ------------------------------------------------------------------
     # 取原文件
@@ -371,8 +437,12 @@ class FileService:
             )
 
     def _remove_stored_file(self, file_path: str | Path | None) -> None:
-        """删除存储目录内的物理文件（实现见 services/file_store.py）。"""
-        remove_stored_file(file_path, self.file_store_dir)
+        """删存储目录内的原文件与它的页图目录（实现见 services/file_store.py）。
+
+        名字保留：调用方（上传失败回滚、引用归零、账户注销）本来就在描述「把这份
+        文件的东西删掉」，现在多带一层 `pages/{file_id}/` 是补齐，不是改名。
+        """
+        remove_file_artifacts(file_path, self.file_store_dir)
 
 
 def _uuid_or_none(value: str) -> uuid.UUID | None:
@@ -395,20 +465,27 @@ ORPHAN_MIN_AGE_SECONDS = 3600
 
 
 async def sweep_orphan_files(
-    *, min_age_seconds: int = ORPHAN_MIN_AGE_SECONDS
+    *, min_age_seconds: int = ORPHAN_MIN_AGE_SECONDS, file_store_dir: Path | str | None = None
 ) -> int:
-    """删掉存储目录里没有任何 files 行引用的文件，返回删除数量。
+    """删掉存储目录里没有任何 files 行引用的文件**与页图目录**，返回删除数量。
 
     为什么需要它：PyMuPDF 在 `fitz.open()` 抛格式异常时**不会释放内部文件句柄**，
     于是上传失败后的 `unlink()` 在 Windows 上抛 WinError 32（文件被占用），被
     `_remove_stored_file` 的 `except OSError` 吞掉——文件就永远留在了磁盘上，
     而 API 层已经没有任何入口能删它（files 表里没有对应行）。
 
+    页图目录同理，而且它的漏法更隐蔽：图比原文深一层，落盘成功但写库失败时，
+    `files` 行回了滚、`pages/{file_id}/` 已经躺在盘上——只扫顶层的清扫永远看不到它。
+    所以这里**再扫一遍 `pages/` 下的子目录**：子目录名是合法 UUID 但库里没有这一行
+    （或者根本不是 UUID）就整目录删；名字不是 UUID 的不动，避免误删人工放的目录。
+
     启动时扫一遍是最省事、也最不容易漏的兜底：不管当时删没删掉，重启就清干净。
     """
     import time
 
-    store = Path(FILE_STORE_DIR)
+    import shutil
+
+    store = Path(file_store_dir) if file_store_dir is not None else Path(FILE_STORE_DIR)
     if not store.is_dir():
         return 0
 
@@ -423,7 +500,8 @@ async def sweep_orphan_files(
     now = time.time()
     removed = 0
     for path in store.iterdir():
-        if not path.is_file():
+        if path.is_dir():
+            removed += _sweep_page_image_dirs(path, known, now, min_age_seconds)
             continue
         try:
             stem = uuid.UUID(path.stem)
@@ -439,4 +517,41 @@ async def sweep_orphan_files(
             logger.info("orphan_file_swept", file_path=str(path))
         except OSError as exc:
             logger.warning("orphan_file_sweep_failed", file_path=str(path), error=str(exc))
+    return removed
+
+
+def _sweep_page_image_dirs(
+    directory: Path, known: set, now: float, min_age_seconds: int
+) -> int:
+    """扫 `pages/` 下的一层子目录，返回删掉的个数。
+
+    只认 `pages/` 这一层：其它顶层目录（有人手工放的东西）一律不动。
+    """
+    import shutil
+
+    if directory.name != PAGE_IMAGE_SUBDIR:
+        return 0
+
+    removed = 0
+    for child in directory.iterdir():
+        if not child.is_dir():
+            continue
+        try:
+            file_id = uuid.UUID(child.name)
+        except ValueError:
+            continue  # 不是 UUID 的目录不动，同顶层的口径
+        if file_id in known:
+            continue
+        try:
+            if now - child.stat().st_mtime < min_age_seconds:
+                continue  # 可能正在上传，跳过
+            shutil.rmtree(child)
+            removed += 1
+            logger.info("orphan_page_images_swept", directory=str(child))
+        except OSError as exc:
+            logger.warning(
+                "orphan_page_images_sweep_failed",
+                directory=str(child),
+                error=str(exc),
+            )
     return removed
