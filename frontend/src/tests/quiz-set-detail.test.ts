@@ -56,7 +56,8 @@ function detail(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
         latest_attempt: null,
       },
     ],
-    stats: { total: 2, attempted: 1, correct: 1, accuracy: 0.5 },
+    // 已做 1 道、那道答对：正确率就是 1.0（1/1）
+    stats: { total: 2, attempted: 1, correct: 1, accuracy: 1 },
     ...patch,
   }
 }
@@ -112,7 +113,7 @@ describe('试题集页：标题与统计', () => {
     // 三个数字都来自返回的 stats，不是前端另算的
     expect(wrapper.get('[data-stat="total"]').text()).toBe('2')
     expect(wrapper.get('[data-stat="attempted"]').text()).toBe('1')
-    expect(wrapper.get('[data-stat="accuracy"]').text()).toBe('50.0%')
+    expect(wrapper.get('[data-stat="accuracy"]').text()).toBe('100.0%')
 
     expect(wrapper.findAll('.quiz-set-question')).toHaveLength(2)
   })

@@ -8,8 +8,9 @@
 ## 关键设计
 
 1. attempt_number 由后端自动计算（不由前端传入）
-2. 统计口径按「每题的最后一次尝试」（DISTINCT ON 挑最新一条，分母是题数；
-   total_attempts 仍是记录条数）——见 docs/B-quiz-module-spec.md §5.2
+2. 统计口径按「每题的最后一次尝试」（按 quiz_id 取 rn=1 的那条，分母是题数；
+   total_attempts 仍是记录条数）。整体与按难度是同一条 SQL 的两个分组级，
+   口径只写一处——见 docs/B-quiz-module-spec.md §5.2
 3. 权限检查：/user/quiz-history 只返回当前用户的记录，忽略查询参数中的 user_id
 4. `quiz_type` 参数保留作兼容：题型不再由「落在哪张表」决定，而是套卡的 `source`
 """
@@ -213,8 +214,8 @@ class QuizSubmissionService:
         async with self._session() as session:
             limit = min(limit, 100)
 
-            # 统计 / 分页 / 按难度三处必须用同一组筛选条件，否则「按难度筛」时
-            # 卡片和列表会对不上；所以筛选片段只拼一次，各处共用同一份 params。
+            # 统计（含按难度）和列表必须用同一组筛选条件，否则「按难度筛」时
+            # 卡片和列表会对不上；所以筛选片段只拼一次，两处共用同一份 params。
             filter_sql = ""
             params = {"user_id": user_id}
             if notebook_id:
@@ -248,63 +249,18 @@ class QuizSubmissionService:
                 WHERE h.user_id = :user_id
             """ + filter_sql
 
-            # 1. 总记录数（含重复作答）单独数：它是 total_attempts 与分页 total 的
-            #    唯一来源，且不能和「每题最后一次」的聚合混在一条查询里。
-            count_query = (
-                """
-                SELECT COUNT(*) AS total
-                FROM user_quiz_history h
-                JOIN quizzes q ON h.quiz_id = q.id
-                JOIN quiz_sets s ON q.set_id = s.id
-                WHERE h.user_id = :user_id
-                """
-                + filter_sql
-            )
-            total_attempts = (
-                await session.execute(text(count_query), params)
-            ).scalar() or 0
-
-            # 2. 总体正确率：规范 §5.2 要求「每题只认最后一次尝试」，所以先
-            #    DISTINCT ON 挑出每题最新一条，再对这批题聚合；分母是题数，
-            #    不是记录数（同一题做 3 次只算 1 道题）。
-            #    ORDER BY 首项必须与 DISTINCT ON 的表达式一致（PG 硬性要求），
-            #    created_at 相同时用 attempt_number 兜底，保证取到的是确定的最后一条。
+            # 1. 统计只发这一条 SQL：「整体」和「按难度」是同一次聚合的两个分组级，
+            #    「每题只认最后一次」（rn = 1）的口径在窗口函数里只写一次。
+            #    GROUPING SETS 的 () 出整体那行（空输入也出一行，COUNT 全 0），
+            #    (difficulty) 出每个难度一行；GROUPING(difficulty) 用来区分整体
+            #    那行——难度本身可能为 NULL，不能靠「difficulty 是 NULL」判断。
+            #    COUNT(*) 是记录条数（total_attempts，也是分页 total），
+            #    rn = 1 的那些才是题的条数（unique_quizzes，同一题做 3 次只算 1 道）。
+            #    ORDER BY 里 created_at 相同时用 attempt_number 兜底，保证取到的
+            #    是确定的最后一条。
             stats_query = (
                 """
-                WITH latest_attempts AS (
-                    SELECT DISTINCT ON (h.quiz_id)
-                        h.quiz_id AS quiz_id,
-                        q.difficulty AS difficulty,
-                        h.is_correct
-                    FROM user_quiz_history h
-                    JOIN quizzes q ON h.quiz_id = q.id
-                    JOIN quiz_sets s ON q.set_id = s.id
-                    WHERE h.user_id = :user_id
-                """
-                + filter_sql
-                + """
-                    ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
-                )
-                SELECT COUNT(*) AS unique_quizzes,
-                       COALESCE(SUM(CASE WHEN is_correct THEN 1 ELSE 0 END), 0) AS total_correct
-                FROM latest_attempts
-                """
-            )
-            stats_row = (
-                await session.execute(text(stats_query), params)
-            ).mappings().first()
-
-            unique_quizzes = stats_row.get("unique_quizzes", 0) or 0
-            total_correct = stats_row.get("total_correct", 0) or 0
-            overall_accuracy = (
-                round(total_correct / unique_quizzes, 3) if unique_quizzes > 0 else 0
-            )
-
-            # 3. 按难度汇总：与上面同一口径（rn=1 的那条决定这题对错），
-            #    但 total_attempts 仍报该难度下的记录数，前端要显示「4/7 对」。
-            difficulty_stats_query = (
-                """
-                WITH ranked_attempts AS (
+                WITH ranked AS (
                     SELECT
                         q.difficulty AS difficulty,
                         h.is_correct,
@@ -321,26 +277,39 @@ class QuizSubmissionService:
                 + """
                 )
                 SELECT
-                    difficulty,
+                    CASE WHEN GROUPING(difficulty) = 1 THEN NULL ELSE difficulty END AS difficulty,
+                    GROUPING(difficulty) AS is_total,
                     COUNT(*) FILTER (WHERE rn = 1) AS unique_quizzes,
                     COUNT(*) FILTER (WHERE rn = 1 AND is_correct) AS correct,
                     COUNT(*) AS total_attempts
-                FROM ranked_attempts
-                GROUP BY difficulty
-                ORDER BY difficulty
+                FROM ranked
+                GROUP BY GROUPING SETS ((), (difficulty))
+                ORDER BY is_total DESC, difficulty
                 """
             )
+            summary_rows = (
+                await session.execute(text(stats_query), params)
+            ).mappings().fetchall()
 
-            diff_result = await session.execute(text(difficulty_stats_query), params)
-            diff_rows = diff_result.mappings().fetchall()
+            # 2. 整体那行：分母是题数，不是记录数
+            overall = next(row for row in summary_rows if row["is_total"])
+            total_attempts = overall["total_attempts"] or 0
+            unique_quizzes = overall["unique_quizzes"] or 0
+            total_correct = overall["correct"] or 0
+            overall_accuracy = (
+                round(total_correct / unique_quizzes, 3) if unique_quizzes > 0 else 0
+            )
 
+            # 3. 其余行是按难度，与整体同一批数据；total_attempts 报该难度下的
+            #    记录数，前端要显示「4/7 对」。
             by_difficulty = {}
-            for row in diff_rows:
-                diff_key = row.get("difficulty") or "unknown"
-                unique = row.get("unique_quizzes") or 0
-                correct = row.get("correct") or 0
-                by_difficulty[diff_key] = {
-                    "total_attempts": row.get("total_attempts") or 0,
+            for row in summary_rows:
+                if row["is_total"]:
+                    continue
+                unique = row["unique_quizzes"] or 0
+                correct = row["correct"] or 0
+                by_difficulty[row["difficulty"] or "unknown"] = {
+                    "total_attempts": row["total_attempts"] or 0,
                     "unique_quizzes": unique,
                     "correct": correct,
                     # 正确率分母是题数：同一道题反复做只影响记录数，不影响正确率

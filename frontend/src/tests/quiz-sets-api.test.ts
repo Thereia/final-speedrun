@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
  * 试题集接口的形状测试。
  *
  * 后端在另一个分支并行实现，这个文件把「前端读什么、发什么」钉住：
- * 路径、参数名、请求体字段、响应缺字段时的兜底，都在 docs/quiz-set-design.md §4 里。
+ * 路径、参数名、请求体字段、响应缺字段时的行为（枚举补安全值、统计直接报错），
+ * 都在 docs/quiz-set-design.md §4 里。
  * 后端如果换了字段名，这里会先红。
  */
 const http = vi.hoisted(() => ({
@@ -119,7 +120,7 @@ describe('POST /quiz-sets', () => {
 })
 
 describe('GET /quiz-sets/{id}', () => {
-  it('读题目列表；stats 缺字段时自己算正确率，不返回 NaN', async () => {
+  it('读题目列表，stats 原样透传（正确率不自己重算）', async () => {
     http.get.mockResolvedValue({
       data: {
         ...RAW_SET,
@@ -128,7 +129,9 @@ describe('GET /quiz-sets/{id}', () => {
           // options 是空数组的脏数据要收敛成 null（填空题）
           { id: 'q-2', question: '题干二', difficulty: null, options: [] },
         ],
-        stats: { attempted: 2, correct: 1 },
+        // accuracy 与 correct / attempted 故意对不上：后端说 0.4 就是 0.4，
+        // 前端要是自己算一遍就会变成 0.5，两边口径又分叉
+        stats: { total: 2, attempted: 2, correct: 1, accuracy: 0.4 },
       },
     })
 
@@ -138,7 +141,7 @@ describe('GET /quiz-sets/{id}', () => {
     expect(detail.quizzes).toHaveLength(2)
     expect(detail.quizzes[0]?.options).toEqual(['a', 'b'])
     expect(detail.quizzes[1]?.options).toBeNull()
-    expect(detail.stats).toEqual({ total: 2, attempted: 2, correct: 1, accuracy: 0.5 })
+    expect(detail.stats).toEqual({ total: 2, attempted: 2, correct: 1, accuracy: 0.4 })
   })
 
   it('每题带 latest_attempt：答过的读出来，没答过/脏数据都是 null', async () => {
@@ -162,6 +165,8 @@ describe('GET /quiz-sets/{id}', () => {
           // 形状不对的记录不能算「答过」：否则页面会渲染出一个空的结果面板
           { id: 'q-3', question: '题干三', options: null, latest_attempt: 'oops' },
         ],
+        // stats 是必须字段（缺了就抛错，见下一个用例），这里只是把它凑齐
+        stats: { total: 3, attempted: 1, correct: 1, accuracy: 1 },
       },
     })
 
@@ -178,13 +183,22 @@ describe('GET /quiz-sets/{id}', () => {
     expect(detail.quizzes[2]?.latest_attempt).toBeNull()
   })
 
-  it('stats 缺失时题数退回题目列表长度，正确率给 0', async () => {
-    http.get.mockResolvedValue({
+  it('stats 缺字段或整个缺失 → 抛错（后端契约破了，不自己补算假数字）', async () => {
+    // 少了 accuracy：以前会拿 correct / attempted 现算一个，把后端口径复制了一份
+    http.get.mockResolvedValueOnce({
+      data: {
+        ...RAW_SET,
+        quizzes: [{ id: 'q-1', question: '题干', options: null }],
+        stats: { total: 1, attempted: 1, correct: 1 },
+      },
+    })
+    await expect(getQuizSet('set-1')).rejects.toThrow('stats')
+
+    // 整个 stats 都没有：题数也不许拿题目列表长度顶
+    http.get.mockResolvedValueOnce({
       data: { ...RAW_SET, quizzes: [{ id: 'q-1', question: '题干', options: null }] },
     })
-
-    const detail = await getQuizSet('set-1')
-    expect(detail.stats).toEqual({ total: 1, attempted: 0, correct: 0, accuracy: 0 })
+    await expect(getQuizSet('set-1')).rejects.toThrow('stats')
   })
 })
 

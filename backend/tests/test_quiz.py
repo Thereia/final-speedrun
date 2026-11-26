@@ -227,6 +227,126 @@ async def test_attempt_number_increments_and_last_attempt_wins(monkeypatch, tmp_
 
 
 @pytest.mark.asyncio
+async def test_history_summary_is_one_aggregate_of_latest_attempts(monkeypatch, tmp_path):
+    """整体统计与按难度统计必须是同一批「每题最后一次」，逐项对得上。
+
+    回归：这两块以前各写一份「每题最后一次」（DISTINCT ON 一份、ROW_NUMBER 一份），
+    改一处忘一处就会出现「整体说 2 道题答对、按难度加起来只有 1 道」。这里造 5 条
+    记录覆盖两种情况（同一题做多次、跨难度），再拿 summary 和同一响应里的 history
+    对账：口径一旦被拆开，这三条断言必有一条挂。
+    """
+    from datetime import datetime, timedelta, timezone
+
+    user = unique_user("t_quiz_summary")
+    async with make_db() as db:
+        try:
+            async with make_client(monkeypatch, db, tmp_path / "store") as (
+                client,
+                _nb,
+                _fs,
+                _stub,
+            ):
+                headers = headers_for(user)
+                notebook_id = await _create_notebook(client, headers)
+
+                easy = await _insert_quiz(
+                    db, notebook_id, user, "入栈出栈顺序？", "ABC", difficulty="easy"
+                )
+                medium = await _insert_quiz(
+                    db, notebook_id, user, "LL(1) 判定条件？", "无冲突", difficulty="medium"
+                )
+                hard = await _insert_quiz(
+                    db, notebook_id, user, "LR(1) 与 SLR(1) 的区别？", "向前看符集合", difficulty="hard"
+                )
+
+                base = datetime(2026, 11, 25, 9, 0, tzinfo=timezone.utc)
+                # (题、第几次、答案、对错、几分钟后)：
+                # easy 先错后对（算对）、medium 先对后错（算错）、hard 只答一次（算对）
+                attempts = (
+                    (easy, 1, "错的", False, 0),
+                    (easy, 2, "ABC", True, 1),
+                    (medium, 1, "无冲突", True, 2),
+                    (medium, 2, "有冲突", False, 3),
+                    (hard, 1, "向前看符集合", True, 4),
+                )
+                for quiz_id, attempt_number, answer, is_correct, minutes in attempts:
+                    # set_id 从 quizzes 取：016 之后历史行按题挂套卡，测试不必自己拼
+                    await execute(
+                        db,
+                        """
+                        INSERT INTO user_quiz_history
+                            (id, quiz_id, set_id, user_id, notebook_id, user_answer,
+                             correct_answer, is_correct, time_spent_seconds,
+                             attempt_number, created_at)
+                        SELECT :id, q.id, q.set_id, :user_id, :nb, :answer,
+                               q.correct_answer, :is_correct, 5, :attempt_number,
+                               :created_at
+                        FROM quizzes q
+                        WHERE q.id = :quiz_id
+                        """,
+                        {
+                            "id": uuid.uuid4(),
+                            "quiz_id": uuid.UUID(quiz_id),
+                            "user_id": user,
+                            "nb": uuid.UUID(notebook_id),
+                            "answer": answer,
+                            "is_correct": is_correct,
+                            "attempt_number": attempt_number,
+                            "created_at": base + timedelta(minutes=minutes),
+                        },
+                    )
+
+                resp = await client.get("/api/user/quiz-history", headers=headers)
+                assert resp.status_code == 200, resp.text
+                body = resp.json()
+                summary = body["summary"]
+
+                # 整体：5 条记录 / 3 道题 / 最后一次答对的是 2 道
+                assert summary["total_attempts"] == 5
+                assert summary["unique_quizzes"] == 3
+                assert summary["total_correct"] == 2
+                assert summary["overall_accuracy"] == 0.667
+
+                # 按难度：同一题做两次只算 1 道题，但记录数照报（前端要显示 2 条）
+                assert summary["by_difficulty"] == {
+                    "easy": {
+                        "total_attempts": 2,
+                        "unique_quizzes": 1,
+                        "correct": 1,
+                        "accuracy": 1.0,
+                    },
+                    "medium": {
+                        "total_attempts": 2,
+                        "unique_quizzes": 1,
+                        "correct": 0,
+                        "accuracy": 0.0,
+                    },
+                    "hard": {
+                        "total_attempts": 1,
+                        "unique_quizzes": 1,
+                        "correct": 1,
+                        "accuracy": 1.0,
+                    },
+                }
+
+                # 对账：整体 == 按难度求和，记录数 == 列表长度 == 分页 total
+                by_difficulty = summary["by_difficulty"]
+                assert summary["total_attempts"] == len(body["history"])
+                assert summary["total_attempts"] == body["pagination"]["total"]
+                assert summary["unique_quizzes"] == sum(
+                    item["unique_quizzes"] for item in by_difficulty.values()
+                )
+                assert summary["total_correct"] == sum(
+                    item["correct"] for item in by_difficulty.values()
+                )
+                assert summary["total_attempts"] == sum(
+                    item["total_attempts"] for item in by_difficulty.values()
+                )
+        finally:
+            await cleanup_user(db, user)
+
+
+@pytest.mark.asyncio
 async def test_deprecated_generation_job_forwards_to_quiz_sets(monkeypatch, tmp_path):
     """弃用的生成任务端点：内部转发成一张 pending 套卡，响应形状不变。
 
