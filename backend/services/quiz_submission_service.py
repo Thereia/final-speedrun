@@ -73,7 +73,8 @@ class QuizSubmissionService:
                     "type": str,
                     "question": str,
                     "difficulty": str,
-                    "options": list or None
+                    "options": list or None,
+                    "explanation": str or None
                 }
             }
 
@@ -159,6 +160,9 @@ class QuizSubmissionService:
                     "question": quiz.question,
                     "difficulty": quiz.difficulty,
                     "options": quiz.options,
+                    # 提交响应直接带解析：答完才给不泄题，而错题讲解是学习产品最直接的
+                    # 那点价值
+                    "explanation": quiz.explanation,
                 },
             }
 

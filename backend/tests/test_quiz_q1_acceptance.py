@@ -1196,7 +1196,7 @@ async def test_choice_quiz_options_are_answerable(chat):
 
 @requires_db
 @pytest.mark.asyncio
-async def test_explanation_hidden_until_answered(chat):
+async def test_explanation_hidden_until_answered(chat, monkeypatch, tmp_path):
     """H2：作答前详情不带解析；提交响应带；作答后详情也带。"""
     user = unique_user("t_q1_h2")
     async with make_db() as db:

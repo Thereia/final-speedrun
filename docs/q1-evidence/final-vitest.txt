@@ -1,0 +1,402 @@
+(node:41692) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+$ vitest run
+(node:3148) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+The CJS build of Vite's Node API is deprecated. See https://vite.dev/guide/troubleshooting.html#vite-cjs-node-api-deprecated for more details.
+
+ RUN  v3.2.4 E:/code/final-speedrun/.agents/worktrees/q1/frontend
+
+(node:32136) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:46464) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:14188) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:8084) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:15228) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:47056) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:17148) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:47848) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:30368) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:16100) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:20976) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:31240) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:21108) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:46120) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:39228) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:15712) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:17640) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:45108) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:35228) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:14704) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:41844) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:27328) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:16520) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:43240) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:11560) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:10772) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:17516) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:19620) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:38084) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:46004) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:44188) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/open-pdf.test.ts (9 tests) 19ms
+ ✓ src/tests/confirm-dialog.test.ts (6 tests) 173ms
+ ✓ src/tests/notebook-list.test.ts (15 tests) 190ms
+ ✓ src/tests/text-input-dialog.test.ts (8 tests) 205ms
+(node:16300) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/chat-stream-store.test.ts (10 tests) 28ms
+ ✓ src/tests/auth.test.ts (8 tests) 20ms
+ ✓ src/tests/chat-auth-refresh.test.ts (5 tests) 26ms
+ ✓ src/tests/api.test.ts (3 tests) 25ms
+ ✓ src/tests/account-dialog.test.ts (5 tests) 238ms
+(node:17052) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:41836) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:21156) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:22628) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/auth-refresh.test.ts (6 tests) 118ms
+(node:26080) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:46380) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:34608) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:26808) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+[@vue/compiler-sfc] `withDefaults` is a compiler macro and no longer needs to be imported.
+
+ ✓ src/tests/notebooks-store.test.ts (13 tests) 22ms
+ ✓ src/tests/files-store.test.ts (12 tests) 31ms
+(node:38676) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/login-error.test.ts (3 tests) 64ms
+ ✓ src/tests/input-bar-touch.test.ts (3 tests) 52ms
+ ✓ src/tests/notebook-archive.test.ts (4 tests) 100ms
+ ✓ src/tests/source-viewer.test.ts (2 tests) 53ms
+ ✓ src/tests/chat-history-tools.test.ts (2 tests) 69ms
+ ✓ src/tests/quiz-generate-materials.test.ts (8 tests) 141ms
+ ✓ src/tests/learning-path-mounted.test.ts (2 tests) 69ms
+stderr | src/tests/quiz-history-labels.test.ts > 我的做题：难度文案 > by_difficulty 的 unknown 桶显示「未标注」，不是英文 unknown
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <UserQuizHistory ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+(node:11232) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/quiz-history-labels.test.ts (1 test) 66ms
+ ✓ src/tests/regenerate.test.ts (10 tests) 133ms
+(node:18244) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:15956) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:22092) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:26832) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/preview.test.ts (3 tests) 76ms
+ ✓ src/tests/chat-export.test.ts (2 tests) 85ms
+ ✓ src/tests/message-copy.test.ts (5 tests) 216ms
+ ✓ src/tests/file-panel.test.ts (13 tests) 307ms
+(node:14092) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:17572) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:44588) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:40196) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:41960) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/message-meta.test.ts (13 tests) 183ms
+ ✓ src/tests/chat-stream-ui.test.ts (10 tests) 144ms
+ ✓ src/tests/quiz-sets-api.test.ts (15 tests) 16ms
+(node:26672) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:46604) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:40600) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+stderr | src/tests/app-shell.test.ts > 单页壳：空态、进入、切换 > 登录后直接进入第一个笔记本，没有空的入口页
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+(node:17036) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/quiz-set-cards.test.ts (10 tests) 9ms
+(node:29840) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+stderr | src/tests/app-shell.test.ts > 单页壳：空态、进入、切换 > 顶栏没有笔记本下拉，切换只走左栏（currentNotebookId 仍只有一份）
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+(node:21992) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:1436) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:24728) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/markdown.test.ts (17 tests) 30ms
+ ✓ src/tests/home-logout.test.ts (2 tests) 148ms
+stderr | src/tests/app-shell.test.ts > 单页壳：空态、进入、切换 > 一个笔记本都没有时，自动建一个默认本并直接进问答页
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 单页壳：空态、进入、切换 > 自动建本失败时只留一条顶栏提示，不出现独立引导页
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+(node:6404) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+stderr | src/tests/app-shell.test.ts > 单页壳：空态、进入、切换 > 从左栏切换笔记本：拉新详情与本本消息
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 单页壳：空态、进入、切换 > 刷新后回到上次打开的那一本
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 单页壳：空态、进入、切换 > 切本不残留上一本的消息
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+(node:27560) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/api-chat.test.ts (16 tests) 23ms
+(node:41636) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+stderr | src/tests/app-shell.test.ts > 单页壳：笔记本增删改 > 新建笔记本后直接进入新笔记本
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 单页壳：笔记本增删改 > 行内重命名走 PATCH，只带 title
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 单页壳：笔记本增删改 > 删除当前笔记本后回到空态并清掉本地记录
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 单页壳：笔记本增删改 > 工作区只留一个本地键（没有第二层对话键）
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+(node:34180) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/quiz-set-detail.test.ts (17 tests) 284ms
+stderr | src/tests/app-shell.test.ts > 右栏：资料与原文 > 没打开原文时右栏只放资料面板，不留常驻占位
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 右栏：资料与原文 > 点角标后资料与原文并存，关闭原文回到只有资料
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 单页壳：原型对齐（产物 / 资料统计 / 主题） > 左栏「产物」区跟当前笔记本拉试题集，视频仍是明确占位
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 单页壳：原型对齐（产物 / 资料统计 / 主题） > 顶部资料统计按课件 / 试卷拆开，不再给一个总数
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+ ✓ src/tests/artifact-rail.test.ts (22 tests) 368ms
+stderr | src/tests/app-shell.test.ts > 单页壳：原型对齐（产物 / 资料统计 / 主题） > 对话区顶部没有「题目集」标签条
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 单页壳：原型对齐（产物 / 资料统计 / 主题） > 顶栏主题按钮单击循环三套主题：写 localStorage 并挂到 <html>，不弹菜单
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+(node:27700) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+stderr | src/tests/app-shell.test.ts > 左右栏拖动 > 拖左栏手柄：拖动中实时改宽度，松手才落盘，刷新后恢复
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 左右栏拖动 > 拖左栏手柄：拖动中实时改宽度，松手才落盘，刷新后恢复
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 左右栏拖动 > 拖右栏手柄：往左拖变宽，且夹在 320–680px
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 左右栏拖动 > 右栏折叠后右栏手柄消失，网格退回两列
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+stderr | src/tests/app-shell.test.ts > 左右栏拖动 > 键盘左右键也能调宽度并落盘
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+[Vue warn]: injection "Symbol(router)" not found. 
+  at <Index> 
+  at <AppShell ref="VTU_COMPONENT" > 
+  at <VTUROOT>
+
+ ✓ src/tests/app-shell.test.ts (23 tests) 545ms
+(node:25628) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:39268) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/chat-waiting.test.ts (4 tests) 10ms
+ ✓ src/tests/api-files.test.ts (4 tests) 6ms
+ ✓ src/tests/conversation-export.test.ts (8 tests) 5ms
+ ✓ src/tests/api-notebooks.test.ts (6 tests) 5ms
+(node:38360) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:46032) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:46788) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+ ✓ src/tests/theme.test.ts (8 tests) 7ms
+(node:8784) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)
+
+ Test Files  40 passed (40)
+      Tests  333 passed (333)
+   Start at  20:34:07
+   Duration  5.38s (transform 6.99s, setup 0ms, collect 35.21s, tests 4.31s, environment 72.66s, prepare 12.53s)
+
+(node:41556) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time.
+(Use `node --trace-warnings ...` to show where the warning was created)

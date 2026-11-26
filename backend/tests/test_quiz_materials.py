@@ -736,6 +736,8 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
             assert "本题只考这一个知识点：语法分析 / LL(1) 判定条件" in first
             assert "第 3 页" in first and "LL(1) 判定条件：每个非终结符" in first
             assert "不要出现来源编号" in first
+            # c8：干扰项要求也进 prompt（唯一不需要额外质量门的质量提升点）
+            assert "看起来合理但确实错误" in first
             # 凭常识出题那段「关系数据库 1NF」示例不进按知识点出题的 prompt
             assert "第一范式" not in first
             assert "已经出过的题目" not in first
@@ -767,6 +769,8 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
                     "page",
                     "chapter",
                     "point",
+                    # Q1 c8：知识点多了一列「出自第几节」（老知识点是 null）
+                    "section_idx",
                 }
                 assert {quiz["knowledge_point_id"] for quiz in body["quizzes"]} == set(
                     point_ids
@@ -1225,3 +1229,4 @@ def test_prompts_cut_excerpts_to_the_limit():
         [{"doc_title": "本章.pdf", "page_number": 4, "content": "NFA 到 DFA 的子集构造"}]
     )
     assert "NFA 到 DFA 的子集构造" in short and "…" not in short
+

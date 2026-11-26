@@ -80,6 +80,11 @@ export interface QuizSetQuestion {
   question: string
   difficulty: QuizDifficulty | null
   options: string[] | null
+  /**
+   * 解析：**只在已作答时**有值（后端口径，与最新一次作答同时给）。
+   * 作答前给解析等于泄题，所以它跟 `latest_attempt` 一起出现。
+   */
+  explanation?: string | null
   latest_attempt: QuizSetAttempt | null
   /**
    * 这题考的是哪个知识点（`quiz_set_knowledge_points.id`）。
@@ -216,6 +221,10 @@ function toQuestion(raw: Partial<QuizSetQuestion> & { id: string }): QuizSetQues
     question: raw.question ?? '',
     difficulty: raw.difficulty ?? null,
     options: Array.isArray(raw.options) && raw.options.length > 0 ? raw.options : null,
+    explanation:
+      typeof raw.explanation === 'string' && raw.explanation.trim()
+        ? raw.explanation
+        : null,
     latest_attempt: toAttempt(raw.latest_attempt),
     knowledge_point_id:
       typeof raw.knowledge_point_id === 'string' && raw.knowledge_point_id

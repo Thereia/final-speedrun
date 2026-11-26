@@ -1139,6 +1139,8 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
         "question": quiz.question,
         "difficulty": quiz.difficulty,
         "options": quiz.options,
+        # 解析只在答过之后给：与 correct_answer 同一口径（它本身就在 latest_attempt 里）
+        "explanation": quiz.explanation if latest_attempt else None,
         "latest_attempt": latest_attempt,
         "knowledge_point_id": (
             str(quiz.knowledge_point_id) if quiz.knowledge_point_id else None
@@ -1153,7 +1155,7 @@ async def _knowledge_points(session, set_id) -> list[dict]:
         await session.execute(
             text(
                 """
-                SELECT id, file_id, page, chapter, point
+                SELECT id, file_id, page, chapter, point, section_idx
                 FROM quiz_set_knowledge_points
                 WHERE set_id = :set_id
                 ORDER BY created_at, id
@@ -1169,6 +1171,7 @@ async def _knowledge_points(session, set_id) -> list[dict]:
             "page": row["page"],
             "chapter": row["chapter"],
             "point": row["point"],
+            "section_idx": row["section_idx"],
         }
         for row in rows
     ]

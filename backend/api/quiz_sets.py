@@ -148,6 +148,9 @@ class QuizSetQuizItem(BaseModel):
     question: str
     difficulty: str | None = None
     options: list[str] | None = None
+    # 解析：**只在已作答时返回**（与 correct_answer 同一口径）。解析会说答案，作答前给
+    # 就等于泄题
+    explanation: str | None = None
     latest_attempt: QuizSetLatestAttempt | None = None
     knowledge_point_id: str | None = None
 
@@ -160,6 +163,9 @@ class QuizSetKnowledgePointItem(BaseModel):
     page: int | None = None
     chapter: str
     point: str
+    # 这个知识点出自文件的第几节（0 起）。老知识点是 null（提炼时还没有节）；
+    # 前端 Q1 不展示「第 N 节」，只给字段（§14 待评审第 7 条）
+    section_idx: int | None = None
 
 
 class QuizSetStats(BaseModel):

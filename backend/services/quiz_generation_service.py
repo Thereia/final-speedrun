@@ -58,7 +58,7 @@ from exceptions import (
     UpstreamError,
     ValidationError,
 )
-from services.answer_text import normalize_question
+from services.answer_text import normalize_answer, normalize_question
 from services.quiz_set_service import LeaseLost
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet, QuizSetKnowledgePoint
@@ -113,7 +113,9 @@ _QUIZ_PROMPT_TEMPLATE = """生成一道 {topic_hint} 题目。
 _QUIZ_CHOICE_REQUIREMENTS = """1. 出单选题
 2. 固定 4 个选项，options 里必须有一项与 correct_answer 逐字相同
 3. options 每一项都是纯内容，不要写 A) / B) / 1. 这类前缀
-4. 返回 JSON 格式，必须包含以下字段：
+4. 错误选项必须是「看起来合理但确实错误」的：同一概念的错细节、相邻概念的混淆、常见算错的结果。
+   禁止「以上都对 / 以上都不对」，禁止一眼假的凑数项
+5. 返回 JSON 格式，必须包含以下字段：
    - question: 题目文本
    - correct_answer: 标准答案（与 options 里某一项逐字相同）
    - options: 4 个选项的字符串列表
@@ -652,6 +654,26 @@ def _coerce_quiz_type(generated: dict, wanted: str) -> dict:
     # 要填空却拿回选项：**保留 options 当选择题存**。丢掉它就变成填空题，与「当选择
     # 存」自相矛盾（施工单 §6.5 那格的措辞如此，这里按语义取「选择题」这一半）。
     return generated
+
+
+def _options_fit_answer(options: list[str] | None, correct_answer: str) -> bool:
+    """选项里有没有「就是答案」的那一项（归一化后相等或互为子串）。
+
+    判分归一化（§8）已经让前缀差异不影响判分，但「正确答案根本不在选项里」是另一种失败：
+    那时用户选哪个都错，只能靠这一层兜住。**最宽的判定**是互含：`原子的` 与
+    `属性值必须是原子的` 算匹配——判分归一化之后这两者确实会被判成不同答案，但作为
+    「这道选择题还能不能做」的判据，互含已经足够，收紧只会把可判的题降级掉。
+    """
+    answer = normalize_answer(correct_answer)
+    if not answer:
+        return False
+    for option in options or []:
+        normalized = normalize_answer(option)
+        if not normalized:
+            continue
+        if normalized == answer or normalized in answer or answer in normalized:
+            return True
+    return False
 
 
 def _page_from_raw(value: object) -> int | None:
@@ -2224,6 +2246,17 @@ class QuizGenerationService:
                 )
                 # 落库前定型：模型给了什么不算，**这套允许什么**才算（§6.5）
                 generated = _coerce_quiz_type(generated, quiz_type)
+                # 顺序固定在定型**之后**、只对选择题跑：降级成填空的题没有选项可判
+                if generated.get("options") and not _options_fit_answer(
+                    generated["options"], generated.get("correct_answer", "")
+                ):
+                    logger.warning(
+                        "quiz_options_mismatch",
+                        slot=slot,
+                        options=len(generated["options"]),
+                    )
+                    # 降级成填空题：这道题从此永远可判（对照 §9.3，不丢弃、不重问）
+                    generated = {**generated, "options": None}
                 # 内存里先比一遍整套题干：省一次 INSERT 往返，也省一次锁
                 if _duplicate_question(
                     generated.get("question"), avoid_questions
@@ -2246,6 +2279,7 @@ class QuizGenerationService:
                     question=generated["question"],
                     correct_answer=generated.get("correct_answer", ""),
                     options=generated.get("options"),
+                    explanation=generated.get("explanation"),
                     evidence=evidence,
                     knowledge_point=knowledge_point,
                 )
@@ -2369,6 +2403,7 @@ class QuizGenerationService:
         question: str,
         correct_answer: str,
         options: list[str] | None,
+        explanation: str | None = None,
         evidence: list[dict] | None = None,
         knowledge_point: dict | None = None,
     ) -> dict | None:
@@ -2433,6 +2468,8 @@ class QuizGenerationService:
             question=question,
             correct_answer=correct_answer,
             options=options,
+            # 这段 token 在生成时**已经付过了**，删掉只是把结果扔掉；留着是错题讲解
+            explanation=explanation,
             created_at=now,
             updated_at=now,
             source_chunk_ids=source_ids,
@@ -2453,12 +2490,12 @@ class QuizGenerationService:
         insert_sql = text(
             """
             INSERT INTO quizzes (
-                id, set_id, slot, question, correct_answer, options,
+                id, set_id, slot, question, correct_answer, options, explanation,
                 created_at, updated_at, source_chunk_ids, source_pages,
                 source_file_id, knowledge_point_id
             )
             SELECT :id, :set_id, :slot, :question, :correct_answer,
-                   CAST(:options AS jsonb),
+                   CAST(:options AS jsonb), :explanation,
                    :created_at, :updated_at,
                    CAST(:source_chunk_ids AS jsonb), CAST(:source_pages AS jsonb),
                    :source_file_id, :knowledge_point_id
@@ -2478,6 +2515,7 @@ class QuizGenerationService:
             "question": question,
             "correct_answer": correct_answer,
             "options": _json_or_none(options),
+            "explanation": explanation,
             "created_at": now,
             "updated_at": now,
             "source_chunk_ids": _json_or_none(source_ids),
@@ -2602,6 +2640,7 @@ def _quiz_row(quiz: Quiz) -> dict:
         "question": quiz.question,
         "correct_answer": quiz.correct_answer,
         "options": quiz.options,
+        "explanation": quiz.explanation,
         "knowledge_point_id": (
             str(quiz.knowledge_point_id) if quiz.knowledge_point_id else None
         ),
