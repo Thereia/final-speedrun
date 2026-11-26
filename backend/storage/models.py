@@ -420,6 +420,11 @@ class Quiz(Base):
         ForeignKey("quiz_sets.id", ondelete="CASCADE"),
         nullable=False,
     )
+    # 这道题在套卡里的**逻辑位置**（`0 … requested_count-1`），不是「第几个被插入
+    # 的」，也不是 created_at 或 id 顺序。可空只有一个正当来源：回滚到 R2 代码后旧
+    # `_save_quiz` 会插不带位置的行（NOT NULL 会让回滚期间出题全挂）。迁移 020 会把
+    # 老行回填满，NULL 是真实的第三态，由不变量 SQL 抓。
+    slot = Column(Integer, nullable=True)
     question = Column(Text, nullable=False)
     correct_answer = Column(Text, nullable=False)
     options = Column(JSONB)
@@ -449,6 +454,16 @@ class Quiz(Base):
     __table_args__ = (
         Index("ix_quizzes_set", "set_id"),
         Index("ix_quizzes_difficulty", "difficulty"),
+        # 一个位置只有一道题。与 migrations/020 里 `CREATE UNIQUE INDEX` 同名：
+        # 旧库跑迁移、新库 create_all 两条路径得到同一个索引名。
+        # 它同时是「空位查询」（NOT EXISTS 走这个索引）与「撞槽」（ON CONFLICT）
+        # 用的那一个索引——同一件事的两个方向，不另建。
+        Index("ux_quizzes_set_slot", "set_id", "slot", unique=True),
+        # 上界（slot < requested_count）给不了：CHECK 不能引用别的表，
+        # 它由空位 SQL 的 generate_series(0, requested_count - 1) 保证。
+        CheckConstraint(
+            "slot IS NULL OR slot >= 0", name="quizzes_slot_non_negative"
+        ),
     )
 
 
