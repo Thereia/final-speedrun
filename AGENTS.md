@@ -54,7 +54,7 @@ cd frontend && BASE_URL=http://localhost:5173 node e2e/quiz-history-verify.mjs
    *违反会怎样*：单步卡 10 分钟等于心跳一起卡 10 分钟，活着的任务被判死行回收，同一张卡跑两遍。
 6. **后台任务异常必须落日志**：每个 `asyncio.create_task(...)` 都挂 `add_done_callback`，或包一层 `try/except` 记 `logger.exception`。
    *违反会怎样*：Task 的异常既不打印也不传播，任务悄悄消失，日志里一个字都没有。
-7. **关停时在途任务被取消并写终态**：`except asyncio.CancelledError` 单独写（它继承 `BaseException`，`except Exception` 抓不到），在 `finally` 里写 `interrupted`。
+7. **关停时在途任务被取消并写终态**：`except asyncio.CancelledError` 单独写（它继承 `BaseException`，`except Exception` 抓不到），终态按产物行数落 `partial` / `failed`（`interrupted` 只属于「超租约回收到顶」那条来路）。那次写入必须包在 `asyncio.shield` 里：第二次取消会打断「读一次 + 写一次」，事务回滚后卡留在 `running`，而外层 `suppress` 把异常也吞了。等在途有上限（`SHUTDOWN_DRAIN_SECONDS`），到点只记 `quiz_worker_shutdown_forced`，不二次取消。
    *违反会怎样*：取消被漏掉，这批任务既不写终态也不回池，重启后只能干等租约过期。
 8. **批量改已有数据要幂等**：版本号或唯一约束定幂等键，先 dry-run 数一遍影响行数，再落地。
    *违反会怎样*：重跑一次就多一批重复行，回滚还得手工删。

@@ -123,6 +123,8 @@ bash scripts/dev.sh
 
 脚本会等后端健康检查通过再打开 http://localhost:5173；`CHAT_*` 等配置仍从 `backend/.env` 读。
 
+**Ctrl+C 之后要等一下才退出，这是正常的**：后端会先把没跑完的出题任务取消掉、给每张卡写一个终态（最多等 10 秒），再关数据库；`scripts/dev.ps1` 会等它 15 秒，超时才强制结束。在 IDE 里直接右键运行 `backend/main.py` 拿不到这层脚本级宽限期，IDE 的停止按钮可能直接把进程掐断，卡片会停在 `running` 等下次启动按租约回收。
+
 ## Docker
 
 ```bash

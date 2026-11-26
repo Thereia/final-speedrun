@@ -135,7 +135,13 @@ if os.getenv("SERVE_FRONTEND", "false").lower() == "true":
 
 
 def main() -> None:
-    """启动入口，对应 Spring Boot 的 main()：IDE 里右键 main.py 即可运行。"""
+    """启动入口，对应 Spring Boot 的 main()：IDE 里右键 main.py 即可运行。
+
+    注意关停：出题 worker 的 drain 跑在 lifespan 的 `yield` 之后，**拿不到** uvicorn
+    的 `--timeout-graceful-shutdown`（那个参数只等它自己登记的 HTTP 请求任务）。用
+    `scripts/dev.ps1` 起会先发关闭信号、再等 15 秒才强制结束；IDE 的停止按钮往往是
+    直接杀进程，卡在途的卡片会留在 `running`，靠下次启动的租约回收接手。
+    """
     import uvicorn
 
     # 传 "main:app" 而不是 app 对象，否则 reload 不生效

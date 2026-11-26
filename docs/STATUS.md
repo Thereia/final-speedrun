@@ -25,7 +25,7 @@
 | 可靠性 | 成功/失败/已中断三种终态都落库；取消留「已中断」并写运行记录；重新生成失败保留旧回答 |
 | 超时/重试 | 整轮 240s、首字 90s、分片 90s 不变，但**每次模型调用另有自己的预算**（必填的 `deadline_at`，由调用方给：对话单次流 210s / 加工工具 50s / 复盘 120s / 出题单次 150s、单题总闸 540s / 检索 embedding 30s、入库 120s），每次请求都带与预算对齐的 `timeout`。分类/退避/异常翻译只在 `llm.policy` 一处：429/5xx/超时重试 3 次尝试，4xx 不重试；流式**首字前**可重试、**首字后不重放**。业务层只会看到 `UpstreamError`(503) 与 `DeadlineExceeded`(504)。**契约变更**：非流式 `/chat` 的上游故障从 500 变 503（`docs/spec-r15-unified-model-calls.md` §7 风险 2） |
 | 事件 | SSE 每帧 `seq`，`done` 带 `last_seq`；新增 `tool_call` / `tool_result`；前端校验完整性 |
-| 长任务兜底（R 线） | R1（外部调用出事务 + `UpstreamError` 503 / `DeadlineExceeded` 504）、R1.5（策略下沉进客户端：`deadline_at` 必填 + AST 白名单挡绕过，`backend/tests/test_client_structure.py` S1–S6）、R2（租约 + 收敛，`kill -9` 后 67 秒自动恢复）均已合并；R3（`quizzes.slot` 唯一约束 + 计数改推导，迁移 020 已落地） |
+| 长任务兜底（R 线） | R1（外部调用出事务 + `UpstreamError` 503 / `DeadlineExceeded` 504）、R1.5（策略下沉进客户端：`deadline_at` 必填 + AST 白名单挡绕过，`backend/tests/test_client_structure.py` S1–S6）、R2（租约 + 收敛，`kill -9` 后 67 秒自动恢复）、R3（`quizzes.slot` 唯一约束 + 计数改推导，迁移 020 已落地）、R4（优雅关停：取消时按产物行数写终态、`asyncio.shield` 挡第二次取消、`shutdown()` 等 10 秒为上限、`scripts/dev.ps1` 给 15 秒进程级宽限期）均已合并 |
 | 学习模式 | A 深度理解 / B 考试专注 / C 日常解释；**目前只改变回答结构**，检索与工具相同 |
 | 偏好 | 每 6 个用户回合后台复盘一次；整份 Markdown 存 `preference_docs`（乐观锁 + 游标同事务）；每轮冻结注入 system；无 API/UI，纠错只靠对话；每本复盘游标在 `preference_review_state` |
 | 题目集 | **产物只有一个实体：试题集（`quiz_sets`）**。题库合并成一张 `quizzes`（`set_id` 必填，带可空 `source_chunk_ids` / `source_pages`）；做题走 `POST /api/notebooks/{id}/quizzes/{qid}/submit?quiz_type=`，提交后才回标准答案；`attempt_number` 后端自增；`GET /api/user/quiz-history` 全局统计（正确率按**每题最后一次尝试**，`?user_id=` 被忽略防越权） |
@@ -45,7 +45,7 @@
 
 ## 数字
 
-- 后端：默认 `pytest` **385 passed / ~13s**；`-m integration` **158 passed / ~39s**（全绿，无已知 flake）
+- 后端：默认 `pytest` **385 passed / ~11s**；`-m integration` **164 passed / ~48s**（全绿，无已知 flake）
 - 前端：39 文件 / **329 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
 - 浏览器用例：
   - `frontend/e2e/quiz-history-verify.mjs` 13 项（做题历史页）
