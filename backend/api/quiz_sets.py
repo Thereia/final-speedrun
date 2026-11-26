@@ -262,7 +262,8 @@ async def fill_failed_quizzes(
     """补全失败的题（`partial` / `failed` / `interrupted` 可用）。
 
     前端的「补全」与「重试」都打这个端点：规格 §4 只有这一个动作端点。
-    只补 `requested_count - generated_count` 的部分，已成功的题不重出。
+    只补**空着的位置**（`quizzes.slot` 里 `0 … requested_count-1` 没被占的那些），
+    已成功的题不重出。「还缺几道」不由任何计数列算。
 
     返回当前实体；状态要等 worker 抢到卡才变成 running，前端按 2 秒轮询列表即可。
     """

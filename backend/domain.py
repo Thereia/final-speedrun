@@ -56,6 +56,10 @@ QUIZ_SET_STATUSES = (
 #
 # 令牌与过期时间的分工是故意的：令牌守卫「持有者自己的写」，过期时间守卫
 # 「收敛对没人续租的行动手」。收敛不知道令牌，要带就得先 SELECT 再写（先查后改）。
+#
+# 计数是缓存，判据用 `COUNT(quizzes)`：`quiz_set_terminal_status` 的入参是产物行数，
+# 不是 `generated_count` 列（那个列在题落库之后才写，崩溃窗口里是陈旧的）。
+# `failed_count` 不参与任何判定——它只数「这一次跑失败了几道」。
 QUIZ_SET_TRANSITIONS = frozenset(
     {
         (QUIZ_SET_PENDING, QUIZ_SET_RUNNING),

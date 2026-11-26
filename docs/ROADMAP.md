@@ -16,7 +16,7 @@
 | 出题接资料 | ✅ 完成（2026-11-26） | `file_ids` 勾选 + 五重校验；页码分层抽样；知识点落表（片段编号定位）；一题一点；预算 32000；降级不崩。真链路 40.5s 出 2/2、9 个知识点 |
 | **知识点改从文档结构来** | ⏳ 下一步（**阶段 0 已完成**） | 阶段 0 体检结论：26 份文件里 10 份有书签、14 份有结构树标题角色、**12 份两者都没有**；5 份编译原理课件合并后仍 1.1 页/节（**一页一主题**），只有 1 份 441 页教材有真层级。→ 功能改名为「按小节/主题分题」，`chapter` 允许文件级，**无结构路径是终态分支不是兜底**。详见 `docs/phase0-corpus-structure.md` |
 | **长任务兜底统一** | 🟡 R1 已完成（2026-11-26） | R1 = 外部调用出事务 + 统一调用边界：`llm/policy.py`（monotonic deadline / 错误分类 / 退避 / 形状校验 / `UpstreamError` 503、`DeadlineExceeded` 504）；embedding 两个方法接入并套 `to_thread`（堵住 `zip()` 静默丢块）；出题 LLM/GLM 移出事务、`_save_quiz` 自开短事务（确认套卡 + `(set_id, question)` 查重 + 外键违例转 404）。施工单 `docs/spec-r1-outside-transaction.md`。**顺带修掉真 bug**：notebook 排序键由库钟与主机钟混写（改名用库钟、聊天用主机钟），已统一到主机钟 |
-| **R2–R5** | ⏳ 排队 | R2 租约+认领+常驻收敛+心跳解耦；R3 slot 唯一约束+计数改推导；R4 优雅关停（`CancelledError`）；R5 维护任务模板。方案见 `docs/plan-task-reliability.md` |
+| **R2–R5** | 🟡 R2 / R3 已完成 | R2 = 租约+认领+常驻收敛+心跳解耦（`docs/spec-r2-lease-reconcile.md`）。R3 = 槽位 `quizzes.slot` + `UNIQUE(set_id, slot)` + 计数改推导 + 产物行条件写（`docs/spec-r3-slot-idempotency.md`）。R4 优雅关停（`CancelledError`）、R5 维护任务模板仍排队。方案见 `docs/plan-task-reliability.md` |
 | **结构感知切分** | ⏳ 排队（出题之后） | 先按节切、节内再递归切 800 字；块加 `section_id`（老数据 NULL）。提升检索质量（块不跨节），但要重切 + 重算 embedding，且会改变历史引用的块边界 |
 | C² 自适应难度 | ⏳ 等出题稳定后 | 按套 `stats.accuracy` 已可用，选题策略未写 |
 
@@ -35,10 +35,10 @@
 
 ## 二、当前状态
 
-- 后端默认 `pytest` **285 passed / 7s**；`-m integration` **116 / 25s**；前端 38 文件 / **311 条**；`vue-tsc` 与 `pnpm build` 通过。
+- 后端默认 `pytest` **319 passed / 10s**；`-m integration` **154 / 38s**；前端 38 文件 / **311 条**；`vue-tsc` 与 `pnpm build` 通过。
 - 浏览器用例：`quiz-history-verify`（13）、`quiz-sets-verify`（29，契约 mock，含「刷新后仍是已答」）、`quiz-sets-real`（**真后端 + 真 LLM**，12）。
 - 真链路：UI 点生成 → **8.5s** 灰卡变完成卡 → 进详情页答题 → 统计更新；API `easy × 2` 12.1s 出 2/2。
-- 数据：016 已在共享库执行（6 本归档集 / 14 道旧题 / 21 条历史全部挂上 `quiz_id`+`set_id`），旧表旧列一行没删。
+- 数据：迁移 020 已在共享库执行（8 套卡 / 24 道题全部拿到 `slot`，不变量 SQL 0 行），旧表旧列一行没删。
 - 下一步：C² 自适应难度；出题口径与难度策略等用户拍板后再动。
 
 ---

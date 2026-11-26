@@ -25,6 +25,14 @@ prompt 末尾要求只返回 JSON（§4）。两者都由快照测试钉住。
 一题一调用一次提炼 = 题数倍的 token，而且同一张套卡里的题会挂在不同措辞的同一个
 概念上。一张套卡只提炼一次，题与知识点按 `quizzes.knowledge_point_id` 关联；
 `question_count` / `accuracy` 都是读时算的派生值，不进表（§3.3）。
+
+## 产物行写入带租约条件（R3）
+
+`_save_quiz()` 不再是一句裸 `INSERT`：它写**这个位置**（`slot`），并在同一条语句里
+要求「这张卡还是我认领的、租约没过期」。三种结局不许合并——插进去了（`dict`）、
+**撞槽**（这一位已被占，返回 `None`，视为完成）、**丢租约**（抛 `LeaseLost`，整批
+立刻停）。`generate_quiz_with_verification()` 自己把 `LeaseLost` 原样抛出去，不让它
+被「生成失败重试三次」那条路吞掉。
 """
 
 from __future__ import annotations

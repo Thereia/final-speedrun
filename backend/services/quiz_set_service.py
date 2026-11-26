@@ -25,6 +25,16 @@ R2 之后 `quiz_sets.status` 的写入方一共**四条 SQL**，每条都在本�
 「绕过 transition 改状态」这条路在代码层就断了。租约六列同样在
 `_WRITABLE_FIELDS` 之外，只有下文六个专用方法（claim / claim_next /
 reclaim_expired / renew_leases / expire_leases / mark_manual_retry）能写。
+`requested_count` 也在外面（R3）：`0 … requested_count-1` 是所有槽位的上界，改它
+等于让位置越界或凭空多出空位。
+
+## 计数是缓存，判据与读路径都用 `COUNT(quizzes)`
+
+R3 起「这套还缺几道」由**空位**算（`free_slots()`），终态由 `quiz_set_terminal_status(
+COUNT, requested)` 判。`generated_count` 列留着只当缓存：`finish` /
+`finish_satisfied` / `reclaim_expired` 三处在终态把它刷成真值，读路径（列表、详情、
+快照）也一律现算，不从行上读。`failed_count` **不是**派生值：它数的是「这一次跑
+失败了几道」，认领时归零，缺额交给卡片上的 `已生成 x/y` 与 `error_message`。
 
 ## 错误码口径
 
