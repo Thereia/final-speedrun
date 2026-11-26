@@ -844,14 +844,10 @@ async def test_truncated_generation_is_logged_apart(monkeypatch, capfd):
 
             chat = _EmptyChat()
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
-<<<<<<< HEAD
             monkeypatch.setattr(module, "_glm_verify_client", lambda: _FakeVerdictChat())
-=======
-            monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
             claim = await sets.claim(
                 created["id"], owner="test:1:aaaaaaaa", lease_seconds=60, auto_retry_limit=1
             )
->>>>>>> r3-slot
 
             with pytest.raises(ValidationError):
                 await module.QuizGenerationService(
@@ -969,6 +965,11 @@ def _rate_limited_chat(quiz_calls: list[int]):
         if "knowledge_points" in prompt:
             return httpx.Response(429, json={"error": {"message": "限流"}})
         quiz_calls.append(1)
+        # 每个槽位必须拿到不同题干：R3 之后题按 (set_id, slot) 落库，
+        # 同一道题重复回两次会被「同套同题」查重挡掉，第二槽就没有行，
+        # 终态按行数推导会变成 partial，测不到本条要验的「降级仍然完成」。
+        payload = json.loads(QUIZ_JSON)
+        payload["question"] = f"{payload['question']}（第 {len(quiz_calls)} 次）"
         return httpx.Response(
             200,
             json={
@@ -979,7 +980,7 @@ def _rate_limited_chat(quiz_calls: list[int]):
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": QUIZ_JSON},
+                        "message": {"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)},
                         "finish_reason": "stop",
                     }
                 ],
