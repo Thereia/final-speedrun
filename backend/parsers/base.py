@@ -1,6 +1,21 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import List, Optional
+from pathlib import Path
+from typing import List, Optional, Sequence
+
+# 切法版本，写进 files.chunker_version。
+# 1 = 老参数（800/100/300、任意字符处切）；2 = 结构化切分（400/0/120、标点对齐）。
+# 老数据靠迁移 021 的库级 DEFAULT 1 天然是 1，读侧不需要按版本分支——这一列是给
+# 「将来要重切 / 要按参数分组做 A/B」留的，不是今天的分支依据。
+CHUNKER_VERSION = 2
+
+# 切点等级，写在 ParsedChunk.metadata["split_level"] 里，便于统计「多少块是硬切的」。
+SPLIT_PARAGRAPH = "\n\n"
+SPLIT_NEWLINE = "\n"
+SPLIT_SENTENCE = "。！？；"
+SPLIT_CLAUSE = "，"
+SPLIT_HARD = "hard"
+SPLIT_END = "end"
 
 
 @dataclass
@@ -9,6 +24,11 @@ class ParsedChunk:
     content: str
     page_number: Optional[int] = None
     chunk_index: int = 0
+    # 这一块属于文件的第几节（0 起，按文档顺序）。None = 这个格式没有结构。
+    section_idx: Optional[int] = None
+    # 这一节的路径，例如 "第3章 词法分析 > 3.1 词法分析程序"。None = 同上。
+    heading_path: Optional[str] = None
+    # split_level：这个块的右边界是靠哪一级分隔符定的（见上面 SPLIT_* 常量）
     metadata: dict = field(default_factory=dict)
 
 
@@ -16,9 +36,12 @@ class ParsedChunk:
 class ParsedDocument:
     """解析后的完整文档"""
     title: str
-    doc_type: str           # pdf / docx
+    doc_type: str           # pdf / docx / md / markdown / txt
     file_path: str
     chunks: List[ParsedChunk] = field(default_factory=list)
+    # 结构从哪来：heading（Markdown 的 #）/ outline（DOCX 的大纲级别）/ none
+    structure_source: str = "none"
+    chunker_version: int = CHUNKER_VERSION
     metadata: dict = field(default_factory=dict)
 
     @property
@@ -31,92 +54,163 @@ class ParsedDocument:
 
 
 class BaseParser(ABC):
-    """文档解析基类"""
+    """文档解析基类。
 
-    # 每块最大字符数，留一点余量给 Embedding API
-    CHUNK_SIZE = 800
-    # 相邻块重叠字符数（保证上下文连续）
-    CHUNK_OVERLAP = 100
-    # 允许在段落边界提前切分的最小长度。
-    # 低于这个长度就宁可硬切到 CHUNK_SIZE，避免出现无意义的短碎片。
-    MIN_CHUNK_SIZE = 300
-    # 切片起点向前对齐词边界的最大搜索长度（不得超过 CHUNK_OVERLAP）
-    WORD_SNAP_LIMIT = 60
+    切块参数只在这里定义一次，四种格式（PDF / DOCX / Markdown / TXT）共用：
+
+    | 参数 | 值 | 为什么 |
+    |---|---|---|
+    | `CHUNK_SIZE` | 400 字 | 中文 1 字≈1 token；Chroma 实测 200–400 最稳，800 垫底 |
+    | `MIN_CHUNK_SIZE` | 120 字 | 300 会把一个 200 字的节硬切碎 |
+    | `CHUNK_OVERLAP` | 0 | 结构优先时重叠会污染节边界 |
+    | `HARD_SPLIT_OVERLAP` | 50 字 | 只在「整段没有任何标点可切」时保留，别让硬切点后的内容两头不到 |
+
+    切点按语义从强到弱逐级尝试（LangChain 递归分块的思路，分隔符换成中文）：
+
+        "\\n\\n" → "\\n" → 。！？； → ， → 逐字符硬切
+
+    0 重叠下切在句子中间是最贵的错误：那半句话里没有完整答案，模型只会答「资料里
+    没有」。所以右边界一定**回退到最近的分隔符之后**，下一块的起点从这个边界推出来
+    （不能用 `end`，否则中间那段文字永远进不了任何块）。
+    """
+
+    CHUNK_SIZE = 400
+    CHUNK_OVERLAP = 0
+    # 允许提前切分的最小长度。低于这个长度就宁可切在 CHUNK_SIZE 处，
+    # 避免出现无意义的两三行碎片。
+    MIN_CHUNK_SIZE = 120
+    # 唯一的重叠：整段找不到任何分隔符、只能逐字符硬切时保留的字符数
+    HARD_SPLIT_OVERLAP = 50
+
+    SENTENCE_STOPS = SPLIT_SENTENCE
+    CLAUSE_STOPS = SPLIT_CLAUSE
 
     @abstractmethod
     def parse(self, file_path: str) -> ParsedDocument:
         """解析文档，返回 ParsedDocument"""
 
-    def _split_text(self, text: str, page_number: Optional[int] = None) -> List[ParsedChunk]:
-        """按 CHUNK_SIZE 切分文本，相邻块保留 CHUNK_OVERLAP 字符重叠。
+    # ------------------------------------------------------------------
+    # 切块
+    # ------------------------------------------------------------------
 
-        优先在段落边界（双换行）切分；边界太靠前（会切出碎片）时退而找换行，
-        再不行就硬切在 CHUNK_SIZE 处。
+    def _split_text(
+        self, text: str, page_number: Optional[int] = None
+    ) -> List[ParsedChunk]:
+        """无结构路径：整段文本按顺序切块（PDF 逐页调用、TXT 整份调用）。"""
+        return [
+            ParsedChunk(
+                content=piece,
+                page_number=page_number,
+                chunk_index=index,
+                metadata={"split_level": level},
+            )
+            for index, (piece, level) in enumerate(self._chunk_spans(text))
+        ]
 
-        两个必须守住的约束：
-        - **不丢内容**：下一块的起点必须由本块的实际切点 boundary 推出，
-          不能用 end。否则段落边界早于 end 时，(boundary, end-overlap)
-          这段文字永远不会进入任何切片。
-        - **不在尾部逐字回退**：到达文末即结束循环。若用统一公式推进，
-         最后一块会让 start 回退 CHUNK_OVERLAP，然后每轮 +1，产出上百个
-          逐字符缩短的垃圾切片，把向量索引污染成近重复噪声。
+    def _split_sections(
+        self, sections: Sequence, page_number: Optional[int] = None
+    ) -> List[ParsedChunk]:
+        """有结构路径：每节各自切块，**块不跨节**。
+
+        `sections` 只需要有 `.index`、`.heading_path`、`.text` 三个属性
+        （`parsers.structure.Section`），所以这里不 import structure，避免
+        循环依赖、也避免切块逻辑被结构提取的实现细节绑住。
+        """
+        chunks: List[ParsedChunk] = []
+        for section in sections:
+            for piece, level in self._chunk_spans(section.text):
+                chunks.append(
+                    ParsedChunk(
+                        content=piece,
+                        page_number=page_number,
+                        chunk_index=len(chunks),
+                        section_idx=section.index,
+                        heading_path=section.heading_path or None,
+                        metadata={"split_level": level},
+                    )
+                )
+        return chunks
+
+    def _chunk_spans(self, text: str) -> List[tuple[str, str]]:
+        """把一段文本切成 [(正文, 切点等级)]。
+
+        不丢内容的保证：下一块的起点就是本块的右边界。唯一的例外是逐字符硬切，
+        那时回退 `HARD_SPLIT_OVERLAP` 个字符（这就是「重叠」的唯一用处）。
         """
         text = text.strip()
         if not text:
             return []
 
-        chunks: List[ParsedChunk] = []
+        pieces: List[tuple[str, str]] = []
         start = 0
-        chunk_index = 0
         total = len(text)
 
         while start < total:
             end = min(start + self.CHUNK_SIZE, total)
-
             if end >= total:
-                boundary = total
+                boundary, level = total, SPLIT_END
             else:
-                boundary = text.rfind("\n\n", start, end)
-                if boundary - start < self.MIN_CHUNK_SIZE:
-                    newline = text.rfind("\n", start, end)
-                    boundary = (
-                        newline
-                        if newline - start >= self.MIN_CHUNK_SIZE
-                        else end
-                    )
-                if boundary <= start:
-                    boundary = end
+                boundary, level = self._split_point(text, start, end)
 
-            chunk_text = text[start:boundary].strip()
-            if chunk_text:
-                chunks.append(
-                    ParsedChunk(
-                        content=chunk_text,
-                        page_number=page_number,
-                        chunk_index=chunk_index,
-                    )
-                )
-                chunk_index += 1
+            piece = text[start:boundary].strip()
+            if piece:
+                pieces.append((piece, level))
 
             if boundary >= total:
                 break
+            # 只有逐字符硬切才带重叠；其余情况起点 = 右边界，一个字都不跳
+            overlap = self.HARD_SPLIT_OVERLAP if level == SPLIT_HARD else self.CHUNK_OVERLAP
+            start = max(boundary - overlap, start + 1)
 
-            # 从实际切点回退 overlap，保证跨块上下文连续且不跳过任何内容
-            start = max(boundary - self.CHUNK_OVERLAP, start + 1)
-            start = self._snap_to_word(text, start, boundary)
+        return pieces
 
-        return chunks
+    def _split_point(self, text: str, start: int, end: int) -> tuple[int, str]:
+        """在 `[start + MIN_CHUNK_SIZE, end)` 里找右边界，返回 (边界, 等级)。
 
-    @staticmethod
-    def _snap_to_word(text: str, start: int, boundary: int) -> int:
-        """把切片起点向前挪到词/行边界，避免切片以半个词开头。
-
-        只在 overlap 窗口内找边界，所以不会造成内容缺口——被跳过的部分
-        本来就落在上一块里。
+        从强到弱逐级尝试；某一级在窗口里找到了，就用它**最后一个**出现位置
+        （不取第一个——取第一个会把块切得远小于 400，窗口后半截白白浪费）。
         """
-        limit = min(start + BaseParser.WORD_SNAP_LIMIT, boundary)
-        stops = " \n\t，。；：、"  # 空格 / 换行 / 制表 / 常见中文标点
-        for i in range(start, limit):
-            if text[i] in stops:
-                return i + 1
-        return start
+        floor = min(start + self.MIN_CHUNK_SIZE, end)
+
+        paragraph = text.rfind(SPLIT_PARAGRAPH, floor, end)
+        if paragraph >= floor:
+            return min(paragraph + 2, end), SPLIT_PARAGRAPH
+
+        newline = text.rfind(SPLIT_NEWLINE, floor, end)
+        if newline >= floor:
+            return newline + 1, SPLIT_NEWLINE
+
+        sentence = _rfind_any(text, self.SENTENCE_STOPS, floor, end)
+        if sentence >= 0:
+            return sentence + 1, SPLIT_SENTENCE
+
+        clause = _rfind_any(text, self.CLAUSE_STOPS, floor, end)
+        if clause >= 0:
+            return clause + 1, SPLIT_CLAUSE
+
+        return end, SPLIT_HARD
+
+
+def _rfind_any(text: str, stops: str, floor: int, end: int) -> int:
+    """在 `[floor, end)` 里倒着找第一个落在 `stops` 里的字符，返回下标或 -1。"""
+    index = min(end, len(text)) - 1
+    while index >= floor:
+        if text[index] in stops:
+            return index
+        index -= 1
+    return -1
+
+
+def read_text_file(file_path: str) -> str:
+    """读纯文本：先 UTF-8（含 BOM），解不出来再按 GBK 试一次。
+
+    中文 Windows 上 .txt / .md 有相当比例是 GBK 存的。直接按 UTF-8 硬读会把整份
+    文件变成替换字符，用户看到一堆 ``�`` 却没有任何报错——比抛异常更难查。
+    """
+    raw = Path(file_path).read_bytes()
+    for encoding in ("utf-8-sig", "gbk"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")

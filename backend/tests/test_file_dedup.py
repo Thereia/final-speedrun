@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from parsers.docx_parser import DocxParser
 from notebook_test_utils import (
     cleanup_user,
     db_available,
@@ -34,6 +35,13 @@ pytestmark = [
 
 DOCX_MIME = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
+
+# 断言条数时不要写死数字：切块参数一改（800→400）这个数就变，而那时
+# 「引用计数删对了没有」这个被测行为根本没变。用解析器算一遍，断言的是
+# 「库里的块数 = 解析器产出的块数」——这才是这条用例真正关心的事。
+EXPECTED_CHUNKS = len(
+    DocxParser().parse(str(Path(__file__).parent / "fixtures" / "os-ch3-scheduling.docx")).chunks
 )
 
 
@@ -265,7 +273,7 @@ async def test_remove_keeps_file_until_last_reference(monkeypatch, tmp_path):
                         "SELECT COUNT(*) FROM chunks WHERE file_id = :fid",
                         {"fid": uuid.UUID(file_id)},
                     )
-                    == 3
+                    == EXPECTED_CHUNKS
                 )
                 assert stored_path.is_file()
                 second_detail = await client.get(
