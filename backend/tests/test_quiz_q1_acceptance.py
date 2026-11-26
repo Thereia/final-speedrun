@@ -973,9 +973,13 @@ async def test_weak_sections_prioritized(chat):
             ]
             quotas = _plan_section_quotas(sections, 4, {}, weak)
             picked = [unit["section_idx"] for unit in quotas if unit["quota"] > 0]
-            # §7.4 ①：第 0 步先给这份文件的首节，薄弱节占下一位
+            # §7.4 ①：第 0 步先给这份文件的首节，薄弱节在覆盖轮里占一个名额
             assert picked[0] == 0, picked
-            assert picked[1] == 5, f"薄弱节没被优先：{picked}"
+            assert 5 in picked, f"薄弱节没被优先：{picked}"
+            # 没有历史时的等距计划取 0/1/4/7 —— 薄弱节换掉的正是等距抽到的那一节
+            plain = [unit["section_idx"] for unit in _plan_section_quotas(sections, 4, {}, {})]
+            assert plain == [0, 1, 4, 7], plain
+            assert 5 not in plain
         finally:
             await cleanup_user(db, user)
 

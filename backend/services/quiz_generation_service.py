@@ -840,6 +840,22 @@ def _point_band(point: dict) -> tuple[str, int | None]:
     return _unit_key(point)
 
 
+def _qualifies_as_weak(info: dict) -> bool:
+    """这一节算不算薄弱：至少 2 次独立证据，且真的错过。
+
+    - `attempted < MIN_WEAKNESS_ATTEMPTS`：一节通常只出 1–2 题，一次手滑就是 100% 错误率，
+      而这一节此后再也不会多出题 → 样本永远是 1 → 它会**永久**霸占薄弱名额。
+    - `wrong == 0`：一题没错的节不是薄弱节，它只是「做过的节」。不排掉的话，薄弱名额会
+      被「做过且全对」的节占满（排序键里错误率为 0 的节照样能入选）。
+
+    判定只写这一处：`_weak_sections`（SQL 层）与 `_plan_section_quotas`（排序层）都调它。
+    """
+    return (
+        int(info.get("attempted") or 0) >= MIN_WEAKNESS_ATTEMPTS
+        and int(info.get("wrong") or 0) > 0
+    )
+
+
 def _spread_indexes(size: int, picks: int) -> list[int]:
     """在 `0..size-1` 上等距取 `picks` 个下标，**两端都取到**。
 
@@ -921,9 +937,7 @@ def _plan_section_quotas(
         (
             (key, info)
             for key, info in weak.items()
-            if key in quotas
-            and int(info.get("attempted") or 0) >= MIN_WEAKNESS_ATTEMPTS
-            and int(info.get("wrong") or 0) > 0
+            if key in quotas and _qualifies_as_weak(info)
         ),
         key=lambda pair: (
             -int(pair[1]["wrong"]) / max(int(pair[1]["attempted"]), 1),
@@ -1598,6 +1612,72 @@ class QuizGenerationService:
             usage[key] = usage.get(key, 0) + int(row["used"])
         return usage
 
+    async def _weak_sections(
+        self, *, notebook_id: str, user_id: str, file_ids: list[str]
+    ) -> dict[tuple[str, int], dict]:
+        """这本笔记里「用户哪几节错得多」（§7.1）：一条 SQL，**不建表**。
+
+        口径三条，缺一条就会把错的数据当成薄弱：
+
+        - 每题只算**最后一次尝试**（`DISTINCT ON (quiz_id)`）：否则「先错后对」会被算成
+          一次错误，而这正是用户重做一次就想修掉的东西。
+        - 限本笔记本 + 本用户：跨笔记本的同一节课内容不同（`files` 按 sha256 去重，但节
+          边界跟切法走），跨用户没有意义。
+        - 只统计**本次勾选的文件**：否则会拿另一门课的错误率来排这节课的节。
+
+        为什么不建 `section_mastery` 表：项目规矩是「能推导的不落列」。这张聚合一屏能看
+        完（题数上限 50/套），现算来得及；建表就要处理「做题时更新」「删卡时回滚」「历史
+        口径变化」三件事，全是新 bug 面。
+
+        返回 `{(file_id, section_idx): {"attempted", "wrong", "heading_path"}}`。样本量
+        门槛（`MIN_WEAKNESS_ATTEMPTS`）不在这里判：排序规则与门槛放在同一个纯函数里，
+        冷启动与"样本不足"才是同一段代码。
+        """
+        if not file_ids:
+            return {}
+        sql = """
+            WITH latest AS (
+                SELECT DISTINCT ON (h.quiz_id) h.quiz_id, h.is_correct
+                  FROM user_quiz_history h
+                 WHERE h.user_id = :user_id
+                   AND h.notebook_id = :notebook_id
+                 ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
+            )
+            SELECT kp.file_id::text                AS file_id,
+                   kp.section_idx                  AS section_idx,
+                   MAX(kp.chapter)                 AS heading_path,
+                   COUNT(*)                        AS attempted,
+                   COUNT(*) FILTER (WHERE NOT l.is_correct) AS wrong
+              FROM latest l
+              JOIN quizzes q ON q.id = l.quiz_id
+              JOIN quiz_set_knowledge_points kp ON kp.id = q.knowledge_point_id
+             WHERE kp.section_idx IS NOT NULL
+               AND kp.file_id = ANY(CAST(:file_ids AS uuid[]))
+             GROUP BY kp.file_id, kp.section_idx
+        """
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(sql),
+                    {
+                        "user_id": user_id,
+                        "notebook_id": uuid.UUID(str(notebook_id)),
+                        "file_ids": list(file_ids),
+                    },
+                )
+            ).mappings().all()
+        stats = {
+            (row["file_id"], int(row["section_idx"])): {
+                "attempted": int(row["attempted"]),
+                "wrong": int(row["wrong"]),
+                "heading_path": row["heading_path"],
+            }
+            for row in rows
+        }
+        # 只把「够格算薄弱」的节交出去：调用方拿到的这份名单就是它要用的那一份，
+        # 不需要再记一次 MIN_WEAKNESS_ATTEMPTS（判定见 `_qualifies_as_weak`）
+        return {key: info for key, info in stats.items() if _qualifies_as_weak(info)}
+
     # ------------------------------------------------------------------
     # 3. 知识点：提炼、落库、复用
     # ------------------------------------------------------------------
@@ -1641,6 +1721,8 @@ class QuizGenerationService:
                 return await self._prepare_from_units(
                     set_id=set_id,
                     notebook_id=notebook_id,
+                    user_id=user_id,
+                    file_ids=file_ids,
                     units=units,
                     count=count,
                     topic=topic,
@@ -1653,6 +1735,8 @@ class QuizGenerationService:
                 return await self._prepare_from_units(
                     set_id=set_id,
                     notebook_id=notebook_id,
+                    user_id=user_id,
+                    file_ids=file_ids,
                     units=sections,
                     count=count,
                     topic=topic,
@@ -1674,15 +1758,26 @@ class QuizGenerationService:
         *,
         set_id: str,
         notebook_id: str,
+        user_id: str,
+        file_ids: list[str],
         units: list[dict],
         count: int,
         topic: str | None,
         mode: str,
         source: str,
     ) -> dict:
-        """按节（或按页）出题：配额 → 只取入选单元的证据 → 只补缺的知识点 → 排题。"""
+        """按节（或按页）出题：配额 → 只取入选单元的证据 → 只补缺的知识点 → 排题。
+
+        薄弱节只在**节**这条路上参与（`mode == "section"`）：试卷的页级薄弱点留给 Q2，
+        而拿 `page` 偷偷当 `section_idx` 是两个语义（§7.5）。
+        """
         used_sections = await self._section_usage(set_id)
-        quotas = _plan_section_quotas(units, count, used_sections)
+        weak_sections: dict[tuple[str, int], dict] = {}
+        if mode == "section":
+            weak_sections = await self._weak_sections(
+                notebook_id=notebook_id, user_id=user_id, file_ids=file_ids
+            )
+        quotas = _plan_section_quotas(units, count, used_sections, weak_sections)
         if not quotas:
             logger.warning(
                 "quiz_sections_exhausted", set_id=str(set_id), units=len(units)
