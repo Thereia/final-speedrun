@@ -224,8 +224,6 @@ class QuizGenerationWorker:
             "quiz_set_claimed",
             set_id=str(set_id),
             lease_token=claim["lease_token"],
-            generated=claim["generated_count"] or 0,
-            requested=claim["requested_count"],
         )
         await self._pipeline(claim)
 

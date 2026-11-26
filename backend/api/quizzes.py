@@ -379,6 +379,8 @@ async def get_generation_job_status(
             progress=JobProgress(
                 total=data["requested_count"],
                 completed=data["generated_count"],
+                # `failed` 是「这一次跑失败了几道」，不是「还差几道」（R3 §4.2）：
+                # 缺额看 `completed / total` 与 `error_message`，两者不许互相冒充。
                 failed=data["failed_count"],
             ),
             quizzes=[

@@ -1646,15 +1646,6 @@ def _json_or_none(value: object):
     return json.dumps(value, ensure_ascii=False)
 
 
-def _is_missing_set(exc: IntegrityError) -> bool:
-    """这条 IntegrityError 是不是「套卡没了」（quizzes_set_id_fkey）。
-
-    只认这一个约束名：别的约束违例是真 bug，不能一起糊成 404。
-    """
-    original = exc.orig if exc.orig is not None else exc
-    return "quizzes_set_id_fkey" in str(original)
-
-
 def _optional_uuid(value: object) -> uuid.UUID | None:
     """能转成 UUID 就转，转不了就给 None（不让一个坏 id 把整道题写废）。"""
     if value in (None, ""):

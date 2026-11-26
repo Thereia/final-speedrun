@@ -100,7 +100,6 @@ _WRITABLE_FIELDS = frozenset(
         "title",
         "difficulty",
         "source",
-        "requested_count",
         "generated_count",
         "failed_count",
         "error_message",
@@ -109,6 +108,10 @@ _WRITABLE_FIELDS = frozenset(
         "completed_at",
         # heartbeat_at 不在这里：它只由 renew_leases 写（心跳循环）。删掉这个入口
         # 就是「心跳与管线解耦」的结构保障——管线想顺手刷一下也写不进去。
+        #
+        # requested_count 也不在这里（R3）：`0 … requested_count-1` 是所有槽位的
+        # 上界，是硬不变量。改了它，位置要么越界要么凭空多出空位——删掉那个入口，
+        # 而不是在旁边加一句「请勿修改」。
     }
 )
 
@@ -337,6 +340,10 @@ class QuizSetService:
                        started_at = COALESCE(started_at, now()),
                        error_message = NULL,
                        manual_next_visible_at = NULL,
+                       -- 「这一次跑失败了几道」只在这一次跑里数：不归零的话，一张 5 道
+                       -- 的卡重试两轮各失败 2 次会显示「4 道失败」。缺额不在这里，
+                       -- 它由卡片上的「已生成 x/y」与 error_message 表达（§4.2）。
+                       failed_count = 0,
                        auto_retries_used = CASE WHEN status = 'failed'
                                                 THEN auto_retries_used + 1
                                                 ELSE auto_retries_used END
@@ -344,7 +351,7 @@ class QuizSetService:
                    AND status = ANY(:claimable)
                    AND COALESCE(manual_next_visible_at, next_visible_at, '-infinity'::timestamptz) <= now()
                    AND (status <> 'failed' OR auto_retries_used < :auto_retry_limit)
-                RETURNING id, lease_token, requested_count, generated_count
+                RETURNING id, lease_token
                 """,
                 {
                     "set_id": self._parse_uuid(set_id, "试题集不存在"),
@@ -387,6 +394,7 @@ class QuizSetService:
                        started_at = COALESCE(q.started_at, now()),
                        error_message = NULL,
                        manual_next_visible_at = NULL,
+                       failed_count = 0,
                        auto_retries_used = CASE WHEN q.status = 'failed'
                                                 THEN q.auto_retries_used + 1
                                                 ELSE q.auto_retries_used END
@@ -400,7 +408,7 @@ class QuizSetService:
                            FOR UPDATE SKIP LOCKED
                        ) AS c
                  WHERE q.id = c.id
-                RETURNING q.id, q.lease_token, q.requested_count, q.generated_count
+                RETURNING q.id, q.lease_token
                 """,
                 {
                     "owner": owner,
@@ -996,12 +1004,15 @@ class QuizSetService:
 
 
 def _claim_row(row: dict) -> dict:
-    """认领 SQL 的 RETURNING 行 → worker 用的形状（id 转字符串，其余原样）。"""
+    """认领 SQL 的 RETURNING 行 → worker 用的形状（id 转字符串，其余原样）。
+
+    只回 `id` 与 `lease_token`：缺额来自空位（`free_slots`），`requested_count` 与
+    `generated_count` 从认领那一刻带回来就是第二个口径，而且 `generated_count` 本来
+    就可能是陈旧的。少一个字段，少一条能漂的路。
+    """
     return {
         "id": str(row["id"]),
         "lease_token": row["lease_token"],
-        "requested_count": row["requested_count"],
-        "generated_count": row["generated_count"],
     }
 
 

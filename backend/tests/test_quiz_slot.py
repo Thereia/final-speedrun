@@ -577,6 +577,45 @@ async def test_fail_quietly_derives_status_and_skips_auto_retry():
 
 
 # --------------------------------------------------------------------------
+# §8.1 用例 4（改前红）：failed_count 不跨认领累积
+# --------------------------------------------------------------------------
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_failed_count_resets_on_claim():
+    """`failed_count` 只数「这一次跑失败了几道」，认领时归零。
+
+    改前它跨认领累积：一张 5 道的卡重试两轮各失败 2 次会显示「4 道失败」。
+    缺额不塞进这个数（那是 `已生成 x/y` 与 `error_message` 的事）。
+    """
+    user = unique_user("t_qs_reset")
+    async with make_db() as db:
+        try:
+            sets = QuizSetService(session_factory=db)
+            set_id = await _set(
+                db, sets, await _notebook(db, user), user, requested_count=1
+            )
+            token = await _claim(sets, set_id)
+            await sets.finish(set_id, lease_token=token)
+            assert await _status(db, set_id) == QUIZ_SET_FAILED
+            await _patch_counts(db, set_id, failed_count=4)
+
+            claim = await sets.claim(
+                set_id, owner="test:2:bbbbbbbb", lease_seconds=60, auto_retry_limit=1
+            )
+            assert claim is not None
+
+            assert await fetch_scalar(
+                db,
+                "SELECT failed_count FROM quiz_sets WHERE id = :id",
+                {"id": uuid.UUID(set_id)},
+            ) == 0
+        finally:
+            await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
 # §8.1 用例 9：列表不 N+1
 # --------------------------------------------------------------------------
 
