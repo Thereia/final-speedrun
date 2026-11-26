@@ -181,6 +181,12 @@ class TurnRunner:
         """
         state = state_builder(prepared)
         started_at = self._clock()
+        # 本轮总闸写进状态，让节点能把「这次模型调用的上界」算出来。
+        #
+        # 为什么不直接用 started_at：它是可注入时钟（默认 perf_counter），与
+        # llm.policy 的 deadline 域（time.monotonic）不是同一个基准，两个域的绝对
+        # 时刻相减没有意义。这里只借 total_timeout 这个时长，时刻自己取 monotonic。
+        state["turn_deadline_at"] = time.monotonic() + self._total_timeout
 
         final_state: dict = {}
         answer_parts: list[str] = []

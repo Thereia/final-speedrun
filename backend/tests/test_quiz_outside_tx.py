@@ -106,7 +106,8 @@ class _BlockingChat:
         self._lock = threading.Lock()
 
     def text_with_finish_reason(
-        self, messages, *, session_id=None, temperature=None, max_tokens=None
+        self, messages, *, session_id=None, temperature=None, max_tokens=None,
+        deadline_at=None, stage=None
     ):
         with self._lock:
             self.calls += 1
@@ -126,7 +127,8 @@ class _SignallingChat:
         self._lock = threading.Lock()
 
     def text_with_finish_reason(
-        self, messages, *, session_id=None, temperature=None, max_tokens=None
+        self, messages, *, session_id=None, temperature=None, max_tokens=None,
+        deadline_at=None, stage=None
     ):
         with self._lock:
             self.calls += 1

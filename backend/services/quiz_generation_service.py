@@ -149,8 +149,24 @@ def _glm_verify_client():
 
 # 一次难度校验的时间预算（秒）。校验只回一个单词，正常 1~3 秒；60s 是给慢网关的
 # 余量，超过就是上游出了问题，不该让一道题把整张卡的预算吃光。
-# 真正的「单题总预算」属于任务编排（R2 的 step_deadline），这里只兜单次调用。
+# 这是一次外部调用的上界；「单题总预算」见 _QUIZ_STEP_BUDGET_S。
 _GLM_VERIFY_BUDGET_S = 60.0
+
+# 一次出题调用的预算（秒）：真链路 40.5s 出 2 题（ROADMAP.md:16）⇒ 单题 ~20s，
+# 而 max_tokens=32000 是「思考 + 正文」共享，慢网关上的推理模型单次可能 90s+。
+# 不取 60：那会把慢网关上的正常调用判死。
+_QUIZ_LLM_BUDGET_S = 150.0
+
+# 一道题的总闸（秒）：外层 3 次 × 内层 2 次 = 最多 6 次调用。
+# 540 就是 R2 §1.3 押后的 step_deadline，且必须 < 600s 租约（workers 的 lease）：
+# 等于租约本身会让两个进程的边界重合，启动扫描会先判 interrupted。
+# 这个数只在标记阶段（评审 R13）：等 c1 的 P99 回来再定。
+_QUIZ_STEP_BUDGET_S = 540.0
+
+# 一次知识点提炼的预算（秒）：每张套卡一次，与单题的 540s 总闸不共享。
+# 输入大（5 段 × 1500 字）、输出极短（每片段 ≤2 个点）：超 120s 说明网关在排
+# 长思考，而降级路径已经就位（prepare_quiz_sources 的 except），早失败比晚失败便宜。
+_EXTRACT_BUDGET_S = 120.0
 
 # 沿用改造前的 temperature 0.7
 _GENERATION_TEMPERATURE = 0.7
@@ -668,12 +684,14 @@ class QuizGenerationService:
         stage: str,
         session_id: str | None,
         temperature: float,
+        deadline_at: float,
         budget: int = _LLM_MAX_TOKENS,
     ) -> dict:
         """调一次模型并解析 JSON；不成的话**同一个预算再试一次**，然后交给上层降级。
 
         预算一次给够（32000，见 `_LLM_MAX_TOKENS`），这里不玩「翻倍」那一套：
         重试的唯一理由是网关偶发（正文为空、回了一半就断），不是钱不够。
+        时间预算（`deadline_at`）两次尝试共用：它就是调用方说的「这一小步最多多久」。
 
         每次调用都记一条 `quiz_llm_call`（stage / 预算 / finish_reason / 正文长度 /
         耗时）：没有这几个数字，「又截断了」「是不是慢网关」只能靠猜。
@@ -687,6 +705,8 @@ class QuizGenerationService:
                 session_id=session_id,
                 temperature=temperature,
                 max_tokens=budget,
+                deadline_at=deadline_at,
+                stage=stage,
             )
             logger.info(
                 "quiz_llm_call",
@@ -963,6 +983,7 @@ class QuizGenerationService:
                     session_id=f"quiz-{set_id}",
                     topic=topic,
                     session_context=context,
+                    deadline_at=time.monotonic() + _EXTRACT_BUDGET_S,
                 )
             except (ValidationError, UpstreamError, DeadlineExceeded) as exc:
                 # 三个都要接住：模型回了不成形的 JSON（ValidationError）、网关 429/5xx
@@ -1046,6 +1067,7 @@ class QuizGenerationService:
         session_id: str | None,
         topic: str | None,
         session_context: str | None,
+        deadline_at: float,
     ) -> list[dict]:
         """让模型从样本里提炼知识点，并收口成可落库的行（§3.2）。"""
         prompt = _render_extraction_prompt(
@@ -1056,6 +1078,7 @@ class QuizGenerationService:
             stage="knowledge_points",
             session_id=session_id,
             temperature=_EXTRACTION_TEMPERATURE,
+            deadline_at=deadline_at,
         )
         if not isinstance(payload, dict):
             # 模型偶尔回一个数组（只看 {"knowledge_points": [...]} 的内部那层）
@@ -1216,6 +1239,9 @@ class QuizGenerationService:
 
         # 重试期间沿用同一个会话标识：换标识等于换会话，网关侧复用会断
         session_id = _quiz_session_id(set_id, difficulty, session_id)
+        # 这道题的总闸：3 次外层重试共用它，每次调用再各自被 150s 压一次。
+        # 它在重试循环之外算一次，否则「3 次重试」等于把上界乘 3。
+        step_deadline_at = time.monotonic() + _QUIZ_STEP_BUDGET_S
 
         for attempt in range(max_retries):
             try:
@@ -1227,6 +1253,7 @@ class QuizGenerationService:
                     session_id=session_id,
                     knowledge_point=knowledge_point,
                     avoid_questions=avoid_questions,
+                    step_deadline_at=step_deadline_at,
                 )
                 logger.info(
                     "quiz_generated",
@@ -1308,12 +1335,15 @@ class QuizGenerationService:
         session_id: str | None = None,
         knowledge_point: dict | None = None,
         avoid_questions: list[str] | None = None,
+        step_deadline_at: float | None = None,
     ) -> dict:
         """调用 LLM 生成题目。
 
         evidence 见 _evidence_items：给了就按材料出题，不给就凭常识出题。
         knowledge_point 给了就是「这一题只考它」；avoid_questions 用来防重复。
         session_id 见 _quiz_session_id：端点要会话头时靠它路由，None 则不带。
+        step_deadline_at 是这道题的**总闸**（3 次外层重试共用）；本次调用自己只拿
+        `_QUIZ_LLM_BUDGET_S`，两者取小。
 
         Returns:
             {
@@ -1333,11 +1363,18 @@ class QuizGenerationService:
 
         # 端点 / 模型 / 私有请求头全部来自配置，与问答链路共用同一个客户端：
         # 换模型只改 Settings，不在出题这里维护第二套地址与密钥。
+        now = time.monotonic()
+        deadline_at = (
+            min(step_deadline_at, now + _QUIZ_LLM_BUDGET_S)
+            if step_deadline_at is not None
+            else now + _QUIZ_LLM_BUDGET_S
+        )
         return await self._ask_json(
             prompt,
             stage="quiz",
             session_id=session_id,
             temperature=_GENERATION_TEMPERATURE,
+            deadline_at=deadline_at,
         )
 
     async def _verify_difficulty_by_glm(

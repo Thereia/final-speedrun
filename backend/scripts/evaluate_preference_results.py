@@ -19,6 +19,7 @@
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -28,6 +29,9 @@ from config import get_chat_client
 import structlog
 
 logger = structlog.get_logger()
+
+# 一次评分调用的预算（秒）：脚本也是「客户端的使用者」，同样要给出上界
+SCORE_BUDGET_S = 120.0
 
 RESULTS_DIR = Path(__file__).parent / "results"
 DOCS_DIR = Path(__file__).parent.parent.parent / "docs"
@@ -106,6 +110,8 @@ async def evaluate_pair(
         result = client.json(
             [{"role": "user", "content": prompt}],
             session_id=f"eval-{case_id}",
+            deadline_at=time.monotonic() + SCORE_BUDGET_S,
+            stage="prefs_eval",
         )
         
         # 验证格式

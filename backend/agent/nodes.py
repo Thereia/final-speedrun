@@ -16,6 +16,7 @@ import asyncio
 import functools
 import json
 import re
+import time
 from typing import Any
 
 from langchain_core.messages import AIMessage
@@ -27,13 +28,20 @@ from agent.state import AgentState
 from parsers.ingestion import FileIngestionService
 from preferences.snapshot import build_snapshot
 from tools import learning_tools
-from config import get_chat_client
+from config import get_chat_client, get_settings
 import structlog
 
 logger = structlog.get_logger()
 
 _llm = get_chat_client()
 _ingestion = FileIngestionService()
+
+# 单次流式调用的预算（秒）。整轮总闸仍是 chat_total_timeout_s（240s）。
+# 210 要覆盖的是「正文 + 最多 MAX_TOOL_ROUNDS 轮工具往返 + 每轮工具内部的子调用」：
+# 单个流内最多 3 轮工具（MAX_TOOL_ROUNDS），每次加工工具本身是一次完整模型调用、
+# 上限 TOOL_TIMEOUT_S=60s，留给工具轮与收尾 30s——保守取值。真实 P99 靠
+# llm.policy 的观测记录回填（docs/spec-r15-unified-model-calls.md §4 末段）。
+CHAT_STREAM_BUDGET_S = 210.0
 
 # LangChain 消息类型 → OpenAI 兼容协议的 role
 _OPENAI_ROLE = {
@@ -48,6 +56,18 @@ def _emit(writer: StreamWriter | None, event: dict[str, Any]) -> None:
     """写一帧事件；没有 writer（直接调节点/一次性 JSON 路径）时丢弃。"""
     if writer is not None:
         writer(event)
+
+
+def _deadline_at(state: AgentState, budget_s: float) -> float:
+    """这一层能等到的最晚时刻：本次调用的预算与本轮总闸取小。
+
+    `turn_deadline_at` 由 TurnRunner 在开跑时写进状态（`time.monotonic()` 域）。
+    手搭状态的单测没有这个字段，退回「就按本次预算算」——预算的表达者仍然是
+    调用方，客户端只负责不越过它。
+    """
+    now = time.monotonic()
+    turn_deadline = state.get("turn_deadline_at") or now + budget_s
+    return min(turn_deadline, now + budget_s)
 
 
 # ──────────────────────────────────────────────
@@ -370,7 +390,16 @@ async def compose_response(
     messages = _build_messages(state, evidence)
     tools = [] if state.get("force_final") else CHAT_TOOL_SPECS
     stream = _llm.stream_with_tools(
-        messages, tools, session_id=state["notebook_id"]
+        messages,
+        tools,
+        session_id=state["notebook_id"],
+        # 两个都是「最晚到什么时候」：整段预算 210s，首字 90s（与 runner 的首字闸
+        # 同一个配置值，两边取的都是绝对时刻，不会互相等）
+        deadline_at=_deadline_at(state, CHAT_STREAM_BUDGET_S),
+        first_token_deadline_at=_deadline_at(
+            state, get_settings().chat_first_token_timeout_s
+        ),
+        stage="chat_stream",
     )
     iterator = iter(stream)
     sentinel = object()

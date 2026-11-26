@@ -1,4 +1,4 @@
-from typing import TypedDict, Annotated, Literal
+from typing import TypedDict, Annotated, Literal, NotRequired
 from langgraph.graph.message import add_messages
 
 
@@ -19,6 +19,12 @@ class AgentState(TypedDict):
 
     # 本轮对话所属的笔记本（检索范围 + 消息持久化的归属，两者现在是同一个 id）
     notebook_id: str
+
+    # 本轮的总闸：`time.monotonic()` 域的绝对时刻，由 TurnRunner 在开跑时写入。
+    # 节点用它和「本次调用的预算」取小，得到模型调用的 deadline_at。
+    # NotRequired：状态还有手工搭出来的调用方（单测、重放脚本），没有这一项时
+    # 节点按「就按本次预算算」处理，不该逼所有构造点都填。
+    turn_deadline_at: NotRequired[float]
 
     # 学习路径：A 理解驱动 / B 应试驱动 / C 日常学习
     learning_path: Literal["A", "B", "C"]

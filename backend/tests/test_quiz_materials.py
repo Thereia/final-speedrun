@@ -16,6 +16,7 @@ LLM 全部在进程里替掉：问答客户端换成脚本化替身（第 1 次�
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from types import SimpleNamespace
 
@@ -186,7 +187,8 @@ class _ScriptedChat:
         self._script = script
 
     def text_with_finish_reason(
-        self, messages, *, session_id=None, temperature=None, max_tokens=None
+        self, messages, *, session_id=None, temperature=None, max_tokens=None,
+        deadline_at=None, stage=None
     ):
         self.calls.append(
             {
@@ -820,7 +822,8 @@ async def test_truncated_generation_is_logged_apart(monkeypatch, capfd):
             self.max_tokens: list[int] = []
 
         def text_with_finish_reason(
-            self, messages, *, session_id=None, temperature=None, max_tokens=None
+            self, messages, *, session_id=None, temperature=None, max_tokens=None,
+            deadline_at=None, stage=None
         ):
             self.max_tokens.append(max_tokens)
             return "", "length"
@@ -1148,7 +1151,8 @@ async def test_empty_content_retries_once_on_the_same_budget(monkeypatch):
             self.reasons: list[str] = []
 
         def text_with_finish_reason(
-            self, messages, *, session_id=None, temperature=None, max_tokens=None
+            self, messages, *, session_id=None, temperature=None, max_tokens=None,
+            deadline_at=None, stage=None
         ):
             self.max_tokens.append(max_tokens)
             content, reason = self._script[min(len(self.max_tokens), len(self._script)) - 1]
@@ -1159,7 +1163,11 @@ async def test_empty_content_retries_once_on_the_same_budget(monkeypatch):
     chat = _Chat([("", "length"), (QUIZ_JSON, "stop")])
     monkeypatch.setattr(module, "get_chat_client", lambda: chat)
     payload = await module.QuizGenerationService()._ask_json(
-        "prompt", stage="quiz", session_id=None, temperature=0.7
+        "prompt",
+        stage="quiz",
+        session_id=None,
+        temperature=0.7,
+        deadline_at=time.monotonic() + 10,
     )
     assert payload["question"].startswith("LR(1)")
     assert chat.max_tokens == [32000, 32000]  # 预算不变，不是翻倍
@@ -1172,9 +1180,52 @@ async def test_empty_content_retries_once_on_the_same_budget(monkeypatch):
     monkeypatch.setattr(module, "get_chat_client", lambda: chat)
     with pytest.raises(ValidationError):
         await module.QuizGenerationService()._ask_json(
-            "prompt", stage="knowledge_points", session_id=None, temperature=0.3
+            "prompt",
+            stage="knowledge_points",
+            session_id=None,
+            temperature=0.3,
+            deadline_at=time.monotonic() + 10,
         )
     assert chat.max_tokens == [32000, 32000]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_quiz_call_gets_the_single_and_step_budgets(monkeypatch):
+    """出题一次调用 150s；单题总闸更紧时按总闸算（3 次重试共用同一个闸）。
+
+    改前这两层都没有参数，客户端只有一个 300s 的 SDK 读超时；出题单道的最坏耗时
+    是 3×2×3×300s = 5400s（R2 §1.3 与 audit-agent-fallbacks.md §2.2 各推过一次）。
+    """
+    recorded: list[dict] = []
+
+    class _Chat:
+        def text_with_finish_reason(
+            self,
+            messages,
+            *,
+            session_id=None,
+            temperature=None,
+            max_tokens=None,
+            deadline_at=None,
+            stage=None,
+        ):
+            recorded.append({"deadline_at": deadline_at, "stage": stage})
+            return QUIZ_JSON, "stop"
+
+    monkeypatch.setattr(module, "get_chat_client", lambda: _Chat())
+    service = module.QuizGenerationService()
+
+    before = time.monotonic()
+    await service._generate_quiz_by_llm(difficulty="medium")
+    assert recorded[0]["stage"] == "quiz"
+    assert 0 < recorded[0]["deadline_at"] - before <= module._QUIZ_LLM_BUDGET_S + 1
+
+    before = time.monotonic()
+    await service._generate_quiz_by_llm(
+        difficulty="medium", step_deadline_at=before + 20
+    )
+    assert recorded[1]["deadline_at"] - before <= 20.5, "总闸更紧时要被它压住"
 
 
 @pytest.mark.unit

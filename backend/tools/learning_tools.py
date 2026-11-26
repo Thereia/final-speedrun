@@ -1,10 +1,17 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
+import time
 
 from langchain_core.tools import tool
 from config import get_chat_client
 
 _llm = get_chat_client()
+
+# 一次加工工具的模型调用预算（秒）。外层 `asyncio.wait_for` 是 60s
+# （agent/nodes.py 的 TOOL_TIMEOUT_S）；取 50 是为了让客户端先到点：
+# 相等会让 wait_for 先抛出 CancelledError→TimeoutError，客户端写好的「谁的调用、
+# 试了几次」就白写了，而且被取消的 to_thread 线程还在跑。
+TOOL_LLM_BUDGET_S = 50.0
 
 # 当前轮次所属的会话 id。
 #
@@ -50,7 +57,10 @@ def _call_llm(prompt: str) -> str:
         "要求：只依据上面的资料片段；片段里没写的直接说「资料未覆盖」，不要用常识补。"
     )
     return _llm.text(
-        [{"role": "user", "content": prompt}], session_id=_session_id.get()
+        [{"role": "user", "content": prompt}],
+        session_id=_session_id.get(),
+        deadline_at=time.monotonic() + TOOL_LLM_BUDGET_S,
+        stage="tool",
     )
 
 
