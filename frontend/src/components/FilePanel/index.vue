@@ -159,7 +159,7 @@ function taskRole(task: UploadTask): 'alert' | undefined {
           <div class="file-panel__menu">
             <button type="button" class="file-panel__menu-item" @click="chooseUpload('material')">
               <span>上传课件</span>
-              <small>PDF / DOCX · 切块并向量化，参与检索</small>
+              <small>PDF / DOCX / MD / TXT · 切块并向量化，参与检索</small>
             </button>
             <button type="button" class="file-panel__menu-item" @click="chooseUpload('exam')">
               <span>上传试卷 / 作业</span>
@@ -173,7 +173,7 @@ function taskRole(task: UploadTask): 'alert' | undefined {
         ref="fileInputRef"
         class="file-panel__input"
         type="file"
-        accept=".pdf,.docx"
+        accept=".pdf,.docx,.md,.markdown,.txt"
         multiple
         @change="onFileChange"
       />

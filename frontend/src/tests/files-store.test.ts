@@ -118,14 +118,27 @@ describe('files store', () => {
 
     const store = useFilesStore()
     const tasks = await store.uploadMany('nb-1', [
-      new File(['a'], 'notes.txt'),
+      new File(['a'], 'notes.rtf'),
       new File(['b'], 'b.docx'),
     ])
 
     expect(filesApi.uploadNotebookFile).toHaveBeenCalledTimes(1)
     expect(tasks[0]?.status).toBe('failed')
-    expect(tasks[0]?.message).toContain('只支持 PDF 和 DOCX 格式')
+    expect(tasks[0]?.message).toContain('只支持 PDF、DOCX、Markdown')
     expect(tasks[1]?.status).toBe('success')
+  })
+
+  it('.md / .txt 现在会真的发给后端（无结构也要能进知识库）', async () => {
+    filesApi.uploadNotebookFile.mockResolvedValue(uploaded('f-1', 'notes.md'))
+
+    const store = useFilesStore()
+    const tasks = await store.uploadMany('nb-1', [
+      new File(['a'], 'notes.md'),
+      new File(['b'], 'notes.txt'),
+    ])
+
+    expect(filesApi.uploadNotebookFile).toHaveBeenCalledTimes(2)
+    expect(tasks.map((task) => task.status)).toEqual(['success', 'success'])
   })
 
   it('PPT 拒绝时给出「另存为 PDF」的下一步', async () => {

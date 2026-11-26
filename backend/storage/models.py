@@ -7,6 +7,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -138,7 +139,7 @@ class DocumentFile(Base):
     user_id = Column(String(255), nullable=False)
     sha256 = Column(String(64), nullable=False)
     original_filename = Column(String(500), nullable=False)
-    doc_type = Column(String(20), nullable=False)  # pdf / docx
+    doc_type = Column(String(20), nullable=False)  # pdf / docx / md / markdown / txt
     # 用途：material = 课件（切块 + 向量化）；exam = 试卷/作业（按页存原文，不向量化）
     # server_default 不能省：migrations/010 加列时带了 DEFAULT 'material'，走迁移的
     # 老库有库级默认值，走 create_all 的新库没有。少了它，任何裸 SQL 插 files
@@ -148,6 +149,15 @@ class DocumentFile(Base):
     )
     file_path = Column(String(1000), nullable=False)
     size = Column(BigInteger, nullable=False)
+    # 切法版本：1 = 老参数（800/100/300、任意切点），2 = 结构化切分（400/0/120、标点对齐）。
+    # server_default 不能省，理由同 category：老库走迁移 021 拿到的是库级默认值 1，
+    # 新库走 create_all 拿的是这里的 server_default，两边必须都是 1。
+    chunker_version = Column(
+        SmallInteger, nullable=False, default=1, server_default="1"
+    )
+    # 结构从哪来：heading（Markdown 的 #）/ outline（DOCX 的 w:outlineLvl）/ none。
+    # NULL 表示「这份文件没做过结构提取」（迁移 021 之前的老数据），与 none 不同。
+    structure_source = Column(String(16))
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (
@@ -187,6 +197,11 @@ class Chunk(Base):
     content = Column(Text, nullable=False)
     embedding = Column(Vector(2048))  # 智谱 embedding-3 维度
     page_number = Column(Integer)
+    # 这一块属于文件的第几节（0 起，按文档顺序）。NULL = 老数据或该格式没有结构。
+    section_idx = Column(Integer)
+    # 这一节的路径，例如 "第3章 词法分析 > 3.1 词法分析程序"。NULL = 同上。
+    # 它不进 embedding 文本（S1 只做切分，breadcrumb 拼进向量是 S3 的事）。
+    heading_path = Column(Text)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (Index("ix_chunks_file", "file_id"),)

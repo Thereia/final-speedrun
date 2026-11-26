@@ -19,7 +19,9 @@ export interface UploadTask {
   message: string
 }
 
-const ACCEPTED_SUFFIXES = ['.pdf', '.docx']
+// 与后端 services/file_service.py 的 SUPPORTED_SUFFIXES 一致。
+// 前端这份只用于「类型不对就别打后端」，真正的权威仍是后端白名单。
+const ACCEPTED_SUFFIXES = ['.pdf', '.docx', '.md', '.markdown', '.txt']
 /** PPT 单独给「怎么转」的指引：只回一句「不支持」用户没有下一步可做 */
 const PPT_SUFFIXES = ['.ppt', '.pptx']
 
@@ -83,7 +85,7 @@ export const useFilesStore = defineStore('files', () => {
   function unsupportedReason(suffix: string): string {
     return PPT_SUFFIXES.includes(suffix)
       ? '暂不支持 PPT。请先在 PowerPoint 里「另存为 PDF」再上传，这样才能正确解析文字与版式。'
-      : '只支持 PDF 和 DOCX 格式'
+      : '只支持 PDF、DOCX、Markdown（.md/.markdown）与 TXT 格式'
   }
 
   /** 上传/删除后重新拉笔记本详情，让左栏列表与后端一致 */

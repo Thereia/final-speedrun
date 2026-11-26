@@ -1,5 +1,7 @@
 from parsers.pdf_parser import PDFParser
 from parsers.docx_parser import DocxParser
+from parsers.markdown_parser import MarkdownParser
+from parsers.txt_parser import TxtParser
 from parsers.embedding import EmbeddingService
 from parsers.base import ParsedDocument
 from storage.database import get_session
@@ -65,6 +67,10 @@ class FileIngestionService:
         self._parsers = {
             "pdf": PDFParser(),
             "docx": DocxParser(),
+            # .md / .markdown 后缀不同但解析器相同；doc_type 仍按后缀写，查库时能看出来源
+            "md": MarkdownParser(),
+            "markdown": MarkdownParser(),
+            "txt": TxtParser(),
         }
 
     def _get_parser(self, doc_type: str):
@@ -109,7 +115,8 @@ class FileIngestionService:
                 "document_parse_failed", file=Path(file_path).name, error=str(exc)[:200]
             )
             raise ValidationError(
-                "文件无法解析，可能已损坏或格式不符（仅支持文本型 PDF 与 DOCX）"
+                "文件无法解析，可能已损坏或格式不符"
+                "（仅支持文本型 PDF、DOCX、Markdown 与 TXT）"
             ) from exc
 
         texts = [chunk.content for chunk in parsed.chunks]
@@ -144,6 +151,8 @@ class FileIngestionService:
                     category=category,
                     file_path=file_path,
                     size=size,
+                    chunker_version=parsed.chunker_version,
+                    structure_source=parsed.structure_source,
                 )
             )
             # 必须先 flush 出 files 行：Chunk 有外键指向 files，而两个 ORM 类之间
@@ -159,6 +168,8 @@ class FileIngestionService:
                         content=chunk.content,
                         embedding=embedding,
                         page_number=chunk.page_number,
+                        section_idx=chunk.section_idx,
+                        heading_path=chunk.heading_path,
                     )
                 )
 
@@ -169,6 +180,7 @@ class FileIngestionService:
             original_filename=original_filename,
             chunks=parsed.total_chunks,
             category=category,
+            structure_source=parsed.structure_source,
             sha256=sha256[:12],
         )
 

@@ -37,12 +37,18 @@ logger = structlog.get_logger()
 # 文件名上限：数据库列是 VARCHAR(500)，留余量取 200
 MAX_FILENAME_CHARS = 200
 
-SUPPORTED_SUFFIXES = {".pdf", ".docx"}
+# 上传白名单。Markdown 有格式自带的标题层级，TXT 没有结构但也要能进来——
+# 「没有结构」是终态分支，不是拒收理由。
+SUPPORTED_SUFFIXES = {".pdf", ".docx", ".md", ".markdown", ".txt"}
 
 # 下载接口按 doc_type 给 media_type：PDF 要 application/pdf 浏览器才会内联预览
 MEDIA_TYPES = {
     "pdf": "application/pdf",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    # 纯文本要带 charset，否则浏览器按系统默认编码解码，中文变乱码
+    "md": "text/markdown; charset=utf-8",
+    "markdown": "text/markdown; charset=utf-8",
+    "txt": "text/plain; charset=utf-8",
 }
 
 
@@ -93,7 +99,7 @@ class FileService:
         safe_name = Path(filename or "").name.strip()
         suffix = Path(safe_name).suffix.lower()
         if suffix not in SUPPORTED_SUFFIXES:
-            raise ValidationError("只支持 PDF 和 DOCX 格式")
+            raise ValidationError("只支持 PDF、DOCX、Markdown（.md/.markdown）与 TXT 格式")
         if not content:
             raise ValidationError("文件内容为空")
         # 数据库 original_filename 是 VARCHAR(500)，超长会让写库直接 500。
