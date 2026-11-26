@@ -332,8 +332,10 @@ class GenerationRun(Base):
 class QuizSet(Base):
     """试题集：一次出题产出的那张卡。
 
-    状态只有 services/quiz_set_service.py 的 transition() 一个写入点，别处不要碰
-    status 列——两个写入点正是旧 quiz_generation_job 出过的毛病。
+    `status` 只有 `services/quiz_set_service.py` 里的**四条写入 SQL** 能改
+    （`transition()`、`claim()` / `claim_next()`、`reclaim_expired()`、
+    `finish_satisfied()`），每条都带自己的守卫，都不接受无条件的
+    `WHERE id = :id`。别处直接写 status 正是旧 quiz_generation_job 出过的毛病。
     """
 
     __tablename__ = "quiz_sets"
@@ -376,9 +378,29 @@ class QuizSet(Base):
     )
     started_at = Column(DateTime(timezone=True))
     completed_at = Column(DateTime(timezone=True))
-    # 租约心跳：worker 每生成一道题就刷一次；超过 10 分钟没心跳的 running 由启动扫描
-    # 判成 interrupted（进程被杀时管线没机会写终态）
+    # 最后一次心跳的观测值。**不参与任何 WHERE**：判据只认 lease_expires_at。
+    # 留这一列是为了在库里直接看出「进程最后一次报活是什么时候」。
     heartbeat_at = Column(DateTime(timezone=True))
+    # ----- 认领与租约（migrations/019） ----------------------------------
+    # 认领这张卡的进程身份，格式 主机名:pid:8位随机。心跳用等值比较（不用 LIKE）：
+    # pid 会被复用，那 8 位随机串保证「重启后的同一个 pid」也匹配不上。
+    owner = Column(String(80))
+    # 认领代数：每次认领 +1，只在 SQL 里加（Python 先查后改就是丢失更新）。
+    # 它只做条件写（fencing），不用来定位、不用来统计。
+    lease_token = Column(BigInteger, nullable=False, default=0, server_default=text("0"))
+    # 租约到期时刻，唯一参与过期判定的列。NULL 一律按「无限久以前」读
+    # （COALESCE(lease_expires_at, '-infinity') < now()），否则老数据永久卡死。
+    lease_expires_at = Column(DateTime(timezone=True))
+    # lease_reclaims 只数「超租约回收」，不数用户重试；用户重试看 auto_retries_used。
+    # 它回答的是「这张卡把 worker 跑死过几次」，达到上限就交给用户手动重试。
+    lease_reclaims = Column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    # 自动退避的可见时刻（只有回收写）；NULL 当「一直可见」
+    next_visible_at = Column(DateTime(timezone=True))
+    # 用户手动触发的可见时刻（补全写、认领清），优先级高于 next_visible_at；
+    # 老数据 NULL 同样当「一直可见」
+    manual_next_visible_at = Column(DateTime(timezone=True))
 
     __table_args__ = (
         Index("ix_quiz_sets_notebook", "notebook_id"),

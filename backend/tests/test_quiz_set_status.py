@@ -50,7 +50,12 @@ def test_every_terminal_verdict_is_a_known_status():
 
 @pytest.mark.unit
 def test_allowed_transitions_match_the_spec_table():
-    """规格 §3 的迁移表逐条对齐；多一条就是偷偷放开了一条路径。"""
+    """规格 §3 的迁移表逐条对齐；多一条就是偷偷放开了一条路径。
+
+    R2 加了唯一一条新边 `running → pending`：只有收敛循环的「回收」用它
+    （租约过期、题没出够 → 放回待处理并退避），用户重试走的仍是
+    `partial/failed/interrupted → running`。
+    """
     assert QUIZ_SET_TRANSITIONS == frozenset(
         {
             (QUIZ_SET_PENDING, QUIZ_SET_RUNNING),
@@ -58,6 +63,7 @@ def test_allowed_transitions_match_the_spec_table():
             (QUIZ_SET_RUNNING, QUIZ_SET_PARTIAL),
             (QUIZ_SET_RUNNING, QUIZ_SET_FAILED),
             (QUIZ_SET_RUNNING, QUIZ_SET_INTERRUPTED),
+            (QUIZ_SET_RUNNING, QUIZ_SET_PENDING),
             (QUIZ_SET_FAILED, QUIZ_SET_RUNNING),
             (QUIZ_SET_PARTIAL, QUIZ_SET_RUNNING),
             (QUIZ_SET_INTERRUPTED, QUIZ_SET_RUNNING),

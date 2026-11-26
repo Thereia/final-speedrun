@@ -38,6 +38,24 @@ QUIZ_SET_STATUSES = (
 )
 
 # 规格 §3 的迁移表，逐条照抄。表外的组合一律拒绝（transition 返回 False）。
+#
+# (running, pending) 是 R2 新加的一条边：它只由收敛循环的「回收」使用
+# （`quiz_set_service.reclaim_expired()`，租约过期但题没出够 → 放回待处理，
+# 带退避）。别的路径不要拿它当「重试」用，用户重试走的是
+# (partial/failed/interrupted, running)。
+#
+# 改这张表之前先读一眼：`quiz_sets.status` 只有同一个模块里的四条写入 SQL 能改，
+# 每条都带自己的守卫判据，都不接受无条件的 `WHERE id = :id`：
+#
+# | 写入 SQL | 守卫 |
+# |---|---|
+# | `transition()`（业务与接口路径，含 finish / _fail_quietly） | status = ANY(前态) + 租约令牌 + 租约未过期（未传令牌时才不加令牌条件） |
+# | `claim()` / `claim_next()`（认领） | status = ANY(可认领) + 可见时间已到 + 自动重试额度未满 |
+# | `reclaim_expired()`（回收） | status='running' + 租约已过期（不带 owner、不带令牌） |
+# | `finish_satisfied()`（收尾） | status='running' + 租约已过期 + 产物已够数 |
+#
+# 令牌与过期时间的分工是故意的：令牌守卫「持有者自己的写」，过期时间守卫
+# 「收敛对没人续租的行动手」。收敛不知道令牌，要带就得先 SELECT 再写（先查后改）。
 QUIZ_SET_TRANSITIONS = frozenset(
     {
         (QUIZ_SET_PENDING, QUIZ_SET_RUNNING),
@@ -45,6 +63,7 @@ QUIZ_SET_TRANSITIONS = frozenset(
         (QUIZ_SET_RUNNING, QUIZ_SET_PARTIAL),
         (QUIZ_SET_RUNNING, QUIZ_SET_FAILED),
         (QUIZ_SET_RUNNING, QUIZ_SET_INTERRUPTED),
+        (QUIZ_SET_RUNNING, QUIZ_SET_PENDING),
         (QUIZ_SET_FAILED, QUIZ_SET_RUNNING),
         (QUIZ_SET_PARTIAL, QUIZ_SET_RUNNING),
         (QUIZ_SET_INTERRUPTED, QUIZ_SET_RUNNING),
@@ -52,7 +71,11 @@ QUIZ_SET_TRANSITIONS = frozenset(
 )
 
 # worker 接手时可以起的全部前态：接口/自动重试只负责排期，真正把状态推成 running
-# 的永远是 worker 那一次条件 UPDATE，重复排期就自然变成空操作。
+# 的永远是认领那一次条件 UPDATE，重复排期就自然变成空操作。
+#
+# 注意它**不等于**「收敛循环自动派发的范围」：自动派发只挑 pending 与「自动重试
+# 额度还没用完的 failed」（见 quiz_set_service.DISPATCHABLE_STATUSES）。partial 与
+# interrupted 只有用户点了「补全」才会被认领——它们的重跑要用户掏额度。
 QUIZ_SET_CLAIMABLE = (
     QUIZ_SET_PENDING,
     QUIZ_SET_FAILED,
