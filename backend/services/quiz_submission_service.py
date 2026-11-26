@@ -118,7 +118,9 @@ class QuizSubmissionService:
             # 判断答案对错：两侧走同一个归一化（剥选项前缀 / 全角转半角 / 去空白标点 /
             # casefold）。改成文本全等时，prompt 示例教的 `options: ["A) …"]` +
             # 裸 correct_answer 会让「选中正确选项」被判错——那是现在就能踩到的 bug。
-            correct_answer = quiz.correct_answer.strip()
+            # correct_answer 024 起可空（简答题可能没有标准答案串）：读侧兜空串，
+            # 不让 None.strip() 把整条提交打成 500。
+            correct_answer = (quiz.correct_answer or "").strip()
             user_answer_stripped = user_answer.strip()
             is_correct = normalize_answer(user_answer_stripped) == normalize_answer(
                 correct_answer
@@ -133,6 +135,9 @@ class QuizSubmissionService:
                     user_answer=user_answer,
                     correct_answer=correct_answer,
                     is_correct=is_correct,
+                    # 选择/填空是当场判的：这一行从来不会停留在未判态。Q4 的简答提交
+                    # 会显式写 'pending'，判完再回填 is_correct / judge_reason。
+                    judge_status="done",
                     time_spent_seconds=time_spent_seconds,
                     attempt_number=attempt_number,
                     created_at=datetime.now(timezone.utc),
@@ -177,6 +182,8 @@ class QuizSubmissionService:
         """查询用户的做题历史（带统计）。
 
         权限：只返回当前用户的记录，忽略查询参数中的 user_id（防止越权）。
+        口径：统计与列表都只认 `judge_status = 'done'` 的行；异步判卷的 `pending` /
+        `failed` 行没有对错，算进去会把正确率算低（用户明明做了，分母涨、分子不动）。
 
         Args:
             user_id: 当前用户（来自 JWT），用于权限检查
@@ -225,7 +232,11 @@ class QuizSubmissionService:
 
             # 统计（含按难度）和列表必须用同一组筛选条件，否则「按难度筛」时
             # 卡片和列表会对不上；所以筛选片段只拼一次，两处共用同一份 params。
-            filter_sql = ""
+            #
+            # 「已判」口径（024）拼进同一片段：`pending` / `failed` 的行既不是正确率的
+            # 分子也不是分母——一次作答在判出结果之前没有「做对没做对」这件事。列表与
+            # 分页 total 也走这一份，否则 total_attempts 会比列表长，前端按它翻页会翻空。
+            filter_sql = " AND h.judge_status = 'done'"
             params = {"user_id": user_id}
             if notebook_id:
                 filter_sql += " AND h.notebook_id = :notebook_id"
@@ -341,7 +352,9 @@ class QuizSubmissionService:
                     "difficulty": row["difficulty"],
                     "is_correct": row["is_correct"],
                     "user_answer": row["user_answer"],
-                    "correct_answer": row["correct_answer"],
+                    # 简答题可以没有标准答案串（024 放松了 NOT NULL）：回显空串而不是
+                    # null，响应模型里这一项是 str，null 会让整个历史接口 500
+                    "correct_answer": row["correct_answer"] or "",
                     "time_spent_seconds": row["time_spent_seconds"],
                     "attempt_number": row["attempt_number"],
                     "created_at": row["created_at"].isoformat() if row["created_at"] else None,

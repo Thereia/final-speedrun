@@ -1646,6 +1646,8 @@ class QuizGenerationService:
         - 限本笔记本 + 本用户：跨笔记本的同一节课内容不同（`files` 按 sha256 去重，但节
           边界跟切法走），跨用户没有意义。
         - 只统计**本次勾选的文件**：否则会拿另一门课的错误率来排这节课的节。
+        - 只算**已判**的行（`judge_status = 'done'`，024）：异步判卷的作答在判完之前
+          没有对错，算进来会让「没判」被当成「答错」，把错题复习引到没做错的节上。
 
         为什么不建 `section_mastery` 表：项目规矩是「能推导的不落列」。这张聚合一屏能看
         完（题数上限 50/套），现算来得及；建表就要处理「做题时更新」「删卡时回滚」「历史
@@ -1663,6 +1665,7 @@ class QuizGenerationService:
                   FROM user_quiz_history h
                  WHERE h.user_id = :user_id
                    AND h.notebook_id = :notebook_id
+                   AND h.judge_status = 'done'
                  ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
             )
             SELECT kp.file_id::text                AS file_id,

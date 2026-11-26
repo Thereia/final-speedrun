@@ -1206,6 +1206,10 @@ async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:
     的查询数随题数线性增长。这里是「每题最后一次作答」的唯一口径：`_set_stats`
     只是按题数它的结果，不再自己查库。排序按 created_at，同刻用 attempt_number
     兜底，保证「最后一次」是确定的那一条。
+
+    `judge_status = 'done'` 先过滤再取最后一次（024）：异步判卷的行没有对错，把它
+    算进 attempted 会让「已做 1 题、正确率 0%」凭空出现。过滤在 DISTINCT ON 之前，
+    所以「上次判完了、这次还没判」的题仍显示上一次的已判结果，判完自动变成新的那条。
     """
     rows = (
         await session.execute(
@@ -1220,6 +1224,7 @@ async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:
                     h.created_at
                 FROM user_quiz_history h
                 WHERE h.set_id = :set_id AND h.user_id = :user_id
+                  AND h.judge_status = 'done'
                 ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
                 """
             ),
@@ -1230,7 +1235,9 @@ async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:
     return {
         row["quiz_id"]: {
             "user_answer": row["user_answer"],
-            "correct_answer": row["correct_answer"],
+            # 简答题可以没有标准答案串（024 放松了 NOT NULL）：回显空串而不是 null，
+            # 响应模型里这一项是 str
+            "correct_answer": row["correct_answer"] or "",
             "is_correct": row["is_correct"],
             "attempt_number": row["attempt_number"],
             # created_at 是 NOT NULL 列（旧行也由 016 回填过），这里不设防御分支：
@@ -1252,6 +1259,9 @@ def _set_stats(quizzes: list[dict]) -> dict:
     - attempted：有 latest_attempt 的题数（按题去重，不是记录条数）
     - correct：latest_attempt 里 is_correct 为真的题数
     - accuracy：correct / attempted，一道没答时是 0.0
+
+    `pending` / `failed` 的行在 `_latest_attempts` 里就被过滤掉了，所以这里看不到
+    「已做但未判」的题，`latest["is_correct"]` 拿到的一定是真布尔，不用按 NULL 兜。
     """
     latests = [item["latest_attempt"] for item in quizzes]
     attempted = sum(1 for latest in latests if latest is not None)
