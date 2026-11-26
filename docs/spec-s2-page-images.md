@@ -31,14 +31,21 @@
 
 ## 3. 迁移 022（纯加法，可重复执行）
 
+> **评审后补：依赖必须锁版本。** 本单所有实测都在 `pymupdf 2.1`（MuPDF 1.28.6）上做的；
+> `requirements.txt` 现在是 `PyMuPDF>=1.24.0`，只设下限。代码是 `import pymupdf as fitz`（2.x 入口），
+> 按 1.24 理解去 pin 会直接 ImportError。**c0 先把 `requirements.txt` 锁成 `pymupdf>=2.1,<2.2`**，
+> 并统一三份文档的写法：包名 `pymupdf`、版本 `2.1`、引擎 `MuPDF 1.28.6`。
+
 ```sql
 -- 一张新表：PDF 页里的图（file_id + page_number + 页内序号 即主键）
 CREATE TABLE IF NOT EXISTS page_images (
     file_id      uuid    NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     page_number  integer NOT NULL,
     image_index  smallint NOT NULL,
-    width        smallint NOT NULL,   -- 缩略图像素宽
-    height       smallint NOT NULL,   -- 缩略图像素高
+    width        smallint NOT NULL,   -- 落盘图的像素宽（长边 >512 时是缩略后的）
+    height       smallint NOT NULL,   -- 落盘图的像素高（同上）
+    source_width  integer NOT NULL,   -- 源图像素宽（get_image_info 给的，未缩放）
+    source_height integer NOT NULL,   -- 源图像素高
     bytes        integer  NOT NULL,   -- 落盘字节数
     ext          varchar(10) NOT NULL, -- png / jpeg / jpx / jpg（落盘扩展名，原字节直存时会变）
     source       varchar(16) NOT NULL, -- page-bitmap / bitmap-region / vector-region
@@ -55,6 +62,9 @@ ALTER TABLE files ADD COLUMN IF NOT EXISTS image_extraction_version smallint;
 
 - **`image_extraction_version` 允许 NULL**，理由和 S1 的 `structure_source` 一样：「没抽过」与「抽过、这页就是没图」是两件事。少了它，老文件显示「0 张图」是在撒谎，读侧也没法区分「这份 441 页的书真没图」和「这份书没做过这件事」。
 - **不给 `page_images` 加 `id` 和 `created_at`**：自然键就是主键，没有别的地方按 id 取图；`created_at` 没有读侧，文件行本来就有时间。建表语句里的索引名与 `models.py` 的 `Index(...)` 必须逐字一致（老库走迁移、新库走 `create_all`，两条路要得到同一个名字）。
+- **为什么存 `source_width/source_height`**：评审指出 §8「将来凭 source/width/height 筛重抽」是空话——
+  `width/height` 存的是**缩略后**的尺寸（长边 >512 已被 clamp），源分辨率信息丢了，筛不出"哪些该重抽高清"。
+  加这两列是纯元数据、零渲染成本，把「重抽锚点」从空话变成真凭据。
 - **部署顺序**：先跑 022，再起新代码。`models.py` 里有的表/列、库里没有，任何 `SELECT page_images` / `SELECT files` 都会 `UndefinedTable` / `UndefinedColumn`；`create_all` 只补表不补列。
 
 用法（先备份，再执行）：
@@ -82,6 +92,13 @@ uploads/files/pages/{file_id}/7-1.png     ← 源像素 ≤512 的原字节直�
 
 1. `file_store_dir` 是**唯一可注入的落盘根**（`FileService`、`NotebookService` 都收它，测试全部注入 tmp_path）。`FileIngestionService` 今天不收它，本单给它加一个 `page_image_dir` 参数、默认 `FILE_STORE_DIR / "pages"`，测试注入同一棵树——图跟着它走，不会往仓库里写图，也不用给每个调用方再传一个根目录。
 2. `sweep_orphan_files` 遍历 `store.iterdir()` 时 `if not path.is_file(): continue`，目录天然跳过；`open_for_download` 的 `is_relative_to(root)` 判定也不受影响。
+
+> **评审必修（账户清空时会漏）：**「目录天然跳过」只保证*清扫不误删*，不保证*孤儿被清*。
+> `delete_orphaned_file` 现在只 `RETURNING file_path`（原 PDF），不返回 `pages/{file_id}/`；
+> 于是「落盘成功、写库失败」留下的图目录**永远扫不到**。c4 必须：
+> ① `delete_orphaned_file` 一并返回并删除 `pages/{file_id}/`；
+> ② 启动清扫递归扫 `pages/`，子目录名不是合法 `files.id` 就整目录删；
+> ③ 删文件（含账户注销级联删）时同样清图目录。
 3. 备份/迁移只有一个目录要管。
 
 目录名用 **`files.id`**，不是上传时的 uuid 文件名。`files` 表按 `(user_id, sha256, category)` 去重，落盘路径本来就已经是 `{file_id}` 了；探针 §4 记的第 3 章那份 8 个 uuid 副本会被去重成同一行，图只抽一次。
@@ -150,14 +167,23 @@ uploads/files/pages/{file_id}/7-1.png     ← 源像素 ≤512 的原字节直�
 | `get_images()` + `extract_image` + sha1 | 0.23ms/页 | 拿不到（0 xref） |
 | `get_image_info()`（不取 digest） | ~0ms | ~0ms |
 
-教材 441 页全走 digest 要白花 **10.9 秒**（v1 实测 pass1 10.86s），而它一页一张、张张不同，去重键根本不需要是内容摘要。所以：
+教材 441 页全走 digest 要白花 **10.9 秒**。**评审建议砍掉这条快路径**：
+它只在「441 页扫描教材」一份文件上有收益（4.4s vs 15.8s），换来的却是去重键的两套前缀 +
+条数对齐 + 换路逻辑，复杂度压在一条**会崩的 bytes 拼接**旁边。
+
+**本单统一走 digest 路径**（`digest.hex()`）；若实测确认教材 10.9s 不可接受，再单独提一次
+「大文件启用 xref 键」的优化，不要和正确性一起做。
+
 
 ```
 若 len(xrefs) == len(infos) 且每个 xref > 0：   # 这一页没有内嵌图
     键 = "x{xref}"                              # xref 就是对象身份，免费
 否则：                                          # 有内嵌图（WPS 课件）
-    换 get_image_info(xrefs=True)，键 = "i{digest}" 或 "x{xref}"
+    换 get_image_info(xrefs=True)，键 = "i" + digest.hex() 或 "x{xref}"
 ```
+
+**评审必修：`digest` 是 16 字节 `bytes`，不是十六进制字符串。** 直接 `f"i{digest}"` 会 `TypeError`，
+而 WPS 导出的课件全是内嵌图、必然走这条路径——**这是主路径必崩，不是边缘**。必须 `.hex()` 再拼。
 
 - 两种键加前缀放在同一个命名空间里比较；同一种背景在一份文件里要么全是内嵌、要么全是有 xref 的，不会一半一半。
 - `get_images()` 与 `get_image_info()` 的顺序都是内容流顺序，条数相等时按下标对齐（教材实测 30 页 0 次不等）。条数不等就整页退回 digest 路径，**不用对齐结果做任何猜测**。
@@ -369,6 +395,15 @@ Chapter 03--词法分析.pdf    第 12 页 · 2 张图        ×
 | 两套测试 | 全绿（当前基线 385 / 164，允许新增用例） |
 
 ---
+
+## 12.4 评审后补的验收（缺的三个场景 + 一条负例）
+
+| 用例 | 断言 | 为什么必须有 |
+|---|---|---|
+| 同内容重复上传 | 第二次上传走 dedup 短路（不跑 ingest）；`page_images` 里那份文件的图**仍在**、张数不变 | dedup 在 `ingest` 之前返回，抽图根本不会跑；没有这条，dedup 路径可能静默把图清成 0 |
+| 抽图幂等（S4 要复用） | 同一份文件连抽两次：第二次先删该文件图目录与行再写，结果张数与字节数一致 | S4 重切直接复用这个钩子；现在不测，复用时踩 |
+| 并发 3 份 400 页 | 上传不报错、事件循环健康检查仍 <1s、三份的图都落盘且行数正确 | `to_thread` 用的是**默认线程池**，和 embedding 共用；3 个大文件并发会争线程 + GIL |
+| **负例：纯矢量大色块** | 一页只有大面积背景色块/高亮框、没有真实图形 → **不产出图** | 矢量路线只有几何判据（面积 + 长宽比），没有内容判据；语料一换就会退化成「每页一张图」 |
 
 ## 13. 边界
 
