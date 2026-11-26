@@ -14,7 +14,8 @@
 | 界面 | 单页三栏：左栏笔记本列表 + 产物占位；右栏资料按课件/试卷分组（两组都可勾选启停、不显示切片数）、点角标开原文；左右栏可拖拽调宽并记忆；冷白/墨夜/纸墨单击循环切换；顶栏不再有笔记本下拉；没有独立引导页 |
 | 后端分层 | 三个端口：`VectorStore`（pgvector SQL）、`NotebookRepository`（笔记本 SQL）、`Cache`（偏好缓存，get/set/delete）；service 不再直接写检索/笔记本 SQL |
 | 数据模型 | **一个笔记本 = 一段对话**：没有 conversations 表；messages / generation_runs 直接挂 notebook_id（CASCADE）；左栏只有会话（=笔记本） |
-| 资料入库 | 课件：PDF/DOCX → 切块（800/100）→ embedding-3 → pgvector；试卷/作业：PDF 按页、DOCX 整份，**不向量化** |
+| 资料入库 | 课件：PDF/DOCX → 切块（400/120/0 + 句末对齐）→ embedding-3 → pgvector；试卷/作业：PDF 按页、DOCX 整份，**不向量化** |
+| PDF 结构 | 三档来源：结构树（`tree`）→ 书签（`toc`）→ 无（`none`），闸门沿用 S1（标题 <3 条 / 单条 >80 字 / 同名 ≥60% / 覆盖率 <50%）+ PDF 侧「标题去空白后 ≥2 字」。**节只给块贴标签**：边界是页，块仍逐页切、不跨节、不跨页，30 份真实语料 **1845 块逐块零差异**（块数 / content / page_number 全等）。`files.structure_source` 实测 tree 18 条 / toc 1 条 / none 11 条；PDF 的 `chunker_version` 写 3（DOCX/MD/TXT 仍是 2），老 PDF 不回填，读侧 `section_idx IS NULL` 退回按页 |
 | 检索 | 只查当前笔记本、已勾选、有向量的片段；预检索 5 段，带编号 `[n]` 与页码 |
 | 链路 | 检索结果带编号直接进生成；工具在生成中按需调用（每轮最多 2 次补搜）；首字 2.9–7.7s，Phase 0 6/6 |
 | 回答 | 只读编号原文；资料不足说「资料里没有找到相关内容」；问候直接简短回应 |
@@ -50,7 +51,7 @@
 
 ## 数字
 
-- 后端：默认 `pytest` **420 passed / ~14s**；`-m integration` **198 passed / ~57s**（全绿，无已知 flake）
+- 后端：默认 `pytest` **442 passed / ~14s**；`-m integration` **200 passed / ~64s**（全绿，无已知 flake）
 - 前端：40 文件 / **337 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
 - 浏览器用例：
   - `frontend/e2e/quiz-history-verify.mjs` 13 项（做题历史页）
@@ -70,7 +71,7 @@
 
 ## 明确没做
 
-- **知识点来自抽样，不是文档结构**：PDF 等分 5 段分层抽样、DOCX 按 `chunk_index` 抽样，再交模型提炼；`chapter` 是模型给出的章节名，不是标题层级（S1 结构线进行中，迁移 021 未落地）
+- **结构线已落地 S1–S3**：DOCX/Markdown/TXT 按大纲级别 / `#` 切节（迁移 021），PDF 按结构树 / 书签给页贴节（S3）。PDF 的节**精度只到页**：文本型教材里「一页两个小节」认不出（语料里唯一密集分节的那份是扫描件），要做得按 bbox 把页内切开，等真有文本型教材再开单
 - **难度这条链路已删（Q1 c3）**：请求字段、prompt 里的档位段、`_DIFFICULTY_DESCRIPTIONS`、GLM-4 二次校验（含它的独立端点与 60s 预算）全部移除；`quiz_sets.difficulty` / `quizzes.difficulty` 两列留着（新行写 NULL，装着历史值）。老客户端多传 `difficulty` 不 422，只是被忽略
 - **017 未执行**：旧表 `material_quiz` / `past_exam_quiz` / `quiz_generation_job` 与两个旧 FK 列都还在（016 只做加法）。旧生成端点保留并内部转发到试题集，标注 deprecated
 - 讲解视频（产物区视频条目仍是占位）；Docker/CI；评测固化（P50/P90、失败率）

@@ -147,7 +147,11 @@ def test_docx_low_coverage_marks_none_but_keeps_heading_path(tmp_path):
 
 
 def test_pdf_keeps_paging_and_has_no_structure():
-    """PDF 本单只改参数：仍然按页切，structure_source 固定 none，不报错。"""
+    """1 页未标记 PDF：S3 之后仍然走 `none`，按页切、不报错。
+
+    这是 S1 立的钉子，S3 不许把它弄红：`os-ch4-deadlock.pdf` 没有结构树也没有书签，
+    所以结构提取必须在快路径上就判负，而不是"碰巧抽不到标题"。
+    """
     fixture = FIXTURES / "os-ch4-deadlock.pdf"
     if not fixture.exists():
         pytest.skip(f"缺少测试素材 {fixture}")
@@ -159,7 +163,98 @@ def test_pdf_keeps_paging_and_has_no_structure():
     assert parsed.chunks, "这份 PDF 是文本型，不该切出 0 块"
     assert all(chunk.page_number is not None for chunk in parsed.chunks)
     assert all(chunk.heading_path is None for chunk in parsed.chunks)
+    assert all(chunk.section_idx is None for chunk in parsed.chunks)
     assert all(len(chunk.content) <= CHUNK_SIZE for chunk in parsed.chunks)
+
+
+def _sections_of(path: Path):
+    """夹具的节（独立于 `parse()` 再算一遍）：用来核对块的 `page_number` 落在节里。"""
+    import pymupdf as fitz
+
+    from parsers.pdf_structure import extract_pdf_sections
+
+    doc = fitz.open(str(path))
+    try:
+        return extract_pdf_sections(doc, [doc[i].get_text() for i in range(len(doc))]).sections
+    finally:
+        doc.close()
+
+
+def _page_by_page_chunks(path: Path):
+    """今天的切块结果：逐页 `get_text()` → `_split_text(page_number=页号)`。
+
+    这就是 S3 之前 `PDFParser.parse` 的循环体，一个字都没改；S3 的核心承诺是"只给块
+    贴标签"，所以新路径的每一块都必须与它逐块相等。
+    """
+    import pymupdf as fitz
+
+    doc = fitz.open(str(path))
+    try:
+        return [
+            chunk
+            for index in range(len(doc))
+            for chunk in PDFParser()._split_text(doc[index].get_text(), page_number=index + 1)
+        ]
+    finally:
+        doc.close()
+
+
+def test_pdf_with_structure_labels_every_chunk():
+    """带结构树的真实夹具：每块都有节，且块所在的页属于该节的页集合。"""
+    fixture = FIXTURES / "pdf-tagged-deck.pdf"
+    if not fixture.exists():
+        pytest.skip(f"缺少测试素材 {fixture}")
+
+    parsed = PDFParser().parse(str(fixture))
+
+    assert parsed.structure_source == "tree"
+    assert parsed.metadata["sections"] == 17
+    assert len(parsed.chunks) == 26
+    assert all(chunk.section_idx is not None for chunk in parsed.chunks)
+    # 块不跨节：每块的页必须在它那一节的页集合里
+    pages_by_section = {
+        section.index: set(section.pages) for section in _sections_of(fixture)
+    }
+    assert all(
+        chunk.page_number in pages_by_section[chunk.section_idx]
+        for chunk in parsed.chunks
+    )
+
+
+def test_pdf_with_structure_keeps_chunk_contents():
+    """核心承诺：块数、每块 `content`、`page_number` 逐块等于改造前。"""
+    fixture = FIXTURES / "pdf-tagged-deck.pdf"
+    if not fixture.exists():
+        pytest.skip(f"缺少测试素材 {fixture}")
+
+    parsed = PDFParser().parse(str(fixture))
+    today = _page_by_page_chunks(fixture)
+
+    assert len(parsed.chunks) == len(today)
+    assert [chunk.content for chunk in parsed.chunks] == [chunk.content for chunk in today]
+    assert [chunk.page_number for chunk in parsed.chunks] == [
+        chunk.page_number for chunk in today
+    ]
+
+
+def test_pdf_tagged_without_heading_roles_is_none(monkeypatch):
+    """打了标记但没有标题角色、也没有书签 → 仍走 `none`，块与今天逐块相等。"""
+    fixture = FIXTURES / "pdf-tagged-deck.pdf"
+    if not fixture.exists():
+        pytest.skip(f"缺少测试素材 {fixture}")
+
+    monkeypatch.setattr("parsers.pdf_structure._tree_headings", lambda doc, texts: [])
+
+    parsed = PDFParser().parse(str(fixture))
+    today = _page_by_page_chunks(fixture)
+
+    assert parsed.structure_source == "none"
+    assert all(chunk.section_idx is None for chunk in parsed.chunks)
+    assert all(chunk.heading_path is None for chunk in parsed.chunks)
+    assert [chunk.content for chunk in parsed.chunks] == [chunk.content for chunk in today]
+    assert [chunk.page_number for chunk in parsed.chunks] == [
+        chunk.page_number for chunk in today
+    ]
 
 
 def test_pdf_with_no_text_logs_scanned_file(tmp_path):

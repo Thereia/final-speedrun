@@ -1,0 +1,237 @@
+{
+ "pymupdf": "2.1",
+ "file": "pdf-tagged-deck.pdf",
+ "pages": 26,
+ "headings": [
+  [
+   1,
+   "Choose the best answer for the following questions",
+   1
+  ],
+  [
+   1,
+   "Chapter 4: Threads(线程)",
+   8
+  ],
+  [
+   1,
+   "Single and Multithreaded Processes",
+   9
+  ],
+  [
+   1,
+   "Benefits",
+   10
+  ],
+  [
+   1,
+   "User Threads(用户线程)",
+   11
+  ],
+  [
+   1,
+   "Kernel Threads(内核线程)",
+   12
+  ],
+  [
+   1,
+   "Multithreading Models(多线程模型)",
+   13
+  ],
+  [
+   1,
+   "Many-to-One(多对一线程模型)",
+   14
+  ],
+  [
+   1,
+   "Many-to-One(多对一线程模型)",
+   15
+  ],
+  [
+   1,
+   "One-to-One(一对一线程模型)",
+   16
+  ],
+  [
+   1,
+   "One-to-One(一对一线程模型)",
+   17
+  ],
+  [
+   1,
+   "Many-to-Many Model(多读多线程模型)",
+   18
+  ],
+  [
+   1,
+   "Many-to-Many Model(多读多线程模型)",
+   19
+  ],
+  [
+   1,
+   "Threading Issues",
+   20
+  ],
+  [
+   1,
+   "Pthreads",
+   21
+  ],
+  [
+   1,
+   "Windows  Threads",
+   22
+  ],
+  [
+   1,
+   "Linux Threads",
+   23
+  ],
+  [
+   1,
+   "Java Threads",
+   24
+  ],
+  [
+   1,
+   "Java Thread States",
+   25
+  ],
+  [
+   1,
+   "homework",
+   26
+  ]
+ ],
+ "sections": [
+  [
+   0,
+   "Choose the best answer for the following questions",
+   [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+   ]
+  ],
+  [
+   1,
+   "Chapter 4: Threads(线程)",
+   [
+    8
+   ]
+  ],
+  [
+   2,
+   "Single and Multithreaded Processes",
+   [
+    9
+   ]
+  ],
+  [
+   3,
+   "Benefits",
+   [
+    10
+   ]
+  ],
+  [
+   4,
+   "User Threads(用户线程)",
+   [
+    11
+   ]
+  ],
+  [
+   5,
+   "Kernel Threads(内核线程)",
+   [
+    12
+   ]
+  ],
+  [
+   6,
+   "Multithreading Models(多线程模型)",
+   [
+    13
+   ]
+  ],
+  [
+   7,
+   "Many-to-One(多对一线程模型)",
+   [
+    14,
+    15
+   ]
+  ],
+  [
+   8,
+   "One-to-One(一对一线程模型)",
+   [
+    16,
+    17
+   ]
+  ],
+  [
+   9,
+   "Many-to-Many Model(多读多线程模型)",
+   [
+    18,
+    19
+   ]
+  ],
+  [
+   10,
+   "Threading Issues",
+   [
+    20
+   ]
+  ],
+  [
+   11,
+   "Pthreads",
+   [
+    21
+   ]
+  ],
+  [
+   12,
+   "Windows  Threads",
+   [
+    22
+   ]
+  ],
+  [
+   13,
+   "Linux Threads",
+   [
+    23
+   ]
+  ],
+  [
+   14,
+   "Java Threads",
+   [
+    24
+   ]
+  ],
+  [
+   15,
+   "Java Thread States",
+   [
+    25
+   ]
+  ],
+  [
+   16,
+   "homework",
+   [
+    26
+   ]
+  ]
+ ]
+}
