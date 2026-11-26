@@ -64,10 +64,20 @@ class _StubGeneration:
         self.calls: list[dict] = []
 
     async def generate_quiz_with_verification(
-        self, set_id: str, difficulty: str, session_id: str | None = None, **_: object
+        self,
+        set_id: str,
+        difficulty: str,
+        session_id: str | None = None,
+        slot: int | None = None,
+        **_: object,
     ) -> dict:
         self.calls.append(
-            {"set_id": set_id, "difficulty": difficulty, "session_id": session_id}
+            {
+                "set_id": set_id,
+                "difficulty": difficulty,
+                "session_id": session_id,
+                "slot": slot,
+            }
         )
         if len(self.calls) in self.fail_calls:
             raise RuntimeError("LLM 返回不是有效 JSON（被截断）")
@@ -76,16 +86,19 @@ class _StubGeneration:
         async with self._session() as session:
             from sqlalchemy import text
 
+            # 必须真的写 slot：R3 的缺额是「空位的补集」，不写位置等于空位一个都没
+            # 少，「只补缺额」的用例会多调好几次替身
             await session.execute(
                 text(
                     """
-                    INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
-                    VALUES (:id, :set_id, :q, '答案', :d)
+                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                    VALUES (:id, :set_id, :slot, :q, '答案', :d)
                     """
                 ),
                 {
                     "id": quiz_id,
                     "set_id": uuid.UUID(set_id),
+                    "slot": slot,
                     "q": f"第 {len(self.calls)} 次生成出来的题",
                     "d": difficulty,
                 },
@@ -95,6 +108,7 @@ class _StubGeneration:
         return {
             "id": str(quiz_id),
             "set_id": set_id,
+            "slot": slot,
             "question": f"第 {len(self.calls)} 次生成出来的题",
             "correct_answer": "答案",
             "difficulty": difficulty,
@@ -212,7 +226,8 @@ async def test_worker_ends_failed_and_auto_retries_exactly_once():
                 )
             )[0]
             assert row["generated_count"] == 0
-            assert row["failed_count"] == 2
+            # 认领把 failed_count 归零（R3）：两轮各失败 1 次，只反映最近一次跑
+            assert row["failed_count"] == 1
             assert row["auto_retries_used"] == 1
             assert await _quiz_count(db, set_id) == 0
 
@@ -254,8 +269,8 @@ async def test_worker_only_fills_the_deficit():
                 await session.execute(
                     text(
                         """
-                        INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
-                        VALUES (:id, :set_id, '已经出好的题', '答案', 'medium')
+                        INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                        VALUES (:id, :set_id, 0, '已经出好的题', '答案', 'medium')
                         """
                     ),
                     {"id": kept_id, "set_id": uuid.UUID(set_id)},

@@ -264,6 +264,44 @@ class QuizSetService:
                 "topic": row.topic,
             }
 
+    async def free_slots(self, set_id: str) -> list[int]:
+        """这套还空着的逻辑位置（`0 … requested_count-1` 里没有题目行的那些）。
+
+        「还缺几道」的唯一口径。改前它由 `requested_count - generated_count` 这个
+        **会被写错的列**算，于是「题已写、计数未写」的崩溃窗口里重试会多出一道题。
+        位置由 `UNIQUE(set_id, slot)` 唯一决定，缺额就是一个不会重的位置的补集。
+
+        四个细节：
+
+        1. **上界取自 `quiz_sets.requested_count`，不从 Python 传。** 传进来的值来自
+           认领那一刻的 `RETURNING`，多一条能漂的路。
+        2. **`NOT EXISTS` 走 `ux_quizzes_set_slot`**，不新建索引：空位查询与唯一约束
+           是同一件事的两个方向。
+        3. **返回列表而不是计数。** 调用方要用它做「第 j 个空位 ↔ 计划第 j 项」的绑定，
+           也要用它落日志（`第 3/5 位`）。
+        4. **空列表有两种可能**：位置全满，或套卡被删。不必区分——全满时收尾，卡被删
+           时收尾影响 0 行并记 `quiz_set_finish_rejected`。
+        """
+        rows = (
+            await self._execute(
+                """
+                SELECT gs AS slot
+                  FROM quiz_sets s
+                  CROSS JOIN LATERAL generate_series(0, s.requested_count - 1) AS gs
+                 WHERE s.id = :set_id
+                   AND NOT EXISTS (
+                         SELECT 1 FROM quizzes q
+                          WHERE q.set_id = s.id AND q.slot = gs
+                       )
+                 ORDER BY gs
+                """,
+                {"set_id": self._parse_uuid(set_id, "试题集不存在")},
+                fetch=True,
+            )
+            or []
+        )
+        return [int(row["slot"]) for row in rows]
+
     # ------------------------------------------------------------------
     # 认领与租约（六条专用 SQL，租约六列只有这里能写）
     # ------------------------------------------------------------------
@@ -845,6 +883,9 @@ class QuizSetService:
                     Quiz(
                         id=uuid.uuid4(),
                         set_id=new_id,
+                        # 克隆把位置一起搬过来：不搬的话新套卡是一张「全是空位」的
+                        # 卡，点「补全」会再出一整遍（§4.3）。
+                        slot=quiz.slot,
                         question=quiz.question,
                         correct_answer=quiz.correct_answer,
                         options=quiz.options,

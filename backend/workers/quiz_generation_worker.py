@@ -235,15 +235,11 @@ class QuizGenerationWorker:
         task = asyncio.current_task()
         self._leased[set_id] = (claim["lease_token"], task)
         try:
-            await self._run_pipeline(
-                set_id, claim["lease_token"], claim["requested_count"]
-            )
+            await self._run_pipeline(set_id, claim["lease_token"])
             again = await self._claim_auto_retry(set_id)
             if again is not None:
                 self._leased[set_id] = (again["lease_token"], task)
-                await self._run_pipeline(
-                    set_id, again["lease_token"], again["requested_count"]
-                )
+                await self._run_pipeline(set_id, again["lease_token"])
         finally:
             # 任务与租约必须一起摘：只摘任务会让心跳继续对已收尾的卡续租，
             # renew_leases 续不上 → RETURNING 为空 → 每轮都误报一条 lease_lost
@@ -269,22 +265,26 @@ class QuizGenerationWorker:
             "quiz_set_auto_retry",
             set_id=str(set_id),
             attempt=(snapshot["auto_retries_used"] or 0) + 1,
-            missing=max(snapshot["requested_count"] - snapshot["generated_count"], 0),
+            # 缺额由空位算（R3）：`requested_count - generated_count` 是陈旧列的口径
+            missing=len(await self._sets.free_slots(set_id)),
             last_error=snapshot["error_message"],
         )
         return claim
 
-    async def _run_pipeline(
-        self, set_id: str, token: int, requested_count: int
-    ) -> None:
-        """只生成缺额，逐题落库并刷计数；某题失败继续下一题。
+    async def _run_pipeline(self, set_id: str, token: int) -> None:
+        """只填空位，逐题落库；某题失败继续下一题。
 
         勾过资料的套卡（`source_file_ids` 非空且来源是课件）先做一次资料准备：
-        抽样 → 提炼知识点 → 排出一题一个知识点的计划。计划算出来的第 i 项就是
-        第 i 道题的出题依据；计划比缺额短时少出题（同一知识点最多 2 题，§8），
-        收尾时按实际生成数落成 partial 并带上原因。
+        抽样 → 提炼知识点 → 排出一题一个知识点的计划。计划算出来的第 j 项就是
+        **当次空位列表第 j 个**的出题依据；计划比空位短时少出题（同一知识点最多
+        2 题，§8），收尾时按实际生成数落成 partial 并带上原因。
 
         没勾资料的套卡（老卡、直接建卡的调用方）保持改造前的凭常识出题。
+
+        **缺额由空位算，不由 `generated_count` 算。** 那个列在题落库之后才写，崩溃
+        窗口里它是陈旧的；位置由 `UNIQUE(set_id, slot)` 唯一决定，缺额就是一个不会
+        重的位置的补集。R3 之后这条路径也不再手写 `generated_count`：题行落库就是
+        进度，计数由 `COUNT(quizzes)` 推导（终态那一次刷缓存）。
 
         **每一次计数/终态写入都带 `token`**：写不进去说明这张卡已经不归我了，
         `LeaseLost` 穿出单题循环，整批立刻停——不重试、不写终态、不继续下一题。
@@ -293,43 +293,59 @@ class QuizGenerationWorker:
         """
         # 这几项要活到 except 分支里（`quiz_set_lease_lost_spend` 要报「停在哪、
         # 这次认领期间白花了多少」），所以在 try 之前先定下来
-        requested = requested_count
+        requested = 1
         generated = 0
+        failed = 0
+        note = None
+        last_error = None
         stage = "start"
         try:
             snapshot = await self._snapshot(set_id)
             if snapshot is None:
                 return
 
-            generated = snapshot["generated_count"] or 0
-            failed = snapshot["failed_count"] or 0
+            requested = int(snapshot["requested_count"] or 0)
+            # 认领已把 failed_count 归零（R3），这里从 0 起数「这一次跑失败了几道」
+            failed = 0
             last_error = snapshot["error_message"]
-            missing = max(requested - generated, 0)
+
+            slots = await self._sets.free_slots(set_id)
+            free = len(slots)
+            generated = max(requested - free, 0)
 
             logger.info(
                 "quiz_set_pipeline_started",
                 set_id=str(set_id),
                 requested=requested,
-                generated=generated,
-                missing=missing,
+                filled=generated,
+                free=free,
             )
 
             # 先算计划再进循环：每道题都去提炼一次知识点等于把额度烧在重复劳动上
-            prepared = await self._prepare_sources(set_id, snapshot, missing)
+            prepared = await self._prepare_sources(set_id, snapshot, free)
             sources = prepared["sources"] if prepared else None
             note = prepared["note"] if prepared else None
-            if sources is not None and len(sources) < missing:
-                missing = len(sources)
+            if sources is not None and len(sources) < free:
                 last_error = (
                     f"课件里只提炼出 {len(sources)} 个可出题的知识点"
-                    f"（每个知识点最多 {MAX_QUIZZES_PER_POINT} 题），本次只出 {missing} 道"
+                    f"（每个知识点最多 {MAX_QUIZZES_PER_POINT} 题），本次只出 "
+                    f"{len(sources)} 道"
                 )
+                slots = slots[: len(sources)]
+
+            logger.info(
+                "quiz_slots_selected",
+                set_id=str(set_id),
+                requested=requested,
+                free=free,
+                capped=len(slots) < free,
+            )
 
             # 防重复的题干只有「按资料出题」才用得上：凭常识出题那条路径的 prompt
             # 保持改造前的形状，不为它多查一次库
             asked: list[str] = await self._asked_questions(set_id) if sources else []
 
-            for index in range(missing):
+            for index, slot in enumerate(slots):
                 source = sources[index] if sources else None
                 try:
                     quiz = await self._generation.generate_quiz_with_verification(
@@ -341,6 +357,8 @@ class QuizGenerationWorker:
                         knowledge_point=source["knowledge_point"] if source else None,
                         evidence=source["evidence"] if source else None,
                         avoid_questions=asked,
+                        slot=slot,
+                        lease_token=token,
                     )
                 except LeaseLost:
                     # 兜底路径也不能把「租约没了」当成「这一题生成失败」吞掉
@@ -361,26 +379,34 @@ class QuizGenerationWorker:
                     logger.error(
                         "quiz_set_quiz_failed",
                         set_id=str(set_id),
+                        slot=slot,
                         attempted=generated + failed,
                         requested=requested,
                         error=str(exc),
                     )
                     continue
 
+                if quiz is None:
+                    # 这个位置已经被占了：既不是成功也不是失败，`COUNT` 不变
+                    # （§5.5）。它不记进 `failed_count`，也不写任何东西。
+                    logger.warning(
+                        "quiz_slot_skip_counted_full",
+                        set_id=str(set_id),
+                        slot=slot,
+                    )
+                    continue
+
                 generated += 1
-                question = (quiz or {}).get("question")
+                question = quiz.get("question")
                 if question:
                     # 已生成的题干进下一题的 prompt：同一批题不能换个说法再出一遍
                     asked.append(question)
-                stage = "generated_count_write"
-                await self._sets.update_fields(
-                    set_id,
-                    lease_token=token,
-                    generated_count=generated,
-                )
+                # 题行落库就是进度：这里不写 `generated_count`（§4.3 的「整段删」），
+                # 列是缓存，终态那一次由 `COUNT(quizzes)` 刷成真值。
                 logger.info(
                     "quiz_set_quiz_generated",
                     set_id=str(set_id),
+                    slot=slot,
                     generated=generated,
                     requested=requested,
                 )

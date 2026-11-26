@@ -217,13 +217,14 @@ async def test_detail_returns_quizzes_and_stats(no_worker, monkeypatch, tmp_path
                             text(
                                 f"""
                                 INSERT INTO quizzes
-                                    (id, set_id, question, correct_answer, difficulty, options)
-                                VALUES (:id, :set_id, :q, '答案', 'medium', {options_sql})
+                                    (id, set_id, slot, question, correct_answer, difficulty, options)
+                                VALUES (:id, :set_id, :slot, :q, '答案', 'medium', {options_sql})
                                 """
                             ),
                             {
                                 "id": uuid.uuid4(),
                                 "set_id": uuid.UUID(created["id"]),
+                                "slot": index,
                                 "q": question,
                             },
                         )
@@ -292,20 +293,23 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
                 first_at = datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc)
 
                 async with db() as session:
-                    for quiz_id, question in (
-                        (answered_quiz, "答过的题"),
-                        (untouched_quiz, "没答过的题"),
+                    for slot, (quiz_id, question) in enumerate(
+                        (
+                            (answered_quiz, "答过的题"),
+                            (untouched_quiz, "没答过的题"),
+                        )
                     ):
                         await session.execute(
                             text(
                                 """
-                                INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
-                                VALUES (:id, :set_id, :q, '标准答案', 'medium')
+                                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                                VALUES (:id, :set_id, :slot, :q, '标准答案', 'medium')
                                 """
                             ),
                             {
                                 "id": quiz_id,
                                 "set_id": uuid.UUID(created["id"]),
+                                "slot": slot,
                                 "q": question,
                             },
                         )
@@ -403,21 +407,24 @@ async def test_stats_is_projection_of_latest_attempts(no_worker, monkeypatch, tm
                 base = datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc)
 
                 async with db() as session:
-                    for quiz_id, question in (
-                        (answered_thrice, "答三次的题"),
-                        (answered_once, "答一次的题"),
-                        (untouched, "没答过的题"),
+                    for slot, (quiz_id, question) in enumerate(
+                        (
+                            (answered_thrice, "答三次的题"),
+                            (answered_once, "答一次的题"),
+                            (untouched, "没答过的题"),
+                        )
                     ):
                         await session.execute(
                             text(
                                 """
-                                INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
-                                VALUES (:id, :set_id, :q, '标准答案', 'medium')
+                                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                                VALUES (:id, :set_id, :slot, :q, '标准答案', 'medium')
                                 """
                             ),
                             {
                                 "id": quiz_id,
                                 "set_id": uuid.UUID(created["id"]),
+                                "slot": slot,
                                 "q": question,
                             },
                         )
@@ -632,17 +639,18 @@ async def test_duplicate_returns_new_entity_without_llm(
                 from sqlalchemy import text
 
                 async with db() as session:
-                    for question in ("第一道题", "第二道题"):
+                    for slot, question in enumerate(("第一道题", "第二道题")):
                         await session.execute(
                             text(
                                 """
-                                INSERT INTO quizzes (id, set_id, question, correct_answer)
-                                VALUES (:id, :set_id, :q, '答案')
+                                INSERT INTO quizzes (id, set_id, slot, question, correct_answer)
+                                VALUES (:id, :set_id, :slot, :q, '答案')
                                 """
                             ),
                             {
                                 "id": uuid.uuid4(),
                                 "set_id": uuid.UUID(created["id"]),
+                                "slot": slot,
                                 "q": question,
                             },
                         )
@@ -691,8 +699,8 @@ async def test_delete_returns_204_and_cascades(no_worker, monkeypatch, tmp_path)
                     await session.execute(
                         text(
                             """
-                            INSERT INTO quizzes (id, set_id, question, correct_answer)
-                            VALUES (:id, :set_id, '题', '答案')
+                            INSERT INTO quizzes (id, set_id, slot, question, correct_answer)
+                            VALUES (:id, :set_id, 0, '题', '答案')
                             """
                         ),
                         {"id": uuid.uuid4(), "set_id": uuid.UUID(created["id"])},

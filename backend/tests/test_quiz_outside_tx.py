@@ -154,8 +154,12 @@ async def _plain_query(session_factory) -> int:
         return (await session.execute(text("SELECT 1"))).scalar_one()
 
 
-async def _new_set(factory, user: str) -> str:
-    """建一个笔记本 + 一张 running 的套卡（worker 抢到卡之后就是这个状态）。"""
+async def _new_set(factory, user: str, requested_count: int = 3) -> tuple[str, int]:
+    """建一个笔记本 + 一张 running 的套卡（worker 抢到卡之后就是这个状态）。
+
+    返回 `(set_id, lease_token)`：产物行写入要带「我还持有这张卡的租约」这个条件
+    （R3），手工 `transition` 推成 running 的行没有租约，写不进去。
+    """
     notebook_id = (
         await NotebookService(session_factory=factory).create(
             user_id=user, title="事务外调用"
@@ -165,11 +169,14 @@ async def _new_set(factory, user: str) -> str:
     created = await sets.create(
         notebook_id=notebook_id,
         user_id=user,
-        requested_count=3,
+        requested_count=requested_count,
         difficulty="medium",
     )
-    await sets.transition(created["id"], ("pending",), "running")
-    return created["id"]
+    claim = await sets.claim(
+        created["id"], owner="test:1:aaaaaaaa", lease_seconds=60, auto_retry_limit=1
+    )
+    assert claim is not None, "这张卡本该可认领"
+    return created["id"], claim["lease_token"]
 
 
 async def _wait_for(predicate, timeout: float) -> bool:
@@ -200,19 +207,24 @@ async def test_concurrent_generation_does_not_starve_the_pool(monkeypatch):
     async with _bounded_pool(pool_size=2) as (engine, factory):
         tasks: list[asyncio.Task] = []
         try:
-            set_id = await _new_set(factory, user)
+            set_id, lease_token = await _new_set(factory, user)
 
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
             monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
             service = QuizGenerationService(session_factory=factory)
 
+            # 三个并发各占一个位置：同一位置会撞 ux_quizzes_set_slot，那时测的就不是
+            # 连接池了
             tasks = [
                 asyncio.ensure_future(
                     service.generate_quiz_with_verification(
-                        set_id=set_id, difficulty="medium"
+                        set_id=set_id,
+                        difficulty="medium",
+                        slot=index,
+                        lease_token=lease_token,
                     )
                 )
-                for _ in range(3)
+                for index in range(3)
             ]
             # 等到三个生成都进了 LLM。改前第 3 个卡在等连接上，永远等不到 → 超时后
             # 继续往下走，由下面那条断言把问题暴露出来。
@@ -254,7 +266,7 @@ async def test_no_connection_is_held_while_the_llm_runs(monkeypatch):
     async with _bounded_pool(pool_size=1) as (engine, factory):
         tasks: list[asyncio.Task] = []
         try:
-            set_id = await _new_set(factory, user)
+            set_id, lease_token = await _new_set(factory, user, requested_count=1)
 
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
             monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
@@ -263,7 +275,10 @@ async def test_no_connection_is_held_while_the_llm_runs(monkeypatch):
             tasks = [
                 asyncio.ensure_future(
                     service.generate_quiz_with_verification(
-                        set_id=set_id, difficulty="medium"
+                        set_id=set_id,
+                        difficulty="medium",
+                        slot=0,
+                        lease_token=lease_token,
                     )
                 )
             ]
@@ -326,7 +341,10 @@ async def test_deleting_the_set_midway_is_a_404_without_retry(monkeypatch):
                 difficulty="medium",
             )
             set_id = created["id"]
-            await sets.transition(set_id, ("pending",), "running")
+            claim = await sets.claim(
+                set_id, owner="test:1:aaaaaaaa", lease_seconds=60, auto_retry_limit=1
+            )
+            assert claim is not None, "这张卡本该可认领"
 
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
             monkeypatch.setattr(module, "create_zhipu_client", lambda: _FakeZhipu())
@@ -334,7 +352,10 @@ async def test_deleting_the_set_midway_is_a_404_without_retry(monkeypatch):
 
             task = asyncio.ensure_future(
                 service.generate_quiz_with_verification(
-                    set_id=set_id, difficulty="medium"
+                    set_id=set_id,
+                    difficulty="medium",
+                    slot=0,
+                    lease_token=claim["lease_token"],
                 )
             )
             assert await asyncio.to_thread(chat.entered.wait, 10), "生成没有走到 LLM"

@@ -50,6 +50,7 @@ from exceptions import (
     ValidationError,
 )
 from llm.policy import call_with_policy
+from services.quiz_set_service import LeaseLost
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet, QuizSetKnowledgePoint
 
@@ -1138,8 +1139,11 @@ class QuizGenerationService:
         max_retries: int = 3,
         knowledge_point: dict | None = None,
         avoid_questions: list[str] | None = None,
-    ) -> dict:
-        """生成一道题目挂到套卡上，经过 GLM-4 验证，失败重试。
+        *,
+        slot: int,
+        lease_token: int,
+    ) -> dict | None:
+        """生成一道题目挂到套卡的第 `slot` 位，经过 GLM-4 验证，失败重试。
 
         流程：
         1. LLM 生成题目（带难度约束；有知识点/材料时按它们出）
@@ -1152,6 +1156,9 @@ class QuizGenerationService:
         长达数分钟的模型调用——池 20 + 溢出 10，点 20 张卡就能把库抽干，连正在流式
         输出的对话都会在 pool_timeout 之后 500。
 
+        `slot` / `lease_token` 必填（裁决 3）：产物行写入要带「我还持有这张卡的租约」
+        与「写第几位」两个条件，漏传就是数据缺陷而不是报错，所以不给默认值。
+
         Args:
             set_id: 题目归属的套卡。套卡必须在库里（worker 抢到 running 才会有）
             difficulty: 目标难度（easy / medium / hard），来自套卡
@@ -1163,19 +1170,24 @@ class QuizGenerationService:
             max_retries: 最多重试次数，默认 3
             knowledge_point: 这道题要考的知识点（§4 一题一点）；None 表示不限定
             avoid_questions: 这套里已经出过的题干，prompt 里用来防重复
+            slot: 这道题写进套卡的哪一位（`0 … requested_count-1`）
+            lease_token: 这次认领的令牌；写入被它挡住说明卡已经不归我了
 
         Returns:
             {
                 "id": str,
                 "set_id": str,
+                "slot": int,
                 "question": str,
                 "correct_answer": str,
                 "difficulty": str,
                 "options": list or None
             }
+            或 `None`——这个位置已经被别人占了（预期结果，不是失败）。
 
         Raises:
             NotFoundException: 套卡不存在（含生成途中被删；不重试，重试也没有意义）
+            LeaseLost: 这张卡已经不归我了（立刻停手，不重试）
             ValidationError: 生成失败或验证失败
         """
         quiz_set_id = self._parse_uuid(set_id, "试题集不存在")
@@ -1230,9 +1242,11 @@ class QuizGenerationService:
                     )
                     continue  # 重试
 
-                # 3. 验证通过，存库（_save_quiz 自己开短事务）
+                # 3. 验证通过，存库（_save_quiz 自己开短事务）；撞槽时返回 None
                 quiz = await self._save_quiz(
                     set_id=quiz_set_id,
+                    slot=slot,
+                    lease_token=lease_token,
                     difficulty=difficulty,
                     question=generated["question"],
                     correct_answer=generated.get("correct_answer", ""),
@@ -1240,18 +1254,30 @@ class QuizGenerationService:
                     evidence=evidence,
                     knowledge_point=knowledge_point,
                 )
+                if quiz is None:
+                    # 这个位置已经有题了：这一位算完成，不再重试（重试只会再撞一次）
+                    logger.info(
+                        "quiz_slot_skipped",
+                        set_id=str(quiz_set_id),
+                        slot=slot,
+                    )
+                    return None
                 logger.info(
                     "quiz_persisted",
                     quiz_id=quiz["id"],
                     set_id=str(quiz_set_id),
+                    slot=quiz["slot"],
                     difficulty=difficulty,
                     knowledge_point_id=quiz.get("knowledge_point_id"),
                 )
 
                 return quiz
 
-            except NotFoundException:
-                # 套卡在生成途中被删了：重试三次只会白烧三次额度，直接把 404 交出去
+            except (NotFoundException, LeaseLost):
+                # 套卡在生成途中被删了：重试三次只会白烧三次额度，直接把 404 交出去。
+                # 丢租约同理，而且更严格：R2 §6.3 要的是「立刻停、不重试」，被下面的
+                # `except Exception` 接住会变成 3 次 LLM + 3 次 GLM 全烧，最后抛
+                # ValidationError，worker 那条 `except LeaseLost: raise` 永远收不到。
                 raise
             except Exception as e:
                 logger.error(
@@ -1367,28 +1393,40 @@ class QuizGenerationService:
 
     async def _save_quiz(
         self,
+        *,
         set_id: uuid.UUID,
+        slot: int,
+        lease_token: int,
         difficulty: str,
         question: str,
         correct_answer: str,
         options: list[str] | None,
         evidence: list[dict] | None = None,
         knowledge_point: dict | None = None,
-    ) -> dict:
-        """把这一道题写进套卡（自己开一个短事务）。
+    ) -> dict | None:
+        """把这一道题写进套卡的第 `slot` 位（自己开一个短事务）。
 
         为什么不再接收外部 session：调用方拿着连接等 LLM 回来，那段时间一条连接
         都不该占（见 generate_quiz_with_verification 的事务边界说明）。
 
-        一个短事务里按顺序做三件事（拆成两个短事务会把「确认还在」与「插入」之间的
+        一个短事务里按顺序做两件事（拆成两个短事务会把「确认还在」与「插入」之间的
         竞态窗口拉大）：
-        1. 确认套卡还在——不在就 404「试题集不存在」，而不是让外键违例冒成 500/422
-        2. 按 (set_id, question) 查重——命中就不插入，直接返回已有那题
-        3. 插入 + commit；万一套卡正好在 1 和 3 之间被删（外键违例），同样转 404
+        1. 按 (set_id, question) 查重——命中就不插入，直接返回已有那题（内容查重是
+           **软**的，见 §5.5；位置唯一才是硬的）
+        2. 一条 `INSERT … SELECT … WHERE 租约条件` + `ON CONFLICT (set_id, slot)
+           DO NOTHING`，0 行时再回库判定是哪一种
 
-        第 2 步是 R1 自己引入的回归防线：事务变短、并发度上升，worker 那层「把已出过
-        的题干塞进 prompt」只是**软约束**，失效概率会随并发上升。真正的硬约束
-        （slot 唯一）在 R3。
+        **三种结局，不许合并**：
+
+        | 结局 | 返回 | 为什么不能合并 |
+        |---|---|---|
+        | 插进去了 | `dict` | — |
+        | 撞槽（这一位已被占） | `None`，视为这一位已完成 | 它是**预期结果**，不是错误；抛出去会被 `_track` 的 done 回调记成「崩溃」 |
+        | 丢租约（这卡不归我了） | 抛 `LeaseLost` | 吞成 `None` 会让管线继续为别人出题、继续烧额度 |
+
+        `slot` 与 `lease_token` 必填、无默认值：默认 `None` 会变成「静默留一个空位」，
+        那是数据缺陷而不是报错。漏传在第一次跑就炸（Python 自己抛 TypeError），显式
+        传 None 由下面两行抛 ValueError。
 
         source_chunk_ids 与 source_pages 都按 evidence 的顺序，**同一下标就是
         同一段材料**，所以两个数组都不做过滤（缺文件 id 的片段在对应位置留 null，
@@ -1398,6 +1436,11 @@ class QuizGenerationService:
         `source_chunk_ids` 优先写真正的 chunk id（抽样行带 chunk_id），取不到才退回
         文件 id：老的调用方只给 file_id，那时这一列的含义与改造前一致。
         """
+        if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0:
+            raise ValueError(f"slot 必须是非负整数：{slot!r}")
+        if not isinstance(lease_token, int) or isinstance(lease_token, bool):
+            raise ValueError(f"lease_token 必须是整数：{lease_token!r}")
+
         quiz_id = uuid.uuid4()
         now = datetime.now(timezone.utc)
 
@@ -1418,6 +1461,7 @@ class QuizGenerationService:
         quiz = Quiz(
             id=quiz_id,
             set_id=set_id,
+            slot=slot,
             question=question,
             correct_answer=correct_answer,
             options=options,
@@ -1430,10 +1474,54 @@ class QuizGenerationService:
             knowledge_point_id=_optional_uuid(point_id),
         )
 
-        async with self._session() as session:
-            if await session.get(QuizSet, set_id) is None:
-                raise NotFoundException("试题集不存在")
+        # 一条语句两件事：租约条件（我**现在**还有没有资格为这张卡写产物）与
+        # `ON CONFLICT`（一个位置只有一道题）。分两步就是先查后改，R2 §3.3 已否。
+        #
+        # 租约条件写在 `WHERE` 里、与插入同一条语句；`lease_expires_at > now()` 不写
+        # COALESCE——NULL 与任何值比较都不成立，「没有租约就没有持有者」正是想要的
+        # 语义。`FROM quiz_sets s` 只是普通 SELECT 读快照，不取行锁，不跟认领/心跳抢。
+        #
+        # JSONB 三列必须 `CAST(... AS jsonb)` 且先在 Python 里 `json.dumps`：走 ORM 时
+        # 类型系统代劳，裸 SQL 没人代劳。这是本方法最容易在运行期才炸的一处。
+        insert_sql = text(
+            """
+            INSERT INTO quizzes (
+                id, set_id, slot, question, correct_answer, options, difficulty,
+                created_at, updated_at, source_chunk_ids, source_pages,
+                source_file_id, knowledge_point_id
+            )
+            SELECT :id, :set_id, :slot, :question, :correct_answer,
+                   CAST(:options AS jsonb), :difficulty,
+                   :created_at, :updated_at,
+                   CAST(:source_chunk_ids AS jsonb), CAST(:source_pages AS jsonb),
+                   :source_file_id, :knowledge_point_id
+              FROM quiz_sets s
+             WHERE s.id = :set_id
+               AND s.status = 'running'
+               AND s.lease_token = :lease_token
+               AND s.lease_expires_at > now()
+            ON CONFLICT (set_id, slot) DO NOTHING
+            RETURNING id, slot
+            """
+        )
+        params = {
+            "id": quiz_id,
+            "set_id": set_id,
+            "slot": int(slot),
+            "question": question,
+            "correct_answer": correct_answer,
+            "options": _json_or_none(options),
+            "difficulty": difficulty,
+            "created_at": now,
+            "updated_at": now,
+            "source_chunk_ids": _json_or_none(source_ids),
+            "source_pages": _json_or_none(source_pages),
+            "source_file_id": quiz.source_file_id,
+            "knowledge_point_id": quiz.knowledge_point_id,
+            "lease_token": int(lease_token),
+        }
 
+        async with self._session() as session:
             existing = (
                 (
                     await session.execute(
@@ -1446,7 +1534,8 @@ class QuizGenerationService:
                 .first()
             )
             if existing is not None:
-                # 同一道题已经有行了（并发排期 / 软约束失效）：不插入，返回已有的
+                # 同一道题的**内容**已经有行了（并发排期 / 软约束失效）：不插入，
+                # 返回已有的。它与「撞槽」「丢租约」是三件不同的事（§5.5）。
                 logger.info(
                     "quiz_duplicate_skipped",
                     set_id=str(set_id),
@@ -1454,16 +1543,79 @@ class QuizGenerationService:
                 )
                 return _quiz_row(existing)
 
-            session.add(quiz)
-            try:
-                await session.commit()
-            except IntegrityError as exc:
-                await session.rollback()
-                if _is_missing_set(exc):
-                    raise NotFoundException("试题集不存在") from exc
-                raise
+            written = (await session.execute(insert_sql, params)).mappings().first()
+            await session.commit()
 
-        return _quiz_row(quiz)
+        if written is not None:
+            return _quiz_row(quiz)
+
+        # 0 行：租约被挡、位置被占、卡没了，三者要先回库问清楚再决定
+        state = await self._settle_rejected_insert(
+            set_id=set_id, slot=slot, lease_token=lease_token
+        )
+        if state == "slot_taken":
+            return None
+        # `LeaseLost` 在 `async with self._session()` 之外抛：`get_session` 的异常路径
+        # 会打一条 `database_session_error` 的 ERROR，而租约丢失是正常竞态
+        # （R2 §6.3），不该伪装成数据库故障。
+        raise LeaseLost(f"租约已失效：{set_id}（令牌 {lease_token}）")
+
+    async def _settle_rejected_insert(
+        self, *, set_id: uuid.UUID, slot: int, lease_token: int
+    ) -> str:
+        """插入 0 行时判定属于哪一种；返回 `"slot_taken"` 或抛异常。
+
+        顺序不能换：租约已丢 **且** 位置已占时，正确答案是 `LeaseLost`——卡不归我
+        了，不该因为「位置被占」而假装完成。
+        """
+        async with self._session() as session:
+            row = (
+                (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT s.status,
+                                   s.lease_token,
+                                   s.lease_expires_at > now() AS lease_alive,
+                                   EXISTS (
+                                       SELECT 1 FROM quizzes q
+                                        WHERE q.set_id = s.id AND q.slot = :slot
+                                   ) AS slot_taken
+                              FROM quiz_sets s
+                             WHERE s.id = :set_id
+                            """
+                        ),
+                        {"set_id": set_id, "slot": int(slot)},
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            await session.commit()
+
+        if row is None:
+            raise NotFoundException("试题集不存在")
+        if (
+            not row["lease_alive"]
+            or row["status"] != "running"
+            or int(row["lease_token"]) != int(lease_token)
+        ):
+            raise LeaseLost(f"租约已失效：{set_id}（令牌 {lease_token}）")
+        if row["slot_taken"]:
+            logger.warning(
+                "quiz_slot_already_filled",
+                set_id=str(set_id),
+                slot=int(slot),
+            )
+            return "slot_taken"
+        # 防御分支：三种条件都不成立却插不进去，说明有别的东西在挡（约束、触发器）
+        logger.error(
+            "quiz_save_unexplained",
+            set_id=str(set_id),
+            slot=int(slot),
+            lease_token=int(lease_token),
+        )
+        raise LeaseLost(f"插入被挡且原因不明：{set_id}（令牌 {lease_token}）")
 
 
 def _quiz_row(quiz: Quiz) -> dict:
@@ -1471,6 +1623,7 @@ def _quiz_row(quiz: Quiz) -> dict:
     return {
         "id": str(quiz.id),
         "set_id": str(quiz.set_id),
+        "slot": quiz.slot,
         "question": quiz.question,
         "correct_answer": quiz.correct_answer,
         "difficulty": quiz.difficulty,
@@ -1479,6 +1632,18 @@ def _quiz_row(quiz: Quiz) -> dict:
             str(quiz.knowledge_point_id) if quiz.knowledge_point_id else None
         ),
     }
+
+
+def _json_or_none(value: object):
+    """JSONB 列的绑定参数：`None` 原样给 SQL 的 NULL，其余先 `json.dumps`。
+
+    裸 SQL 没有人替我们做类型转换（走 ORM 时由类型系统代劳），所以这里与
+    `CAST(:x AS jsonb)` 是一对，缺一个就在运行期炸在「写题行」这一步上，而那会
+    被 worker 记成「这一题生成失败」。
+    """
+    if value is None:
+        return None
+    return json.dumps(value, ensure_ascii=False)
 
 
 def _is_missing_set(exc: IntegrityError) -> bool:

@@ -83,8 +83,14 @@ async def _claim(service: QuizSetService, set_id: str) -> int:
     return claim["lease_token"]
 
 
-async def _add_quiz(db, set_id: str, question: str, answer: str = "答案") -> str:
-    """直接塞一道题（重练/补全用不到 LLM，题行用 SQL 造更快也更明确）。"""
+async def _add_quiz(
+    db, set_id: str, question: str, answer: str = "答案", slot: int = 0
+) -> str:
+    """直接塞一道题（重练/补全用不到 LLM，题行用 SQL 造更快也更明确）。
+
+    `slot` 必须给：位置是「这套还缺几道」的唯一口径，两行占同一个位置会被
+    `ux_quizzes_set_slot` 当场拒绝。
+    """
     from sqlalchemy import text
 
     quiz_id = uuid.uuid4()
@@ -92,11 +98,17 @@ async def _add_quiz(db, set_id: str, question: str, answer: str = "答案") -> s
         await session.execute(
             text(
                 """
-                INSERT INTO quizzes (id, set_id, question, correct_answer, difficulty)
-                VALUES (:id, :set_id, :q, :a, 'medium')
+                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
+                VALUES (:id, :set_id, :slot, :q, :a, 'medium')
                 """
             ),
-            {"id": quiz_id, "set_id": uuid.UUID(set_id), "q": question, "a": answer},
+            {
+                "id": quiz_id,
+                "set_id": uuid.UUID(set_id),
+                "slot": int(slot),
+                "q": question,
+                "a": answer,
+            },
         )
         await session.commit()
     return str(quiz_id)
@@ -274,8 +286,8 @@ async def test_duplicate_copies_quizzes_without_touching_llm(monkeypatch):
             notebook_id = await _notebook(db, user)
             origin = await _create_set(db, service, notebook_id, user, requested_count=2)
             origin_token = await _claim(service, origin["id"])
-            await _add_quiz(db, origin["id"], "LL(1) 的判定条件？", "无左递归且无公共左因子")
-            await _add_quiz(db, origin["id"], "第一范式要求什么？", "属性值原子")
+            await _add_quiz(db, origin["id"], "LL(1) 的判定条件？", "无左递归且无公共左因子", slot=0)
+            await _add_quiz(db, origin["id"], "第一范式要求什么？", "属性值原子", slot=1)
             await service.finish(origin["id"], generated_count=2, requested_count=2,
                                  lease_token=origin_token)
 
