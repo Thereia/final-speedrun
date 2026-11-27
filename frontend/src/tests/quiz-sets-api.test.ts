@@ -88,6 +88,8 @@ describe('GET /quiz-sets', () => {
       created_at: '',
       started_at: null,
       completed_at: null,
+      // Q2：缺字段时收敛成空数组（= 卡片不查知识点提炼进度），不是 undefined
+      source_file_ids: [],
     })
   })
 

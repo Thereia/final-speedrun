@@ -458,7 +458,10 @@ describe('单页壳：原型对齐（产物 / 资料统计 / 主题）', () => {
     await flushPromises()
 
     expect(wrapper.get('.chat-box__chip').text()).toBe('1 份课件 · 1 份试卷')
-    expect(wrapper.text()).not.toContain('份资料')
+    // 这条断言的本意是「顶部那个 chip 不出现合并的『N 份资料』」，所以只看 chip。
+    // 改成整页文本会把别处的「这份资料的知识点」（Q2 的折叠区标题）也算进来——
+    // 那是简历式的误伤，不是这条用例要钉的东西。
+    expect(wrapper.get('.chat-box__chip').text()).not.toContain('份资料')
   })
 
   it('对话区顶部没有「题目集」标签条', async () => {

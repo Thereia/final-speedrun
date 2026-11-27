@@ -123,3 +123,46 @@ export async function fetchFilePageImages(
   )
   return data
 }
+
+/**
+ * 一份资料的知识点清单（Q2）。
+ *
+ * 状态是**后端的事实**，前端只负责翻译成话：`ok` 有清单、`empty` 有文字但没提炼出
+ * 东西、`no_text_layer` 扫描件、`failed` 这次没成（下次出题再试）、`gave_up` 连续
+ * 失败到上限、`missing` 还没提炼过（折叠区就不出现）。
+ *
+ * 接口**只读**：打开详情页不会触发现场提炼——那是出题时的事，而且一份教材要几十秒。
+ */
+export type FileKnowledgePointStatus =
+  | 'ok'
+  | 'empty'
+  | 'no_text_layer'
+  | 'failed'
+  | 'gave_up'
+  | 'missing'
+
+export interface FileKnowledgePointItem {
+  point: string
+  chapter: string
+  /** PDF 有页码；DOCX 没有这一列，恒 null */
+  page: number | null
+}
+
+export interface FileKnowledgePoints {
+  status: FileKnowledgePointStatus
+  /** true = 只提炼了前 10 批（超出部分没覆盖），要如实告诉用户 */
+  truncated: boolean
+  points: FileKnowledgePointItem[]
+  batch_total: number
+  batch_done: number
+}
+
+export async function fetchFileKnowledgePoints(
+  notebookId: string,
+  fileId: string,
+): Promise<FileKnowledgePoints> {
+  const { data } = await http.get<FileKnowledgePoints>(
+    `/notebooks/${encodeURIComponent(notebookId)}/files/${encodeURIComponent(fileId)}/knowledge-points`,
+  )
+  return data
+}

@@ -5,6 +5,17 @@ import { useFilesStore } from '../../stores/files'
 import type { UploadTask } from '../../stores/files'
 import { useNotebooksStore } from '../../stores/notebooks'
 import type { NotebookFile } from '../../api/notebooks'
+import { fetchFileKnowledgePoints } from '../../api/files'
+import type { FileKnowledgePoints } from '../../api/files'
+import {
+  inFlightTextOf,
+  isExtractionInFlight,
+  pointMetaText,
+  pointsStatusText,
+  pointsTitle,
+  shouldShowPoints,
+  truncatedText,
+} from '../../lib/file-knowledge-points'
 
 const props = defineProps<{ notebookId: string }>()
 
@@ -143,6 +154,51 @@ async function onDeleteConfirm(): Promise<void> {
 function taskRole(task: UploadTask): 'alert' | undefined {
   return task.status === 'failed' ? 'alert' : undefined
 }
+
+/* ---------- 文件级知识点（Q2）：折叠区，展开时才拉一次 ---------- */
+
+/**
+ * 每个文件的三态：`undefined` 没拉过、`'loading'` 拉取中、对象是结果、`'error'` 失败。
+ *
+ * 为什么要缓存：折叠区一开一关就是一次请求，而清单不会在用户看的时候变。只在
+ * **展开那一刻**拉一次，失败后重开折叠区会重试（这是用户唯一的补救手段）。
+ */
+const pointsById = ref<Record<string, FileKnowledgePoints | 'loading' | 'error'>>({})
+
+function pointsOf(file: NotebookFile): FileKnowledgePoints | null {
+  const entry = pointsById.value[file.file_id]
+  return entry && entry !== 'loading' && entry !== 'error' ? entry : null
+}
+
+function pointsLoading(file: NotebookFile): boolean {
+  return pointsById.value[file.file_id] === 'loading'
+}
+
+function pointsFailed(file: NotebookFile): boolean {
+  return pointsById.value[file.file_id] === 'error'
+}
+
+async function loadPoints(file: NotebookFile): Promise<void> {
+  // 已经拿到就不再请求：`<details>` 的 toggle 会重复触发
+  if (pointsOf(file)) {
+    return
+  }
+  pointsById.value = { ...pointsById.value, [file.file_id]: 'loading' }
+  try {
+    const view = await fetchFileKnowledgePoints(props.notebookId, file.file_id)
+    pointsById.value = { ...pointsById.value, [file.file_id]: view }
+  } catch {
+    // 取不到不能挡住资料面板：这一块本来只是「顺便看看」
+    pointsById.value = { ...pointsById.value, [file.file_id]: 'error' }
+  }
+}
+
+/** 试卷不切块、也没有文件级清单，折叠区只给课件 */
+async function onTogglePoints(file: NotebookFile, open: boolean): Promise<void> {
+  if (open) {
+    await loadPoints(file)
+  }
+}
 </script>
 
 <template>
@@ -215,26 +271,87 @@ function taskRole(task: UploadTask): 'alert' | undefined {
             <span class="file-panel__badge" :class="group.badgeClass">{{ group.badge }}</span>
           </div>
           <p v-if="group.files.length === 0" class="file-panel__empty">{{ group.empty }}</p>
-          <div v-for="file in group.files" :key="file.file_id" class="file-panel__row">
-            <label class="file-panel__check">
-              <input
-                type="checkbox"
-                :checked="file.is_enabled !== false"
-                :disabled="filesStore.togglingFileId !== null"
-                :aria-label="`${file.is_enabled === false ? '启用' : '停用'}文件 ${file.title}`"
-                @change="onToggle(file, ($event.target as HTMLInputElement).checked)"
-              />
-              <span class="file-panel__box" aria-hidden="true" />
-            </label>
-            <span class="file-panel__name" :title="file.title">{{ file.title }}</span>
-            <button
-              type="button"
-              class="file-panel__remove"
-              :disabled="filesStore.deletingFileId !== null"
-              @click="onDelete(file)"
+          <div
+            v-for="file in group.files"
+            :key="file.file_id"
+            class="file-panel__entry"
+            :data-file-id="file.file_id"
+          >
+            <div class="file-panel__row">
+              <label class="file-panel__check">
+                <input
+                  type="checkbox"
+                  :checked="file.is_enabled !== false"
+                  :disabled="filesStore.togglingFileId !== null"
+                  :aria-label="`${file.is_enabled === false ? '启用' : '停用'}文件 ${file.title}`"
+                  @change="onToggle(file, ($event.target as HTMLInputElement).checked)"
+                />
+                <span class="file-panel__box" aria-hidden="true" />
+              </label>
+              <span class="file-panel__name" :title="file.title">{{ file.title }}</span>
+              <button
+                type="button"
+                class="file-panel__remove"
+                :disabled="filesStore.deletingFileId !== null"
+                @click="onDelete(file)"
+              >
+                移除
+              </button>
+            </div>
+
+            <!-- 这份资料的知识点（Q2）：默认收起，展开才拉一次；扫描件/没提炼过各有各的话 -->
+            <details
+              v-if="group.key === 'material'"
+              class="file-panel__points"
+              @toggle="onTogglePoints(file, ($event.target as HTMLDetailsElement).open)"
             >
-              移除
-            </button>
+              <summary class="file-panel__points-summary">
+                <!-- 没有清单时不带条数：`知识点（0）` 会被读成「整理过了，只是没有」 -->
+                {{
+                  pointsOf(file) && shouldShowPoints(pointsOf(file))
+                    ? pointsTitle(pointsOf(file)!)
+                    : '这份资料的知识点'
+                }}
+              </summary>
+
+              <p v-if="pointsLoading(file)" class="file-panel__points-note">加载中…</p>
+              <p v-else-if="pointsFailed(file)" class="file-panel__points-note">
+                取不到这份资料的知识点，稍后再试
+              </p>
+              <template v-else-if="pointsOf(file)">
+                <p
+                  v-if="shouldShowPoints(pointsOf(file)) && isExtractionInFlight(pointsOf(file))"
+                  class="file-panel__points-progress file-panel__points-progress--live"
+                >
+                  {{ inFlightTextOf(pointsOf(file)!) }}
+                </p>
+                <!-- 在途时不叠「上次没成功」那句：同一件事说两遍，用户会以为坏了两次 -->
+                <p
+                  v-if="!isExtractionInFlight(pointsOf(file)) && pointsStatusText(pointsOf(file)!)"
+                  class="file-panel__points-note"
+                >
+                  {{ pointsStatusText(pointsOf(file)!) }}
+                </p>
+                <p v-if="truncatedText(pointsOf(file)!)" class="file-panel__points-note">
+                  {{ truncatedText(pointsOf(file)!) }}
+                </p>
+                <ul v-if="pointsOf(file)!.points.length > 0" class="file-panel__points-list">
+                  <li
+                    v-for="(point, index) in pointsOf(file)!.points"
+                    :key="`${point.point}-${index}`"
+                    class="file-panel__points-item"
+                  >
+                    <span class="file-panel__points-text">{{ point.point }}</span>
+                    <span v-if="pointMetaText(point)" class="file-panel__points-meta">
+                      {{ pointMetaText(point) }}
+                    </span>
+                  </li>
+                </ul>
+                <p v-if="!shouldShowPoints(pointsOf(file))" class="file-panel__points-note">
+                  这份资料还没有整理过知识点，第一次用它出题时会整理。
+                </p>
+              </template>
+            </details>
           </div>
         </template>
       </template>
@@ -456,6 +573,79 @@ function taskRole(task: UploadTask): 'alert' | undefined {
 
 .file-panel__row:hover {
   background-color: var(--color-surface-2);
+}
+
+/* 折叠区（Q2）：与上面的行同一左边界，展开后它属于这一份资料 */
+.file-panel__entry {
+  display: block;
+}
+
+.file-panel__points {
+  margin: 0 8px 4px 40px;
+  color: var(--color-text-faint);
+  font-size: 11.5px;
+}
+
+.file-panel__points-summary {
+  cursor: pointer;
+  color: var(--color-text-muted);
+  line-height: 1.9;
+  list-style: none;
+}
+
+.file-panel__points-summary::-webkit-details-marker {
+  display: none;
+}
+
+.file-panel__points-summary::before {
+  content: '›';
+  display: inline-block;
+  width: 10px;
+  color: var(--color-text-faint);
+}
+
+.file-panel__points[open] .file-panel__points-summary::before {
+  content: '⌄';
+}
+
+.file-panel__points-note {
+  margin: 0 0 3px 10px;
+  color: var(--color-text-faint);
+  line-height: 1.6;
+}
+
+/* 在途进度：与「说明」区分开，它是在动的东西，不是结论 */
+.file-panel__points-progress {
+  margin: 0 0 3px 10px;
+  color: var(--color-text-muted);
+}
+
+.file-panel__points-progress--live {
+  color: var(--color-link);
+}
+
+.file-panel__points-list {
+  margin: 2px 0 6px 10px;
+  padding: 0;
+  list-style: none;
+}
+
+.file-panel__points-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 0;
+  line-height: 1.6;
+}
+
+.file-panel__points-text {
+  color: var(--color-text);
+}
+
+.file-panel__points-meta {
+  color: var(--color-text-faint);
+  font-size: 11px;
 }
 
 .file-panel__check {

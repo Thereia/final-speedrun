@@ -114,6 +114,9 @@ class QuizSetItem(BaseModel):
     created_at: str | None = None
     started_at: str | None = None
     completed_at: str | None = None
+    # 出题用的资料 id（Q2 §5）：卡片按它查「这份资料的清单是不是正在现场提炼」，
+    # 有进度就把「已生成 0/5」换成「正在整理这份资料的知识点（1/3）」
+    source_file_ids: list[str] = []
 
 
 class QuizSetListResponse(BaseModel):

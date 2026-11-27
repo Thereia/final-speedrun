@@ -62,6 +62,8 @@ function detail(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
     stats: { total: 2, attempted: 1, correct: 1, accuracy: 1 },
     // 知识点是增强字段：默认这份详情没有它（老套卡），要它的用例自己传
     knowledge_points: [],
+    // Q2：卡片按它查「这份资料的知识点有没有在整理」，夹具给空数组
+    source_file_ids: [],
     ...patch,
   }
 }

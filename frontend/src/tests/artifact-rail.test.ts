@@ -42,6 +42,8 @@ function set(patch: Partial<QuizSet> = {}): QuizSet {
     created_at: '2026-11-25T14:00:00Z',
     started_at: '2026-11-25T14:00:00Z',
     completed_at: '2026-11-25T14:03:00Z',
+    // Q2：卡片按它查「这份资料的知识点有没有在整理」，夹具给空数组
+    source_file_ids: [],
     ...patch,
   }
 }

@@ -55,6 +55,11 @@ export interface QuizSet {
   created_at: string
   started_at: string | null
   completed_at: string | null
+  /**
+   * 出题用的资料 id（Q2 §5）。卡片据此查「这份资料的清单是不是正在现场提炼」，
+   * 有进度就把「已生成 0/5」换成「正在整理这份资料的知识点（1/3）」。
+   */
+  source_file_ids: string[]
 }
 
 /**
@@ -202,6 +207,11 @@ function toQuizSet(raw: Partial<QuizSet> & { id: string }): QuizSet {
     created_at: raw.created_at ?? '',
     started_at: raw.started_at ?? null,
     completed_at: raw.completed_at ?? null,
+    // 缺字段时收敛成空数组：卡片按它决定要不要查提炼进度，
+    // 老后端没有这一列时就是「不查」，不是「查一个 undefined」
+    source_file_ids: Array.isArray(raw.source_file_ids)
+      ? raw.source_file_ids.filter((id): id is string => typeof id === 'string')
+      : [],
   }
 }
 

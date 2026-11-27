@@ -9,6 +9,8 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import type { CreateQuizSetOptions, QuizSet } from '../../api/quiz-sets'
+import { fetchFileKnowledgePoints } from '../../api/files'
+import type { FileKnowledgePoints } from '../../api/files'
 import {
   cardActionsOf,
   cardKindOf,
@@ -18,6 +20,10 @@ import {
   progressTextOf,
   type QuizSetCardActions,
 } from '../../lib/quiz-set-cards'
+import {
+  extractionProgressText,
+  isExtractionInFlight,
+} from '../../lib/file-knowledge-points'
 import { useNotebooksStore } from '../../stores/notebooks'
 import { useQuizSetsStore } from '../../stores/quizSets'
 import ConfirmDialog from '../ui/ConfirmDialog.vue'
@@ -131,12 +137,78 @@ function iconOf(set: QuizSet): string {
 function metaOf(set: QuizSet): string {
   const kind = cardKindOf(set)
   if (kind === 'generating') {
-    return progressTextOf(set)
+    // Q2：别的都没变的时候，卡在「已生成 0/5」上看着像坏了。真相是第一次用这份
+    // 资料出题要先整理知识点（几十秒），把这件事说出来比让用户猜强
+    const extraction = extractionTextOf(set)
+    return extraction ?? progressTextOf(set)
   }
   if (kind === 'failed') {
     return failureTextOf(set)
   }
   return metaTextOf(set)
+}
+
+/* ---------- Q2：现场整理知识点的进度 ---------- */
+
+/**
+ * 每套卡最近一次读到的「有没有文件正在现场整理知识点」。
+ *
+ * 为什么由卡片自己查：这是**文件**的进度，不是套卡的字段。套卡只知道自己有几份资料
+ * （`source_file_ids`）与还在跑，要不要显示那句进度由资料侧的事实决定。加一个后端
+ * 字段等于让套卡替文件转述，两处状态一漂移就会出现「卡片说在整理、详情页说整理好了」。
+ */
+const extractionBySet = ref<Record<string, { done: number; total: number }>>({})
+/** 已经在查的套卡：每次列表轮询都重查会把请求放大成 N×轮询 */
+const extractionLoading = new Set<string>()
+
+async function refreshExtractionProgress(): Promise<void> {
+  for (const set of sets.value) {
+    if (cardKindOf(set) !== 'generating' || set.source_file_ids.length === 0) {
+      if (extractionBySet.value[set.id]) {
+        const next = { ...extractionBySet.value }
+        delete next[set.id]
+        extractionBySet.value = next
+      }
+      continue
+    }
+    if (extractionLoading.has(set.id)) {
+      continue
+    }
+    extractionLoading.add(set.id)
+    try {
+      const views: FileKnowledgePoints[] = []
+      for (const fileId of set.source_file_ids) {
+        try {
+          views.push(await fetchFileKnowledgePoints(set.notebook_id, fileId))
+        } catch {
+          // 单份查不到就当它没有进度，不打断整张卡
+        }
+      }
+      const live = views.filter((view) => isExtractionInFlight(view))
+      const next = { ...extractionBySet.value }
+      if (live.length > 0) {
+        // 多份同时在整理时取「总批数最多」的那份：用户关心的是这一轮还要多久
+        const widest = live.reduce((best, view) =>
+          view.batch_total > best.batch_total ? view : best,
+        )
+        next[set.id] = { done: widest.batch_done, total: widest.batch_total }
+      } else {
+        delete next[set.id]
+      }
+      extractionBySet.value = next
+    } finally {
+      extractionLoading.delete(set.id)
+    }
+  }
+}
+
+/** 这张卡要不要显示「正在整理这份资料的知识点（1/3）」 */
+function extractionTextOf(set: QuizSet): string | null {
+  const progress = extractionBySet.value[set.id]
+  if (!progress) {
+    return null
+  }
+  return extractionProgressText(progress.done, progress.total)
 }
 
 /**
@@ -161,6 +233,10 @@ watch(
 onUnmounted(() => {
   quizSetsStore.stopPolling()
 })
+
+// 每次列表轮询刷完顺手看一眼「有没有资料在整理知识点」。搭在已有的 2 秒节拍上，
+// 不再起第二个定时器：两个定时器迟早会各停各的
+watch(sets, () => void refreshExtractionProgress(), { immediate: true })
 </script>
 
 <template>

@@ -1123,6 +1123,10 @@ def _summary(row: QuizSet, generated: int) -> dict:
         "created_at": row.created_at.isoformat() if row.created_at else None,
         "started_at": row.started_at.isoformat() if row.started_at else None,
         "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+        # 出题用的资料 id：卡片据此在产品级清单需要现场提炼时显示
+        # 「正在整理这份资料的知识点（1/3）」（Q2 §5）。不暴露它，卡片就只剩
+        # 「已生成 0/5」这种看着像卡住了的文案。只给 id，不给文件名/内容。
+        "source_file_ids": list(row.source_file_ids or []),
     }
 
 
