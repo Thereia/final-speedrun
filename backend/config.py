@@ -45,6 +45,16 @@ class Settings(BaseSettings):
     # 全局静态请求头，JSON 形式，例如 {"x-some-app": "final-speedrun"}
     chat_headers: dict[str, str] = {}
 
+    # 视觉模型（P2 试卷切题）：空 = 视觉不可用，试卷一律按页。
+    #
+    # 为什么是**独立一个设置**而不是 `chat_model` 加一个「是不是多模态」的开关：
+    # 问答用的推理模型常常不支持图片，而看得懂图的那几个（glm-4v-flash 等）出题质量
+    # 明显不如推理模型。两个用途各配一个模型名，换哪个都不影响另一个。
+    #
+    # 端点 / base_url / api_key 沿用 chat 那套（见 `get_vision_client`）：只有模型名
+    # 是这条链路独有的，多一份地址与密钥就是多一处会配错的地方。
+    chat_vision_model: str = ""
+
     # Security（生产环境必须用环境变量 SECRET_KEY 覆盖默认值，否则 JWT 可被伪造）
     secret_key: str = "change-me-in-production"
 
@@ -138,6 +148,31 @@ def create_chat_client(
 def get_chat_client() -> "ChatClient":
     """进程级单例：复用底层连接池。"""
     return create_chat_client()
+
+
+@lru_cache()
+def get_vision_client() -> "ChatClient | None":
+    """视觉模型客户端；`chat_vision_model` 为空时返回 None（= 视觉不可用）。
+
+    端点、base_url、api_key 全部沿用 chat 那套，只换模型名：试卷切题与问答用的是
+    同一个 OpenAI 兼容端点，另立一套地址与密钥只会多一处会配错、且没人测的配置。
+
+    为什么不是「在 ChatClient 上加一个 model 参数」：`llm/chat.py` 一行不改（P2 §1）——
+    多模态的 `content` 数组本来就原样透传，客户端不需要知道这条消息里有图。换模型是
+    **装配**的事，装配在这一层。
+
+    为什么 `create_chat_client` 的显式分支会丢掉 `session_header`：视觉调用不带
+    会话标识（一张试卷的每一页是独立请求，没有「同一段对话」可复用），所以不需要
+    那个头。
+    """
+    s = get_settings()
+    if not s.chat_vision_model:
+        return None
+    return create_chat_client(
+        base_url=s.chat_base_url,
+        api_key=s.chat_api_key or None,
+        model=s.chat_vision_model,
+    )
 
 
 
