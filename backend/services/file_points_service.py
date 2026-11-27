@@ -61,7 +61,6 @@ import structlog
 from sqlalchemy import text
 
 from exceptions import DeadlineExceeded, UpstreamError, ValidationError
-from services import quiz_generation_service as quiz_module
 from storage.database import get_session
 
 logger = structlog.get_logger()
@@ -562,17 +561,27 @@ class FilePointsService:
         `mode`：这批块有 `heading_path` 就用 `section`（prompt 抬头带节路径，模型
         不用猜章节），否则用 `material`（抬头带页码）。两条都只是文案差别，流程一样。
         """
+        # 函数内 import：本模块与 `quiz_generation_service` 是双向引用（它要用这里的
+        # `ensure_file_points` 接出题链路）。模块级互相 import 就成了环，而环在
+        # 「谁先被 import」不同时会炸在进程启动阶段——那种 bug 只在换一个 import
+        # 顺序时才出现，最难查。函数内的一句在调用时才解析，两边必然都已加载完。
+        from services.quiz_generation_service import (
+            _EXTRACTION_TEMPERATURE,
+            _render_extraction_prompt,
+            quiz_generation_service as asker,
+        )
+
         mode = (
             "section"
             if any((chunk.get("heading_path") or "").strip() for chunk in chunks)
             else "material"
         )
-        prompt = quiz_module._render_extraction_prompt(chunks, mode=mode)
-        payload = await quiz_module.quiz_generation_service._ask_json(
+        prompt = _render_extraction_prompt(chunks, mode=mode)
+        payload = await asker._ask_json(
             prompt,
             stage=EXTRACT_STAGE,
             session_id=f"{_SESSION_PREFIX}{file_id}",
-            temperature=quiz_module._EXTRACTION_TEMPERATURE,
+            temperature=_EXTRACTION_TEMPERATURE,
             deadline_at=deadline_at,
         )
         if not isinstance(payload, dict):

@@ -167,6 +167,8 @@ def test_normalize_caps_per_batch_not_per_unit():
     按单元（节 / 页）封顶，而文件级的一批跨多页、甚至没有页码，套用它会把整批
     压到 2 个点。
     """
+    from services.quiz_generation_service import _normalize_points
+
     chunks = [_chunk(index, page=7) for index in range(7)]
     payload = _payload(*[(index + 1, f"考点{index}") for index in range(7)])
 
@@ -175,7 +177,7 @@ def test_normalize_caps_per_batch_not_per_unit():
     assert len(points) == POINTS_PER_BATCH
     assert [point["point"] for point in points] == [f"考点{index}" for index in range(6)]
     # 同样这 7 个点交给按单元封顶的老函数，只会留 2 个——差距正是这条规则的理由
-    assert len(module.quiz_module._normalize_points(payload, chunks)) == 2
+    assert len(_normalize_points(payload, chunks)) == 2
 
 
 @pytest.mark.unit
@@ -303,8 +305,10 @@ def chat(monkeypatch):
     """把出题服务的问答客户端换成替身（`file_points_service` 复用同一条出口）。"""
 
     def _install(script) -> _Chat:
+        from services import quiz_generation_service as quiz_module
+
         stub = _Chat(script)
-        monkeypatch.setattr(module.quiz_module, "get_chat_client", lambda: stub)
+        monkeypatch.setattr(quiz_module, "get_chat_client", lambda: stub)
         return stub
 
     return _install

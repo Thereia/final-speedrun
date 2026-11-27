@@ -189,6 +189,15 @@ LEASE_RECLAIM_LIMIT = 3
 # 给用户看的失败原因要短：卡片上是一条短句，不是堆栈
 _ERROR_MESSAGE_LIMIT = 200
 
+# 「整理勾选资料 → 出题计划」这一步的预算（秒）。Q2 起它包含文件级知识点的现场
+# 提炼（一份文件第一次被用到时要花几十秒）。**这里是预算的起点**：算出一个绝对
+# 时刻传进 `prepare_quiz_sources`，再逐层传到每一批（每批 min(整份, now+120)）。
+#
+# 为什么在 worker 里定而不是在服务里定：预算是「到这一轮结束还剩多少」，只有
+# 调用方知道这一轮从哪一刻开始。服务里再算一遍就是第二个起点，两层各算各的超时，
+# 上界变成乘法——那正是 AGENTS.md 第 2 条契约要防的 90 分钟。
+_SOURCES_BUDGET_S = 300.0
+
 
 def _brief(error: object) -> str:
     text = str(error).replace("\n", " ").strip()
@@ -531,6 +540,9 @@ class QuizGenerationWorker:
         卷子无关。试卷不是没数据，是没有向量：它的页早就在 `chunks` 里。
 
         `note` 非空表示知识点提炼失败、已降级为按片段出题（题目没有知识点指向）。
+
+        Q2：`deadline_at` 在这里算成**绝对时刻**再传下去（见 `_SOURCES_BUDGET_S`）。
+        服务内部不会再算第二个起点，文件级提炼的每一批都从这个时刻往前收。
         """
         file_ids = snapshot.get("source_file_ids") or []
         if snapshot.get("source") not in ("material", "past_exam") or not file_ids:
@@ -551,6 +563,7 @@ class QuizGenerationWorker:
             count=missing,
             topic=snapshot.get("topic"),
             source=snapshot.get("source") or "material",
+            deadline_at=time.monotonic() + _SOURCES_BUDGET_S,
         )
 
     async def _asked_questions(self, set_id: str) -> list[str]:

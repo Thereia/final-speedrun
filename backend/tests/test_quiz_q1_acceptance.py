@@ -235,6 +235,14 @@ class _Chat:
         stage=None,
     ):
         prompt = messages[0]["content"]
+        if stage == "file_knowledge_points":
+            # Q2 的文件级清单。**这套验收钉的是「按节分题」本身**，文件级缓存由
+            # `tests/test_quiz_q2_file_points.py` 覆盖。这里回空清单 → 本套退回按套
+            # 提炼，行为与 Q1 落地时逐项相同。
+            #
+            # 不记进 `self.calls`：本文件断言的是「按套提炼 / 出题」两条流的调用与
+            # prompt，多记一条会让按调用次序取剧本的用例错位。
+            return json.dumps({"knowledge_points": []}, ensure_ascii=False), "stop"
         self.calls.append({"prompt": prompt, "stage": stage})
         if stage == "knowledge_points":
             return self._points(prompt), "stop"

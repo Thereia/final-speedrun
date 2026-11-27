@@ -242,6 +242,13 @@ _QUIZ_STEP_BUDGET_S = 540.0
 # 长思考，而降级路径已经就位（prepare_quiz_sources 的 except），早失败比晚失败便宜。
 _EXTRACT_BUDGET_S = 120.0
 
+# 「把勾选资料整理成出题计划」这一步的预算（秒），Q2 起包含文件级清单的现场提炼。
+# 300 = 多文件并行的整批兜底（plan §2.2）：单文件内部还有每批 120s 的收敛，所以
+# 300 是**上界**而不是「每个文件 300」。worker 用 `monotonic() + 它` 算好终点传进
+# `prepare_quiz_sources`，再逐层传下去——**不用 `asyncio.wait_for`**：两层各算各的
+# 超时，上界会变成乘法，而 `call_with_policy` 已经按 `deadline_at` 收敛。
+_SOURCES_BUDGET_S = 300.0
+
 # 沿用改造前的 temperature 0.7
 _GENERATION_TEMPERATURE = 0.7
 
@@ -1164,6 +1171,15 @@ class QuizGenerationService:
 
     def __init__(self, session_factory=get_session) -> None:
         self._session = session_factory
+        # 文件级知识点的读写走**同一个** session 工厂：测试、定制部署换掉工厂时，
+        # 缓存层必须跟着换。用模块级单例会让测试连到全局引擎（连接绑在别的
+        # event loop 上，报 "another operation is in progress"），那不是测试的毛病。
+        #
+        # import 放在这里而不是模块顶部：`file_points_service` 在**调用时**才反过来
+        # 用本模块的 prompt 与 `_ask_json`，所以这里 import 不构成环。
+        from services.file_points_service import FilePointsService
+
+        self._file_points = FilePointsService(session_factory=session_factory)
 
     @staticmethod
     def _parse_uuid(value: str, message: str) -> uuid.UUID:
@@ -1717,8 +1733,20 @@ class QuizGenerationService:
         count: int,
         topic: str | None = None,
         source: str = "material",
+        deadline_at: float | None = None,
     ) -> dict:
         """一套卡开跑前的资料上下文：选题单位 → 知识点 → 出题计划。
+
+        **第一步永远是「文件级清单」**（Q2）：对选中文件并行走
+        `file_points_service.ensure_file_points`，**拿到清单的**先复制进
+        `quiz_set_knowledge_points`，之后三条路径一行都不用改——它们都从
+        `_load_points(set_id)` 读，读到的就是缓存来的点（0 次模型调用）。拿不到的
+        文件保持原样，三条路径自然退回按套抽样提炼（今天的行为）。
+
+        为什么靠「预先把点写进套卡表」而不是给三条路径各加一个分支：分支要加三处，
+        每处都要重新回答「缺哪几个单元、该不该提炼」，而这条判断已经写在
+        `_prepare_from_units` 的 `missing` 与 `_prepare_from_samples` 的 `not points`
+        里了。预写一次，两处判断都对。
 
         两条路，**按有没有「节」分**（§2.3 / §2.4）：
 
@@ -1733,11 +1761,27 @@ class QuizGenerationService:
         出来）**不抛异常**：降级成「按片段直接出题」，题目没有知识点指向，用户至少
         能拿到题 —— 一张卡出 0 道是最差的结果。
 
+        Args:
+            deadline_at: 这一步的**绝对**预算终点（`time.monotonic()` 口径）。由
+                worker 按「这一轮还剩多少」算好传进来；不传就在这一步现算一份等长的
+                （见 `_SOURCES_BUDGET_S`），直接调用方（测试、脚本）因此也拿到同样的
+                上界，不会变成「无预算」。
+
         Returns:
             `{"sources": [{knowledge_point|None, evidence}, ...], "note": str|None}`。
             `sources` 第 i 项就是第 i 道题的出题依据，长度可能小于 `count`
             （知识点不够时按 §8 少出题，不硬造）；`note` 是降级说明，没有降级就是 None
         """
+        budget = (
+            deadline_at if deadline_at is not None else time.monotonic() + _SOURCES_BUDGET_S
+        )
+        await self._seed_file_points(
+            set_id=set_id,
+            file_ids=file_ids,
+            deadline_at=budget,
+            source=source,
+        )
+
         if source == "past_exam":
             units = await self._exam_units(
                 notebook_id=notebook_id, user_id=user_id, file_ids=file_ids
@@ -1776,6 +1820,84 @@ class QuizGenerationService:
             count=count,
             topic=topic,
             mode="material",
+        )
+
+    async def _seed_file_points(
+        self,
+        *,
+        set_id: str,
+        file_ids: list[str],
+        deadline_at: float,
+        source: str,
+    ) -> None:
+        """把选中文件的**文件级清单**复制进这张套卡的知识点表（Q2 §4）。
+
+        三件事按顺序：
+
+        1. 对每份文件并行 `ensure_file_points`，**全局**信号量封顶 `EXTRACT_CONCURRENCY`
+           （`gather(return_exceptions=True)`：一份文件超时只影响它自己）
+        2. 拿到清单的，过滤掉这张套卡里已经有的（补缺额重跑时 `_load_points` 非空）
+        3. 一次 `_save_points` 批量写进 `quiz_set_knowledge_points`
+
+        为什么只对 `source="material"` 做：试卷的单元是**页**，它的知识点语义是
+        「这一页考的是什么」（`mode="exam"` 那条 prompt），而文件级清单按批提炼、会把
+        页语义压平；Q1 的 E1/E2 钉的就是页级考点。试卷照旧走按页抽样提炼。
+
+        「拿不到」的三种情况都只记一条 `file_points_unavailable` 并原样放过——
+        下游自然退回按套抽样，本套题照出。**不在这里降级出题**：那会把「哪几个单元
+        缺知识点」这份判断复制到这里，与 `_prepare_from_units` 的 `missing` 打架。
+        """
+        if source != "material" or not file_ids:
+            return
+
+        results = await asyncio.gather(
+            *[
+                self._file_points.ensure_file_points(
+                    str(file_id), deadline_at=deadline_at
+                )
+                for file_id in file_ids
+            ],
+            return_exceptions=True,
+        )
+
+        existing = await self._load_points(set_id)
+        have = {(str(point["file_id"]), point["point"]) for point in existing}
+
+        collected: list[dict] = []
+        for file_id, result in zip(file_ids, results):
+            if isinstance(result, BaseException):
+                # 一份文件炸掉不该带走整套：只它自己退回抽样
+                logger.error(
+                    "file_points_failed",
+                    set_id=str(set_id),
+                    file_id=str(file_id),
+                    error=str(result),
+                )
+                logger.info(
+                    "file_points_unavailable", set_id=str(set_id), file_id=str(file_id)
+                )
+                continue
+            if not result:
+                logger.info(
+                    "file_points_unavailable", set_id=str(set_id), file_id=str(file_id)
+                )
+                continue
+            for point in result:
+                key = (str(point["file_id"]), point["point"])
+                if key in have:
+                    continue
+                have.add(key)
+                collected.append(point)
+
+        if not collected:
+            return
+
+        await self._save_points(set_id, collected)
+        logger.info(
+            "file_points_copied",
+            set_id=str(set_id),
+            files=len({point["file_id"] for point in collected}),
+            points=len(collected),
         )
 
     async def _prepare_from_units(

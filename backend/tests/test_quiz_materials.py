@@ -190,6 +190,14 @@ class _ScriptedChat:
         self, messages, *, session_id=None, temperature=None, max_tokens=None,
         deadline_at=None, stage=None
     ):
+        if stage == "file_knowledge_points":
+            # Q2 的文件级清单。**本文件钉的是「按套提炼 + 一题一点」**，文件级缓存
+            # 由 `tests/test_quiz_q2_file_points.py` 覆盖。回空清单 → 退回按套提炼，
+            # 行为与 Q2 之前逐项相同。
+            #
+            # 不记进 `self.calls`：下面的用例按调用次序取剧本、按 `budgets` 下标断言，
+            # 多记一条就整体错位。
+            return json.dumps({"knowledge_points": []}, ensure_ascii=False), "stop"
         self.calls.append(
             {
                 "prompt": messages[0]["content"],
