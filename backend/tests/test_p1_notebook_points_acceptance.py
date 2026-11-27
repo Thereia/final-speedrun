@@ -747,7 +747,7 @@ async def test_acceptance_09_old_rows_still_show_chapter_and_page(monkeypatch, t
 
 @requires_db
 @pytest.mark.asyncio
-async def test_acceptance_11_migrated_sets_stay_usable(monkeypatch, tmp_path):
+async def test_acceptance_11_migrated_sets_stay_usable(monkeypatch, tmp_path, chat):
     """11：迁移完成后**老套卡详情仍能看到章节与页码**，**新出题能跨文件取材**。
 
     两条一起验，因为它们描述的是同一件事：迁移是加法——老东西照旧能看，新东西

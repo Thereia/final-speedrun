@@ -673,7 +673,10 @@ async def test_same_concept_from_two_files_merges_with_evidence_from_both(monkey
             assert len(points) == 2, points
             assert len({str(row["file_id"]) for row in points}) == 2
             assert {row["page"] for row in points} == {1, 7}
-            assert {row["point"] for row in points} == {"React"}
+            # 两行用的必须是**同一个主名**；至于主名是 React 还是 ReAct，
+            # 取决于哪份文件先提交（并行提炼），不能在这里钉死——否则用例
+            # 会随 gather 的调度时而绿时而红。
+            assert {row["point"] for row in points} == {rows[0]["name"]}
         finally:
             await cleanup_user(db, user)
 
