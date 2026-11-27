@@ -19,6 +19,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import asyncio
 import json
 import time
@@ -47,6 +49,9 @@ from notebook_test_utils import (
 )
 
 pytestmark = pytest.mark.integration
+
+# 一份真实的小 PDF（1 页），上传用例拿它走真解析链路
+BACKEND_FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
 async def _notebook(db, user: str, title: str = "P2 切题") -> str:
@@ -585,6 +590,75 @@ async def test_lazy_split_caps_at_two_files(monkeypatch):
             assert set(layouts) == set(cut)
             # 4 份没切的保持 NULL，下一次出题继续
             assert len(file_ids) - len(cut) == 4
+        finally:
+            await cleanup_user(db, user)
+
+
+# ==========================================================================
+# 上传后台切：什么时候排期，什么时候不排
+# ==========================================================================
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_upload_schedules_split_only_for_new_exam_files(monkeypatch, tmp_path):
+    """上传成功后后台切：只在「新入盘的试卷」上排期。
+
+    三条边界各有理由（§4.1）：
+
+    - 课件不排：它不是试卷
+    - 内容寻址命中（第二次上传同一份）不排：不落盘、不解析，也就不会重切；存量卷
+      还没切由出题兜底负责
+    """
+    from notebook_test_utils import make_services
+    from services import file_service as module
+
+    user = unique_user("t_p2_uploadsched")
+    calls: list[str] = []
+
+    def _record(file_id, **_kwargs):
+        calls.append(file_id)
+
+    monkeypatch.setattr(module, "schedule_exam_split", _record)
+    pdf = (BACKEND_FIXTURES / "os-ch4-deadlock.pdf").read_bytes()
+
+    async with make_db() as db:
+        try:
+            async with make_services(monkeypatch, db, tmp_path) as (
+                notebooks,
+                files,
+                _stub,
+            ):
+                notebook_id = (
+                    await notebooks.create(user_id=user, title="P2 上传")
+                )["notebook_id"]
+
+                await files.upload(
+                    notebook_id=notebook_id,
+                    user_id=user,
+                    filename="期中卷.pdf",
+                    content=pdf,
+                    category="exam",
+                )
+                assert len(calls) == 1, "新的试卷没有排后台切题"
+
+                await files.upload(
+                    notebook_id=notebook_id,
+                    user_id=user,
+                    filename="期中卷.pdf",
+                    content=pdf,
+                    category="exam",
+                )
+                assert len(calls) == 1, "内容寻址命中的第二次上传不该重排"
+
+                await files.upload(
+                    notebook_id=notebook_id,
+                    user_id=user,
+                    filename="课件.pdf",
+                    content=pdf,
+                    category="material",
+                )
+                assert len(calls) == 1, "课件不该排切题"
         finally:
             await cleanup_user(db, user)
 
