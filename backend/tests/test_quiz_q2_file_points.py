@@ -287,6 +287,62 @@ async def test_points_are_copied_with_section_and_chapter(chat):
 
 
 # ==========================================================================
+# §2.4 双写：point_id 与老列同时有值
+# ==========================================================================
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_copied_points_carry_the_notebook_point_id(chat):
+    """双写（施工单 §2.4）：新行同时有 `point_id` 与从主证据推导的老列。
+
+    只填 `point_id` 是不行的：`_weak_sections` 的 `WHERE kp.section_idx IS NOT NULL`
+    会把所有新行滤掉（薄弱节统计静默归零），`_section_usage` 按
+    `(file_id, section_idx, page)` 分组会把新行全落到垃圾键上。
+    这条用例同时钉住「两套都写」，将来谁想「省一列」会先撞到这里。
+    """
+    user = unique_user("t_q2_dw")
+    async with make_db() as db:
+        try:
+            notebook_id = await _notebook(db, user, "P1 双写")
+            file_id = await _seed_file(
+                db,
+                user_id=user,
+                notebook_id=notebook_id,
+                filename="有节的讲义.docx",
+                chunks=[
+                    {"content": "第0节：正则表达式与 NFA", "section": 0, "heading": "第1章 词法分析"},
+                    {"content": "第1节：FIRST 与 FOLLOW 集合", "section": 1, "heading": "第2章 语法分析"},
+                ],
+            )
+            created = await _create_set(
+                db, notebook_id=notebook_id, user=user, file_ids=[file_id], count=2
+            )
+            await _run_worker(db, created["id"])
+
+            rows = await fetch_all(
+                db,
+                "SELECT kp.point_id::text AS point_id, kp.file_id, kp.section_idx,"
+                "       kp.chapter, kp.page, p.notebook_id"
+                "  FROM quiz_set_knowledge_points kp"
+                "  JOIN notebook_knowledge_points p ON p.id = kp.point_id"
+                " WHERE kp.set_id = :id",
+                {"id": uuid.UUID(created["id"])},
+            )
+            assert rows, "清单应当被复制进套卡表"
+            for row in rows:
+                # 指向的是**这本笔记本**的点
+                assert str(row["notebook_id"]) == notebook_id
+                # 老列也都有值（chapter 是 NOT NULL，双写必须兜底成「未标注」）
+                assert str(row["file_id"]) == file_id
+                assert row["section_idx"] is not None
+                assert row["chapter"] and row["chapter"] != ""
+            assert {row["section_idx"] for row in rows} == {0, 1}
+        finally:
+            await cleanup_user(db, user)
+
+
+# ==========================================================================
 # 6 / 7. 拿不到清单 → 本套退回抽样，照常出题
 # ==========================================================================
 
@@ -585,7 +641,10 @@ async def test_same_concept_from_two_files_merges_with_evidence_from_both(monkey
                 deadline_at=time.monotonic() + 60,
             )
 
-            # ① 笔记本里只有一个点；主名是第一次进来的写法，另一种写法进 aliases
+            # ① 笔记本里只有一个点；主名是其中一种写法，另一种进 aliases。
+            #
+            # **不钉哪一个是主名**：两份文件是并行提炼的，谁先提交谁是主名。钉死顺序
+            # 等于让这条用例依赖 `asyncio.gather` 的调度，那是不稳定断言。
             rows = await fetch_all(
                 db,
                 "SELECT name, aliases FROM notebook_knowledge_points"
@@ -593,8 +652,10 @@ async def test_same_concept_from_two_files_merges_with_evidence_from_both(monkey
                 {"notebook_id": uuid.UUID(notebook_id)},
             )
             assert len(rows) == 1, rows
-            assert rows[0]["name"] == "React"
-            assert "ReAct" in rows[0]["aliases"]
+            aliases = rows[0]["aliases"]
+            names = {rows[0]["name"], *aliases}
+            assert names == {"React", "ReAct"}, rows[0]
+            assert len(aliases) == 1, "另一种写法进别名，且只记一次"
 
             # ② 两条证据：两份文件各一条
             evidence = await fetch_all(

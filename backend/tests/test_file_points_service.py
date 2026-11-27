@@ -672,9 +672,9 @@ async def test_same_name_in_two_sections_merges_into_one_point(db, chat):
             {"notebook_id": uuid.UUID(notebook_id)},
         )
         assert len(rows) == 1
-        # 主名 = 第一次进来的写法；另一种写法进别名
+        # 主名 = 第一次进来的写法；另一种写法进别名（jsonb 由驱动直接解成 list）
         assert rows[0]["name"] == "React"
-        assert "ReAct" in rows[0]["aliases"]
+        assert rows[0]["aliases"] == ["ReAct"]
 
         # 两条证据：两节的块各一条，节号也各是 0 与 1
         evidence = await _points(db, file_id, notebook_id)
@@ -853,6 +853,16 @@ async def test_failure_counts_then_gives_up_and_never_marks_ok(db, chat):
         await cleanup_user(db, user)
 
 
+async def _fingerprint(db, file_id: str) -> str:
+    """当前分块指纹——**调服务层那个函数**，不在这里另写一段 SQL。
+
+    手造状态行时指纹必须与文件现状一致，否则读侧按施工单 §3.4 判「文件变了」并重提，
+    造出来的那个态根本进不去判定分支。
+    """
+    async with db() as session:
+        return await module._chunk_fingerprint(session, uuid.UUID(file_id))
+
+
 async def _insert_state(db, file_id: str, notebook_id: str, **fields) -> None:
     """直接写一行状态（造「异常残留」这种服务自己造不出来的态）。"""
     payload = {
@@ -901,7 +911,13 @@ async def test_ok_status_with_no_rows_is_corrected_to_empty(db, chat):
             db, user_id=user, chunks=[{"content": "有正文的一块", "page": 1}]
         )
         # 造出异常残留：状态写着 ok，清单一行都没有
-        await _insert_state(db, file_id, notebook_id, status="ok")
+        await _insert_state(
+            db,
+            file_id,
+            notebook_id,
+            status="ok",
+            fingerprint=await _fingerprint(db, file_id),
+        )
         service = FilePointsService(session_factory=db)
 
         # 不许返回空列表冒充成功；也不许把它当缓存命中（empty 是终态，不是成功）
@@ -928,7 +944,12 @@ async def test_ok_residue_with_used_up_retries_stays_empty(db, chat):
             db, user_id=user, chunks=[{"content": "有正文的一块", "page": 1}]
         )
         await _insert_state(
-            db, file_id, notebook_id, status="ok", retry_count=MAX_RETRIES
+            db,
+            file_id,
+            notebook_id,
+            status="ok",
+            retry_count=MAX_RETRIES,
+            fingerprint=await _fingerprint(db, file_id),
         )
         service = FilePointsService(session_factory=db)
 
@@ -991,6 +1012,182 @@ async def test_read_points_never_extracts(db, chat):
         assert view["truncated"] is False
         assert stub.calls == []
         assert await _state(db, file_id, notebook_id) is None
+    finally:
+        await cleanup_user(db, user)
+
+
+async def _replace_chunks(db, file_id: str, chunks) -> None:
+    """S4 的形状：删掉旧块、换上一批新块（分块版本号也会跟着变）。"""
+    async with db() as session:
+        await session.execute(
+            text("DELETE FROM chunks WHERE file_id = :file_id"),
+            {"file_id": uuid.UUID(file_id)},
+        )
+        for index, chunk in enumerate(chunks):
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO chunks
+                        (id, file_id, chunk_index, content, embedding, page_number,
+                         section_idx, heading_path, created_at)
+                    VALUES (:id, :file_id, :chunk_index, :content,
+                            CAST(:embedding AS vector), :page, :section, :heading,
+                            now() AT TIME ZONE 'UTC')
+                    """
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "file_id": uuid.UUID(file_id),
+                    "chunk_index": index,
+                    "content": chunk["content"],
+                    "embedding": _one_hot(index),
+                    "page": chunk.get("page"),
+                    "section": chunk.get("section"),
+                    "heading": chunk.get("heading"),
+                },
+            )
+        await session.commit()
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_zero_chunks_terminal_only_while_the_fingerprint_holds(db, chat):
+    """7：0 块的终态是「这一版分块没有文字」，不是「这份文件永远没有文字」。
+
+    判据就是指纹：0 块时它恒为 `{版本}:0:-1`，所以「确实一直是 0 块」这件事可判断。
+    指纹一致 → 直接返回 `no_text_layer`、0 次模型调用；块补回来 → 指纹变了 →
+    终态作废、重新提炼（下一步那条用例）。
+    """
+    user = unique_user("t_q2_zero")
+    stub = chat(
+        [
+            json.dumps(
+                {"knowledge_points": [{"fragment": 1, "point": "词法分析"}]},
+                ensure_ascii=False,
+            )
+        ]
+    )
+    try:
+        file_id, notebook_id = await _seed_file(
+            db, user_id=user, chunks=[{"content": "   ", "page": 1}]
+        )
+        service = FilePointsService(session_factory=db)
+
+        assert await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("no_text_layer", [])
+        state = await _state(db, file_id, notebook_id)
+        assert state["status"] == "no_text_layer"
+        # 指纹照写：没有它，这条终态以后无法被证伪
+        assert state["chunks_fingerprint"] == f"1:0:-1", state["chunks_fingerprint"]
+
+        # 指纹没变：第二次 0 次模型调用、状态不动
+        assert await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("no_text_layer", [])
+        assert stub.calls == [], "0 块且指纹一致时不该花模型调用"
+    finally:
+        await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_new_chunks_after_no_text_layer_are_extracted_again(db, chat):
+    """6（S4）：`no_text_layer` 之后块重新出现 → 点会被重新提炼出来。
+
+    这是「读侧指纹优先于终态」唯一的可观测后果。反过来（终态优先）的话，S4 删块
+    那一次写完 `no_text_layer` 就永久不再提炼——补回块也没用，而状态行看起来一切正常。
+    """
+    user = unique_user("t_q2_s4")
+    stub = chat(
+        [
+            json.dumps(
+                {"knowledge_points": [{"fragment": 1, "point": "词法分析"}]},
+                ensure_ascii=False,
+            )
+        ]
+    )
+    try:
+        file_id, notebook_id = await _seed_file(
+            db, user_id=user, chunks=[{"content": "\n\t", "page": 1}]
+        )
+        service = FilePointsService(session_factory=db)
+        assert await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("no_text_layer", [])
+        assert stub.calls == []
+
+        # S4：旧块整批换掉，块数从 0 变成 1（指纹 `1:0:-1` → `1:1:0`）
+        await _replace_chunks(
+            db, file_id, [{"content": "重构后的第1块：词法分析要构造正则", "page": 3}]
+        )
+
+        status, point_ids = await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=_deadline()
+        )
+        assert status == "ok", "指纹变了就该重提，哪怕上一次是 no_text_layer"
+        assert len(point_ids) == 1
+        assert len(stub.calls) == 1
+        assert [row["point"] for row in await _points(db, file_id, notebook_id)] == [
+            "词法分析"
+        ]
+        assert (await _state(db, file_id, notebook_id))["status"] == "ok"
+    finally:
+        await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_rewritten_chunks_force_a_re_extraction(db, chat):
+    """指纹变了就重提：`ok` 也不是免死金牌（内容重切之后旧的证据块已经不在）。
+
+    块数不变、只有块号区间或版本号变的情形同样要能认出来——这正是指纹里带
+    `chunker_version` 与 `max(chunk_index)` 的理由。
+    """
+    user = unique_user("t_q2_rewrite")
+    first = json.dumps(
+        {"knowledge_points": [{"fragment": 1, "point": "第1批的点"}]},
+        ensure_ascii=False,
+    )
+    second = json.dumps(
+        {"knowledge_points": [{"fragment": 2, "point": "第2批的点"}]},
+        ensure_ascii=False,
+    )
+    stub = chat([first, second])
+    try:
+        file_id, notebook_id = await _seed_file(
+            db,
+            user_id=user,
+            chunks=[
+                {"content": "第一块：A", "page": 1},
+                {"content": "第二块：B", "page": 2},
+            ],
+        )
+        service = FilePointsService(session_factory=db)
+        assert (
+            await service.ensure_file_points(
+                file_id, notebook_id, deadline_at=_deadline()
+            )
+        )[0] == "ok"
+        assert len(stub.calls) == 1
+
+        # 内容重切：块数从 2 变成 3（同一个文件不可能改内容，换块等于换了一版切法）
+        await _replace_chunks(
+            db,
+            file_id,
+            [
+                {"content": "第一块：A", "page": 1},
+                {"content": "第二块：B", "page": 2},
+                {"content": "第三块：C", "page": 3},
+            ],
+        )
+
+        assert (
+            await service.ensure_file_points(
+                file_id, notebook_id, deadline_at=_deadline()
+            )
+        )[0] == "ok"
+        assert len(stub.calls) == 2, "指纹变了必须重提，不能拿旧清单当缓存命中"
     finally:
         await cleanup_user(db, user)
 

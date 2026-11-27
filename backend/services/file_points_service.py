@@ -510,19 +510,23 @@ class FilePointsService:
         就会为一份已经判过 `empty` 的文件白烧一次模型调用。现在「能不能用」只有一个
         读法：`status == "ok"`。
 
-        分派规则（施工单 §3.1）：
+        分派规则（施工单 §3.4：**指纹优先于终态**）：
 
-        ==================  ============================================
-        已有状态             做什么
-        ==================  ============================================
-        `ok` 且有行          直接读，0 次模型调用
-        `ok` 但 0 行         异常残留，按 `empty` 处理（不直接当成功）
-        `empty`             直接返回（终态，**不重试**）
-        `failed`            `retry_count < 2` 重试，否则转 `gave_up`
-        `gave_up`           直接返回
-        `no_text_layer`     直接返回（终态，不再试）
-        （无记录）           走提炼
-        ==================  ============================================
+        ==========================  ==========================================
+        已有的东西                   做什么
+        ==========================  ==========================================
+        状态行 + 指纹一致 + `ok`      直接读，0 次模型调用
+        状态行 + 指纹一致 + `empty`   直接返回（终态，不重试）
+        状态行 + 指纹一致 + `failed`  `retry_count < 2` 重试，否则转 `gave_up`
+        状态行 + 指纹一致 + `gave_up` / `no_text_layer`   直接返回
+        状态行 + **指纹不一致**       一律重提，不看 `status`
+        （无状态行，或指纹是 NULL）    重提
+        ==========================  ==========================================
+
+        **指纹必须在终态之前判**：否则 S4 删块那一次会把状态写成 `no_text_layer`
+        （0 块被读成「没有文字层」），之后补回块也**永久不再提炼**——指纹变了就是
+        「文件变了」，任何终态都该作废。NULL 也走这一支：026 之前的行没有指纹，
+        宁可重提一次也不要把一份已经变过的文件当成终态。
 
         `empty` 不重试的理由：同样的输入、同样的温度，模型第二次回空数组的概率极高，
         重试只是白花钱。它和 `gave_up` 在读侧是同一个结论（拿不到），区别只在
@@ -534,7 +538,14 @@ class FilePointsService:
             return (STATUS_MISSING, [])
 
         state = await self._load_state(fid, nid)
-        if state is not None:
+        fingerprint = await self._fingerprint(fid)
+        # 同一份文件的指纹与状态行分成两次查库：中间那一刻若恰好重切，我们会拿一对
+        # 不匹配的值 → 判「文件变了」→ 重提一次。方向是安全的（多重提而不是漏提）。
+        same_version = (
+            state is not None and state.get("chunks_fingerprint") == fingerprint
+        )
+
+        if state is not None and same_version:
             status = state["status"]
             if status == STATUS_OK:
                 point_ids = await self._load_point_ids(nid, fid)
@@ -555,7 +566,7 @@ class FilePointsService:
                     batch_total=int(state["batch_total"] or 0),
                     batch_done=int(state["batch_done"] or 0),
                     truncated=bool(state["truncated"]),
-                    fingerprint=state.get("chunks_fingerprint"),
+                    fingerprint=fingerprint,
                     error="状态为 ok 但没有任何知识点行（残留）",
                 )
                 return (STATUS_EMPTY, [])
@@ -568,9 +579,18 @@ class FilePointsService:
                     fid,
                     nid,
                     error=state.get("error_message") or "连续失败次数已到上限",
-                    fingerprint=state.get("chunks_fingerprint"),
+                    fingerprint=fingerprint,
                 )
                 return (STATUS_GAVE_UP, [])
+        elif state is not None:
+            logger.info(
+                "file_points_stale_fingerprint",
+                file_id=str(fid),
+                notebook_id=str(nid),
+                recorded=state.get("chunks_fingerprint"),
+                current=fingerprint,
+                status=state["status"],
+            )
 
         return await self._extract(fid, nid, deadline_at=deadline_at)
 

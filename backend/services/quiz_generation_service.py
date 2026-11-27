@@ -2256,16 +2256,26 @@ class QuizGenerationService:
         `created_at` 按提炼顺序在微秒上错开：一批行同一刻插入时，`ORDER BY
         created_at, id` 只能靠随机 uuid 决胜负，详情页的知识点顺序就每次刷新都变。
         换成「提炼顺序」既确定又是人读得懂的（按课件讲的顺序讲知识点）。
+
+        **双写**（施工单 §2.4）：行里同时带 `point_id`（笔记本级那个点）和从主证据
+        推导出来的老列（`file_id` / `section_idx` / `page` / `chapter`）。老列不是
+        冗余的装饰：`_weak_sections` 按 `(file_id, section_idx)` 聚合、`_section_usage`
+        按它分组、详情页直接显示它。新行只填 `point_id` 的话，`WHERE section_idx
+        IS NOT NULL` 会把所有新行滤掉，薄弱节统计**静默归零**。
+
+        `point_id` 可空：按套抽样提炼出来的点（`source="past_exam"` 与降级路径）
+        没有笔记本级那一行，它们只有老列。
         """
         sid = uuid.UUID(str(set_id))
         now = datetime.now(timezone.utc)
         saved: list[dict] = []
         async with self._session() as session:
             for position, point in enumerate(points):
-                point_id = uuid.uuid4()
+                row_id = uuid.uuid4()
+                linked = point.get("point_id")
                 session.add(
                     QuizSetKnowledgePoint(
-                        id=point_id,
+                        id=row_id,
                         set_id=sid,
                         file_id=uuid.UUID(str(point["file_id"])),
                         page=point["page"],
@@ -2274,10 +2284,11 @@ class QuizGenerationService:
                         # 标签不是外键：S4 重切之后它可能指向「第 3 节现在是别的内容」，
                         # 但不会崩、不会丢行（§2.6）
                         section_idx=point.get("section_idx"),
+                        point_id=uuid.UUID(str(linked)) if linked else None,
                         created_at=now + timedelta(microseconds=position),
                     )
                 )
-                saved.append({**point, "id": str(point_id)})
+                saved.append({**point, "id": str(row_id)})
             await session.commit()
         logger.info("quiz_knowledge_points_saved", set_id=str(set_id), count=len(saved))
         return saved
