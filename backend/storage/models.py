@@ -3,7 +3,6 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
-    Computed,
     DateTime,
     ForeignKey,
     Index,
@@ -802,137 +801,17 @@ class QuizGenerationJob(Base):
 
 
 # ----------------------------------------------------------------------
-# 文件级知识点缓存（Q2，迁移 025）
-#
-# 两张表放在文件末尾而不是紧挨 `QuizSetKnowledgePoint`：它们是**另一层**的缓存，
-# 与「按套卡提炼」那张表没有外键关系（只按 file_id 复制进去）。放一起会让人以为
-# 出题时可以直接 JOIN 过来，而真正的关系是「复制一次，之后各走各的」。
-# ----------------------------------------------------------------------
-
-
-class FileKnowledgeExtraction(Base):
-    """一份资料的提炼状态（一份文件一行，主键就是它）。
-
-    为什么按**文件**而不是按套卡：同一份课件会被反复用于出题，按套卡提炼等于每套
-    重算一次（Q2 之前的现状），且用户看不到清单。文件级的最大代价写在明处：第一次
-    用到这份资料的那套题要现场提炼，会明显变慢；之后 0 次模型调用。
-
-    `status` 的五个值各有下一步，读侧必须分开处理（`file_points_service`）：
-
-    - `ok`：提炼出过点，行在 `file_knowledge_points` 里
-    - `empty`：有文字层，但模型一个点都没提炼出来（**不是** ok）
-    - `no_text_layer`：扫描件，没有可用文字块（终态，以后不再试）
-    - `failed`：超时 / 网关错，可重试
-    - `gave_up`：连续失败 `retry_count >= 2`，不再自动重试（避免每套题白烧一次）
-
-    `batch_total` / `batch_done` 是给卡片显示「正在整理这份资料的知识点（1/3）」用的
-    进度：每批写出后更新 `batch_done`，所以在 `ok` 之外也有意义（一批都没成功时是 0/N）。
-    """
-
-    __tablename__ = "file_knowledge_extractions"
-
-    file_id = Column(
-        UUID(as_uuid=True),
-        ForeignKey("files.id", ondelete="CASCADE"),
-        primary_key=True,
-    )
-    # 不建 CHECK 约束：值域由 file_points_service 的写侧收口（与 024 里「不钉死枚举」
-    # 同一个理由——下一次状态变化不该再要一条迁移）
-    status = Column(String(16), nullable=False)
-    # NULL = 还没有一次完整成功的提炼（`ok` 的行才写它）
-    extracted_at = Column(DateTime(timezone=True))
-    batch_total = Column(
-        SmallInteger, nullable=False, default=0, server_default=text("0")
-    )
-    batch_done = Column(
-        SmallInteger, nullable=False, default=0, server_default=text("0")
-    )
-    # 超出 10 批上限被截断：前端据此显示「仅前 10 批」，不许假装覆盖全文
-    truncated = Column(
-        Boolean, nullable=False, default=False, server_default=text("false")
-    )
-    # 「连续」失败次数，成功一次就归零。2 是 `gave_up` 的门槛
-    retry_count = Column(
-        SmallInteger, nullable=False, default=0, server_default=text("0")
-    )
-    # 失败原因（给人看的一句话）。**不要**把「可不可重试」编码进这里：那件事由
-    # `status` 说，塞进自由文本后下一次判断只能靠字符串匹配
-    error_message = Column(Text)
-
-
-class FileKnowledgePoint(Base):
-    """一份资料里的知识点（文件级清单，跨套卡复用）。
-
-    `point_key` 与 `point` 分两列：去重靠前者（归一化名），展示靠后者（原始写法）。
-    两者都截到 200 字——列宽就是这条约束的载体，写侧提前截断，不让 INSERT 撞 22001。
-
-    唯一约束是 `(file_id, point_key)`，它同时承担三件事：去重、并发兜底的
-    `ON CONFLICT DO NOTHING`、以及「同一个概念在两节出现只留第一次」的落点。
-    """
-
-    __tablename__ = "file_knowledge_points"
-
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    file_id = Column(
-        UUID(as_uuid=True),
-        ForeignKey("files.id", ondelete="CASCADE"),
-        nullable=False,
-    )
-    # 归一化名（去空白/标点、全角转半角、小写），只用来去重，不展示
-    point_key = Column(String(200), nullable=False)
-    # 原始名（模型的写法，展示用）
-    point = Column(String(200), nullable=False)
-    # 这个点出自哪一节。**施工单 §2 的建表语句里没有这一列，这里是刻意补的**：
-    # §4.2 要求复制进 `quiz_set_knowledge_points` 时带上 chapter，§3.3 又要求
-    # chapter 优先取块的 `heading_path`——两者都要在提炼时就把它记下来，事后再推
-    # 只能靠 join 块表猜，而「没有节」的格式（当前 PDF）根本推不出来
-    chapter = Column(
-        String(200), nullable=False, default="未标注", server_default="未标注"
-    )
-    # 有节时填（S1/S3 落库的 chunks.section_idx）；无节格式（当前 PDF）恒 NULL
-    section_idx = Column(Integer)
-    # 去重键里的节号：`section_idx` 为 NULL 时用 -1 参与。**不用 `NULLS NOT DISTINCT`**：
-    # 那是整套唯一索引的口径开关（PG 15+），以后别人再加一个唯一索引会连带继承语义；
-    # 而且 `ON CONFLICT (…)` 的推断目标写成生成列最直白——列名就是冲突目标。
-    #
-    # 为什么唯一键要带上节号：`(file_id, point_key)` 会把「React（前端框架）」和
-    # 「ReAct（agent 范式）」这类**同形不同义**的概念归一化后合并，后一条静默消失。
-    # 带上节号之后，只要它们不在同一节就各留一条；代价是同一个概念在 ch3/ch4 都讲时
-    # 会存两条（清单里看着重复），这比丢知识点轻。
-    section_key = Column(
-        Integer, Computed("COALESCE(section_idx, -1)", persisted=True)
-    )
-    # PDF 有页码时填；DOCX 没有页，恒 NULL
-    page = Column(Integer)
-    # 文档顺序：出题按它挑，详情页按它列
-    order_index = Column(Integer, nullable=False)
-    created_at = Column(
-        DateTime(timezone=True), nullable=False, default=_utcnow_aware
-    )
-
-    __table_args__ = (
-        # 唯一性靠 (文件, 节, 归一化名)：去重、并发兜底的 `ON CONFLICT` 都指向它
-        Index(
-            "uq_file_knowledge_points_file_section_key",
-            "file_id",
-            "section_key",
-            "point_key",
-            unique=True,
-        ),
-        # 读侧永远按「这份文件 + 文档序」取，索引与它对齐
-        Index("ix_file_knowledge_points_file", "file_id", "order_index"),
-    )
-
-
-# ----------------------------------------------------------------------
 # P1：知识点升到笔记本级（迁移 026）
 #
-# 上面两张 `file_knowledge_*` 表是 Q2 的形状——知识点按**文件**存。它解决不了三件事：
-# 两份课件里的同一个概念是两条互不相认的行、出题只能按文件覆盖、同一份文件在两本
-# 笔记本里的提炼状态会串。下面三张表把归属换成**笔记本**，文件降级成证据来源。
+# Q2 的形状是知识点按**文件**存（`file_knowledge_points` / `file_knowledge_extractions`
+# 两张表，025 建）。它解决不了三件事：两份课件里的同一个概念是两条互不相认的行、出题
+# 只能按文件覆盖、同一份文件在两本笔记本里的提炼状态会串。下面三张表把归属换成
+# **笔记本**，文件降级成证据来源。
 #
-# 旧表**本单一张都不删**（删旧表是 027 的事，代码上线并观察一天之后才跑）：迁移
-# 完成到新代码上线之间的那段时间，老代码还在读写它们。
+# 那两张旧表已经删了：`migrations/027_drop_file_knowledge_tables.py` 于 2026-11-27 在
+# 共享库执行（删前两张都是 0 行），两个 ORM 类同一天从本文件移除。**别再建回来**：
+# `create_all` 只建这里写着的表，重建等于把「Q2 是历史」这句话抹掉，读侧也多出两个
+# 没有任何代码引用的表。
 # ----------------------------------------------------------------------
 
 
@@ -1017,8 +896,9 @@ class KnowledgePointEvidence(Base):
 class NotebookKnowledgeExtraction(Base):
     """一份资料在**一本笔记本里**的提炼状态（主键是 `(notebook_id, file_id)`）。
 
-    与 `file_knowledge_extractions` 的唯一区别就是多了 `notebook_id` 这一维：
-    同一份文件被两本笔记本引用时，两本各有自己的状态、进度与重试次数。
+    与 Q2 那张 `file_knowledge_extractions`（已由 027 删除）的唯一区别就是多了
+    `notebook_id` 这一维：同一份文件被两本笔记本引用时，两本各有自己的状态、进度与
+    重试次数。
 
     `chunks_fingerprint` 是本单新加的那一列，口径写死在
     `services/file_points_service._chunk_fingerprint()`（写侧读侧共用同一个函数，
@@ -1038,8 +918,9 @@ class NotebookKnowledgeExtraction(Base):
         ForeignKey("files.id", ondelete="CASCADE"),
         primary_key=True,
     )
-    # 值域与 `file_knowledge_extractions.status` 一致，同样不建 CHECK（同 024 的理由：
-    # 下一次状态变化不该再要一条迁移）
+    # 值域与 Q2 那张 `file_knowledge_extractions.status` 一致（那张表已删，值域由
+    # `file_points_service` 的写侧收口），同样不建 CHECK（同 024 的理由：下一次状态
+    # 变化不该再要一条迁移）
     status = Column(String(16), nullable=False)
     # NULL = 还没有一次完整成功的提炼（`ok` 的行才写它）
     extracted_at = Column(DateTime(timezone=True))

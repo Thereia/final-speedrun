@@ -1,6 +1,6 @@
 # 当前状态（唯一事实源）
 
-> 最后更新：2026-11-26（R1.5、R2、R3 均已合并，基线 355 / 154；题目集与前端 vue-router 于 11-25 上线）。
+> 最后更新：2026-11-27（P1 收尾：027 已在共享库执行、两个旧 ORM 类已删；基线 457 / 251）。
 > 本文只写「现在是什么样」；历史过程见 git 提交。
 
 ## 一句话
@@ -41,6 +41,7 @@
 | 薄弱节 | 出题前**现算**（不建表）：`_weak_sections` 按 `(file_id, section_idx)` 聚合错误率，每题只算最后一次尝试、限本笔记本+本用户、只统计本次勾选的文件；`attempted >= 2` 且真的错过才算薄弱。配额里优先占位，上限 `ceil(N/2)`（「一半补弱、一半覆盖」），上限用满后剩余名额只在非薄弱节上等距抽。冷启动（无历史）不是一条 `if`：字符串入参为空就是同一段循环少了元素 |
 | 试卷出题 | 试卷不向量化，它的「节」是**页**：`sample_exam_pages` 按 `(file_id, page_number)` 取原文（`f.category='exam'` 写死在 SQL 里），配额与结构路径共用同一个函数；提炼用「阅卷老师」措辞、`chapter` 固定「未标注」、`section_idx` 留 NULL（页级薄弱点留给 Q3）。`_prepare_sources` 不再对 `source != material` 早退 —— 改前试卷的 prompt 落回兜底主题「数据库系统」，出的题与那张卷子无关 |
 | 知识点 | 抽样按页码分层（PDF 等分 5 段，DOCX 按 chunk_index）→ 模型提炼 → 落 `quiz_set_knowledge_points`（含 chapter/page），`quizzes.knowledge_point_id` 指向它。**模型用「片段编号」定位**而不是回显 file_id（它没见过 UUID，只能编）。一题一知识点，同点最多 2 题 |
+| 知识点归属（P1） | 归属是**笔记本**不是文件：`notebook_knowledge_points`（`UNIQUE (notebook_id, point_key)`，被合并的写法进 `aliases` 并记 `knowledge_point_merged`）/ `knowledge_point_evidence`（一行一个「点 × 块」，换证据按文件删自己的行）/ `notebook_knowledge_extractions`（主键 `(notebook_id, file_id)`，同一份文件在两本笔记本里各有状态）。读侧先比 `chunks_fingerprint` 再按 `status` 短路，指纹不一致一律重提。Q2 的两张旧表 `file_knowledge_points` / `file_knowledge_extractions` **已删**（027，2026-11-27），两个旧 ORM 类同批从 `models.py` 移除。`quiz_set_knowledge_points` 上的冗余列（file_id / section_idx / page / chapter）仍在，P1.5 再收敛成纯推导 |
 | 产物质量 | `quizzes.explanation` 落库（生成时已付过 token）；`GET /api/quiz-sets/{id}` 的 `explanation` **只在已作答时返回**（解析会说答案，作答前给等于泄题），提交响应直接带，做题页结果面板多一行「解析」。`_options_fit_answer` 兜住「正确答案根本不在选项里」：归一化后互含才算匹配，不匹配就把这道选择题降级成填空题并记 `quiz_options_mismatch`（比丢弃重问便宜，题还永远可判） |
 | 降级 | 知识点提炼两次失败 → 跳过知识点、按片段直接出题（`knowledge_point_id` 为 NULL），`error_message` 记「已降级」，套卡照常完成 |
 | 出题预算 | `max_tokens=32000`（一次给够，不翻倍）；空正文或 JSON 解析失败同预算重试一次；每次调用记 `quiz_llm_call`（finish_reason / content_len），截断另记事件 |
@@ -52,6 +53,7 @@
 ## 数字
 
 - 后端：默认 `pytest` **457 passed / ~15s**；`-m integration` **251 passed / ~74s**（全绿，无已知 flake）
+- 共享库（`192.168.153.129/final_speedrun`）：027 已执行（2026-11-27），`file_knowledge_points` / `file_knowledge_extractions` 已不存在，删前各 0 行，导出在 `backend/.backups/027/`。三张新表与 `quiz_set_knowledge_points.point_id` 都在，重启时的 `create_all` 不会再建出旧表（`models.py` 里已经没有那两个类）
 - 前端：43 文件 / **366 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
 - 浏览器用例：
   - `frontend/e2e/quiz-history-verify.mjs` 13 项（做题历史页）

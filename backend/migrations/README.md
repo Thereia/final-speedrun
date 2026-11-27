@@ -5,7 +5,7 @@
 ## 两种库
 
 - **新库 / 清库重建**：不要跑这些脚本。启动后端时 `init_db()` 的 `create_all` 会直接按 `storage/models.py` 建好当前形状。
-- **已有数据的旧库**：从 001 起按序跑到 **025**。**011 之前必须备份**（例如 `CREATE DATABASE final_speedrun_backup … TEMPLATE final_speedrun`）。
+- **已有数据的旧库**：从 001 起按序跑到 **027**。**011 之前必须备份**（例如 `CREATE DATABASE final_speedrun_backup … TEMPLATE final_speedrun`）。
 
 **019 / 020 必须先跑迁移再起新代码。** `models.py` 里有列、库里没有，任何 `SELECT quiz_sets` / `INSERT INTO quizzes` 都会 `UndefinedColumn`；`create_all` 只补表不补列。测试库就是共享库，跑 `-m integration` 之前也要先把 020 应用过去。
 
@@ -30,6 +30,8 @@
 | 023 | 幂等 | 页图：建 `page_images`；`files.image_extraction_version`（老数据留 NULL = 没抽过） |
 | 024 | 幂等 | 判卷口径：`user_quiz_history` 加 `judge_status`（默认 `done`）/ `judge_reason` / `judge_confidence`，并放松 `is_correct` / `correct_answer` 的 NOT NULL（未判时 `is_correct` 为 NULL） |
 | 025 | 幂等 | 文件级知识点缓存：建 `file_knowledge_extractions`（状态 / 批数进度 / 截断 / 连续失败次数）与 `file_knowledge_points`（`point_key` 去重 + 文档序），纯加法。`chapter` 一列超出施工单 §2 的建表语句，用 `ADD COLUMN IF NOT EXISTS` 补，理由见脚本开头 |
+| 026 | 幂等，**含搬数据的写操作** | 知识点升到笔记本级：建 `notebook_knowledge_points` / `knowledge_point_evidence` / `notebook_knowledge_extractions`；`quiz_set_knowledge_points` 加 `point_id` 并回填；旧表按「文件所属的每本笔记本」展开搬进新表（先导出旧表到 `backend/.backups/026/`）。旧表一行不删 |
+| 027 | **破坏性**，幂等 | 删 `file_knowledge_points` / `file_knowledge_extractions`（`DROP TABLE IF EXISTS`，可重复执行）。**已在共享库执行（2026-11-27）**，删前均为 0 行；两个旧 ORM 类同批从 `storage/models.py` 删除。在「026 没跑」的库上直接 `RuntimeError`，不删任何东西 |
 
 ## 011 之后不要重跑 006/007/008
 
