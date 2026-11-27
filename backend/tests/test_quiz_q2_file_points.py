@@ -745,9 +745,10 @@ async def test_five_files_extract_concurrently_capped_at_three(monkeypatch):
                 deadline_at=time.monotonic() + 60,
             )
 
-            assert stub.peak <= file_points_module.EXTRACT_CONCURRENCY, (
-                f"并发超了：peak={stub.peak}"
-            )
+            # 判据写死成 3，不拿 `EXTRACT_CONCURRENCY` 去比：拿常量比常量是同义反复，
+            # 把常量改成 10 也照样绿（实测过）。3 是施工单 §2.2 定的网关承受度。
+            assert file_points_module.EXTRACT_CONCURRENCY == 3
+            assert stub.peak <= 3, f"并发超了：peak={stub.peak}"
             assert stub.peak > 1, f"还是串行：peak={stub.peak}"
 
             states = [await _file_state(db, file_id) for file_id in file_ids]

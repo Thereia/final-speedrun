@@ -558,9 +558,27 @@ async def test_same_name_in_two_sections_keeps_both(db, chat):
 @requires_db
 @pytest.mark.asyncio
 async def test_rerun_is_idempotent(db, chat):
-    """同一份文件连跑两次，条目集合一致（单事务先 DELETE 再写）。"""
+    """同一份文件连跑两次，条目集合一致（单事务先 DELETE 再写）。
+
+    **两次的提炼结果必须不同**，否则这条用例测不到 DELETE：模型两次回同一批点时，
+    `ON CONFLICT DO NOTHING` 自己就把重复挡住了，去掉 DELETE 也照样绿。所以这里让
+    替身按调用次数造不一样的点名（`考点1-…` / `考点2-…`）：只有「先 DELETE 再写」
+    才能让第二次的结果**替换**第一次，而不是并集。
+    """
     user = unique_user("t_q2_fp")
-    chat([_points_payload])
+    calls = {"n": 0}
+
+    def _varying(prompt: str) -> str:
+        calls["n"] += 1
+        fragments = prompt.count("[片段 ")
+        points = [
+            {"fragment": fragment, "point": f"第{calls['n']}批-考点{fragment}-{slot}"}
+            for fragment in range(1, fragments + 1)
+            for slot in (1, 2)
+        ]
+        return json.dumps({"knowledge_points": points}, ensure_ascii=False)
+
+    chat([_varying])
     try:
         file_id = await _seed_file(
             db,
@@ -580,11 +598,16 @@ async def test_rerun_is_idempotent(db, chat):
             await session.commit()
         second = await service.ensure_file_points(file_id, deadline_at=deadline)
 
-        strip = lambda rows: sorted(  # noqa: E731 - 用例内就地比较
-            (row["point"], row["page"], row["section_idx"]) for row in rows
+        assert first and second
+        assert {point["point"] for point in first} != {point["point"] for point in second}, (
+            "两次提炼结果应当不同，否则这条用例测不到 DELETE"
         )
-        assert strip(first) == strip(second)
-        assert len(await _points(db, file_id)) == len(first)
+        # 落库的只能是第二次那批：条数一致、集合等于第二次的，**第一次的一条都不剩**
+        stored = await _points(db, file_id)
+        assert len(stored) == len(second)
+        assert {row["point"] for row in stored} == {point["point"] for point in second}
+        leftovers = {point["point"] for point in first} & {row["point"] for row in stored}
+        assert leftovers == set(), f"第一次的条目还在库里（没有 DELETE）：{leftovers}"
     finally:
         await cleanup_user(db, user)
 
