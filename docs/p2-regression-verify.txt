@@ -1,0 +1,995 @@
+P2（试卷变题库）合并后回归验证 —— 原始输出
+================================================================
+时间：2026-11-27 23:05–23:12（本机时间）
+HEAD：3ef90be218ac5e6951c6903d0a742a207c4493af（3ef90be，P2 合并后的基线提交）
+结论：五项全 PASS（第 4 项另做了一个非 NULL 取证的 4c，也 PASS）
+      没有改动任何生产代码 / 测试 / 配置；测试账号与数据已全部清掉。
+
+0. 口径：什么真、什么假
+================================================================
+真：uvicorn 进程、FastAPI 全部路由、JWT 鉴权、共享 PostgreSQL 库
+    （192.168.153.129/final_speedrun）、DOCX 与 PDF 真实解析切块、真 embedding-3
+    向量化（2048 维，单条实测 215ms）、后台出题 worker（认领 / 租约 / 心跳 / 收尾）、
+    落库与提交的每一条 SQL。
+假：只有 chat 模型。本机 opencode-go 周额度已用尽（429，2d8h 后恢复），按任务要求
+    **没有为了跑通去改配置**。替代方式是 %TEMP%\p2_stub_entry.py：在 uvicorn 进程内把
+    services.quiz_generation_service.get_chat_client() 换成脚本替身（与仓库已有的
+    backend/scripts/q1_acceptance_a6.py 是同一个打桩点，没有新增打桩面）。
+    替身剧本按 prompt 里真实的「[片段 N]」数量回知识点、按 prompt 里的
+    「出单选题 / 出填空题」回对应题型，所以「选哪些单元、每单元几题、题型轮转、
+    证据与页码、sources 排序」全由生产代码决定，不是脚本摆出来的。
+
+    %TEMP%\p2_stub_entry.py 里的打桩（全文两行有效代码）：
+        import services.quiz_generation_service as _qgs
+        _qgs.get_chat_client = lambda: CHAT
+        import services.exam_classify_service as _ecs
+        _ecs.get_chat_client = lambda: CHAT
+
+    起法（8001，避免与 8000 冲突）：
+        cd backend
+        .venv\Scripts\python.exe -m uvicorn p2_stub_entry:app --app-dir %TEMP% \
+            --host 127.0.0.1 --port 8001
+
+0.1 「按仓库原配置直接起 8000」能不能起（先证这一步，再换替身）
+----------------------------------------------------------------
+$ cd backend && .venv/Scripts/python.exe -m uvicorn main:app --host 127.0.0.1 --port 8000
+{"event": "application_startup", "level": "info", "timestamp": "2026-11-27T15:05:24.647156Z"}
+{"event": "database_initialized", "level": "info", "timestamp": "2026-11-27T15:05:24.669702Z"}
+{"event": "redis_initialized", "level": "info", "timestamp": "2026-11-27T15:05:24.671277Z"}
+{"poll_interval": 5.0, "poll_interval_policy": "派发周期", "lease_seconds": 60, "heartbeat_seconds": 15.0, "reconcile_seconds": 30.0, "owner": "DESKTOP-RD7D8L3:37924:6c58be7c", "event": "quiz_worker_started", "level": "info", "timestamp": "2026-11-27T15:05:24.674781Z"}
+{"finished": 0, "reclaimed": 0, "interrupted": 0, "dispatched": 0, "running": 0, "cap": 1, "took_ms": 8, "event": "quiz_worker_reconcile", "level": "info", "timestamp": "2026-11-27T15:05:24.683782Z"}
+INFO:     Started server process [37924]
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)
+
+（worker 开局 reconcile：dispatched 0 / running 0 —— 共享库里当时没有在途套卡，
+  这也是清理那一步「非终态应为 0」的对照基线。）
+
+0.2 真模型现状（为什么必须用替身，原始输出）
+----------------------------------------------------------------
+$ .venv/Scripts/python.exe（get_chat_client().text 最小调用，带 session 头）
+{"ok": false, "error": "UpstreamError: 503: probe 调用失败（已尝试 3 次）：Error code: 429 - OpenCode Go usage limit reached (weekly, resets in 2d 8h). To keep going now, turn on Extra Usage or upgrade to Go Plus at https://opencode.ai/console/wrk_01KYYP93ZE0D9NEAV2CCZX27RY/go.", "ms": 2839}
+2026-11-27 23:09:42 [warning] upstream_call_retry attempt=1 error='Error code: 429 - OpenCode Go usage limit reached (weekly, resets in 2d 8h)...'
+2026-11-27 23:09:43 [warning] upstream_call_retry attempt=2 error='Error code: 429 ...'
+2026-11-27 23:09:45 [warning] upstream_call_retry attempt=3 error='Error code: 429 ...'
+
+同一支脚本同时验到：
+- 视觉客户端：get_vision_client() is None（chat_vision_model 为空 → 视觉不可用）
+- embedding：embed_text 成功，2048 维，215ms（这条链路是真的）
+
+0.3 替身后端启动日志
+----------------------------------------------------------------
+[p2_stub_entry] scripted chat installed; vision_client_is_none=True
+INFO:     Started server process [13672]
+INFO:     Application startup complete.
+INFO:     Uvicorn running on http://127.0.0.1:8001
+
+1. 五项验证（%TEMP%\p2_verify_flow.py 完整原始输出）
+================================================================
+== 环境 ==  user=p2verify_060c4e39  backend=http://127.0.0.1:8001  docx=os-ch3-scheduling.docx  exam_pdf=6c4b6fb6-4118-4464-8bd1-4b9c4aba23e8.pdf
+register → 201
+notebook_id=4b8bba66-278d-40f6-a991-8b4751330098
+
+上传 DOCX(material) → 200  用时 0.2s
+  upload(material):
+{
+  "file_id": "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8",
+  "title": "os-ch3-scheduling.docx",
+  "chunk_count": 8,
+  "deduped": false,
+  "category": "material"
+}
+
+上传 PDF(exam) → 200  用时 0.1s
+  upload(exam):
+{
+  "file_id": "da728b97-54ed-4170-be64-dd1e9e976cc9",
+  "title": "6c4b6fb6-4118-4464-8bd1-4b9c4aba23e8.pdf",
+  "chunk_count": 4,
+  "deduped": false,
+  "category": "exam"
+}
+
+上传后立刻查库（视觉没配 → 不该有人排切题）：
+  files 行:
+[
+  {
+    "id": "da728b97-54ed-4170-be64-dd1e9e976cc9",
+    "original_filename": "6c4b6fb6-4118-4464-8bd1-4b9c4aba23e8.pdf",
+    "category": "exam",
+    "exam_layout": null,
+    "structure_source": "none",
+    "chunker_version": 2,
+    "chunks": 4,
+    "chunks_with_embedding": 0
+  },
+  {
+    "id": "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8",
+    "original_filename": "os-ch3-scheduling.docx",
+    "category": "material",
+    "exam_layout": null,
+    "structure_source": "outline",
+    "chunker_version": 2,
+    "chunks": 8,
+    "chunks_with_embedding": 8
+  }
+]
+
+================ 1. 课件来源出题（按节/按页路径） ================
+POST /api/quiz-sets(material) → 201
+  创建响应:
+{
+  "id": "4f51d9bc-294b-4f4a-9f0b-8cac1ef1ed97",
+  "notebook_id": "4b8bba66-278d-40f6-a991-8b4751330098",
+  "title": "课件自测 · 11-27 23:08",
+  "source": "material",
+  "difficulty": null,
+  "requested_count": 3,
+  "generated_count": 0,
+  "failed_count": 0,
+  "status": "pending",
+  "origin": "generated",
+  "error_message": null,
+  "auto_retries_used": 0,
+  "created_at": "2026-11-27T15:08:54.717628+00:00",
+  "started_at": null,
+  "completed_at": null,
+  "source_file_ids": [
+    "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8"
+  ],
+  "exam_split": null
+}
+  [  0.0s] material → running gen=0 fail=0 exam_split=None
+  [  2.0s] material → completed gen=3 fail=0 exam_split=None
+  [  2.0s] 终态 completed error_message=None
+  课件套卡详情:
+{
+  "id": "4f51d9bc-294b-4f4a-9f0b-8cac1ef1ed97",
+  "notebook_id": "4b8bba66-278d-40f6-a991-8b4751330098",
+  "title": "课件自测 · 11-27 23:08",
+  "source": "material",
+  "difficulty": null,
+  "requested_count": 3,
+  "generated_count": 3,
+  "failed_count": 0,
+  "status": "completed",
+  "origin": "generated",
+  "error_message": null,
+  "auto_retries_used": 0,
+  "created_at": "2026-11-27T15:08:54.717628+00:00",
+  "started_at": "2026-11-27T15:08:53.990666+00:00",
+  "completed_at": "2026-11-27T15:08:54.044583+00:00",
+  "source_file_ids": [
+    "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8"
+  ],
+  "exam_split": null,
+  "quizzes": [
+    {
+      "id": "25fbc0b0-2070-4fda-866d-a65ebd61c1f9",
+      "question": "（资料）第 12 道验证题：这里考的是什么？",
+      "difficulty": null,
+      "options": [
+        "脚本答案",
+        "干扰项甲",
+        "干扰项乙",
+        "干扰项丙"
+      ],
+      "slot": 0,
+      "explanation": null,
+      "latest_attempt": null,
+      "knowledge_point_id": "79dccb5b-408e-4900-abc2-cc7728f265a1",
+      "source_question_label": null,
+      "source_pages": [
+        null
+      ]
+    },
+    {
+      "id": "e311dfac-a21e-48dc-b3e1-47ea6779f3d1",
+      "question": "（资料）第 13 道验证题：这里考的是什么？",
+      "difficulty": null,
+      "options": null,
+      "slot": 1,
+      "explanation": null,
+      "latest_attempt": null,
+      "knowledge_point_id": "8f09f67c-ce80-4c2e-87b0-7aff0e0b7994",
+      "source_question_label": null,
+      "source_pages": [
+        null
+      ]
+    },
+    {
+      "id": "7d7937a5-fbc0-4d11-9880-118a4743276c",
+      "question": "（资料）第 14 道验证题：这里考的是什么？",
+      "difficulty": null,
+      "options": [
+        "脚本答案",
+        "干扰项甲",
+        "干扰项乙",
+        "干扰项丙"
+      ],
+      "slot": 2,
+      "explanation": null,
+      "latest_attempt": null,
+      "knowledge_point_id": "2dad6bd2-0d43-4d21-8567-8297325c1c96",
+      "source_question_label": null,
+      "source_pages": [
+        null
+      ]
+    }
+  ],
+  "stats": {
+    "total": 3,
+    "attempted": 0,
+    "correct": 0,
+    "accuracy": 0.0
+  },
+  "knowledge_points": [
+    {
+      "id": "79dccb5b-408e-4900-abc2-cc7728f265a1",
+      "file_id": "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度",
+      "point": "os-ch3-sch-考点1-1",
+      "section_idx": 0
+    },
+    {
+      "id": "8f09f67c-ce80-4c2e-87b0-7aff0e0b7994",
+      "file_id": "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.1 进程调度的基本概念",
+      "point": "os-ch3-sch-考点2-1",
+      "section_idx": 1
+    },
+    {
+      "id": "ff1af4bf-3f32-402d-8cec-6c3df3efccd1",
+      "file_id": "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.2 先来先服务 FCFS",
+      "point": "os-ch3-sch-考点3-1",
+      "section_idx": 2
+    },
+    {
+      "id": "04076ec5-0feb-419d-93e1-928f1d9a6bb2",
+      "file_id": "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.3 短作业优先 SJF 与 SRTF",
+      "point": "os-ch3-sch-考点4-1",
+      "section_idx": 3
+    },
+    {
+      "id": "d1204da9-a497-4dbf-85a4-71112bec0fcb",
+      "file_id": "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.4 时间片轮转 RR",
+      "point": "os-ch3-sch-考点5-1",
+      "section_idx": 4
+    },
+    {
+      "id": "00ace643-d62c-4d84-ae87-f11287968e85",
+      "file_id": "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.5 优先级调度与多级反馈队列",
+      "point": "os-ch3-sch-考点6-1",
+      "section_idx": 5
+    },
+    {
+      "id": "2dad6bd2-0d43-4d21-8567-8297325c1c96",
+      "file_id": "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.7 本章要点回顾",
+      "point": "os-ch3-sch-考点1-1",
+      "section_idx": 7
+    },
+    {
+      "id": "b076a069-841f-463f-993b-260071eb08ba",
+      "file_id": "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8",
+      "page": null,
+      "chapter": "操作系统 第 3 章 进程调度 > 3.7 本章要点回顾",
+      "point": "os-ch3-sch-考点1-2",
+      "section_idx": 7
+    }
+  ]
+}
+  DB: quizzes(课件套):
+[
+  {
+    "slot": 0,
+    "question": "（资料）第 12 道验证题：这里考的是什么？",
+    "correct_answer": "脚本答案",
+    "has_options": true,
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[null]",
+    "kp": "79dccb5b-408e-4900-abc2-cc7728f265a1",
+    "has_explanation": true
+  },
+  {
+    "slot": 1,
+    "question": "（资料）第 13 道验证题：这里考的是什么？",
+    "correct_answer": "脚本答案",
+    "has_options": false,
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[null]",
+    "kp": "8f09f67c-ce80-4c2e-87b0-7aff0e0b7994",
+    "has_explanation": true
+  },
+  {
+    "slot": 2,
+    "question": "（资料）第 14 道验证题：这里考的是什么？",
+    "correct_answer": "脚本答案",
+    "has_options": true,
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[null]",
+    "kp": "2dad6bd2-0d43-4d21-8567-8297325c1c96",
+    "has_explanation": true
+  }
+]
+
+RESULT 1 课件出题 = PASS | status=completed quizzes=3/3 exam_question_id全NULL=True source_question_label全NULL=True 知识点=8 source_pages=[[None], [None], [None]]
+
+================ 2. 试卷来源出题（视觉为空 → 页路径） ================
+POST /api/quiz-sets(past_exam) → 201
+  创建响应:
+{
+  "id": "5c668a34-7360-4142-bb35-18f724915297",
+  "notebook_id": "4b8bba66-278d-40f6-a991-8b4751330098",
+  "title": "试卷自测 · 11-27 23:08",
+  "source": "past_exam",
+  "difficulty": null,
+  "requested_count": 3,
+  "generated_count": 0,
+  "failed_count": 0,
+  "status": "pending",
+  "origin": "generated",
+  "error_message": null,
+  "auto_retries_used": 0,
+  "created_at": "2026-11-27T15:08:56.756494+00:00",
+  "started_at": null,
+  "completed_at": null,
+  "source_file_ids": [
+    "da728b97-54ed-4170-be64-dd1e9e976cc9"
+  ],
+  "exam_split": null
+}
+  [  0.0s] past_exam → running gen=0 fail=0 exam_split={'done': 0, 'total': 4}
+  [  2.0s] past_exam → completed gen=3 fail=0 exam_split={'done': 0, 'total': 4}
+  [  2.0s] 终态 completed error_message=None
+  试卷套卡详情:
+{
+  "id": "5c668a34-7360-4142-bb35-18f724915297",
+  "notebook_id": "4b8bba66-278d-40f6-a991-8b4751330098",
+  "title": "试卷自测 · 11-27 23:08",
+  "source": "past_exam",
+  "difficulty": null,
+  "requested_count": 3,
+  "generated_count": 3,
+  "failed_count": 0,
+  "status": "completed",
+  "origin": "generated",
+  "error_message": null,
+  "auto_retries_used": 0,
+  "created_at": "2026-11-27T15:08:56.756494+00:00",
+  "started_at": "2026-11-27T15:08:56.030381+00:00",
+  "completed_at": "2026-11-27T15:08:56.064912+00:00",
+  "source_file_ids": [
+    "da728b97-54ed-4170-be64-dd1e9e976cc9"
+  ],
+  "exam_split": {
+    "done": 0,
+    "total": 4
+  },
+  "quizzes": [
+    {
+      "id": "77a3396a-0295-42e3-97df-f76910cf2af6",
+      "question": "（编译原理与技术）第 16 道验证题：这里考的是什么？",
+      "difficulty": null,
+      "options": [
+        "脚本答案",
+        "干扰项甲",
+        "干扰项乙",
+        "干扰项丙"
+      ],
+      "slot": 0,
+      "explanation": null,
+      "latest_attempt": null,
+      "knowledge_point_id": "2f8ccc9f-e481-4dea-9048-df4f6b7c3bc2",
+      "source_question_label": null,
+      "source_pages": [
+        1
+      ]
+    },
+    {
+      "id": "7167df73-89e2-4d8c-ac9d-97cdff0346dd",
+      "question": "（资料）第 17 道验证题：这里考的是什么？",
+      "difficulty": null,
+      "options": null,
+      "slot": 1,
+      "explanation": null,
+      "latest_attempt": null,
+      "knowledge_point_id": "e0dd8e32-1750-4e75-9ea8-1cf5a2f4ad1a",
+      "source_question_label": null,
+      "source_pages": [
+        2
+      ]
+    },
+    {
+      "id": "8300212c-3947-400f-8324-c9214fce4ee9",
+      "question": "（资料）第 18 道验证题：这里考的是什么？",
+      "difficulty": null,
+      "options": [
+        "脚本答案",
+        "干扰项甲",
+        "干扰项乙",
+        "干扰项丙"
+      ],
+      "slot": 2,
+      "explanation": null,
+      "latest_attempt": null,
+      "knowledge_point_id": "c40552ae-041d-41a8-b852-737cbb29fed6",
+      "source_question_label": null,
+      "source_pages": [
+        4
+      ]
+    }
+  ],
+  "stats": {
+    "total": 3,
+    "attempted": 0,
+    "correct": 0,
+    "accuracy": 0.0
+  },
+  "knowledge_points": [
+    {
+      "id": "2f8ccc9f-e481-4dea-9048-df4f6b7c3bc2",
+      "file_id": "da728b97-54ed-4170-be64-dd1e9e976cc9",
+      "page": 1,
+      "chapter": "未标注",
+      "point": "6c4b6fb6-4-考点1-1",
+      "section_idx": null
+    },
+    {
+      "id": "6494cd16-762f-48b8-8395-745b9ae50d2e",
+      "file_id": "da728b97-54ed-4170-be64-dd1e9e976cc9",
+      "page": 1,
+      "chapter": "未标注",
+      "point": "6c4b6fb6-4-考点1-2",
+      "section_idx": null
+    },
+    {
+      "id": "e0dd8e32-1750-4e75-9ea8-1cf5a2f4ad1a",
+      "file_id": "da728b97-54ed-4170-be64-dd1e9e976cc9",
+      "page": 2,
+      "chapter": "未标注",
+      "point": "6c4b6fb6-4-考点2-1",
+      "section_idx": null
+    },
+    {
+      "id": "51530f0d-389c-4bad-b592-d39151fc38a9",
+      "file_id": "da728b97-54ed-4170-be64-dd1e9e976cc9",
+      "page": 2,
+      "chapter": "未标注",
+      "point": "6c4b6fb6-4-考点2-2",
+      "section_idx": null
+    },
+    {
+      "id": "c40552ae-041d-41a8-b852-737cbb29fed6",
+      "file_id": "da728b97-54ed-4170-be64-dd1e9e976cc9",
+      "page": 4,
+      "chapter": "未标注",
+      "point": "6c4b6fb6-4-考点3-1",
+      "section_idx": null
+    },
+    {
+      "id": "097e1e1a-17c8-439b-9da7-c5aab404679d",
+      "file_id": "da728b97-54ed-4170-be64-dd1e9e976cc9",
+      "page": 4,
+      "chapter": "未标注",
+      "point": "6c4b6fb6-4-考点3-2",
+      "section_idx": null
+    }
+  ]
+}
+  DB: quizzes(试卷套):
+[
+  {
+    "slot": 0,
+    "question": "（编译原理与技术）第 16 道验证题：这里考的是什么？",
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[1]",
+    "kp": "2f8ccc9f-e481-4dea-9048-df4f6b7c3bc2"
+  },
+  {
+    "slot": 1,
+    "question": "（资料）第 17 道验证题：这里考的是什么？",
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[2]",
+    "kp": "e0dd8e32-1750-4e75-9ea8-1cf5a2f4ad1a"
+  },
+  {
+    "slot": 2,
+    "question": "（资料）第 18 道验证题：这里考的是什么？",
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[4]",
+    "kp": "c40552ae-041d-41a8-b852-737cbb29fed6"
+  }
+]
+  DB: files.exam_layout:
+[
+  {
+    "original_filename": "6c4b6fb6-4118-4464-8bd1-4b9c4aba23e8.pdf",
+    "exam_layout": null
+  }
+]
+  DB: exam_questions 行数（应为 0：没走按题路径）:
+[
+  {
+    "n": 0
+  }
+]
+
+RESULT 2 试卷按页出题 = PASS | status=completed quizzes=3/3 exam_question_id全NULL=True source_question_label全NULL=True source_pages=[[1], [2], [4]]
+
+================ 3. 详情接口字段 ================
+GET /api/quiz-sets/4f51d9bc-294b-4f4a-9f0b-8cac1ef1ed97 (material) → 200
+  material 字段清单:
+{
+  "keys": [
+    "auto_retries_used",
+    "completed_at",
+    "created_at",
+    "difficulty",
+    "error_message",
+    "exam_split",
+    "failed_count",
+    "generated_count",
+    "id",
+    "knowledge_points",
+    "notebook_id",
+    "origin",
+    "quizzes",
+    "requested_count",
+    "source",
+    "source_file_ids",
+    "started_at",
+    "stats",
+    "status",
+    "title"
+  ],
+  "knowledge_points": 8,
+  "stats": {
+    "total": 3,
+    "attempted": 0,
+    "correct": 0,
+    "accuracy": 0.0
+  },
+  "latest_attempt_keys_present": true,
+  "quizzes": 3
+}
+GET /api/quiz-sets/5c668a34-7360-4142-bb35-18f724915297 (past_exam) → 200
+  past_exam 字段清单:
+{
+  "keys": [
+    "auto_retries_used",
+    "completed_at",
+    "created_at",
+    "difficulty",
+    "error_message",
+    "exam_split",
+    "failed_count",
+    "generated_count",
+    "id",
+    "knowledge_points",
+    "notebook_id",
+    "origin",
+    "quizzes",
+    "requested_count",
+    "source",
+    "source_file_ids",
+    "started_at",
+    "stats",
+    "status",
+    "title"
+  ],
+  "knowledge_points": 6,
+  "stats": {
+    "total": 3,
+    "attempted": 0,
+    "correct": 0,
+    "accuracy": 0.0
+  },
+  "latest_attempt_keys_present": true,
+  "quizzes": 3
+}
+
+RESULT 3 详情接口 = PASS | material=200 past_exam=200 字段齐全=True
+
+================ 4. 重练（duplicate） ================
+POST duplicate(material) → 201
+  新卡实体:
+{
+  "id": "eb97dff4-5666-4409-849a-a6efe3e3e6d2",
+  "notebook_id": "4b8bba66-278d-40f6-a991-8b4751330098",
+  "title": "课件自测 · 11-27 23:08（重练）",
+  "source": "material",
+  "difficulty": null,
+  "requested_count": 3,
+  "generated_count": 3,
+  "failed_count": 0,
+  "status": "completed",
+  "origin": "cloned",
+  "error_message": null,
+  "auto_retries_used": 0,
+  "created_at": "2026-11-27T15:08:58.836265+00:00",
+  "started_at": null,
+  "completed_at": "2026-11-27T15:08:58.836265+00:00",
+  "source_file_ids": [],
+  "exam_split": null
+}
+  DB: 新卡 quizzes:
+[
+  {
+    "slot": 0,
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[null]",
+    "question": "（资料）第 12 道验证题：这里考的是什么？",
+    "has_options": true
+  },
+  {
+    "slot": 1,
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[null]",
+    "question": "（资料）第 13 道验证题：这里考的是什么？",
+    "has_options": true
+  },
+  {
+    "slot": 2,
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[null]",
+    "question": "（资料）第 14 道验证题：这里考的是什么？",
+    "has_options": true
+  }
+]
+
+RESULT 4a 重练-课件套 = PASS | 新卡题数=3 源卡题数=3 exam_question_id全NULL=True
+  DB: 试卷重练新卡 quizzes:
+[
+  {
+    "slot": 0,
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[1]"
+  },
+  {
+    "slot": 1,
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[2]"
+  },
+  {
+    "slot": 2,
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[4]"
+  }
+]
+
+RESULT 4b 重练-试卷套 = PASS | 新卡题数=3 源卡题数=3 source_pages 一致=True
+
+---- 4c 非 NULL 的 exam_question_id 是否被复制（合成一行，只为取证） ----
+  DB: 合成行:
+[
+  {
+    "slot": 99,
+    "exam_question_id": "39e032f1-c850-4bb6-904e-ffbe04aa0978",
+    "source_question_label": "第 1 题",
+    "source_pages": "[2]"
+  }
+]
+POST duplicate(含合成行的试卷套) → 201
+  DB: 新卡 quizzes（应含 slot=99 且两列被复制）:
+[
+  {
+    "slot": 0,
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[1]"
+  },
+  {
+    "slot": 1,
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[2]"
+  },
+  {
+    "slot": 2,
+    "exam_question_id": null,
+    "source_question_label": null,
+    "source_pages": "[4]"
+  },
+  {
+    "slot": 99,
+    "exam_question_id": "39e032f1-c850-4bb6-904e-ffbe04aa0978",
+    "source_question_label": "第 1 题",
+    "source_pages": "[2]"
+  }
+]
+
+RESULT 4c 重练搬 exam_question_id/source_question_label = PASS | 新卡 slot=99 行=[{'slot': 99, 'exam_question_id': UUID('39e032f1-c850-4bb6-904e-ffbe04aa0978'), 'source_question_label': '第 1 题', 'source_pages': '[2]'}]
+
+================ 5. 答题提交 ================
+提交正确答案 → 200
+  提交响应:
+{
+  "is_correct": true,
+  "correct_answer": "脚本答案",
+  "user_answer": "脚本答案",
+  "attempt_number": 1,
+  "quiz": {
+    "id": "25fbc0b0-2070-4fda-866d-a65ebd61c1f9",
+    "type": "material_quiz",
+    "question": "（资料）第 12 道验证题：这里考的是什么？",
+    "difficulty": null,
+    "options": [
+      "脚本答案",
+      "干扰项甲",
+      "干扰项乙",
+      "干扰项丙"
+    ],
+    "explanation": "脚本替身给的解析：正确项就是「脚本答案」。"
+  }
+}
+  DB: user_quiz_history:
+[
+  {
+    "quiz_id": "25fbc0b0-2070-4fda-866d-a65ebd61c1f9",
+    "is_correct": true,
+    "judge_status": "done",
+    "attempt_number": 1,
+    "user_answer": "脚本答案",
+    "correct_answer": "脚本答案"
+  }
+]
+提交错误答案（第 2 次）→ 200
+  提交响应:
+{
+  "is_correct": false,
+  "correct_answer": "脚本答案",
+  "user_answer": "肯定不对的答案",
+  "attempt_number": 2,
+  "quiz": {
+    "id": "25fbc0b0-2070-4fda-866d-a65ebd61c1f9",
+    "type": "material_quiz",
+    "question": "（资料）第 12 道验证题：这里考的是什么？",
+    "difficulty": null,
+    "options": [
+      "脚本答案",
+      "干扰项甲",
+      "干扰项乙",
+      "干扰项丙"
+    ],
+    "explanation": "脚本替身给的解析：正确项就是「脚本答案」。"
+  }
+}
+  DB: user_quiz_history（两次）:
+[
+  {
+    "is_correct": true,
+    "judge_status": "done",
+    "attempt_number": 1
+  },
+  {
+    "is_correct": false,
+    "judge_status": "done",
+    "attempt_number": 2
+  }
+]
+  详情里的 latest_attempt:
+{
+  "user_answer": "肯定不对的答案",
+  "correct_answer": "脚本答案",
+  "is_correct": false,
+  "attempt_number": 2,
+  "created_at": "2026-11-27T15:08:58.970783+00:00"
+}
+  详情里的 stats:
+{
+  "total": 3,
+  "attempted": 1,
+  "correct": 0,
+  "accuracy": 0.0
+}
+
+RESULT 5 答题提交 = PASS | 第一次 is_correct=True attempt=1 judge_status=done explanation='脚本替身给的解析：正确项就是「脚本答案」。' 第二次 is_correct=False attempt=2 latest_attempt={'user_answer': '肯定不对的答案', 'correct_answer': '脚本答案', 'is_correct': False, 'attempt_number': 2, 'created_at': '2026-11-27T15:08:58.970783+00:00'}
+
+================ 汇总 ================
+PASS  1 课件出题  |  status=completed quizzes=3/3 exam_question_id全NULL=True source_question_label全NULL=True 知识点=8 source_pages=[[None], [None], [None]]
+PASS  2 试卷按页出题  |  status=completed quizzes=3/3 exam_question_id全NULL=True source_question_label全NULL=True source_pages=[[1], [2], [4]]
+PASS  3 详情接口  |  material=200 past_exam=200 字段齐全=True
+PASS  4a 重练-课件套  |  新卡题数=3 源卡题数=3 exam_question_id全NULL=True
+PASS  4b 重练-试卷套  |  新卡题数=3 源卡题数=3 source_pages 一致=True
+PASS  4c 重练搬 exam_question_id/source_question_label  |  新卡 slot=99 行=[{'slot': 99, 'exam_question_id': UUID('39e032f1-c850-4bb6-904e-ffbe04aa0978'), 'source_question_label': '第 1 题', 'source_pages': '[2]'}]
+PASS  5 答题提交  |  第一次 is_correct=True attempt=1 judge_status=done explanation='脚本替身给的解析：正确项就是「脚本答案」。' 第二次 is_correct=False attempt=2 latest_attempt={'user_answer': '肯定不对的答案', 'correct_answer': '脚本答案', 'is_correct': False, 'attempt_number': 2, 'created_at': '2026-11-27T15:08:58.970783+00:00'}
+
+测试期间产生的对象:
+{
+  "user": "p2verify_060c4e39",
+  "notebook_id": "4b8bba66-278d-40f6-a991-8b4751330098",
+  "quiz_sets": {
+    "material": "4f51d9bc-294b-4f4a-9f0b-8cac1ef1ed97",
+    "material_dup": "eb97dff4-5666-4409-849a-a6efe3e3e6d2",
+    "past_exam": "5c668a34-7360-4142-bb35-18f724915297",
+    "past_exam_dup": "9f656469-af7b-4ecc-a908-f7da3a3a26e5",
+    "past_exam_dup_synth": "01171e7f-b42c-49b7-9b3e-71e88b6e7c51"
+  },
+  "material_file_id": "b76f6a1e-c404-42d8-bef8-2e5175b3b7b8",
+  "exam_file_id": "da728b97-54ed-4170-be64-dd1e9e976cc9",
+  "submit_target_quiz": "25fbc0b0-2070-4fda-866d-a65ebd61c1f9"
+}
+
+
+2. 清理（%TEMP%\p2_cleanup.py 原始输出）
+================================================================
+（注销走的是真接口：POST /api/auth/login → DELETE /api/auth/account）
+
+待注销账号 3 个: ['p2verify_060c4e39', 'p2verify_a9105e37', 'p2verify_f64f8490']
+  login p2verify_060c4e39 → 200
+  delete account p2verify_060c4e39 → 204
+  login p2verify_a9105e37 → 200
+  delete account p2verify_a9105e37 → 204
+  login p2verify_f64f8490 → 200
+  delete account p2verify_f64f8490 → 204
+
+清理后核对：
+users 里还有 p2verify%: [
+  {
+    "n": 0
+  }
+]
+notebooks / files / chunks / quiz_sets / quizzes / history 里还有 p2verify 的数据: [
+  {
+    "notebooks": 0,
+    "files": 0,
+    "chunks": 0,
+    "history": 0
+  }
+]
+exam_questions 里还有合成行: [
+  {
+    "n": 0
+  }
+]
+notebook_knowledge_points / extractions / evidence 的孤儿: [
+  {
+    "kp_orphans": 0,
+    "extraction_orphans": 0
+  }
+]
+全库 quiz_sets 非终态（应为 0：开局 reconcile 就是 0）: []
+全库 quizzes / quiz_sets / exam_questions 行数（与清理前对照）: [
+  {
+    "quiz_sets": 8,
+    "quizzes": 24,
+    "exam_questions": 0
+  }
+]
+
+2.1 清理前后行数对照（同一支计数脚本）
+----------------------------------------------------------------
+清理前：{"quiz_sets": 17, "quizzes": 53, "exam_questions": 1, "users": 61,
+        "notebooks": 26, "files": 36, "chunks": 1700}
+清理后：{"quiz_sets": 8, "quizzes": 24, "exam_questions": 0, "users": 58,
+        "notebooks": 23, "files": 30, "chunks": 1664}
+
+差额对得上（3 次脚本运行 × 每次 1 笔记本 + 2 份文件）：笔记本 3、files 6、
+chunks 36（DOCX 8 块 + PDF 4 页 = 12/次）、users 3、quiz_sets 9、
+quizzes 29（4+5 张卡里的 12+17 行）、exam_questions 1（4c 的合成行）。
+剩下的 8 张卡 / 24 道题是之前会话的存量（逐张查过，全部 completed，见下）。
+
+逐张（清理后，全部是存量）：
+[{"id": "86dcc2b4-…", "status": "completed", "source": "material", "origin": "generated", "quizzes": 1},
+ {"id": "4d1883b3-…", "status": "completed", "source": "material", "origin": "generated", "quizzes": 2},
+ {"id": "0a34ec01-…", "status": "completed", "source": "material", "origin": "generated", "quizzes": 1},
+ {"id": "e28fc7f9-…", "status": "completed", "source": "material", "origin": "generated", "quizzes": 2},
+ {"id": "27f32026-…", "status": "completed", "source": "material", "origin": "generated", "quizzes": 3},
+ {"id": "bc874f36-…", "status": "completed", "source": "material", "origin": "generated", "quizzes": 5},
+ {"id": "3810306a-…", "status": "completed", "source": "past_exam", "origin": "generated", "quizzes": 5},
+ {"id": "d300a1bd-…", "status": "completed", "source": "past_exam", "origin": "cloned", "quizzes": 5}]
+孤儿 quizzes: [{"n": 0}]
+孤儿 chunks:    [{"n": 0}]
+磁盘：backend/uploads 下最新的文件仍是 2026-11-26 的，本次上传的两份已随注销删掉。
+
+3. 生产代码自己的决策日志（同一进程，出题链路真正的判断）
+================================================================
+（只摘最终这一轮；这些是服务端打的，不是脚本打的）
+
+材料来源那套（section 路径）：
+{"set_id": "4f51d9bc-…", "requested_count": 3, "source": "material", "quiz_types": ["single_choice", "fill_blank"], "files": 1, "event": "quiz_set_created"}
+{"set_id": "4f51d9bc-…", "count": 6, "event": "quiz_knowledge_points_saved"}
+{"set_id": "4f51d9bc-…", "files": 1, "points": 6, "event": "file_points_copied"}
+{"set_id": "4f51d9bc-…", "requested": 3, "sections": [["b76f6a1e-…", 0], ["b76f6a1e-…", 1], ["b76f6a1e-…", 7]], "quotas": {"[..,0]": 1, "[..,1]": 1, "[..,7]": 1}, "event": "quiz_sections_planned"}
+{"set_id": "4f51d9bc-…", "count": 2, "event": "quiz_knowledge_points_saved"}
+{"set_id": "4f51d9bc-…", "requested": 3, "free": 3, "capped": false, "event": "quiz_slots_selected"}
+{"quiz_id": "25fbc0b0-…", "set_id": "4f51d9bc-…", "slot": 0, "knowledge_point_id": "79dccb5b-…", "event": "quiz_persisted"}
+… slot 1 / slot 2 各一条 quiz_persisted
+
+试卷来源那套（页路径，sections 里的数字就是 page_number）：
+{"set_id": "5c668a34-…", "requested_count": 3, "source": "past_exam", "quiz_types": ["single_choice", "fill_blank"], "files": 1, "event": "quiz_set_created"}
+{"set_id": "5c668a34-…", "requested": 3, "sections": [["da728b97-…", 1], ["da728b97-…", 2], ["da728b97-…", 4]], "quotas": {…各 1}, "event": "quiz_sections_planned"}
+{"set_id": "5c668a34-…", "count": 6, "event": "quiz_knowledge_points_saved"}
+{"set_id": "5c668a34-…", "requested": 3, "free": 3, "capped": false, "event": "quiz_slots_selected"}
+{"quiz_id": "77a3396a-…", "set_id": "5c668a34-…", "slot": 0, …"event": "quiz_persisted"} …
+
+重练与提交：
+{"source_set_id": "4f51d9bc-…", "new_set_id": "eb97dff4-…", "quizzes": 3, "event": "quiz_set_duplicated"}
+{"source_set_id": "5c668a34-…", "new_set_id": "9f656469-…", "quizzes": 3, "event": "quiz_set_duplicated"}
+{"source_set_id": "5c668a34-…", "new_set_id": "01171e7f-…", "quizzes": 4, "event": "quiz_set_duplicated"}
+{"user_id": "p2verify_060c4e39", "quiz_id": "25fbc0b0-…", "attempt_number": 1, "is_correct": true, "event": "quiz_answer_submitted"}
+{"user_id": "p2verify_060c4e39", "quiz_id": "25fbc0b0-…", "attempt_number": 2, "is_correct": false, "event": "quiz_answer_submitted"}
+
+4. 发现的异常（都不影响上面五项结论）
+================================================================
+4.1 终态套卡的响应里仍带 exam_split（视觉不可用的部署上永远带着）
+    试卷套卡 completed 之后，详情与列表仍然返回 "exam_split": {"done": 0, "total": 4}。
+    源码侧的原因：`_exam_split_progress` 的判据是「至少一份卷 exam_layout IS NULL」，
+    而视觉不可用时 `ensure_split_for_quiz` 直接 return {}（exam_layout 永远 NULL），
+    于是这个字段永远算得出来。与函数 docstring 里「切完了就不该再显示进度」不符。
+    实际影响：前端只在「生成中」的卡上用 examSplitText(set.exam_split)
+    （frontend/src/components/ArtifactRail/index.vue:143，metaOf 里先判 kind === 'generating'），
+    完成卡走 metaTextOf，所以肉眼看不到这句话。属于接口冗余字段，不是用户可见故障；
+    若以后有别的客户端直接读这个字段，会显示「正在整理试卷（0/4）」。
+
+4.2 视觉不可用时的「为什么不切题」没有任何日志
+    exam_split_service.ensure_split_for_quiz 在视觉不可用时 `return {}`，一行日志都没有
+    （`exam_split_skipped_no_vision` 那句写在 ensure_split 里，走不到）。排查「试卷为什么
+    按页出题」时只能靠 exam_layout 是 NULL 反推。不影响行为，只是缺一条可观测性。
+
+4.3 共享库里原本就有脏数据（不是本次造成的，一行记录）
+    无主 files 6 行（user_id = mat_329de6 / mat_afa9c8 / mat_f8bd7e，2026-11-26 的
+    "Chapter 03/04--词法分析/语法分析.pdf"）、无主 user_quiz_history 21 行
+    （test-user-123 / demo-user / test-user-stats-123 / test-user-attempt-123，2026-11-25）。
+    这些 user 早已不在 users 表里，说明当年不是走 DELETE /api/auth/account 清的。
+
+4.4 只影响观感的两处（都是替身造成的，不是产品问题）
+    - 题干里的「（资料）」前缀：替身从 prompt 里抓《书名》当标签，而题目 prompt 的证据块
+      格式是「{title} 第 N 页」没带书名号，抓不到就回落成「资料」。证据里的 doc_title
+      本身是有的（exam 那套第 1 题的题干就带出了「编译原理与技术」）。
+    - 知识点短语叫「os-ch3-sch-考点1-1」这种名字，是替身按片段编号造的串。
+
+5. 没验到的部分
+================================================================
+5.1 **按题路径（exam_layout = 'by_question'）一次都没跑到。** 它要视觉模型切题，
+    本机 chat_vision_model 为空、真模型 429，所以 routes 里 by_question 那条分支
+    （_exam_classify / _prepare_from_questions / question_label 的生成）本轮只做了
+    语法级确认：`exam_questions` 行数 0，`grep` 里那几处没有任何真数据经过。
+    第 4 项 4c 是直接往库里插了一行 exam_question_id 非 NULL 的题来验证 duplicate
+    搬列，能证明「duplicate 会复制这两列」，不能证明「切题链路自己写入这两列」。
+5.2 真模型出的题的质量、真 embedding 之外的向量召回质量：没有验（模型不可用）。
+5.3 前端界面：本轮只读代码确认 exam_split 的渲染门槛，没有起 dev server、没有跑
+    e2e（frontend/e2e/quiz-sets-real.mjs 要真 LLM，同样跑不了）。
+5.4 详情接口「explanation 只在已作答时返回」这一条：提交响应里的 explanation 验到了，
+    详情里同一道题作答后 explanation 是否变为非 NULL 没有单独断言（latest_attempt
+    的返回验到了）。做题页刷新后恢复状态靠的就是 latest_attempt，那条是通的。
+5.5 长任务可靠性（kill -9 恢复、租约回收）没在本轮重跑：本轮所有卡都在 2 秒内跑完，
+    没触发 reclaim / interrupted 分支。
+
+6. 是否改了代码或配置
+================================================================
+没有。
+  $ git status --porcelain      → 空
+  $ git diff --stat            → 空
+  $ git diff --cached --stat   → 空
+  $ git rev-parse HEAD         → 3ef90be218ac5e6951c6903d0a742a207c4493af
+本次唯一写进仓库的文件就是这个 docs/p2-regression-verify.txt；临时脚本全部在 %TEMP%：
+  p2_stub_entry.py    （ASGI 入口：只替换 get_chat_client）
+  p2_verify_flow.py   （五项验证的驱动）
+  p2_cleanup.py       （注销账号并核对）
+  p2-probe-llm.py / p2-probe-pdf.py 等（取证用的一次性探针）
+配置一个字节都没动：.env 未改，chat_vision_model 仍为空，CHAT_MODEL 未换。
