@@ -234,3 +234,204 @@ async def seed_exam_file(
         )
         await session.commit()
     return str(file_id)
+
+
+async def seed_material_point(
+    db,
+    *,
+    user_id: str,
+    notebook_id: str,
+    point_name: str = "DFA 与 NFA 的等价性",
+    content: str = "第3章 词法分析：DFA 与 NFA 可以互相转换，子集构造法给出等价 DFA。",
+    heading: str = "第3章 词法分析",
+    page: int = 7,
+    section: int = 2,
+) -> dict:
+    """建一份课件 + 一段 chunk + 一个笔记本级知识点 + 课件证据行。
+
+    「有课件证据」是知识点能进套卡的前提（`_seed_file_points` / P2 §6.4 的搬运都要求
+    证据能 INNER JOIN 到 chunk）。返回三个 id。
+    """
+    from sqlalchemy import text
+
+    file_id = uuid.uuid4()
+    chunk_id = uuid.uuid4()
+    point_id = uuid.uuid4()
+    async with db() as session:
+        await session.execute(
+            text(
+                """
+                INSERT INTO files
+                    (id, user_id, sha256, original_filename, doc_type, category,
+                     file_path, size, created_at)
+                VALUES (:id, :user_id, :sha256, '编译原理课件.pdf', 'pdf', 'material',
+                        '/tmp/p2-deck.pdf', 1, now() AT TIME ZONE 'UTC')
+                """
+            ),
+            {"id": file_id, "user_id": user_id, "sha256": uuid.uuid4().hex * 2},
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO notebook_files
+                    (id, notebook_id, file_id, display_name, is_enabled, added_at)
+                VALUES (:id, :notebook_id, :file_id, NULL, true,
+                        now() AT TIME ZONE 'UTC')
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "notebook_id": uuid.UUID(str(notebook_id)),
+                "file_id": file_id,
+            },
+        )
+        # 有向量：课件才能被 validate_file_ids 放行（这份测试不真的检索，只要非空）
+        await session.execute(
+            text(
+                """
+                INSERT INTO chunks
+                    (id, file_id, chunk_index, content, embedding, page_number,
+                     section_idx, heading_path, created_at)
+                VALUES (:id, :file_id, 0, :content, CAST(:embedding AS vector),
+                        :page, :section, :heading, now() AT TIME ZONE 'UTC')
+                """
+            ),
+            {
+                "id": chunk_id,
+                "file_id": file_id,
+                "content": content,
+                "embedding": "[" + ",".join(["0.01"] * 2048) + "]",
+                "page": page,
+                "section": section,
+                "heading": heading,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO notebook_knowledge_points
+                    (id, notebook_id, point_key, name, aliases, created_at)
+                VALUES (:id, :notebook_id, :key, :name, '[]'::jsonb,
+                        now() AT TIME ZONE 'UTC')
+                """
+            ),
+            {
+                "id": point_id,
+                "notebook_id": uuid.UUID(str(notebook_id)),
+                "key": point_name.lower(),
+                "name": point_name,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO knowledge_point_evidence
+                    (id, point_id, chunk_id, exam_question_id, created_at)
+                VALUES (:id, :point_id, :chunk_id, NULL, now() AT TIME ZONE 'UTC')
+                """
+            ),
+            {"id": uuid.uuid4(), "point_id": point_id, "chunk_id": chunk_id},
+        )
+        await session.commit()
+    return {
+        "file_id": str(file_id),
+        "chunk_id": str(chunk_id),
+        "point_id": str(point_id),
+    }
+
+
+async def seed_exam_questions(
+    db,
+    *,
+    file_id: str,
+    layout: str = "by_question",
+    questions: list[tuple[int, int]] | None = None,
+) -> list[str]:
+    """给一份卷造题并写 `files.exam_layout`，返回题目 id（按传入顺序）。"""
+    from sqlalchemy import text
+
+    pairs = questions or [(1, 1), (1, 2), (2, 1)]
+    ids: list[str] = []
+    async with db() as session:
+        await session.execute(
+            text("UPDATE files SET exam_layout = :layout WHERE id = :file_id"),
+            {"layout": layout, "file_id": uuid.UUID(file_id)},
+        )
+        for number, sub in pairs:
+            question_id = uuid.uuid4()
+            ids.append(str(question_id))
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO exam_questions
+                        (id, file_id, number, label, sub_number, stem, answer,
+                         page_from, page_to, created_at)
+                    VALUES (:id, :file_id, :number, :label, :sub, :stem, NULL,
+                            :page, :page, now() AT TIME ZONE 'UTC')
+                    """
+                ),
+                {
+                    "id": question_id,
+                    "file_id": uuid.UUID(file_id),
+                    "number": number,
+                    "label": "一、",
+                    "sub": sub,
+                    "stem": f"试卷第 {number} 题（第 {sub} 问）：简述 DFA 与 NFA 的等价性。",
+                    "page": 2,
+                },
+            )
+        await session.commit()
+    return ids
+
+
+async def classify(db, *, point_id: str, question_ids: list[str]) -> None:
+    """写题目证据行 = 「这些题考这个点」（分类的结果）。"""
+    from sqlalchemy import text
+
+    async with db() as session:
+        for question_id in question_ids:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO knowledge_point_evidence
+                        (id, point_id, chunk_id, exam_question_id, created_at)
+                    VALUES (:id, :point_id, NULL, :question_id,
+                            now() AT TIME ZONE 'UTC')
+                    ON CONFLICT (point_id, exam_question_id) DO NOTHING
+                    """
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "point_id": uuid.UUID(point_id),
+                    "question_id": uuid.UUID(question_id),
+                },
+            )
+        await session.commit()
+
+
+async def seed_exam_page_chunks(
+    db, *, file_id: str, pages: int = 3
+) -> None:
+    """给 exam 文件造「按页原文」（页路径的输入，与 E1/E2 同形）。"""
+    from sqlalchemy import text
+
+    async with db() as session:
+        for page in range(1, pages + 1):
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO chunks
+                        (id, file_id, chunk_index, content, page_number, created_at)
+                    VALUES (:id, :file_id, :index, :content, :page,
+                            now() AT TIME ZONE 'UTC')
+                    """
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "file_id": uuid.UUID(file_id),
+                    "index": page - 1,
+                    "content": f"第 {page} 页：第 {page} 题考的是进程调度",
+                    "page": page,
+                },
+            )
+        await session.commit()

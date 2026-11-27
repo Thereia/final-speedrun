@@ -101,6 +101,11 @@ STATUS_FAILED = "failed"
 LAYOUT_BY_QUESTION = "by_question"
 LAYOUT_BY_PAGE = "by_page"
 
+# 别的模块（出题路径）要按名字判「这卷按题出还是按页出」：常量名带 EXAM_ 前缀是为了
+# 在 import 处一眼看出它是 `files.exam_layout` 的取值，不是任意字符串
+EXAM_LAYOUT_BY_QUESTION = LAYOUT_BY_QUESTION
+EXAM_LAYOUT_BY_PAGE = LAYOUT_BY_PAGE
+
 # 逐页 prompt（P2 §4.3）。规则 2 与规则 3 都是实测/评审加出来的，改的时候看清楚：
 # - 规则 2：一页从大题中间开始时模型会自己重新编号，撞上第 1 页的 number 就被合并逻辑
 #   吞掉（这批语料侥幸 0 例，换一批就撞）
