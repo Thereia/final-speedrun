@@ -162,6 +162,13 @@ class DocumentFile(Base):
     # 与 structure_source 同一个理由：图在 page_images 里，0 行既可能是「这页没图」，
     # 也可能是「这份文件没做过这件事」，靠这一列区分（老文件不许假装 0 张图）。
     image_extraction_version = Column(SmallInteger)
+    # 试卷的出题单元（迁移 028）：NULL = 还没切过题 / 切不动，`by_question` = 按题，
+    # `by_page` = 按页（与切题功能上线前完全一致）。
+    #
+    # NULL 是一个**真实的三态**，不是「默认按页」：出题时看到 NULL 才会现场补切一次，
+    # 而 `by_page` 表示「已经试过了，这卷切不动」。合并成一个值会让每次出题都重试一份
+    # 扫描件。
+    exam_layout = Column(String(16))
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
     __table_args__ = (
@@ -514,6 +521,18 @@ class Quiz(Base):
         ForeignKey("quiz_set_knowledge_points.id", ondelete="SET NULL"),
         nullable=True,
     )
+    # 这道题从试卷的哪一道题来（迁移 028）。`SET NULL` 是刻意的：重切会删旧题，
+    # 历史题的引用变成 NULL，但下面那列抄下来的标签还在——「引用第 3 题」不会变成
+    # 「（未知）」。两个数组型出处（source_chunk_ids / source_pages）本来就是拷贝，
+    # 这两列同一个逻辑。
+    exam_question_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("exam_questions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    # 写时抄下的「第 3 题（第 2 问）」。读侧三级回退的第一级：label → join 题目 →
+    # source_pages 的页码。
+    source_question_label = Column(String(20))
     created_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
     )
@@ -858,7 +877,7 @@ class NotebookKnowledgePoint(Base):
 
 
 class KnowledgePointEvidence(Base):
-    """知识点的证据：这个点在哪些块里出现过（P1 只有课件证据）。
+    """知识点的证据：这个点在哪些块 / 哪几道题里出现过（P1 只有课件证据，P2 加题目）。
 
     为什么单独一张表而不是在点上记 `file_id`：一个点可能同时出现在两份课件里，
     而「换证据」这件事是**按文件**做的（重新提炼一份文件只该动它自己的证据行）。
@@ -866,6 +885,13 @@ class KnowledgePointEvidence(Base):
 
     `chunk_id` 上的索引不是多余的：换证据那一步按 `chunk_id` 删，而外键列**不会**
     自动建索引，缺了它每次提炼都是全表扫。
+
+    **两个目标列正好有且只有一个非空**（迁移 028 的 `ck_knowledge_point_evidence_one_target`）：
+    课件证据指块，试卷证据指题。两列都空的行谁也解释不了「这个点从哪来」；两列都有值
+    则是两个来源被合成一行，删任何一个目标都会连带删掉另一个的证据。
+
+    `chunk_id` 因此是**可空**的：题目证据行没有块可指（题在页上，不在块里）。这一条
+    必须与迁移一致——不然新库走 `create_all` 时 first 一次写题目证据就是 23502。
     """
 
     __tablename__ = "knowledge_point_evidence"
@@ -879,7 +905,14 @@ class KnowledgePointEvidence(Base):
     chunk_id = Column(
         UUID(as_uuid=True),
         ForeignKey("chunks.id", ondelete="CASCADE"),
-        nullable=False,
+        nullable=True,
+    )
+    # 试卷证据：这道题在考这个点。重切删旧题时级联删掉映射行——这正是「重切必须
+    # 同事务删 exam_classifications」那条约束存在的理由
+    exam_question_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("exam_questions.id", ondelete="CASCADE"),
+        nullable=True,
     )
     created_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
@@ -889,8 +922,134 @@ class KnowledgePointEvidence(Base):
         UniqueConstraint(
             "point_id", "chunk_id", name="uq_knowledge_point_evidence_point_chunk"
         ),
+        # 同一道题对同一个点只该有一行（重标是「删了再插」）
+        UniqueConstraint(
+            "point_id",
+            "exam_question_id",
+            name="uq_knowledge_point_evidence_point_question",
+        ),
+        CheckConstraint(
+            "(chunk_id IS NOT NULL) <> (exam_question_id IS NOT NULL)",
+            name="ck_knowledge_point_evidence_one_target",
+        ),
         Index("ix_knowledge_point_evidence_chunk", "chunk_id"),
+        Index("ix_knowledge_point_evidence_question", "exam_question_id"),
     )
+
+
+class ExamQuestion(Base):
+    """试卷切出来的一道题（P2，迁移 028）。
+
+    粒度是「小问」：`(number, sub_number)` 就是「第 3 题（第 2 问）」。整道大题没有
+    小问时 `sub_number` 用 **0 不用 NULL**：`UNIQUE` 里 NULL 互不相同，用 NULL 会让
+    重跑产生双份题，而 `ON CONFLICT` 也挡不住。
+
+    `label` 是原始写法（「三、」/「三.」）：模型输出里没有这个字段（prompt 只问
+    number/sub），所以写入时按大题号合成一个中文序号；留着这一列是为了将来模型真给了
+    就能原样存下，不用再迁移一次。
+
+    `page_from` / `page_to` 是页码区间：一道题的答案可能跨页（`9942df26` 大题三的
+    (2) 就横跨 p3/p4），单个页号表达不了。
+    """
+
+    __tablename__ = "exam_questions"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    file_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("files.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    number = Column(SmallInteger, nullable=False)
+    label = Column(String(20), nullable=False)
+    sub_number = Column(SmallInteger, nullable=False)
+    stem = Column(Text, nullable=False)
+    # 参考答案；试卷里没有答案段时是 NULL（不是空串：空串会被读成「有答案，内容是空」）
+    answer = Column(Text)
+    page_from = Column(SmallInteger, nullable=False)
+    page_to = Column(SmallInteger, nullable=False)
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "file_id",
+            "number",
+            "sub_number",
+            name="uq_exam_questions_file_number_sub",
+        ),
+        Index("ix_exam_questions_file", "file_id"),
+    )
+
+
+class ExamPageExtraction(Base):
+    """一份试卷的**逐页**切题状态与结果（P2，迁移 028）。
+
+    主键是 `(file_id, page_number)`：一页一行，**每页一个事务**。这不是性能选择，是
+    「续跑」成立的前提——只有状态没有结果时，进程被 kill 之后重启只补未完成的页，
+    已完成页的题只存在死进程的内存里，最终题库是半卷而且布局写着 `by_question`，
+    不报错、静默错。
+
+    `questions` 存模型那一页输出的原始 `questions` 数组（不归一化）：合并时按 `(number, sub)`
+    分组、字段级合并，任何一步改了口径都不必重跑模型。
+
+    `status` 值域：`ok` / `empty` / `failed`。`retry_count >= 2` 之后不再重试
+    （`RETRY_LIMIT`）——一页反复失败说明这页模型读不了，多试只是在烧钱。
+    """
+
+    __tablename__ = "exam_page_extractions"
+
+    file_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("files.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    page_number = Column(SmallInteger, primary_key=True)
+    status = Column(String(16), nullable=False)
+    # questions / answers / mixed / other：整卷「全是答案页」时据此降级
+    page_role = Column(String(16))
+    questions = Column(JSONB)
+    retry_count = Column(
+        SmallInteger, nullable=False, default=0, server_default=text("0")
+    )
+    extracted_at = Column(DateTime(timezone=True))
+    error_message = Column(Text)
+
+
+class ExamClassification(Base):
+    """「这卷在这本笔记本里标过了」（P2，迁移 028）。
+
+    **两个指纹**，任一变化就重标：
+
+    - `points_fingerprint`：这本笔记本的知识点集合。新增一个点，旧题可能属于它
+    - `questions_fingerprint`：这卷的题集（`count + max(created_at)`）。重切会删旧题、
+      级联删掉映射行，但令牌行还在——只看点集的话「点集没变」会让触发查询认为已标过，
+      新题永远不标，题目路径静默退化成页路径，直到点集变化为止
+
+    `classified_count` / `unclassified_count` 是一次分类的结果计数：未归类比例高时
+    接口据此给前端一行提示，不需要再查一遍映射。
+    """
+
+    __tablename__ = "exam_classifications"
+
+    notebook_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    file_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("files.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    points_fingerprint = Column(String(80), nullable=False)
+    questions_fingerprint = Column(String(80), nullable=False)
+    classified_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+    classified_count = Column(SmallInteger, nullable=False, default=0)
+    unclassified_count = Column(SmallInteger, nullable=False, default=0)
 
 
 class NotebookKnowledgeExtraction(Base):
