@@ -301,6 +301,7 @@ UI 三级回退：`source_question_label` → join `exam_question_id` → `sourc
 | 情况 | 处理 |
 |---|---|
 | 某页超时 / 429 | 该页 `failed`，`retry_count+1`；`>=2` 不再重试 |
+| 正文为 `None`（不是空串） | `ChatClient.text_with_finish_reason` 返回 `choice.message.content`，思考烧光预算时它是 **None** 而非 `""`。判空要写 `content is None or not content.strip()`，否则 `None.strip()` 直接 500 |
 | 某页输出坏 JSON | 重试 1 次；仍失败同上 |
 | **任何一页最终不是 `ok`** | **整卷 `by_page`**（v8 收紧） |
 | 整卷 0 题 | `by_page`，记 `exam_vision_failed` |
