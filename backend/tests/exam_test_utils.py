@@ -376,7 +376,7 @@ async def seed_exam_questions(
                     "number": number,
                     "label": "一、",
                     "sub": sub,
-                    "stem": f"试卷第 {number} 题（第 {sub} 问）：简述 DFA 与 NFA 的等价性。",
+                    "stem": f"简述 DFA 与 NFA 的等价性（{number}-{sub}）。",
                     "page": 2,
                 },
             )

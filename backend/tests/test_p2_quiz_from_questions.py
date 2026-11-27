@@ -85,8 +85,18 @@ class _Chat:
 
 @pytest.fixture
 def chat(monkeypatch):
-    from services import quiz_generation_service as module
+    """出题模型替身 + 分类器关掉（分类由 `test_p2_exam_classify.py` 覆盖）。
 
+    关掉是刻意的：这套用例钉的是「出题怎么用分类结果」，证据行由用例直接造。不关的话
+    真分类器会先跑一遍模型调用，而那是另一条链（也不该在 CI 里发请求）。
+    """
+    from services import quiz_generation_service as module
+    from services.exam_classify_service import ExamClassifyService
+
+    async def _no_classify(self, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(ExamClassifyService, "ensure_classified", _no_classify)
     stub = _Chat()
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
     return stub

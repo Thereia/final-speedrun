@@ -1210,6 +1210,10 @@ class QuizGenerationService:
         self._file_points = FilePointsService(session_factory=session_factory)
         # 试卷切题：只用来「出题兜底时补切」与读布局（懒切限量在服务自己里）
         self._exam_split = ExamSplitService(session_factory=session_factory)
+        # 闭集分类：按题出题前把「这卷的题」对齐「这本笔记本的点」（P2 §5）
+        from services.exam_classify_service import ExamClassifyService
+
+        self._exam_classify = ExamClassifyService(session_factory=session_factory)
         # `ensure_file_points` 的「可用」只有一个读法（`status == "ok"`）。存成实例
         # 属性而不是每次拿字符串比：这个字符串在服务层是常量，在这条链路上出现两次
         # 以上，抄错一次就是「永远拿不到清单」的静默降级。
@@ -1899,6 +1903,13 @@ class QuizGenerationService:
             )
 
         if by_question:
+            # ② 闭集分类（P2 §5）：这道题考的是这本笔记本里的哪个**已有点**。放在这里
+            # 是唯一知道「哪些卷按题出」的地方；两个指纹都一致时它零调用返回
+            await self._exam_classify.ensure_classified(
+                notebook_id=notebook_id,
+                file_ids=by_question,
+                deadline_at=deadline_at,
+            )
             count_q = await self._question_share(
                 by_question, page_units=len(page_units), count=count
             )
