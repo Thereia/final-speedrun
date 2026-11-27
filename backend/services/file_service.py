@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError
 
 from exceptions import NotFoundException, ValidationError
 from parsers.ingestion import FileIngestionService
+from services.file_points_service import FilePointsService
 from services.file_store import (
     FILE_STORE_DIR,
     PAGE_IMAGE_SUBDIR,
@@ -66,6 +67,9 @@ class FileService:
         self.notebook_service = notebook_service or NotebookService()
         self.ingestion_service = ingestion_service or FileIngestionService()
         self._session = session_factory
+        # 文件级知识点的只读视图。用**注入的** session 工厂建，与
+        # `QuizGenerationService` 同一处理：换工厂时缓存层要跟着换
+        self._file_points = FilePointsService(session_factory=session_factory)
         self.file_store_dir = (
             Path(file_store_dir) if file_store_dir is not None else FILE_STORE_DIR
         )
@@ -318,9 +322,53 @@ class FileService:
         }
 
     # ------------------------------------------------------------------
-    # 取原文件
+    # 文件级知识点（Q2 的只读视图）
     # ------------------------------------------------------------------
 
+    async def knowledge_points(
+        self, *, notebook_id: str, user_id: str, file_id: str
+    ) -> dict:
+        """本笔记本内某份资料的知识点清单与提炼状态（**只读，绝不触发提炼**）。
+
+        Returns:
+            `{"status", "truncated", "points", "batch_total", "batch_done"}`，
+            与 `file_points_service.read_points` 同形状。`status="missing"` 表示这份
+            资料还没提炼过（详情页据此不显示折叠区）。
+
+        「只读」是刻意的：详情页打开一次就现场提炼是错的——那是出题时的事，而且一份
+        教材的清单要几十秒。用户点开资料想看的是已有的结果，没有就说没有。
+
+        归属校验与 `open_for_download` / `page_image_counts` 同一条：笔记本不存在、
+        不是自己的、文件不在这个笔记本里，一律 404「文件不存在」，不给跨笔记本探测
+        留信道。
+        """
+        await self.notebook_service.require_notebook(notebook_id, user_id)
+
+        nid = _uuid_or_none(notebook_id)
+        fid = _uuid_or_none(file_id)
+        if nid is None or fid is None:
+            raise NotFoundException("文件不存在")
+
+        async with self._session() as session:
+            row = (
+                await session.execute(
+                    text(
+                        "SELECT 1 "
+                        "FROM files f "
+                        "JOIN notebook_files nf ON nf.file_id = f.id "
+                        "WHERE nf.notebook_id = :notebook_id AND f.id = :file_id"
+                    ),
+                    {"notebook_id": nid, "file_id": fid},
+                )
+            ).first()
+        if row is None:
+            raise NotFoundException("文件不存在")
+
+        return await self._file_points.read_points(str(fid))
+
+    # ------------------------------------------------------------------
+    # 取原文件
+    # ------------------------------------------------------------------
     async def open_for_download(
         self, *, notebook_id: str, user_id: str, file_id: str
     ) -> dict:

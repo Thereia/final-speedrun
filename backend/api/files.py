@@ -48,6 +48,37 @@ class PageImagesResponse(BaseModel):
     pages: list[PageImagePage]
 
 
+class KnowledgePointItem(BaseModel):
+    """清单里的一条。`page` 只在 PDF 有意义（DOCX 恒 null）。"""
+
+    point: str
+    chapter: str
+    page: int | None
+
+
+class FileKnowledgePointsResponse(BaseModel):
+    """一份资料的知识点清单（详情页折叠区「这份资料的知识点（N）」）。
+
+    `status` 是提炼状态，五个终态加一个 `missing`（还没提炼过）：
+
+    - `ok`：清单可用
+    - `empty`：有文字层但一个点都没提炼出来
+    - `no_text_layer`：扫描件，没有可提取的文字
+    - `failed`：提炼失败，下次出题会再试
+    - `gave_up`：连续失败到上限，不再自动重试
+    - `missing`：还没提炼过（详情页不显示折叠区）
+
+    `batch_total` / `batch_done` 给出「正在整理这份资料的知识点（1/3）」那个进度；
+    `done < total` 时前端显示进行中，而不是把 `failed` 直接演成「失败」。
+    """
+
+    status: str
+    truncated: bool
+    points: list[KnowledgePointItem]
+    batch_total: int
+    batch_done: int
+
+
 @router.post("/{notebook_id}/files", response_model=UploadFileResponse)
 async def upload_file_to_notebook(
     notebook_id: str,
@@ -108,6 +139,26 @@ async def get_file_page_images(
     「第 12 页 · 2 张图」。归属校验在服务层，非本笔记本的文件一律 404。
     """
     return await file_service.page_image_counts(
+        notebook_id=notebook_id, user_id=current_user, file_id=file_id
+    )
+
+
+@router.get(
+    "/{notebook_id}/files/{file_id}/knowledge-points",
+    response_model=FileKnowledgePointsResponse,
+)
+async def get_file_knowledge_points(
+    notebook_id: str,
+    file_id: str,
+    current_user: str = Depends(get_current_user),
+):
+    """这份资料的知识点清单（只读；不会触发现场提炼）。
+
+    Q2 之后知识点是**按文件**提炼并缓存的，所以它既是「这份资料讲了什么」的展示，
+    也是「下一套题要不要再花几十秒提炼」的依据。归属校验与 `GET …/raw` 同一条：
+    非本人 / 不在本笔记本里一律 404。
+    """
+    return await file_service.knowledge_points(
         notebook_id=notebook_id, user_id=current_user, file_id=file_id
     )
 
