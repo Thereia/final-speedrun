@@ -363,6 +363,72 @@ async def test_gave_up_file_keeps_the_set_going_via_sampling(chat):
             await cleanup_user(db, user)
 
 
+@requires_db
+@pytest.mark.asyncio
+async def test_empty_list_falls_back_to_sampling_and_is_not_retried(monkeypatch):
+    """7b：模型返回空列表 → `status='empty'`、本套退回抽样、**第二次不再调模型**。"""
+    user = unique_user("t_q2_empty")
+
+    class _EmptyChat(_Chat):
+        def text_with_finish_reason(self, messages, **kwargs):
+            prompt = messages[0]["content"]
+            self.calls.append(
+                {"prompt": prompt, "stage": kwargs.get("stage"), "deadline_at": None}
+            )
+            if kwargs.get("stage") == "file_knowledge_points":
+                # 模型好好回了，就是一条都没提炼出来
+                return json.dumps({"knowledge_points": []}), "stop"
+            if kwargs.get("stage") == "knowledge_points":
+                return _points_from_prompt(prompt), "stop"
+            self.quiz_calls += 1
+            return _quiz_payload("choice", self.quiz_calls), "stop"
+
+    stub = _EmptyChat()
+    from services import quiz_generation_service as module
+
+    monkeypatch.setattr(module, "get_chat_client", lambda: stub)
+
+    async with make_db() as db:
+        try:
+            notebook_id = await _notebook(db, user, "Q2 空清单")
+            file_id = await _seed_file(
+                db, user_id=user, notebook_id=notebook_id, filename="空清单.pdf",
+                chunks=_pdf_chunks(3),
+            )
+            first = await _create_set(
+                db, notebook_id=notebook_id, user=user, file_ids=[file_id], count=2
+            )
+            await _run_worker(db, first["id"])
+
+            state = await _file_state(db, file_id)
+            assert state["status"] == "empty", "0 个点不许写成 ok"
+            assert state["retry_count"] == 0, "空清单不是失败，不算进连续失败次数"
+            extracts = [call for call in stub.calls if call["stage"] == "file_knowledge_points"]
+            assert len(extracts) == 1
+            # 退回抽样：按套提炼照旧发生，本套题照出
+            assert chat_stages(stub).count("knowledge_points") == 1
+            assert await fetch_scalar(
+                db,
+                "SELECT COUNT(*) FROM quizzes WHERE set_id = :id",
+                {"id": uuid.UUID(first["id"])},
+            ) == 2
+
+            # 第二套：empty 是终态，不再提炼一次
+            stub.calls.clear()
+            second = await _create_set(
+                db, notebook_id=notebook_id, user=user, file_ids=[file_id], count=2
+            )
+            await _run_worker(db, second["id"])
+            assert chat_stages(stub).count("file_knowledge_points") == 0, "empty 不该重试"
+            assert (await _file_state(db, file_id))["status"] == "empty"
+        finally:
+            await cleanup_user(db, user)
+
+
+def chat_stages(stub) -> list[str]:
+    return [call["stage"] for call in stub.calls]
+
+
 # ==========================================================================
 # §4.1 按文件各自决定
 # ==========================================================================

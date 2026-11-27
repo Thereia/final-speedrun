@@ -14,7 +14,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 import uuid
 
 import pytest
@@ -395,6 +397,63 @@ async def _points(db, file_id: str):
 # ==========================================================================
 # 4. 状态机（真库 + 替身模型）
 # ==========================================================================
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_two_concurrent_first_extractions_do_not_duplicate_rows(db, monkeypatch):
+    """5：两个请求同时首次用同一文件 → 不报错、无重复行。
+
+    允许两边都提炼（多花一次调用，plan §2.3 明说接受），但落库必须一致：唯一键
+    `(file_id, section_key, point_key)` 挡住重复，`ON CONFLICT DO NOTHING` 让第二个人
+    静默跳过。这里同时验「没有死锁/没有异常穿出来」——两个事务都 DELETE 同一份文件的
+    行再 INSERT，顺序不同就会互相等；真的等了会在这里超时。
+    """
+    user = unique_user("t_q2_race")
+
+    class _SlowChat(_Chat):
+        """每次调用睡一下：不睡的话两个协程可能刚好错开，测不到「同时」。"""
+
+        def text_with_finish_reason(self, messages, **kwargs):
+            time.sleep(0.05)
+            return super().text_with_finish_reason(messages, **kwargs)
+
+    stub = _SlowChat([_points_payload])
+    from services import quiz_generation_service as quiz_module
+
+    # 这条用例自己装替身（不走 `chat` fixture）：它要的是「带延迟」的那一个。
+    # 忘了这一句就会打到真网关——测试里永远不许发生。
+    monkeypatch.setattr(quiz_module, "get_chat_client", lambda: stub)
+    try:
+        file_id = await _seed_file(
+            db,
+            user_id=user,
+            chunks=[{"content": f"第{index}块：考点{index}", "page": index + 1} for index in range(3)],
+        )
+        service = FilePointsService(session_factory=db)
+        deadline = time.monotonic() + 60
+
+        results = await asyncio.gather(
+            service.ensure_file_points(file_id, deadline_at=deadline),
+            service.ensure_file_points(file_id, deadline_at=deadline),
+            return_exceptions=True,
+        )
+
+        for result in results:
+            assert not isinstance(result, BaseException), result
+        assert all(result for result in results), "两边都该拿到清单"
+
+        rows = await fetch_all(
+            db,
+            "SELECT point_key, section_key FROM file_knowledge_points WHERE file_id = :id",
+            {"id": uuid.UUID(file_id)},
+        )
+        keys = [(row["section_key"], row["point_key"]) for row in rows]
+        assert len(keys) == len(set(keys)), f"出现重复行：{keys}"
+        assert len(keys) >= 6
+        assert (await _state(db, file_id))["status"] == "ok"
+    finally:
+        await cleanup_user(db, user)
 
 
 @requires_db
