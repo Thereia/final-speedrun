@@ -4,6 +4,7 @@ import type { QuizSetQuestion } from '../api/quiz-sets'
 import { submitQuizAnswer } from '../api/quizzes'
 import type { QuizType, SubmitAnswerResult } from '../api/quizzes'
 import { difficultyLabel } from '../lib/quiz-labels'
+import { questionSourceText } from '../lib/exam-import'
 
 /**
  * 套卡里的一道题：题干 + 作答控件 + 结果。
@@ -63,6 +64,8 @@ let startedAt = Date.now()
 
 /** 选项可能是 null（填空题）：收敛成空数组，模板里永远能 v-for */
 const options = computed(() => props.question.options ?? [])
+/** 出处那一行（三级回退，判定在 lib/exam-import.ts）；没有就什么都不显示 */
+const sourceText = computed(() => questionSourceText(props.question))
 const isChoice = computed(() => options.value.length > 0)
 const canSubmit = computed(() => !submitting.value && answer.value.trim().length > 0)
 
@@ -120,6 +123,8 @@ function retry(): void {
       <span v-if="props.knowledgePoint" class="quiz-set-question__kp">
         {{ props.knowledgePoint }}
       </span>
+      <!-- 出处（P2 §7）：按题出题的卷显示「来自第 3 题（第 2 问）」，按页的退回页码 -->
+      <span v-if="sourceText" class="quiz-set-question__source">{{ sourceText }}</span>
     </header>
 
     <p class="quiz-set-question__text">{{ question.question }}</p>
@@ -223,6 +228,13 @@ function retry(): void {
 .quiz-set-question__kp {
   color: var(--color-text-faint);
   font-size: 11px;
+}
+
+/* 出处与知识点区分开：一个是「考什么」，一个是「出自哪一道题」 */
+.quiz-set-question__source {
+  color: var(--color-text-faint);
+  font-size: 11px;
+  opacity: 0.85;
 }
 
 .quiz-set-question__text {

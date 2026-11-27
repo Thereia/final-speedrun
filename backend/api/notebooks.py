@@ -43,6 +43,16 @@ class NotebookFileItem(BaseModel):
     added_at: str | None = None
     # 是否参与本笔记本的检索。停用不等于删除（见 services/file_service.set_enabled）
     is_enabled: bool = True
+    # 试卷怎么导入的（P2 §7）：NULL = 还没切（或切不动，等下一条出题时补切），
+    # `by_question` = 已按题导入，`by_page` = 按页导入。课件恒 NULL。
+    exam_layout: str | None = None
+    # 切出/导入的单元数：按题导入时报题数，按页导入时报页数。两个都给，
+    # 前端按 layout 选一个显示，判定只写一份（lib/exam-import.ts）
+    exam_question_count: int = 0
+    exam_page_count: int = 0
+    # 这本笔记本里这卷的分类结果：未归类比例高时详情页给一行提示
+    exam_classified_count: int = 0
+    exam_unclassified_count: int = 0
 
 
 class NotebookSummary(BaseModel):

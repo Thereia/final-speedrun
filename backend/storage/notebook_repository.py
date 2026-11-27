@@ -109,7 +109,20 @@ class NotebookRepository:
         return dict(row)
 
     async def list_files(self, session, notebook_id: uuid.UUID) -> list[dict]:
-        """笔记本内文件列表（按加入时间排序），字段形状与 API 详情一致。"""
+        """笔记本内文件列表（按加入时间排序），字段形状与 API 详情一致。
+
+        P2 起多带四个「这卷导入成什么样」的字段（§7 文件详情那一行）：
+
+        - `exam_layout`：NULL（还没切 / 切不动）、`by_question`、`by_page`
+        - `exam_question_count`：切出几道题（按题导入的那个 N）
+        - `exam_page_count`：这份卷原文有几页（按页导入的那个 N）
+        - `exam_classified_count` / `exam_unclassified_count`：这本笔记本里的分类结果
+          （未归类比例高时详情页给一行提示）
+
+        三个子查询都走 `file_id` 索引：一屏最多几十份文件，但每次刷新详情页都要跑一次，
+        不建索引就是几十次全表扫。`exam_classified_count` 按 `notebook_id` 过滤——
+        令牌是「这份卷在这本笔记本里」的，不是「这份卷」的。
+        """
         rows = (
             await session.execute(
                 text(
@@ -117,7 +130,23 @@ class NotebookRepository:
                     "       COALESCE(nf.display_name, f.original_filename) AS title, "
                     "       f.doc_type, f.category, "
                     f"       {chunk_count_sql('nf.file_id')}, "
-                    "       nf.added_at, nf.is_enabled "
+                    "       nf.added_at, nf.is_enabled, "
+                    "       f.exam_layout, "
+                    "       (SELECT count(*) FROM exam_questions q "
+                    "         WHERE q.file_id = nf.file_id) AS exam_question_count, "
+                    "       (SELECT count(DISTINCT c.page_number) FROM chunks c "
+                    "         WHERE c.file_id = nf.file_id "
+                    "           AND c.page_number IS NOT NULL) AS exam_page_count, "
+                    "       COALESCE((SELECT c.classified_count "
+                    "                   FROM exam_classifications c "
+                    "                  WHERE c.file_id = nf.file_id "
+                    "                    AND c.notebook_id = nf.notebook_id), 0) "
+                    "           AS exam_classified_count, "
+                    "       COALESCE((SELECT c.unclassified_count "
+                    "                   FROM exam_classifications c "
+                    "                  WHERE c.file_id = nf.file_id "
+                    "                    AND c.notebook_id = nf.notebook_id), 0) "
+                    "           AS exam_unclassified_count "
                     "FROM notebook_files nf "
                     "JOIN files f ON f.id = nf.file_id "
                     "WHERE nf.notebook_id = :notebook_id "

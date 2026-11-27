@@ -16,6 +16,11 @@ import {
   shouldShowPoints,
   truncatedText,
 } from '../../lib/file-knowledge-points'
+import {
+  examImportText,
+  examPendingText,
+  examUnclassifiedText,
+} from '../../lib/exam-import'
 
 const props = defineProps<{ notebookId: string }>()
 
@@ -199,6 +204,23 @@ async function onTogglePoints(file: NotebookFile, open: boolean): Promise<void> 
     await loadPoints(file)
   }
 }
+
+/* ---------- 试卷的导入结果（P2 §7）：一行说清这卷怎么变成题的 ---------- */
+
+/**
+ * 这一行给什么：按题导入 / 按页导入 / 「下次出题时整理」。
+ *
+ * 判定全在 `lib/exam-import.ts`（三处共用那一份），这里只按顺序挑第一条能说的。
+ * 都说不出来（课件）就什么都不渲染，不摆一个空行。
+ */
+function examLineOf(file: NotebookFile): string | null {
+  return examImportText(file) ?? examPendingText(file)
+}
+
+/** 未归类比例高那一行（§5.3）：只说结论，不重复后端那句告警的措辞 */
+function examWarningOf(file: NotebookFile): string | null {
+  return examUnclassifiedText(file)
+}
 </script>
 
 <template>
@@ -298,6 +320,14 @@ async function onTogglePoints(file: NotebookFile, open: boolean): Promise<void> 
                 移除
               </button>
             </div>
+
+            <!-- 试卷的导入结果（P2）：已按题导入 N 题 / 按页导入，共 N 页 / 下次出题时整理 -->
+            <p v-if="examLineOf(file)" class="file-panel__exam-line">
+              {{ examLineOf(file) }}
+            </p>
+            <p v-if="examWarningOf(file)" class="file-panel__exam-warn">
+              {{ examWarningOf(file) }}
+            </p>
 
             <!-- 这份资料的知识点（Q2）：默认收起，展开才拉一次；扫描件/没提炼过各有各的话 -->
             <details
@@ -578,6 +608,22 @@ async function onTogglePoints(file: NotebookFile, open: boolean): Promise<void> 
 /* 折叠区（Q2）：与上面的行同一左边界，展开后它属于这一份资料 */
 .file-panel__entry {
   display: block;
+}
+
+/* 试卷的导入结果：小字、与行同一左边界，不抢文件名的地方 */
+.file-panel__exam-line {
+  margin: -2px 8px 4px 40px;
+  color: var(--color-text-faint);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+/* 未归类比例高：这一条是提醒不是错误，用警告色但不用红色 */
+.file-panel__exam-warn {
+  margin: 0 8px 4px 40px;
+  color: var(--color-warning);
+  font-size: 11.5px;
+  line-height: 1.6;
 }
 
 .file-panel__points {

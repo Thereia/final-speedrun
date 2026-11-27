@@ -186,6 +186,18 @@ class NotebookService:
                     "chunk_count": row["chunk_count"],
                     "is_enabled": row["is_enabled"],
                     "added_at": self._iso(row["added_at"]),
+                    # 试卷导入成什么样（P2 §7）：前端据此写「已按题导入 12 题」/
+                    # 「按页导入，共 5 页」/「下次出题时整理」。课件这四个数恒为空，
+                    # 但仍然原样传出去——判定只写在前端一份，后端不做分支
+                    "exam_layout": row.get("exam_layout"),
+                    "exam_question_count": int(row.get("exam_question_count") or 0),
+                    "exam_page_count": int(row.get("exam_page_count") or 0),
+                    "exam_classified_count": int(
+                        row.get("exam_classified_count") or 0
+                    ),
+                    "exam_unclassified_count": int(
+                        row.get("exam_unclassified_count") or 0
+                    ),
                 }
                 for row in rows
             ],

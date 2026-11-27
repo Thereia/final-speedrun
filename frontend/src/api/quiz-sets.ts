@@ -60,6 +60,11 @@ export interface QuizSet {
    * 有进度就把「已生成 0/5」换成「正在整理这份资料的知识点（1/3）」。
    */
   source_file_ids: string[]
+  /**
+   * 试卷还在切题时的进度（P2 §7）：`{done, total}` → 「正在整理试卷（2/4）」。
+   * 没在切题时是 null（那时卡片该说「已生成 x/y」）。后端给，前端不自己数页数。
+   */
+  exam_split?: { done: number; total: number } | null
 }
 
 /**
@@ -104,6 +109,13 @@ export interface QuizSetQuestion {
    * 老套卡与知识点提炼失败时是 null，题目照样能做。
    */
   knowledge_point_id: string | null
+  /**
+   * 出处（P2 §7 的三级回退）：写时抄下的「第 3 题（第 2 问）」→ `source_pages` 的
+   * 页码 → 什么都不显示。按题出的卷有标签，按页出的卷只有页码。
+   */
+  source_question_label?: string | null
+  /** 页码可以含 null（DOCX 没有页）；按下标与证据一一对应，不过滤 */
+  source_pages?: (number | null)[]
 }
 
 /** 按套统计：详情页顶部三格（题数 / 已做 / 正确率） */
