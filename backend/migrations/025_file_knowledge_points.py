@@ -7,6 +7,7 @@
 | `file_knowledge_extractions` | 建表 | 一份文件一行：提炼状态、批数进度、截断标记、连续失败次数 |
 | `file_knowledge_points` | 建表 | 文件级知识点清单（`point_key` 去重，`order_index` 文档序） |
 | `ix_file_knowledge_points_file` | 建索引 | `(file_id, order_index)`：读侧永远按这两列取 |
+| `file_knowledge_points.chapter` | 补列（`ADD COLUMN IF NOT EXISTS`） | 刻意超出施工单 §2 的一列，理由见下 |
 
 两表都 `REFERENCES files(id) ON DELETE CASCADE`：资料删掉，它的清单与状态一起走，
 不留孤儿行。
@@ -20,6 +21,13 @@ Q2 之前知识点是**出题时按套提炼**的（`quiz_set_knowledge_points`�
 
 **不删也不改 `quiz_set_knowledge_points`**：出题时把文件级的点**复制**进去，
 `quizzes.knowledge_point_id` 的外键与下游所有 JOIN 一行不动。
+
+## 为什么多出一列 `chapter`
+
+施工单 §2 的建表语句里没有它，这里是**刻意补的**，理由是施工单自己要求的两件事
+必须有人在提炼时记下来：§3.3「`chapter` 优先取该块的 `heading_path`」、§4.2「复制进
+`quiz_set_knowledge_points` 时带 `chapter`」。事后再推只能 join 块表猜，而「没有节」
+的格式（当前 PDF）根本推不出来——那正是最需要这个字段的文件。
 
 ## 为什么 `retry_count` 和 `status` 分开
 
@@ -46,8 +54,9 @@ Q2 之前知识点是**出题时按套提炼**的（`quiz_set_knowledge_points`�
 
 ## 幂等性
 
-两条 `CREATE TABLE IF NOT EXISTS` 与一条 `CREATE INDEX IF NOT EXISTS`，第二次运行
-报告里两张表都是「已存在」。不写任何 UPDATE / 回填，所以重跑不会动数据。
+两条 `CREATE TABLE IF NOT EXISTS`、一条 `CREATE INDEX IF NOT EXISTS` 与一条
+`ADD COLUMN IF NOT EXISTS`，第二次运行报告里两张表都是「已存在」。不写任何 UPDATE /
+回填，所以重跑不会动数据。
 
 用法（先备份，再执行）：
 
@@ -100,6 +109,7 @@ CREATE_TABLE_STATEMENTS = (
         file_id       uuid NOT NULL REFERENCES files(id) ON DELETE CASCADE,
         point_key     varchar(200) NOT NULL,
         point         varchar(200) NOT NULL,
+        chapter       varchar(200) NOT NULL DEFAULT '未标注',
         section_idx   integer,
         page          integer,
         order_index   integer NOT NULL,
@@ -118,6 +128,15 @@ CREATE_INDEX_STATEMENTS = (
 
 # 与 CREATE_TABLE_STATEMENTS 一一对应，只用于报告「这次真正建了哪几张表」
 CREATED_TABLES = (EXTRACTIONS_TABLE, POINTS_TABLE)
+
+# 补列：`chapter` 是施工单 §2 建表语句之外刻意加的一列（§4.2 要复制 chapter，
+# §3.3 要 chapter 优先取 heading_path，两件事都得在提炼时记下来）。本脚本第一次
+# 落地时还没有它，而 `CREATE TABLE IF NOT EXISTS` 不会给已存在的表补列，所以单独
+# 一条 `ADD COLUMN IF NOT EXISTS`——与 024 处理「库已经建过表」是同一手法。
+ADD_COLUMN_STATEMENTS = (
+    f"ALTER TABLE {POINTS_TABLE} ADD COLUMN IF NOT EXISTS chapter"
+    " varchar(200) NOT NULL DEFAULT '未标注'",
+)
 
 
 @dataclass
@@ -153,6 +172,9 @@ async def apply(session_factory=get_session) -> MigrationReport:
             await session.execute(text(statement))
 
         for statement in CREATE_INDEX_STATEMENTS:
+            await session.execute(text(statement))
+
+        for statement in ADD_COLUMN_STATEMENTS:
             await session.execute(text(statement))
 
         for table in CREATED_TABLES:

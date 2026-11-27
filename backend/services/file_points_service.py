@@ -1,0 +1,925 @@
+"""文件级知识点：一份资料提炼一次、覆盖全文、跨套卡复用（Q2）。
+
+## 为什么要有这一层
+
+Q2 之前知识点是**出题时按套卡提炼**的（`quiz_set_knowledge_points`），三个后果：
+同一份课件每套题重算一次（每次都烧模型调用）、只基于每文件 5 段抽样（57 页的课件是
+5/58 块）、用户看不到清单。这一层把提炼挪到**文件**粒度并缓存：
+
+    出题时检查这份文件有清单吗？
+      有 → 直接读（0 次模型调用）
+      没有 → 现场提炼，落缓存；本套题照常出
+
+代价写在明处（`docs/plan-q-side.md` §2.1）：第一次用到这份资料的那套题会明显变慢。
+兜底也写在明处：拿不到清单 → 调用方退回按套抽样（`base` 路径），本套题照出。
+
+## 三条不许退让的约定
+
+1. **`None` 与 `[]` 不是一回事。** `None` = 拿不到（调用方必须退回抽样），`[]` =
+   提炼成功但一个点都没有（调用方不该把它当成功）。对外一律用 `None` 表示拿不到：
+   返回 `[]` 让调用方自己猜，就是把这个判断藏进下一次读代码的人脑子里。
+2. **上限按批算，不按单元算。** `_normalize_points` 里那条 `POINTS_PER_EXCERPT = 2`
+   是**每个单元**（节 / 页）的封顶，它的 `_unit_key` 在无节路径上是 `(file_id, page)`。
+   文件级的一批跨多页、甚至没有页码，套用它会**把一整批（甚至整份文件）压到 2 个
+   点**。所以这里新写 `_normalize_file_points`，上限是每批 `POINTS_PER_BATCH`、
+   每文件 `POINTS_PER_FILE`。
+3. **预算是绝对时刻，不是每层自己的超时。** `deadline_at` 从调用方一路传到这里，
+   再到每一批（`min(整批 deadline, now + 120)`）。**不用 `asyncio.wait_for`**：它会
+   与外层预算打架（两层各算各的），而 `call_with_policy` 已经按 `deadline_at` 收敛
+   并抛 `DeadlineExceeded`，穿下去就自然成立。
+
+## 状态机
+
+    （无记录）──提炼成功且有点──→ ok
+        │              └─0 点─→ empty（retry_count+1；>=2 → gave_up）
+        ├──没有文字块───────────→ no_text_layer（终态，不再试）
+        └──超时 / 网关错 / 坏 JSON─→ failed（retry_count+1；>=2 → gave_up）
+
+`failed` 同时是**在途**状态：提炼开始时先把行写成 `failed` 并填 `batch_total`，
+每完成一批刷 `batch_done`（卡片据此显示「正在整理（1/3）」）。选它是因为五个状态里
+只有它同时说「还不是成功」和「可以重试」；进程中途崩掉留下的也正是这个状态，
+下次出题自然重试。
+
+## 幂等
+
+写入是**单事务里先 DELETE 再写**，所以同一份文件连跑两次条目集合一致（`ON CONFLICT
+DO NOTHING` 只作并发兜底：两个请求同时首次提炼一份文件，最坏多花一次调用）。
+`SELECT FOR UPDATE` 这类锁一律不用：提炼期间模型调用可能几十秒，那段时间持有行锁
+正是 R1 拆掉的坑。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import unicodedata
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+import structlog
+from sqlalchemy import text
+
+from exceptions import DeadlineExceeded, UpstreamError, ValidationError
+from services import quiz_generation_service as quiz_module
+from storage.database import get_session
+
+logger = structlog.get_logger()
+
+# ----------------------------------------------------------------------
+# 常量：调它们是有意的，调完请回来改这里的一句话理由
+# ----------------------------------------------------------------------
+
+# 全局提炼并发上限。**是全局信号量，不是「每请求内部取 min」**：5 个并发的出题请求
+# 各要提炼 1 份文件时，全局仍只有 3 个在跑。并发度按网关承受度定，不按 CPU 核数
+# （提炼是网络调用，瓶颈在网关并发与配额）。
+EXTRACT_CONCURRENCY = 3
+
+# 一批最多几个知识点。**不是** `POINTS_PER_EXCERPT = 2` 那个每单元封顶：一批约
+# 4000 字（≈3 个 1500 字的片段），6 ≈ 每片段 2 个，与提炼 prompt 的第 2 条约束同量级。
+POINTS_PER_BATCH = 6
+
+# 整份文件最多几个知识点。10 批 × 6 = 60 是理论上限，压到 40：一张 5–10 题的套卡
+# 用不完 40 个点，多出来的只是库里的行与详情页的滚动条。
+POINTS_PER_FILE = 40
+
+# 一批约多少字。4000 是 prompt 长度与「一次调用能读完」的折中：再大，模型会开始
+# 挑着读；再小，批数翻倍、调用次数跟着翻倍。
+BATCH_CHAR_BUDGET = 4000
+
+# 每份文件最多提炼几批。超出截断并置 `truncated=true`（前端如实显示「仅前 10 批」）：
+# 「覆盖全文」是有条件的——10 批 × 4000 字 ≈ 4 万字以内完整。
+MAX_BATCHES = 10
+
+# 单批的时间预算（秒）。与 `quiz_generation_service._EXTRACT_BUDGET_S` 同一个数量级
+# 但更宽：一批的输入是一整批块（不再是 5 段），慢网关上的推理模型要给够。
+BATCH_BUDGET_S = 120.0
+
+# 连续失败几次就放弃自动重试。2 的取值理由：一次偶发（网关抖动、空正文）不值得
+# 把一份文件判死，但第二次还失败就说明这份文件确实提炼不出来——再试只是每套题白烧
+# 一次调用（plan §2.5）。
+MAX_RETRIES = 2
+
+STATUS_OK = "ok"
+STATUS_EMPTY = "empty"
+STATUS_NO_TEXT = "no_text_layer"
+STATUS_FAILED = "failed"
+STATUS_GAVE_UP = "gave_up"
+
+# 一次提炼调用的 stage 名。与按套卡那条路径的 `knowledge_points` **分开**：
+# 「第二套题不再提炼」这条验收就是看日志里有没有新的一批这个 stage。
+EXTRACT_STAGE = "file_knowledge_points"
+
+# 每份文件每次提炼用的会话标识（网关按会话复用上下文）。用文件 id 而不是随机值：
+# 同一份文件重试时落在同一个会话里，且日志可回溯。
+_SESSION_PREFIX = "file-points-"
+
+
+# ----------------------------------------------------------------------
+# 全局信号量
+# ----------------------------------------------------------------------
+
+# `asyncio.Semaphore` 会绑定到第一次 await 它的事件循环。模块级直接建一个的话，
+# 第二个测试事件循环一进来就报「bound to a different event loop」——所以按循环重取。
+# 同一个循环里始终是同一个对象，全局上限因此成立。
+_semaphore: asyncio.Semaphore | None = None
+_semaphore_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _extraction_semaphore() -> asyncio.Semaphore:
+    global _semaphore, _semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _semaphore is None or _semaphore_loop is not loop:
+        _semaphore = asyncio.Semaphore(EXTRACT_CONCURRENCY)
+        _semaphore_loop = loop
+    return _semaphore
+
+
+# ----------------------------------------------------------------------
+# 纯函数：分批 / 归一化 / 合并（不碰库、不碰模型，单测直接打）
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class BatchPlan:
+    """一份文件的分批结果。
+
+    `truncated` 与 `batches` 一起返回而不是让调用方自己比：判断「超了 10 批」用的是
+    截断前的批数，截断之后再比永远不成立。
+    """
+
+    batches: list[tuple[int, list[dict]]] = field(default_factory=list)
+    truncated: bool = False
+
+    @property
+    def total(self) -> int:
+        return len(self.batches)
+
+
+def _merge_groups(groups: list[list[dict]]) -> list[list[dict]]:
+    """把相邻的分组（节 / 单块）合并到约 `BATCH_CHAR_BUDGET` 字，切点落在组边界。
+
+    分组合并而不是按字数硬切：节是一个完整语义单元，从一节中间切开会让模型看到
+    「半节」，而它回的知识点会带着半句话。单组本身超预算时也单独成批——宁可一批
+    超预算，也不要把一节劈开。
+    """
+    batches: list[list[dict]] = []
+    current: list[dict] = []
+    current_chars = 0
+    for group in groups:
+        chars = sum(len(chunk.get("content") or "") for chunk in group)
+        if current and current_chars + chars > BATCH_CHAR_BUDGET:
+            batches.append(current)
+            current = list(group)
+            current_chars = chars
+            continue
+        current.extend(group)
+        current_chars += chars
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _plan_batches(chunks: list[dict]) -> BatchPlan:
+    """把一份文件的块分批：有节按节（相邻节合并），无节按块序累计。
+
+    两种维度都取 4000 字 + 切点落在块边界：
+    - 有节（DOCX / Markdown / S3 之后的 PDF）：按 `section_idx` 分组，相邻节合并
+    - 无节（S3 之前的 PDF）：按 `chunk_index` 顺序累计
+
+    `chunks` 必须已按文档序排好（`_load_chunks` 的 ORDER BY 保证）。
+    """
+    if not chunks:
+        return BatchPlan()
+
+    if any(chunk.get("section_idx") is not None for chunk in chunks):
+        groups: list[list[dict]] = []
+        for chunk in chunks:
+            key = chunk.get("section_idx")
+            if not groups or groups[-1][0].get("section_idx") != key:
+                groups.append([chunk])
+            else:
+                groups[-1].append(chunk)
+        raw = _merge_groups(groups)
+    else:
+        # 每块一组再合并 = 按块序累计，切点自然落在块边界
+        raw = _merge_groups([[chunk] for chunk in chunks])
+
+    return BatchPlan(
+        batches=[
+            (number, batch) for number, batch in enumerate(raw[:MAX_BATCHES], start=1)
+        ],
+        truncated=len(raw) > MAX_BATCHES,
+    )
+
+
+def _point_key(point: str) -> str:
+    """知识点的归一化名（去重键）：全角转半角、大小写折叠、去掉空白与标点符号。
+
+    「LL(1) 判定条件」「ll1 判定条件」「LL（1）判定条件」是同一个概念，靠它归一。
+    只用来判重，不展示——原始写法留在 `point` 列，详情页显示的就是老师看惯的那个。
+    """
+    normalized = unicodedata.normalize("NFKC", point or "").casefold()
+    kept = [
+        char
+        for char in normalized
+        if not char.isspace() and not unicodedata.category(char).startswith(("P", "S"))
+    ]
+    return "".join(kept)[:200]
+
+
+def _locate(payload: dict, chunks: list[dict]) -> list[dict]:
+    """把模型回的知识点定位到具体块，收成可落库的行（**不做上限**）。
+
+    定位只用 **fragment 编号**：模型只见过片段正文，从没见过文件 UUID，让它回显
+    `file_id` 只能靠编（真实链路上就是这么把 5 个知识点全丢光的）。小整数它答得住。
+
+    `chapter` 优先取该块的 `heading_path`（S1/S3 已落库），拿不到才用模型给的——
+    模型给的章节名在 56 个二级标题的课件上常常只是同一个词，而完整路径能看出属于哪一章。
+    """
+    by_fragment = {number: chunk for number, chunk in enumerate(chunks, start=1)}
+    rows: list[dict] = []
+    for raw in payload.get("knowledge_points") or []:
+        if not isinstance(raw, dict):
+            continue
+        point = str(raw.get("point") or "").strip()
+        if not point:
+            continue
+        try:
+            fragment = int(raw.get("fragment"))
+        except (TypeError, ValueError):
+            continue
+        chunk = by_fragment.get(fragment)
+        if chunk is None:
+            # 编出来的编号（「只能取 1 到 N」这条约束模型也会违反）：丢掉，不猜
+            continue
+        heading = (chunk.get("heading_path") or "").strip()
+        chapter = heading or str(raw.get("chapter") or "").strip() or "未标注"
+        rows.append(
+            {
+                "file_id": str(chunk["file_id"]),
+                # 页码以片段自己的页为准：模型写错页码不该把知识点挂错页。
+                # DOCX 没有页，这里就是 NULL
+                "page": chunk.get("page_number"),
+                "chapter": chapter[:200],
+                "point": point[:200],
+                "point_key": _point_key(point),
+                "section_idx": chunk.get("section_idx"),
+            }
+        )
+    return rows
+
+
+def _normalize_file_points(
+    payload: dict,
+    chunks: list[dict],
+    *,
+    limit: int = POINTS_PER_BATCH,
+) -> list[dict]:
+    """模型一批的输出 → 可落库的行，上限按**批**算（`limit`）。
+
+    与 `_normalize_points` 的差别只有一条，但那条是致命的：那个函数的
+    `per_where` 上限是 `POINTS_PER_EXCERPT = 2`，键是 `_unit_key`（节 / 页）。
+    文件级的一批跨多页甚至没有页码，套用它会把一整批压到 2 个点——57 页的课件
+    （3 批）因此只出 6 个点，比改造前还少。
+
+    同批内按 `point_key` 去重（保留第一次出现），超出 `limit` 的丢掉。
+    """
+    kept: list[dict] = []
+    seen: set[str] = set()
+    for row in _locate(payload, chunks):
+        if row["point_key"] in seen:
+            continue
+        if len(kept) >= limit:
+            continue
+        seen.add(row["point_key"])
+        kept.append(row)
+    return kept
+
+
+def _merge_across_batches(rows: list[dict]) -> tuple[list[dict], int]:
+    """跨批去重：同一概念在别的批（别的节）再次出现时只留**第一次出现**的那条。
+
+    保留第一次出现的行，连带它的 `section_idx` / `page`——「这个概念是哪一节讲
+    的第一个讲法」比「最后一次」更有用（薄弱节聚合按 `section_idx` 走）。
+
+    这是**已知取舍**（施工单 §3.4）：后出现的语境被丢掉，同一个词在两节里真是两个
+    不同考点的情形会被合并。中文教材里同一个词在不同章节指不同考点的比例很低，
+    而重复行会让「每个知识点最多出 2 题」这条规则被同一个概念重复占用名额。
+    """
+    kept: list[dict] = []
+    seen: set[str] = set()
+    merged = 0
+    for row in rows:
+        if row["point_key"] in seen:
+            merged += 1
+            continue
+        seen.add(row["point_key"])
+        kept.append(row)
+    return kept, merged
+
+
+# ----------------------------------------------------------------------
+# 服务
+# ----------------------------------------------------------------------
+
+
+class FilePointsService:
+    """文件级知识点的读写入口（`ensure_file_points` 是唯一对外的那一个）。"""
+
+    def __init__(self, session_factory=get_session) -> None:
+        self._session = session_factory
+
+    # -- 对外 ---------------------------------------------------------
+
+    async def ensure_file_points(
+        self, file_id: str, *, deadline_at: float
+    ) -> list[dict] | None:
+        """拿到这份文件的知识点清单；拿不到返回 `None`（调用方退回抽样）。
+
+        `deadline_at` 是**绝对时刻**（`time.monotonic()` 口径），从出题链路一路传下来。
+
+        分派规则（施工单 §3.1）：
+
+        ==================  ============================================
+        已有状态             做什么
+        ==================  ============================================
+        `ok` 且有行          直接读，0 次模型调用
+        `ok` 但 0 行         异常残留，按 `empty` 处理（不直接当成功）
+        `empty` / `failed`  `retry_count < 2` 重试，否则 `None`
+        `gave_up`           直接 `None`
+        `no_text_layer`     直接 `None`（终态，不再试）
+        （无记录）           走提炼
+        ==================  ============================================
+
+        为什么 `no_text_layer` 也返回 `None` 而不是空列表：扫描件没有可提炼的文字，
+        调用方要的是「退回抽样」（这条资料的题照出），而空列表会被读成「提炼成功、
+        只是没有点」。`None` 与 `[]` 的区别就是这一层唯一要守住的约定。
+        """
+        fid = _uuid_or_none(file_id)
+        if fid is None:
+            return None
+
+        state = await self._load_state(fid)
+        if state is not None:
+            status = state["status"]
+            if status == STATUS_OK:
+                points = await self._load_points(fid)
+                if points:
+                    return points
+                # `ok` 却说没有行：异常残留（历史 bug / 手工删数据）。按 empty 处理，
+                # 不能因为状态写着 ok 就返回一个空清单冒充成功
+                logger.warning("file_points_ok_without_rows", file_id=str(fid))
+            elif status == STATUS_NO_TEXT:
+                return None
+            elif status == STATUS_GAVE_UP:
+                return None
+
+            if int(state["retry_count"] or 0) >= MAX_RETRIES:
+                # 状态还停在 empty / failed 而次数已用尽：补齐终态，下次不再进这里
+                await self._mark_gave_up(
+                    fid, error=state.get("error_message") or "连续失败次数已到上限"
+                )
+                return None
+
+        return await self._extract(fid, deadline_at=deadline_at)
+
+    async def read_points(self, file_id: str) -> dict:
+        """只读一份文件的清单与状态（详情页折叠区用，绝不触发提炼）。
+
+        Returns:
+            `{"status", "truncated", "points", "batch_total", "batch_done"}`。
+            没有任何记录时 `status` 是 `missing`——不是 `ok`，也不能装作 0 个点。
+        """
+        empty = {
+            "status": "missing",
+            "truncated": False,
+            "points": [],
+            "batch_total": 0,
+            "batch_done": 0,
+        }
+        fid = _uuid_or_none(file_id)
+        if fid is None:
+            return empty
+
+        state = await self._load_state(fid)
+        if state is None:
+            return empty
+
+        points: list[dict] = []
+        status = state["status"]
+        if status == STATUS_OK:
+            points = await self._load_points(fid)
+            if not points:
+                # 与 ensure_file_points 同一口径：ok 但 0 行不是成功
+                status = STATUS_EMPTY
+                logger.warning("file_points_ok_without_rows", file_id=str(fid))
+
+        return {
+            "status": status,
+            "truncated": bool(state["truncated"]),
+            "points": [
+                {"point": row["point"], "chapter": row["chapter"], "page": row["page"]}
+                for row in points
+            ],
+            "batch_total": int(state["batch_total"] or 0),
+            "batch_done": int(state["batch_done"] or 0),
+        }
+
+    # -- 提炼 ---------------------------------------------------------
+
+    async def _extract(
+        self, file_id: uuid.UUID, *, deadline_at: float
+    ) -> list[dict] | None:
+        """按批提炼一份文件并落库；拿不到返回 `None`。"""
+        chunks = await self._load_chunks(file_id)
+        if not chunks:
+            # 扫描件（432 页图像型的那种）：没有可用文字块，先走这一步就不再花模型调用
+            await self._write_state(
+                file_id,
+                status=STATUS_NO_TEXT,
+                batch_total=0,
+                batch_done=0,
+                truncated=False,
+            )
+            logger.info("file_points_no_text_layer", file_id=str(file_id))
+            return None
+
+        plan = _plan_batches(chunks)
+        # 在途状态：`failed` + batch_total，卡片据此显示「正在整理（1/3）」。
+        # 崩在这里也不会留下假的 ok（进程被杀 → 下次出题按 failed 重试）
+        await self._write_state(
+            file_id,
+            status=STATUS_FAILED,
+            batch_total=plan.total,
+            batch_done=0,
+            truncated=plan.truncated,
+            error=None,
+        )
+
+        collected: list[dict] = []
+        done = 0
+        # 只把「调模型」这一段放进全局信号量：读库与写库没有并发压力，占着名额只会
+        # 让 5 个文件排队等三个空位却什么都没在跑
+        async with _extraction_semaphore():
+            for batch_no, batch_chunks in plan.batches:
+                batch_deadline = min(deadline_at, time.monotonic() + BATCH_BUDGET_S)
+                try:
+                    collected.extend(
+                        await self._extract_batch(
+                            file_id,
+                            batch_no,
+                            batch_chunks,
+                            deadline_at=batch_deadline,
+                        )
+                    )
+                except (DeadlineExceeded, UpstreamError, ValidationError) as exc:
+                    # 三个都接住：预算到点、网关 429/5xx 用尽重试、模型回了不成形的
+                    # JSON。少接一个，一次限流就变成 500 而不是「这份文件下次再试」
+                    logger.error(
+                        "file_points_extract_failed",
+                        file_id=str(file_id),
+                        batch=batch_no,
+                        error=str(exc),
+                    )
+                    status = await self._record_failure(
+                        file_id,
+                        error=str(exc),
+                        batch_total=plan.total,
+                        batch_done=done,
+                        truncated=plan.truncated,
+                    )
+                    if status == STATUS_GAVE_UP:
+                        logger.warning(
+                            "file_points_gave_up", file_id=str(file_id), batch=batch_no
+                        )
+                    return None
+
+                done += 1
+                if done < plan.total:
+                    await self._write_state(
+                        file_id,
+                        status=STATUS_FAILED,
+                        batch_total=plan.total,
+                        batch_done=done,
+                        truncated=plan.truncated,
+                        error=None,
+                    )
+
+        merged, dropped = _merge_across_batches(collected)
+        if dropped:
+            # 跨节同名：只留第一次出现，后出现的丢弃。取舍写在 _merge_across_batches
+            logger.info(
+                "file_points_merged", file_id=str(file_id), merged=dropped
+            )
+        kept = merged[:POINTS_PER_FILE]
+        if len(merged) > POINTS_PER_FILE:
+            logger.info(
+                "file_points_truncated_by_cap",
+                file_id=str(file_id),
+                kept=POINTS_PER_FILE,
+                dropped=len(merged) - POINTS_PER_FILE,
+            )
+
+        if not kept:
+            # 有文字层、模型也好好回了，就是一个点都没提炼出来：这是 `empty`，
+            # **不是 `ok`**。写 ok 会让「0 个点的成功」在下一次出题时被当成缓存命中
+            logger.warning("file_points_empty", file_id=str(file_id), batches=done)
+            status = await self._record_empty(
+                file_id,
+                batch_total=plan.total,
+                batch_done=done,
+                truncated=plan.truncated,
+            )
+            if status == STATUS_GAVE_UP:
+                logger.warning("file_points_gave_up", file_id=str(file_id))
+            return None
+
+        await self._store(file_id, kept, plan=plan, done=done)
+        logger.info(
+            "file_points_extracted",
+            file_id=str(file_id),
+            batches=plan.total,
+            points=len(kept),
+            truncated=plan.truncated,
+        )
+        return await self._load_points(file_id)
+
+    async def _extract_batch(
+        self,
+        file_id: uuid.UUID,
+        batch_no: int,
+        chunks: list[dict],
+        *,
+        deadline_at: float,
+    ) -> list[dict]:
+        """提炼一批。prompt 与 JSON 解析复用按套卡那条路径的实现。
+
+        为什么复用而不是另写一份 prompt：同一种「从片段里抄概念」的活，两份模板
+        只会让人改一处忘一处（`_render_extraction_prompt` 已经有 material / section /
+        exam 三套，全在同一个模块里）。
+
+        `mode`：这批块有 `heading_path` 就用 `section`（prompt 抬头带节路径，模型
+        不用猜章节），否则用 `material`（抬头带页码）。两条都只是文案差别，流程一样。
+        """
+        mode = (
+            "section"
+            if any((chunk.get("heading_path") or "").strip() for chunk in chunks)
+            else "material"
+        )
+        prompt = quiz_module._render_extraction_prompt(chunks, mode=mode)
+        payload = await quiz_module.quiz_generation_service._ask_json(
+            prompt,
+            stage=EXTRACT_STAGE,
+            session_id=f"{_SESSION_PREFIX}{file_id}",
+            temperature=quiz_module._EXTRACTION_TEMPERATURE,
+            deadline_at=deadline_at,
+        )
+        if not isinstance(payload, dict):
+            # 模型偶尔回一个数组（只看 {"knowledge_points": [...]} 的内部那层）
+            payload = {"knowledge_points": payload}
+        points = _normalize_file_points(payload, chunks)
+        raw = payload.get("knowledge_points")
+        # 事件名与 `_ask_json` 的 `quiz_llm_call` 分开：那条记的是「一次调用」，
+        # 这条记的是「一批收成了几个点」，同名会让日志里出现两条含义不同的同一事件
+        logger.info(
+            "file_points_batch_extracted",
+            file_id=str(file_id),
+            batch=batch_no,
+            chunks=len(chunks),
+            returned=len(raw) if isinstance(raw, list) else None,
+            points=len(points),
+        )
+        return points
+
+    # -- 读写 ---------------------------------------------------------
+
+    async def _load_chunks(self, file_id: uuid.UUID) -> list[dict]:
+        """这份文件的可提炼块，按文档序。
+
+        「有没有文字层」这一个判断只写在**一处**（下面的 `content.strip()`）：
+        PG 的 `btrim(x)` 默认只去掉空格，`"\\n\\t"` 这种正文它算「有内容」，
+        而 Python 的 `strip()` 才算得出「整块都是空白」。两边各判一次就会不一致，
+        不一致的表现是：扫描件被判成「有文字」，白烧一次模型调用。
+        """
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT c.id, c.file_id, c.chunk_index, c.content,
+                               c.page_number, c.section_idx, c.heading_path,
+                               f.original_filename AS doc_title
+                        FROM chunks c
+                        JOIN files f ON f.id = c.file_id
+                        WHERE c.file_id = :file_id
+                          AND c.content IS NOT NULL
+                        ORDER BY c.chunk_index, c.id
+                        """
+                    ),
+                    {"file_id": file_id},
+                )
+            ).mappings().all()
+        return [dict(row) for row in rows if (row["content"] or "").strip()]
+
+    async def _load_state(self, file_id: uuid.UUID) -> dict | None:
+        async with self._session() as session:
+            row = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT status, extracted_at, batch_total, batch_done,
+                               truncated, retry_count, error_message
+                        FROM file_knowledge_extractions
+                        WHERE file_id = :file_id
+                        """
+                    ),
+                    {"file_id": file_id},
+                )
+            ).mappings().first()
+        return dict(row) if row is not None else None
+
+    async def _load_points(self, file_id: uuid.UUID) -> list[dict]:
+        """按文档序读清单，形状与 `_save_points` 要的一致（可直接复制进套卡表）。"""
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT file_id, point, chapter, section_idx, page, order_index
+                        FROM file_knowledge_points
+                        WHERE file_id = :file_id
+                        ORDER BY order_index
+                        """
+                    ),
+                    {"file_id": file_id},
+                )
+            ).mappings().all()
+        return [
+            {
+                "file_id": str(row["file_id"]),
+                "page": row["page"],
+                "chapter": row["chapter"],
+                "point": row["point"],
+                "section_idx": row["section_idx"],
+            }
+            for row in rows
+        ]
+
+    async def _store(
+        self,
+        file_id: uuid.UUID,
+        points: list[dict],
+        *,
+        plan: BatchPlan,
+        done: int,
+    ) -> None:
+        """单事务：先 DELETE 这份文件的行，再按文档序写入，最后更新状态。
+
+        DELETE 是「重跑连跑两次条目集合一致」的来路：只靠 `ON CONFLICT DO NOTHING`
+        的话，第二次提炼出的一组不同的点会**并集**到第一次上，条目只增不减。
+        `ON CONFLICT` 留着只作并发兜底（两个请求同时首次提炼同一份文件）。
+        """
+        now = datetime.now(timezone.utc)
+        async with self._session() as session:
+            await session.execute(
+                text("DELETE FROM file_knowledge_points WHERE file_id = :file_id"),
+                {"file_id": file_id},
+            )
+            for order_index, point in enumerate(points):
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO file_knowledge_points
+                            (id, file_id, point_key, point, chapter, section_idx, page,
+                             order_index, created_at)
+                        VALUES
+                            (:id, :file_id, :point_key, :point, :chapter, :section_idx,
+                             :page, :order_index, :created_at)
+                        ON CONFLICT (file_id, point_key) DO NOTHING
+                        """
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "file_id": file_id,
+                        "point_key": point["point_key"],
+                        "point": point["point"],
+                        "chapter": point["chapter"],
+                        "section_idx": point["section_idx"],
+                        "page": point["page"],
+                        "order_index": order_index,
+                        "created_at": now,
+                    },
+                )
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO file_knowledge_extractions AS e
+                        (file_id, status, extracted_at, batch_total, batch_done,
+                         truncated, retry_count, error_message)
+                    VALUES
+                        (:file_id, :status, :extracted_at, :batch_total, :batch_done,
+                         :truncated, 0, NULL)
+                    ON CONFLICT (file_id) DO UPDATE SET
+                        status = EXCLUDED.status,
+                        extracted_at = EXCLUDED.extracted_at,
+                        batch_total = EXCLUDED.batch_total,
+                        batch_done = EXCLUDED.batch_done,
+                        truncated = EXCLUDED.truncated,
+                        retry_count = 0,
+                        error_message = NULL
+                    """
+                ),
+                {
+                    "file_id": file_id,
+                    "status": STATUS_OK,
+                    "extracted_at": now,
+                    "batch_total": plan.total,
+                    "batch_done": done,
+                    "truncated": plan.truncated,
+                },
+            )
+            await session.commit()
+
+    async def _write_state(
+        self,
+        file_id: uuid.UUID,
+        *,
+        status: str,
+        batch_total: int,
+        batch_done: int,
+        truncated: bool,
+        error: str | None = None,
+    ) -> None:
+        """覆盖写法（不动 `retry_count`）：进度、终态、废弃态都走它。"""
+        async with self._session() as session:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO file_knowledge_extractions
+                        (file_id, status, extracted_at, batch_total, batch_done,
+                         truncated, retry_count, error_message)
+                    VALUES
+                        (:file_id, :status, NULL, :batch_total, :batch_done,
+                         :truncated, 0, :error_message)
+                    ON CONFLICT (file_id) DO UPDATE SET
+                        status = EXCLUDED.status,
+                        extracted_at = NULL,
+                        batch_total = EXCLUDED.batch_total,
+                        batch_done = EXCLUDED.batch_done,
+                        truncated = EXCLUDED.truncated,
+                        error_message = EXCLUDED.error_message
+                    """
+                ),
+                {
+                    "file_id": file_id,
+                    "status": status,
+                    "batch_total": batch_total,
+                    "batch_done": batch_done,
+                    "truncated": truncated,
+                    "error_message": error,
+                },
+            )
+            await session.commit()
+
+    async def _record_failure(
+        self,
+        file_id: uuid.UUID,
+        *,
+        error: str,
+        batch_total: int,
+        batch_done: int,
+        truncated: bool,
+    ) -> str:
+        """一次失败：`retry_count += 1`，到 `MAX_RETRIES` 转 `gave_up`。
+
+        **不把「不可重试」编码进 `error_message`**：那是自由文本，用它表达状态，下一
+        次判断只能靠字符串匹配，文案一改就静默改变行为。状态由 `status` 说，
+        次数由 `retry_count` 说。
+        """
+        return await self._bump_retry(
+            file_id,
+            status=STATUS_FAILED,
+            error=error,
+            batch_total=batch_total,
+            batch_done=batch_done,
+            truncated=truncated,
+        )
+
+    async def _record_empty(
+        self,
+        file_id: uuid.UUID,
+        *,
+        batch_total: int,
+        batch_done: int,
+        truncated: bool,
+    ) -> str:
+        """提炼成功但 0 个点：写 `empty` + `retry_count += 1`，**不写 ok**。"""
+        return await self._bump_retry(
+            file_id,
+            status=STATUS_EMPTY,
+            error="模型没有提炼出任何知识点",
+            batch_total=batch_total,
+            batch_done=batch_done,
+            truncated=truncated,
+        )
+
+    async def _bump_retry(
+        self,
+        file_id: uuid.UUID,
+        *,
+        status: str,
+        error: str | None,
+        batch_total: int,
+        batch_done: int,
+        truncated: bool,
+    ) -> str:
+        """失败与空清单共用的那一步：次数 +1，然后按次数决定要不要转 `gave_up`。
+
+        两条语句在同一个事务里：`retry_count + 1` 与 `>= MAX_RETRIES` 的判断放在同一
+        处（SQL），不会出现「算的时候是 1、写的时候是 2」这种两处各算一遍的漂移。
+        """
+        async with self._session() as session:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO file_knowledge_extractions
+                        (file_id, status, extracted_at, batch_total, batch_done,
+                         truncated, retry_count, error_message)
+                    VALUES
+                        (:file_id, :status, NULL, :batch_total, :batch_done,
+                         :truncated, 1, :error_message)
+                    ON CONFLICT (file_id) DO UPDATE SET
+                        status = EXCLUDED.status,
+                        extracted_at = NULL,
+                        batch_total = EXCLUDED.batch_total,
+                        batch_done = EXCLUDED.batch_done,
+                        truncated = EXCLUDED.truncated,
+                        retry_count = file_knowledge_extractions.retry_count + 1,
+                        error_message = EXCLUDED.error_message
+                    """
+                ),
+                {
+                    "file_id": file_id,
+                    "status": status,
+                    "batch_total": batch_total,
+                    "batch_done": batch_done,
+                    "truncated": truncated,
+                    "error_message": error,
+                },
+            )
+            await session.execute(
+                text(
+                    """
+                    UPDATE file_knowledge_extractions
+                       SET status = :gave_up
+                     WHERE file_id = :file_id
+                       AND retry_count >= :max_retries
+                    """
+                ),
+                {
+                    "gave_up": STATUS_GAVE_UP,
+                    "file_id": file_id,
+                    "max_retries": MAX_RETRIES,
+                },
+            )
+            final = (
+                await session.execute(
+                    text(
+                        "SELECT status FROM file_knowledge_extractions"
+                        " WHERE file_id = :file_id"
+                    ),
+                    {"file_id": file_id},
+                )
+            ).scalar()
+            await session.commit()
+        return str(final)
+
+    async def _mark_gave_up(self, file_id: uuid.UUID, *, error: str) -> None:
+        """把已经用尽次数的行补齐终态（幂等：重复调用写同一个值）。"""
+        async with self._session() as session:
+            await session.execute(
+                text(
+                    """
+                    UPDATE file_knowledge_extractions
+                       SET status = :gave_up,
+                           extracted_at = NULL,
+                           error_message = COALESCE(error_message, :error)
+                     WHERE file_id = :file_id
+                    """
+                ),
+                {"gave_up": STATUS_GAVE_UP, "file_id": file_id, "error": error},
+            )
+            await session.commit()
+
+
+def _uuid_or_none(value: object) -> uuid.UUID | None:
+    """id 不是合法 UUID 时与「不存在」同义（不让 500 泄露内部格式）。"""
+    try:
+        return uuid.UUID(str(value))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
+# 单例：与 `quiz_generation_service` / `file_service` 同一写法，调用方不用自己 new
+file_points_service = FilePointsService()

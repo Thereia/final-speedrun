@@ -869,6 +869,13 @@ class FileKnowledgePoint(Base):
     point_key = Column(String(200), nullable=False)
     # 原始名（模型的写法，展示用）
     point = Column(String(200), nullable=False)
+    # 这个点出自哪一节。**施工单 §2 的建表语句里没有这一列，这里是刻意补的**：
+    # §4.2 要求复制进 `quiz_set_knowledge_points` 时带上 chapter，§3.3 又要求
+    # chapter 优先取块的 `heading_path`——两者都要在提炼时就把它记下来，事后再推
+    # 只能靠 join 块表猜，而「没有节」的格式（当前 PDF）根本推不出来
+    chapter = Column(
+        String(200), nullable=False, default="未标注", server_default="未标注"
+    )
     # 有节时填（S1/S3 落库的 chunks.section_idx）；无节格式（当前 PDF）恒 NULL
     section_idx = Column(Integer)
     # PDF 有页码时填；DOCX 没有页，恒 NULL
