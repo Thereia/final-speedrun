@@ -1,12 +1,16 @@
-"""文件级知识点这一层（`services/file_points_service.py`）的行为。
+"""笔记本级知识点这一层（`services/file_points_service.py`）的行为。
 
 分两组：
 
-- **纯函数**（分批 / 归一化 / 跨批合并）：不连库、不连模型。这一组钉的是几条
-  「改一行就静默变坏」的规则——上限按批不按单元、切点落在节边界、跨节同名只留
-  第一次出现。
+- **纯函数**（分批 / 归一化 / 跨批合并 / 按点收敛）：不连库、不连模型。这一组钉的是
+  几条「改一行就静默变坏」的规则——上限按批不按单元、切点落在节边界、跨节同名在
+  这一层各留一条（合并发生在落库那一层）。
 - **替身模型 + 真库**：`ensure_file_points` 的状态机（ok / empty / failed /
   gave_up / no_text_layer）与落库幂等。模型全部在进程里替掉，一条网络请求都不发。
+
+P1 起知识点是**笔记本级**的（`notebook_knowledge_points` + `knowledge_point_evidence`），
+所以造数要建一本笔记本并把文件挂上去（`notebook_files`）：没有那行关系，一份文件
+在 026 搬家时就不知道该展开到哪本笔记本。
 
 编号与施工单 §6 对应：这里覆盖 3（幂等）、6（扫描件）、7（兜底 gave_up）、
 7b（有文字但 0 点）、7c（ok 但 0 行的残留）。
@@ -239,7 +243,7 @@ def test_point_key_normalizes_width_case_and_punctuation():
 
 
 # ==========================================================================
-# 3. 跨批合并：同名只留第一次出现
+# 3. 跨批合并与按点收敛
 # ==========================================================================
 
 
@@ -260,6 +264,33 @@ def test_merge_across_batches_keeps_same_name_in_different_sections():
         ("活锁", 1),
         ("死锁", 4),
     ]
+
+
+@pytest.mark.unit
+def test_group_by_point_keeps_every_spelling_and_every_chunk():
+    """`_group_by_point`：一个归一化键 → 一组，两种拼法都留、每个块都留。
+
+    施工单 §7.1：合并被接受，但 `aliases` 要记下被合并的写法。如果这一步就把第二种
+    拼法丢掉，落库那一步永远见不到它，`aliases` 会永远是空数组。
+    """
+    a, b, c = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    rows = [
+        {"point_key": "react", "point": "React", "chunk_id": c, "chunk_index": 9},
+        {"point_key": "react", "point": "ReAct", "chunk_id": b, "chunk_index": 3},
+        {"point_key": "死锁", "point": "死锁", "chunk_id": a, "chunk_index": 5},
+        {"point_key": "react", "point": "React", "chunk_id": b, "chunk_index": 3},
+    ]
+
+    groups = module._group_by_point(rows)
+    by_key = {group.point_key: group for group in groups}
+
+    # 主名 = 第一次出现的写法；另一种拼法排在后面（它不是别名以外的信息）
+    assert by_key["react"].names == ["React", "ReAct"]
+    assert by_key["react"].chunk_ids == [c, b]
+    assert by_key["react"].first_index == 3
+    assert by_key["死锁"].names == ["死锁"]
+    # 文档序：react 的第 3 块在死锁的第 5 块之前
+    assert [group.point_key for group in groups] == ["react", "死锁"]
 
 
 # ==========================================================================
@@ -327,9 +358,39 @@ def chat(monkeypatch):
     return _install
 
 
-async def _seed_file(db, *, user_id: str, chunks=(), filename: str = "讲义.docx") -> str:
-    """建一条 files + 若干 chunks，返回 file_id（不挂笔记本：知识点不靠它）。"""
+async def _seed_notebook(db, user_id: str, title: str = "编译原理") -> str:
+    notebook_id = uuid.uuid4()
+    async with db() as session:
+        await session.execute(
+            text(
+                """
+                INSERT INTO notebooks (id, user_id, title, created_at, updated_at)
+                VALUES (:id, :user_id, :title, now() AT TIME ZONE 'UTC',
+                        now() AT TIME ZONE 'UTC')
+                """
+            ),
+            {"id": notebook_id, "user_id": user_id, "title": title},
+        )
+        await session.commit()
+    return str(notebook_id)
+
+
+async def _seed_file(
+    db,
+    *,
+    user_id: str,
+    chunks=(),
+    filename: str = "讲义.docx",
+    notebook_id: str | None = None,
+) -> tuple[str, str]:
+    """建一条 files + 若干 chunks，挂进一本笔记本，返回 `(file_id, notebook_id)`。
+
+    P1 起知识点按**笔记本**存，`notebook_files` 那一行不只是「归属」：026 搬家时
+    「这份文件的点要展开到哪几本笔记本」就是按它算的，所以造数必须真的写出来。
+    """
     file_id = uuid.uuid4()
+    if notebook_id is None:
+        notebook_id = await _seed_notebook(db, user_id)
     async with db() as session:
         await session.execute(
             text(
@@ -346,6 +407,21 @@ async def _seed_file(db, *, user_id: str, chunks=(), filename: str = "讲义.doc
                 "user_id": user_id,
                 "sha256": uuid.uuid4().hex + uuid.uuid4().hex,
                 "filename": filename,
+            },
+        )
+        await session.execute(
+            text(
+                """
+                INSERT INTO notebook_files (id, notebook_id, file_id, display_name, added_at)
+                VALUES (:id, :notebook_id, :file_id, :name,
+                        now() AT TIME ZONE 'UTC')
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "notebook_id": uuid.UUID(notebook_id),
+                "file_id": file_id,
+                "name": filename,
             },
         )
         for index, chunk in enumerate(chunks):
@@ -372,26 +448,54 @@ async def _seed_file(db, *, user_id: str, chunks=(), filename: str = "讲义.doc
                 },
             )
         await session.commit()
-    return str(file_id)
+    return str(file_id), str(notebook_id)
 
 
-async def _state(db, file_id: str):
+async def _state(db, file_id: str, notebook_id: str):
     rows = await fetch_all(
         db,
-        "SELECT status, retry_count, batch_total, batch_done, truncated, error_message"
-        " FROM file_knowledge_extractions WHERE file_id = :id",
-        {"id": uuid.UUID(file_id)},
+        "SELECT status, retry_count, batch_total, batch_done, truncated,"
+        "       chunks_fingerprint, error_message"
+        "  FROM notebook_knowledge_extractions"
+        " WHERE notebook_id = :notebook_id AND file_id = :file_id",
+        {"notebook_id": uuid.UUID(notebook_id), "file_id": uuid.UUID(file_id)},
     )
     return rows[0] if rows else None
 
 
-async def _points(db, file_id: str):
-    return await fetch_all(
+async def _points(db, file_id: str, notebook_id: str):
+    """这份文件在这本笔记本里贡献的点（一条证据一行，按块号排）。
+
+    形状与 `contributions` 对齐：`chapter` 由 `heading_path` 兜底成 `未标注`。
+    """
+    rows = await fetch_all(
         db,
-        "SELECT point, chapter, page, section_idx, order_index"
-        " FROM file_knowledge_points WHERE file_id = :id ORDER BY order_index",
-        {"id": uuid.UUID(file_id)},
+        """
+        SELECT p.name AS point, p.point_key, c.heading_path, c.page_number,
+               c.section_idx, c.chunk_index
+          FROM notebook_knowledge_points p
+          JOIN knowledge_point_evidence e ON e.point_id = p.id
+          JOIN chunks c ON c.id = e.chunk_id
+         WHERE p.notebook_id = :notebook_id AND c.file_id = :file_id
+         ORDER BY c.chunk_index
+        """,
+        {"notebook_id": uuid.UUID(notebook_id), "file_id": uuid.UUID(file_id)},
     )
+    return [
+        {
+            "point": row["point"],
+            "point_key": row["point_key"],
+            "chapter": (row["heading_path"] or "").strip() or "未标注",
+            "page": row["page_number"],
+            "section_idx": row["section_idx"],
+            "chunk_index": row["chunk_index"],
+        }
+        for row in rows
+    ]
+
+
+def _deadline(seconds: float = 60) -> float:
+    return time.monotonic() + seconds
 
 
 # ==========================================================================
@@ -405,9 +509,9 @@ async def test_two_concurrent_first_extractions_do_not_duplicate_rows(db, monkey
     """5：两个请求同时首次用同一文件 → 不报错、无重复行。
 
     允许两边都提炼（多花一次调用，plan §2.3 明说接受），但落库必须一致：唯一键
-    `(file_id, section_key, point_key)` 挡住重复，`ON CONFLICT DO NOTHING` 让第二个人
-    静默跳过。这里同时验「没有死锁/没有异常穿出来」——两个事务都 DELETE 同一份文件的
-    行再 INSERT，顺序不同就会互相等；真的等了会在这里超时。
+    `(notebook_id, point_key)` 挡住重复，advisory lock 让「换证据 + GC」那一段串起来。
+    这里同时验「没有死锁/没有异常穿出来」——两个事务都删同一批证据再插，顺序不同
+    就会互相等；真的等了会在这里超时。
     """
     user = unique_user("t_q2_race")
 
@@ -425,7 +529,7 @@ async def test_two_concurrent_first_extractions_do_not_duplicate_rows(db, monkey
     # 忘了这一句就会打到真网关——测试里永远不许发生。
     monkeypatch.setattr(quiz_module, "get_chat_client", lambda: stub)
     try:
-        file_id = await _seed_file(
+        file_id, notebook_id = await _seed_file(
             db,
             user_id=user,
             chunks=[{"content": f"第{index}块：考点{index}", "page": index + 1} for index in range(3)],
@@ -434,24 +538,27 @@ async def test_two_concurrent_first_extractions_do_not_duplicate_rows(db, monkey
         deadline = time.monotonic() + 60
 
         results = await asyncio.gather(
-            service.ensure_file_points(file_id, deadline_at=deadline),
-            service.ensure_file_points(file_id, deadline_at=deadline),
+            service.ensure_file_points(file_id, notebook_id, deadline_at=deadline),
+            service.ensure_file_points(file_id, notebook_id, deadline_at=deadline),
             return_exceptions=True,
         )
 
         for result in results:
             assert not isinstance(result, BaseException), result
-        assert all(result for result in results), "两边都该拿到清单"
+            assert result[0] == "ok", result
 
         rows = await fetch_all(
             db,
-            "SELECT point_key, section_key FROM file_knowledge_points WHERE file_id = :id",
-            {"id": uuid.UUID(file_id)},
+            "SELECT p.point_key AS point_key, count(*) AS n"
+            "  FROM notebook_knowledge_points p"
+            "  JOIN knowledge_point_evidence e ON e.point_id = p.id"
+            "  JOIN chunks c ON c.id = e.chunk_id"
+            " WHERE p.notebook_id = :notebook_id AND c.file_id = :file_id"
+            " GROUP BY p.point_key",
+            {"notebook_id": uuid.UUID(notebook_id), "file_id": uuid.UUID(file_id)},
         )
-        keys = [(row["section_key"], row["point_key"]) for row in rows]
-        assert len(keys) == len(set(keys)), f"出现重复行：{keys}"
-        assert len(keys) >= 6
-        assert (await _state(db, file_id))["status"] == "ok"
+        assert len(rows) >= 3
+        assert (await _state(db, file_id, notebook_id))["status"] == "ok"
     finally:
         await cleanup_user(db, user)
 
@@ -463,7 +570,7 @@ async def test_extract_writes_ok_and_full_file_order(db, chat):
     user = unique_user("t_q2_fp")
     stub = chat([_points_payload])
     try:
-        file_id = await _seed_file(
+        file_id, notebook_id = await _seed_file(
             db,
             user_id=user,
             chunks=[
@@ -474,35 +581,38 @@ async def test_extract_writes_ok_and_full_file_order(db, chat):
         )
         service = FilePointsService(session_factory=db)
 
-        points = await service.ensure_file_points(
-            file_id, deadline_at=__import__("time").monotonic() + 60
+        status, point_ids = await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=_deadline()
         )
 
-        assert points is not None
-        assert len(points) >= 6
-        state = await _state(db, file_id)
+        assert status == "ok"
+        assert len(point_ids) >= 6
+        state = await _state(db, file_id, notebook_id)
         assert state["status"] == "ok"
         assert state["truncated"] is False
         assert state["batch_total"] == 1
         assert state["batch_done"] == 1
 
-        rows = await _points(db, file_id)
-        assert [row["order_index"] for row in rows] == list(range(len(rows)))
+        rows = await _points(db, file_id, notebook_id)
         # 页码覆盖：三块在不同页，清单里就该出现三页（不是只有第一页）
         assert {row["page"] for row in rows} == {3, 9, 21}
+        # 文档序：块号列必须单调不减
+        assert [row["chunk_index"] for row in rows] == sorted(
+            row["chunk_index"] for row in rows
+        )
 
         calls_before = len(stub.calls)
         again = await service.ensure_file_points(
-            file_id, deadline_at=__import__("time").monotonic() + 60
+            file_id, notebook_id, deadline_at=_deadline()
         )
-        assert again == points
+        assert again == (status, point_ids)
         assert len(stub.calls) == calls_before, "缓存命中时不许再问模型"
 
         # 第二个服务实例（另一套题的请求）同样 0 次调用
         other = FilePointsService(session_factory=db)
         assert await other.ensure_file_points(
-            file_id, deadline_at=__import__("time").monotonic() + 60
-        ) == points
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == (status, point_ids)
         assert len(stub.calls) == calls_before
     finally:
         await cleanup_user(db, user)
@@ -510,8 +620,17 @@ async def test_extract_writes_ok_and_full_file_order(db, chat):
 
 @requires_db
 @pytest.mark.asyncio
-async def test_same_name_in_two_sections_keeps_both(db, chat):
-    """跨节同名**各留一条**：两节里的同名概念不合并（同形不同义不许静默消失）。"""
+async def test_same_name_in_two_sections_merges_into_one_point(db, chat):
+    """跨节同名**合并成一条点、两条证据**（P1 的裁决，替换 Q2 的「各留一条」）。
+
+    Q2 那一版钉的是「跨节不合并」：`file_knowledge_points` 的唯一键带节号，
+    「React（前端框架）」与「ReAct（agent 范式）」归一化后同键也不同节，于是各留一行。
+    P1 把归属升到笔记本、唯一键是 `(notebook_id, point_key)`，同一本笔记本里同名就是
+    同一概念——**合并被接受，但必须留痕**（施工单 §7.1）：主名留第一次进来的写法，
+    另一种写法进 `aliases`，并记一条 `knowledge_point_merged`。
+
+    所以这里断言的是「1 条点 + 2 条证据 + aliases 有记录」，不是「两条点」。
+    """
     user = unique_user("t_q2_fp")
     # 两份剧本：第一批给「React」（第 0 节），第二批给「ReAct」（第 1 节）
     stub = chat(
@@ -527,7 +646,7 @@ async def test_same_name_in_two_sections_keeps_both(db, chat):
         ]
     )
     try:
-        file_id = await _seed_file(
+        file_id, notebook_id = await _seed_file(
             db,
             user_id=user,
             chunks=[
@@ -538,19 +657,28 @@ async def test_same_name_in_two_sections_keeps_both(db, chat):
         )
         service = FilePointsService(session_factory=db)
 
-        points = await service.ensure_file_points(
-            file_id, deadline_at=__import__("time").monotonic() + 60
+        status, point_ids = await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=_deadline()
         )
 
         assert len(stub.calls) == 2, "两节该分两批"
-        assert points is not None
-        # 归一化后两个名字同键（react），但节不同 → 两条都在，各带自己的节与章
-        assert [(point["point"], point["section_idx"]) for point in points] == [
-            ("React", 0),
-            ("ReAct", 1),
-        ]
-        assert points[0]["chapter"] == "第0节 前端"
-        assert points[1]["chapter"] == "第1节 agent"
+        assert status == "ok"
+        assert len(point_ids) == 1, "归一化同名在笔记本内是一个点"
+
+        rows = await fetch_all(
+            db,
+            "SELECT name, aliases FROM notebook_knowledge_points"
+            " WHERE notebook_id = :notebook_id",
+            {"notebook_id": uuid.UUID(notebook_id)},
+        )
+        assert len(rows) == 1
+        # 主名 = 第一次进来的写法；另一种写法进别名
+        assert rows[0]["name"] == "React"
+        assert "ReAct" in rows[0]["aliases"]
+
+        # 两条证据：两节的块各一条，节号也各是 0 与 1
+        evidence = await _points(db, file_id, notebook_id)
+        assert sorted(row["section_idx"] for row in evidence) == [0, 1]
     finally:
         await cleanup_user(db, user)
 
@@ -558,7 +686,7 @@ async def test_same_name_in_two_sections_keeps_both(db, chat):
 @requires_db
 @pytest.mark.asyncio
 async def test_rerun_is_idempotent(db, chat):
-    """同一份文件连跑两次，条目集合一致（单事务先 DELETE 再写）。
+    """同一份文件连跑两次，条目集合一致（单事务先删证据再写）。
 
     **两次的提炼结果必须不同**，否则这条用例测不到 DELETE：模型两次回同一批点时，
     `ON CONFLICT DO NOTHING` 自己就把重复挡住了，去掉 DELETE 也照样绿。所以这里让
@@ -580,46 +708,53 @@ async def test_rerun_is_idempotent(db, chat):
 
     chat([_varying])
     try:
-        file_id = await _seed_file(
+        file_id, notebook_id = await _seed_file(
             db,
             user_id=user,
             chunks=[{"content": f"第{index}块：考点{index}", "page": index + 1} for index in range(4)],
         )
         service = FilePointsService(session_factory=db)
-        deadline = __import__("time").monotonic() + 60
+        deadline = _deadline()
 
-        first = await service.ensure_file_points(file_id, deadline_at=deadline)
-        # 抹掉缓存状态逼它重跑（模拟「再次首次提炼」）
+        first_status, first_ids = await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=deadline
+        )
+        # 抹掉状态行逼它重跑（模拟「再次首次提炼」）
         async with db() as session:
             await session.execute(
-                text("DELETE FROM file_knowledge_extractions WHERE file_id = :id"),
-                {"id": uuid.UUID(file_id)},
+                text(
+                    "DELETE FROM notebook_knowledge_extractions"
+                    " WHERE notebook_id = :notebook_id AND file_id = :file_id"
+                ),
+                {"notebook_id": uuid.UUID(notebook_id), "file_id": uuid.UUID(file_id)},
             )
             await session.commit()
-        second = await service.ensure_file_points(file_id, deadline_at=deadline)
-
-        assert first and second
-        assert {point["point"] for point in first} != {point["point"] for point in second}, (
-            "两次提炼结果应当不同，否则这条用例测不到 DELETE"
+        second_status, second_ids = await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=deadline
         )
+
+        assert first_status == second_status == "ok"
+        assert first_ids and second_ids
+        stored = await _points(db, file_id, notebook_id)
         # 落库的只能是第二次那批：条数一致、集合等于第二次的，**第一次的一条都不剩**
-        stored = await _points(db, file_id)
-        assert len(stored) == len(second)
-        assert {row["point"] for row in stored} == {point["point"] for point in second}
-        leftovers = {point["point"] for point in first} & {row["point"] for row in stored}
-        assert leftovers == set(), f"第一次的条目还在库里（没有 DELETE）：{leftovers}"
+        assert len(stored) == len(second_ids)
+        names = {row["point"] for row in stored}
+        assert not any(name.startswith("第1批") for name in names), (
+            f"第一次的条目还在库里（没有 DELETE）：{sorted(names)}"
+        )
+        assert all(name.startswith("第2批") for name in names), sorted(names)
     finally:
         await cleanup_user(db, user)
 
 
 @requires_db
 @pytest.mark.asyncio
-async def test_no_text_layer_is_terminal_and_returns_none(db, chat):
-    """扫描件：没有可用文字块 → `no_text_layer`、不调模型、返回 None（调用方退回抽样）。"""
+async def test_no_text_layer_is_terminal_and_returns_status(db, chat):
+    """扫描件：没有可用文字块 → `no_text_layer`、不调模型，调用方据此退回抽样。"""
     user = unique_user("t_q2_fp")
     stub = chat([_points_payload])
     try:
-        file_id = await _seed_file(
+        file_id, notebook_id = await _seed_file(
             db,
             user_id=user,
             chunks=[
@@ -631,20 +766,20 @@ async def test_no_text_layer_is_terminal_and_returns_none(db, chat):
         service = FilePointsService(session_factory=db)
 
         assert await service.ensure_file_points(
-            file_id, deadline_at=__import__("time").monotonic() + 60
-        ) is None
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("no_text_layer", [])
         assert stub.calls == [], "没有文字层就不该花模型调用"
 
-        state = await _state(db, file_id)
+        state = await _state(db, file_id, notebook_id)
         assert state["status"] == "no_text_layer"
-        assert await _points(db, file_id) == []
+        assert await _points(db, file_id, notebook_id) == []
 
-        # 终态：第二次也不重试、不再调模型
+        # 终态：指纹没变，第二次也不重试、不再调模型
         assert await service.ensure_file_points(
-            file_id, deadline_at=__import__("time").monotonic() + 60
-        ) is None
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("no_text_layer", [])
         assert stub.calls == []
-        assert (await _state(db, file_id))["retry_count"] == 0
+        assert (await _state(db, file_id, notebook_id))["retry_count"] == 0
     finally:
         await cleanup_user(db, user)
 
@@ -656,25 +791,28 @@ async def test_empty_result_is_empty_and_terminal_not_retried(db, chat):
     user = unique_user("t_q2_fp")
     stub = chat([json.dumps({"knowledge_points": []})])
     try:
-        file_id = await _seed_file(
+        file_id, notebook_id = await _seed_file(
             db, user_id=user, chunks=[{"content": "有正文的一块", "page": 1}]
         )
         service = FilePointsService(session_factory=db)
-        deadline = lambda: __import__("time").monotonic() + 60  # noqa: E731
 
-        assert await service.ensure_file_points(file_id, deadline_at=deadline()) is None
-        state = await _state(db, file_id)
+        assert await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("empty", [])
+        state = await _state(db, file_id, notebook_id)
         assert state["status"] == "empty", "0 个点不是 ok"
         # 空清单不是失败，不能算进「连续失败次数」
         assert state["retry_count"] == 0
-        assert await _points(db, file_id) == []
+        assert await _points(db, file_id, notebook_id) == []
         calls = len(stub.calls)
         assert calls == 1
 
         # 终态：第二次不再提炼（同样输入同样温度，第二次大概率还是空数组）
-        assert await service.ensure_file_points(file_id, deadline_at=deadline()) is None
+        assert await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("empty", [])
         assert len(stub.calls) == calls, "empty 不该重试"
-        assert (await _state(db, file_id))["status"] == "empty"
+        assert (await _state(db, file_id, notebook_id))["status"] == "empty"
     finally:
         await cleanup_user(db, user)
 
@@ -686,67 +824,95 @@ async def test_failure_counts_then_gives_up_and_never_marks_ok(db, chat):
     user = unique_user("t_q2_fp")
     stub = chat([DeadlineExceeded("预算到点")])
     try:
-        file_id = await _seed_file(
+        file_id, notebook_id = await _seed_file(
             db, user_id=user, chunks=[{"content": "有正文的一块", "page": 1}]
         )
         service = FilePointsService(session_factory=db)
-        deadline = lambda: __import__("time").monotonic() + 60  # noqa: E731
 
-        assert await service.ensure_file_points(file_id, deadline_at=deadline()) is None
-        assert (await _state(db, file_id))["status"] == "failed"
-        assert (await _state(db, file_id))["retry_count"] == 1
+        assert await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("failed", [])
+        assert (await _state(db, file_id, notebook_id))["status"] == "failed"
+        assert (await _state(db, file_id, notebook_id))["retry_count"] == 1
 
-        assert await service.ensure_file_points(file_id, deadline_at=deadline()) is None
-        state = await _state(db, file_id)
+        assert await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("gave_up", [])
+        state = await _state(db, file_id, notebook_id)
         assert state["status"] == "gave_up"
         assert state["retry_count"] == MAX_RETRIES
         assert "预算到点" in (state["error_message"] or "")
-        assert await _points(db, file_id) == []
+        assert await _points(db, file_id, notebook_id) == []
 
         calls = len(stub.calls)
-        assert await service.ensure_file_points(file_id, deadline_at=deadline()) is None
+        assert await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("gave_up", [])
         assert len(stub.calls) == calls, "gave_up 是终态，不许再烧调用"
     finally:
         await cleanup_user(db, user)
 
 
+async def _insert_state(db, file_id: str, notebook_id: str, **fields) -> None:
+    """直接写一行状态（造「异常残留」这种服务自己造不出来的态）。"""
+    payload = {
+        "notebook_id": uuid.UUID(notebook_id),
+        "file_id": uuid.UUID(file_id),
+        "status": fields.pop("status", "ok"),
+        "extracted_at": fields.pop("extracted_at", None),
+        "batch_total": fields.pop("batch_total", 1),
+        "batch_done": fields.pop("batch_done", 1),
+        "truncated": fields.pop("truncated", False),
+        "retry_count": fields.pop("retry_count", 0),
+        "fingerprint": fields.pop("fingerprint", None),
+        "error_message": fields.pop("error_message", None),
+    }
+    async with db() as session:
+        await session.execute(
+            text(
+                """
+                INSERT INTO notebook_knowledge_extractions
+                    (notebook_id, file_id, status, extracted_at, batch_total,
+                     batch_done, truncated, retry_count, chunks_fingerprint,
+                     error_message)
+                VALUES (:notebook_id, :file_id, :status, :extracted_at, :batch_total,
+                        :batch_done, :truncated, :retry_count, :fingerprint,
+                        :error_message)
+                ON CONFLICT (notebook_id, file_id) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    retry_count = EXCLUDED.retry_count,
+                    chunks_fingerprint = EXCLUDED.chunks_fingerprint,
+                    error_message = EXCLUDED.error_message
+                """
+            ),
+            payload,
+        )
+        await session.commit()
+
+
 @requires_db
 @pytest.mark.asyncio
 async def test_ok_status_with_no_rows_is_corrected_to_empty(db, chat):
-    """7c：`status='ok'` 但 0 行 → 按 `empty` 处理：返回 None、状态改正、不重试。"""
+    """7c：`status='ok'` 但 0 行 → 按 `empty` 处理：返回 empty、状态改正、不重试。"""
     user = unique_user("t_q2_fp")
     stub = chat([_points_payload])
     try:
-        file_id = await _seed_file(
+        file_id, notebook_id = await _seed_file(
             db, user_id=user, chunks=[{"content": "有正文的一块", "page": 1}]
         )
         # 造出异常残留：状态写着 ok，清单一行都没有
-        async with db() as session:
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO file_knowledge_extractions
-                        (file_id, status, extracted_at, batch_total, batch_done,
-                         truncated, retry_count, error_message)
-                    VALUES (:id, 'ok', now(), 1, 1, false, 0, NULL)
-                    """
-                ),
-                {"id": uuid.UUID(file_id)},
-            )
-            await session.commit()
+        await _insert_state(db, file_id, notebook_id, status="ok")
         service = FilePointsService(session_factory=db)
 
         # 不许返回空列表冒充成功；也不许把它当缓存命中（empty 是终态，不是成功）
-        points = await service.ensure_file_points(
-            file_id, deadline_at=__import__("time").monotonic() + 60
-        )
-
-        assert points is None
+        assert await service.ensure_file_points(
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("empty", [])
         assert stub.calls == [], "empty 是终态，不该再花一次调用"
         # 状态被改正：以后不再走「ok 但没行」这条分支
-        assert (await _state(db, file_id))["status"] == "empty"
+        assert (await _state(db, file_id, notebook_id))["status"] == "empty"
         # 只读接口同样报 empty（不把残留演成成功）
-        assert (await service.read_points(file_id))["status"] == "empty"
+        assert (await service.read_points(file_id, notebook_id))["status"] == "empty"
     finally:
         await cleanup_user(db, user)
 
@@ -758,29 +924,19 @@ async def test_ok_residue_with_used_up_retries_stays_empty(db, chat):
     user = unique_user("t_q2_fp")
     stub = chat([_points_payload])
     try:
-        file_id = await _seed_file(
+        file_id, notebook_id = await _seed_file(
             db, user_id=user, chunks=[{"content": "有正文的一块", "page": 1}]
         )
-        async with db() as session:
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO file_knowledge_extractions
-                        (file_id, status, extracted_at, batch_total, batch_done,
-                         truncated, retry_count, error_message)
-                    VALUES (:id, 'ok', now(), 1, 1, false, :retry, NULL)
-                    """
-                ),
-                {"id": uuid.UUID(file_id), "retry": MAX_RETRIES},
-            )
-            await session.commit()
+        await _insert_state(
+            db, file_id, notebook_id, status="ok", retry_count=MAX_RETRIES
+        )
         service = FilePointsService(session_factory=db)
 
         assert await service.ensure_file_points(
-            file_id, deadline_at=__import__("time").monotonic() + 60
-        ) is None
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("empty", [])
         assert stub.calls == []
-        assert (await _state(db, file_id))["status"] == "empty"
+        assert (await _state(db, file_id, notebook_id))["status"] == "empty"
     finally:
         await cleanup_user(db, user)
 
@@ -792,7 +948,7 @@ async def test_batch_timeout_marks_failed_and_keeps_progress(db, chat):
     user = unique_user("t_q2_fp")
     chat([_points_payload, DeadlineExceeded("第二批预算到点")])
     try:
-        file_id = await _seed_file(
+        file_id, notebook_id = await _seed_file(
             db,
             user_id=user,
             chunks=[
@@ -803,15 +959,15 @@ async def test_batch_timeout_marks_failed_and_keeps_progress(db, chat):
         service = FilePointsService(session_factory=db)
 
         assert await service.ensure_file_points(
-            file_id, deadline_at=__import__("time").monotonic() + 60
-        ) is None
+            file_id, notebook_id, deadline_at=_deadline()
+        ) == ("failed", [])
 
-        state = await _state(db, file_id)
+        state = await _state(db, file_id, notebook_id)
         assert state["status"] == "failed"
         assert state["batch_total"] == 2
         assert state["batch_done"] == 1, "第一批成功过，进度要留住"
         # 没有可用的完整清单：部分结果不许当成成功落库
-        assert await _points(db, file_id) == []
+        assert await _points(db, file_id, notebook_id) == []
     finally:
         await cleanup_user(db, user)
 
@@ -823,18 +979,18 @@ async def test_read_points_never_extracts(db, chat):
     user = unique_user("t_q2_fp")
     stub = chat([_points_payload])
     try:
-        file_id = await _seed_file(
+        file_id, notebook_id = await _seed_file(
             db, user_id=user, chunks=[{"content": "有正文的一块", "page": 1}]
         )
         service = FilePointsService(session_factory=db)
 
-        view = await service.read_points(file_id)
+        view = await service.read_points(file_id, notebook_id)
 
         assert view["status"] == "missing"
         assert view["points"] == []
         assert view["truncated"] is False
         assert stub.calls == []
-        assert await _state(db, file_id) is None
+        assert await _state(db, file_id, notebook_id) is None
     finally:
         await cleanup_user(db, user)
 
@@ -882,67 +1038,69 @@ def test_points_per_file_cap_is_forty():
 
 
 # ==========================================================================
-# 7. 唯一键：`(file_id, section_key, point_key)`
+# 7. 唯一键：`(notebook_id, point_key)` —— 库层判据
 # ==========================================================================
 
 
 @requires_db
 @pytest.mark.asyncio
-async def test_unique_key_allows_same_normalized_name_in_different_sections(db):
-    """**库层的判据**：同一个归一化名在不同节各存一条，在同一节第二条撞唯一键。
+async def test_unique_key_merges_same_normalized_name_in_one_notebook(db):
+    """**库层的判据**：同一本笔记本里归一化同名只允许一行，跨笔记本各留一行。
 
-    「React（前端框架）」与「ReAct（agent 范式）」归一化后同键：`(file_id, point_key)`
-    会把后一条静默吃掉，带上节号才留得住。这条用例直接打表，不经服务——它钉的是
-    约束本身，将来谁改了唯一键，这里第一个红。
+    P1 之前这里是 `(file_id, section_key, point_key)`（带节号，跨节不合并）。升到
+    笔记本级之后，唯一键变成 `(notebook_id, point_key)`：同名就是同一概念，
+    「React」与「ReAct」合并成一行并由 `aliases` 留痕。这条用例直接打表，不经服务——
+    它钉的是约束本身，将来谁改了唯一键，这里第一个红。
     """
     user = unique_user("t_q2_uq")
     try:
+        _, notebook_id = await _seed_file(
+            db, user_id=user, chunks=[{"content": "有正文", "page": 1}]
+        )
+        other_notebook = await _seed_notebook(db, user, title="另一门课")
 
-        async def insert(point_key: str, section_idx: int | None) -> None:
+        async def insert(notebook: str, name: str) -> None:
             async with db() as session:
                 await session.execute(
                     text(
                         """
-                        INSERT INTO file_knowledge_points
-                            (id, file_id, point_key, point, chapter, section_idx, page,
-                             order_index, created_at)
-                        VALUES (:id, :file_id, :key, :key, '未标注', :section, NULL,
-                                :order, now())
+                        INSERT INTO notebook_knowledge_points
+                            (id, notebook_id, point_key, name, aliases, created_at)
+                        VALUES (:id, :notebook_id, :key, :name, '[]'::jsonb, now())
                         """
                     ),
                     {
                         "id": uuid.uuid4(),
-                        "file_id": uuid.UUID(file_id),
-                        "key": point_key,
-                        "section": section_idx,
-                        "order": 0,
+                        "notebook_id": uuid.UUID(notebook),
+                        "key": module._point_key(name),
+                        "name": name,
                     },
                 )
                 await session.commit()
 
-        file_id = str(
-            await _seed_file(db, user_id=user, chunks=[{"content": "有正文", "page": 1}])
-        )
-
-        # 不同节：两条都在（section_idx 一个是 NULL 一个是 0，也要算不同）
-        await insert("react", None)
-        await insert("react", 5)
-        await insert("react", 6)
+        await insert(notebook_id, "React")
+        # `ReAct` 归一化后同键 → 撞唯一键（同一本笔记本里只许有一个「React」）
+        with pytest.raises(IntegrityError):
+            await insert(notebook_id, "ReAct")
         rows = await fetch_all(
             db,
-            "SELECT section_idx, section_key FROM file_knowledge_points"
-            " WHERE file_id = :id ORDER BY section_key",
-            {"id": uuid.UUID(file_id)},
+            "SELECT name FROM notebook_knowledge_points WHERE notebook_id = :notebook_id",
+            {"notebook_id": uuid.UUID(notebook_id)},
         )
-        assert [(row["section_idx"], row["section_key"]) for row in rows] == [
-            (None, -1),
-            (5, 5),
-            (6, 6),
-        ]
+        assert [row["name"] for row in rows] == ["React"]
 
-        # 同一节再来一次：撞唯一键
-        with pytest.raises(IntegrityError):
-            await insert("react", 5)
+        # 另一本笔记本：同一个概念各有一条，互不相认
+        await insert(other_notebook, "React")
+        assert (
+            len(
+                await fetch_all(
+                    db,
+                    "SELECT 1 FROM notebook_knowledge_points WHERE notebook_id = :n",
+                    {"n": uuid.UUID(other_notebook)},
+                )
+            )
+            == 1
+        )
     finally:
         await cleanup_user(db, user)
 
@@ -972,12 +1130,14 @@ async def test_each_batch_gets_min_of_overall_and_per_batch_budget(db, chat):
             {"content": "字" * 2500, "section": 0, "heading": "第0节"},
             {"content": "字" * 2500, "section": 1, "heading": "第1节"},
         ]
-        narrow = await _seed_file(db, user_id=user, chunks=two_batches)
+        narrow, narrow_notebook = await _seed_file(
+            db, user_id=user, chunks=two_batches
+        )
         service = FilePointsService(session_factory=db)
 
         # 方向一：整份的预算比每批的 120s 更紧 → 每批必须按整份的来，不是 now+120
         overall = clock.monotonic() + 5
-        await service.ensure_file_points(narrow, deadline_at=overall)
+        await service.ensure_file_points(narrow, narrow_notebook, deadline_at=overall)
         assert [call["stage"] for call in stub.calls] == [
             module.EXTRACT_STAGE,
             module.EXTRACT_STAGE,
@@ -987,9 +1147,11 @@ async def test_each_batch_gets_min_of_overall_and_per_batch_budget(db, chat):
 
         # 方向二：整份很宽 → 每批必须在 now+120 处收敛（不然一批能吃到整份的预算）
         stub.calls.clear()
-        wide = await _seed_file(db, user_id=user, chunks=two_batches)
+        wide, wide_notebook = await _seed_file(db, user_id=user, chunks=two_batches)
         started = clock.monotonic()
-        await service.ensure_file_points(wide, deadline_at=started + 10_000)
+        await service.ensure_file_points(
+            wide, wide_notebook, deadline_at=started + 10_000
+        )
         assert len(stub.calls) == 2
         for call in stub.calls:
             assert call["deadline_at"] <= started + BATCH_BUDGET_S + 1.0

@@ -155,13 +155,29 @@ async def _set_points(db, set_id: str):
 
 
 async def _file_state(db, file_id: str):
+    """这份文件在（本用例的那一本）笔记本里的状态。
+
+    P1 起状态的主键是 `(notebook_id, file_id)`；这些用例一份文件只挂一本笔记本，
+    所以按 file_id 取一行就够。
+    """
     rows = await fetch_all(
         db,
-        "SELECT status, retry_count, batch_total, batch_done, truncated"
-        " FROM file_knowledge_extractions WHERE file_id = :id",
+        "SELECT status, retry_count, batch_total, batch_done, truncated,"
+        "       chunks_fingerprint"
+        " FROM notebook_knowledge_extractions WHERE file_id = :id",
         {"id": uuid.UUID(file_id)},
     )
     return rows[0] if rows else None
+
+
+async def _fingerprint(db, file_id: str) -> str:
+    """当前分块指纹——**调服务层那个函数**，不在这里另写一段 SQL。
+
+    这条用例要手造一个「已经判过 gave_up」的状态行；指纹必须与文件现状一致，
+    否则读侧会把它判成「文件变了」而重提（那正是施工单 §3.4 要的行为）。
+    """
+    async with db() as session:
+        return await file_points_module._chunk_fingerprint(session, uuid.UUID(file_id))
 
 
 # ==========================================================================
@@ -330,17 +346,24 @@ async def test_gave_up_file_keeps_the_set_going_via_sampling(chat):
                 chunks=_pdf_chunks(2),
             )
             # 先把这份文件逼到 gave_up（等价于前两次出题都失败）
+            fingerprint = await _fingerprint(db, file_id)
             async with db() as session:
                 await session.execute(
                     text(
                         """
-                        INSERT INTO file_knowledge_extractions
-                            (file_id, status, extracted_at, batch_total, batch_done,
-                             truncated, retry_count, error_message)
-                        VALUES (:id, 'gave_up', NULL, 1, 0, false, 2, '模型回了坏 JSON')
+                        INSERT INTO notebook_knowledge_extractions
+                            (notebook_id, file_id, status, extracted_at, batch_total,
+                             batch_done, truncated, retry_count,
+                             chunks_fingerprint, error_message)
+                        VALUES (:notebook_id, :id, 'gave_up', NULL, 1, 0, false, 2,
+                                :fingerprint, '模型回了坏 JSON')
                         """
                     ),
-                    {"id": uuid.UUID(file_id)},
+                    {
+                        "notebook_id": uuid.UUID(notebook_id),
+                        "id": uuid.UUID(file_id),
+                        "fingerprint": fingerprint,
+                    },
                 )
                 await session.commit()
 
@@ -451,10 +474,12 @@ async def test_mixed_files_decide_per_file(chat):
                 chunks=[{"content": "  ", "page": 1}],
             )
             # 先让 `cached` 有一份清单（走一次 ensure）
-            recorder = await file_points_module.FilePointsService(
+            recorder_status, recorder_ids = await file_points_module.FilePointsService(
                 session_factory=db
-            ).ensure_file_points(cached, deadline_at=time.monotonic() + 60)
-            assert recorder
+            ).ensure_file_points(
+                cached, notebook_id, deadline_at=time.monotonic() + 60
+            )
+            assert recorder_status == "ok" and recorder_ids
             chat.reset()
 
             created = await _create_set(
@@ -487,12 +512,16 @@ async def test_mixed_files_decide_per_file(chat):
 
 @requires_db
 @pytest.mark.asyncio
-async def test_same_normalized_name_from_two_files_both_land(monkeypatch):
-    """跨文件不去重：A 文件给「React」、B 文件给「ReAct」，两条都进套卡表。
+async def test_same_concept_from_two_files_merges_with_evidence_from_both(monkeypatch):
+    """跨文件同名 → **一个点、两条证据**；套卡表仍按 `(点, 文件)` 各落一行。
 
-    归一化后两者同键（react）。按 `point_key` 去重会把 B 的那条挤掉——那是跨文件的
-    错误合并，用户看到的清单会少一个他明确传上来的概念。真出了两道考同一概念的题，
-    由现有的题干查重兜底（重问一次），这是已知的、可接受的代价。
+    Q2 那一版钉的是「跨文件不去重」（`file_knowledge_points` 按文件存，两条互不相认）。
+    P1 把归属升到笔记本之后，同一本笔记本里归一化同名就是同一概念：合并成一行、
+    另一种写法进 `aliases`（施工单 §7.1 的留痕：接受合并，但必须查得到）。
+
+    但**套卡表仍然两行**，一行一份文件，各自带自己那份文件的主证据（章节 / 页码 /
+    节号）。只落一行的话，另一份文件的节会被下游 `_prepare_from_units` 的 `missing`
+    判成「没提炼过」——那正是 v4 评审修掉的那条方向性错误。
     """
     import re
 
@@ -536,7 +565,7 @@ async def test_same_normalized_name_from_two_files_both_land(monkeypatch):
             )
             agent = await _seed_file(
                 db, user_id=user, notebook_id=notebook_id, filename="agent.pdf",
-                chunks=[{"content": "MARKER:ReAct 是一种 agent 范式", "page": 1}],
+                chunks=[{"content": "MARKER:ReAct 是一种 agent 范式", "page": 7}],
             )
             created = await _create_set(
                 db,
@@ -556,10 +585,34 @@ async def test_same_normalized_name_from_two_files_both_land(monkeypatch):
                 deadline_at=time.monotonic() + 60,
             )
 
+            # ① 笔记本里只有一个点；主名是第一次进来的写法，另一种写法进 aliases
+            rows = await fetch_all(
+                db,
+                "SELECT name, aliases FROM notebook_knowledge_points"
+                " WHERE notebook_id = :notebook_id",
+                {"notebook_id": uuid.UUID(notebook_id)},
+            )
+            assert len(rows) == 1, rows
+            assert rows[0]["name"] == "React"
+            assert "ReAct" in rows[0]["aliases"]
+
+            # ② 两条证据：两份文件各一条
+            evidence = await fetch_all(
+                db,
+                "SELECT c.file_id::text AS file_id FROM knowledge_point_evidence e"
+                "  JOIN chunks c ON c.id = e.chunk_id"
+                "  JOIN notebook_knowledge_points p ON p.id = e.point_id"
+                " WHERE p.notebook_id = :notebook_id",
+                {"notebook_id": uuid.UUID(notebook_id)},
+            )
+            assert {row["file_id"] for row in evidence} == {frontend, agent}
+
+            # ③ 套卡表两行：(点, 文件) 各一行，各带自己文件的主证据（页码 1 与 7）
             points = await _set_points(db, created["id"])
-            # 两个概念归一化后同键（react），但来自不同文件 → 两条都在
-            assert sorted(row["point"] for row in points) == ["ReAct", "React"]
+            assert len(points) == 2, points
             assert len({str(row["file_id"]) for row in points}) == 2
+            assert {row["page"] for row in points} == {1, 7}
+            assert {row["point"] for row in points} == {"React"}
         finally:
             await cleanup_user(db, user)
 
@@ -622,9 +675,11 @@ async def test_prepare_without_deadline_still_bounds_extraction(monkeypatch):
     seen: list[float] = []
 
     class _Recorder:
-        async def ensure_file_points(self, file_id, *, deadline_at):  # noqa: ARG002
+        async def ensure_file_points(
+            self, file_id, notebook_id, *, deadline_at
+        ):  # noqa: ARG002
             seen.append(deadline_at)
-            return None
+            return ("missing", [])
 
     async with make_db() as db:
         try:

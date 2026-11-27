@@ -364,7 +364,7 @@ class FileService:
         if row is None:
             raise NotFoundException("文件不存在")
 
-        return await self._file_points.read_points(str(fid))
+        return await self._file_points.read_points(str(fid), str(nid))
 
     # ------------------------------------------------------------------
     # 取原文件

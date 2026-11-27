@@ -114,22 +114,37 @@ async def _seed_file(db, *, user_id: str, notebook_id: str, filename: str = "讲
     return str(file_id)
 
 
-async def _seed_points(db, *, file_id: str, status: str, truncated: bool = False,
+async def _seed_points(db, *, file_id: str, notebook_id: str, status: str,
+                       truncated: bool = False,
                        batch_total: int = 1, batch_done: int = 1,
                        points=()) -> None:
-    """直接写缓存：这条接口是只读的，所以清单本身用手写造数，不经提炼。"""
+    """直接写缓存：这条接口是只读的，所以清单本身用手写造数，不经提炼。
+
+    P1 起「清单」= 点表 + 证据表，而 `chapter` / `page` 是从**证据块**推导的
+    （`contributions` 取该文件内 `MIN(chunk_index)` 那一块的 `heading_path` /
+    `page_number`）。所以每个点都要配一块对应形状的 chunk，不能只写点行——
+    只写点行的点在接口里根本不会出现（读侧按证据 join）。
+    """
     async with db() as session:
         await session.execute(
             text(
                 """
-                INSERT INTO file_knowledge_extractions
-                    (file_id, status, extracted_at, batch_total, batch_done,
-                     truncated, retry_count, error_message)
-                VALUES (:id, :status, now(), :total, :done, :truncated, 0, NULL)
+                INSERT INTO notebook_knowledge_extractions
+                    (notebook_id, file_id, status, extracted_at, batch_total,
+                     batch_done, truncated, retry_count, chunks_fingerprint,
+                     error_message)
+                VALUES (:notebook_id, :file_id, :status, now(), :total, :done,
+                        :truncated, 0, NULL, NULL)
+                ON CONFLICT (notebook_id, file_id) DO UPDATE SET
+                    status = EXCLUDED.status,
+                    batch_total = EXCLUDED.batch_total,
+                    batch_done = EXCLUDED.batch_done,
+                    truncated = EXCLUDED.truncated
                 """
             ),
             {
-                "id": uuid.UUID(file_id),
+                "notebook_id": uuid.UUID(str(notebook_id)),
+                "file_id": uuid.UUID(file_id),
                 "status": status,
                 "total": batch_total,
                 "done": batch_done,
@@ -137,26 +152,54 @@ async def _seed_points(db, *, file_id: str, status: str, truncated: bool = False
             },
         )
         for order, point in enumerate(points):
+            chunk_id = uuid.uuid4()
             await session.execute(
                 text(
                     """
-                    INSERT INTO file_knowledge_points
-                        (id, file_id, point_key, point, chapter, section_idx, page,
-                         order_index, created_at)
-                    VALUES (:id, :file_id, :key, :point, :chapter, :section, :page,
-                            :order, now())
+                    INSERT INTO chunks
+                        (id, file_id, chunk_index, content, embedding, page_number,
+                         section_idx, heading_path, created_at)
+                    VALUES (:id, :file_id, :chunk_index, :content,
+                            CAST(:embedding AS vector), :page, :section, :heading,
+                            now() AT TIME ZONE 'UTC')
                     """
                 ),
                 {
-                    "id": uuid.uuid4(),
+                    "id": chunk_id,
                     "file_id": uuid.UUID(file_id),
-                    "key": file_points_module._point_key(point["point"]),
-                    "point": point["point"],
-                    "chapter": point.get("chapter", "未标注"),
-                    "section": point.get("section_idx"),
+                    "chunk_index": 100 + order,
+                    "content": f"证据块 {point['point']}",
+                    "embedding": _one_hot(order),
                     "page": point.get("page"),
-                    "order": order,
+                    "section": point.get("section_idx"),
+                    "heading": point.get("chapter"),
                 },
+            )
+            point_id = uuid.uuid4()
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO notebook_knowledge_points
+                        (id, notebook_id, point_key, name, aliases, created_at)
+                    VALUES (:id, :notebook_id, :key, :name, '[]'::jsonb, now())
+                    """
+                ),
+                {
+                    "id": point_id,
+                    "notebook_id": uuid.UUID(str(notebook_id)),
+                    "key": file_points_module._point_key(point["point"]),
+                    "name": point["point"],
+                },
+            )
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO knowledge_point_evidence
+                        (id, point_id, chunk_id, created_at)
+                    VALUES (:id, :point_id, :chunk_id, now())
+                    """
+                ),
+                {"id": uuid.uuid4(), "point_id": point_id, "chunk_id": chunk_id},
             )
         await session.commit()
 
@@ -180,6 +223,7 @@ async def test_returns_points_with_chapter_and_page(monkeypatch, tmp_path):
             await _seed_points(
                 db,
                 file_id=file_id,
+                notebook_id=notebook_id,
                 status="ok",
                 points=[
                     {"point": "正则表达式", "chapter": "第1章 词法分析", "page": 3},
@@ -222,6 +266,7 @@ async def test_truncated_and_progress_are_passed_through(monkeypatch, tmp_path):
             await _seed_points(
                 db,
                 file_id=file_id,
+                notebook_id=notebook_id,
                 status="failed",  # 在途：前端据此显示「正在整理（1/3）」
                 truncated=True,
                 batch_total=3,
@@ -280,7 +325,7 @@ async def test_missing_status_when_never_extracted(monkeypatch, tmp_path):
                 rows = (
                     await session.execute(
                         text(
-                            "SELECT count(*) FROM file_knowledge_extractions"
+                            "SELECT count(*) FROM notebook_knowledge_extractions"
                             " WHERE file_id = :id"
                         ),
                         {"id": uuid.UUID(file_id)},
@@ -304,7 +349,12 @@ async def test_scanned_file_reports_no_text_layer(monkeypatch, tmp_path):
                 chunks=[],
             )
             await _seed_points(
-                db, file_id=file_id, status="no_text_layer", batch_total=0, batch_done=0
+                db,
+                file_id=file_id,
+                notebook_id=notebook_id,
+                status="no_text_layer",
+                batch_total=0,
+                batch_done=0,
             )
 
             async with _client(monkeypatch, db, tmp_path) as client:
@@ -331,7 +381,9 @@ async def test_ok_status_with_zero_rows_is_not_reported_as_ok(monkeypatch, tmp_p
                 db, user_id=user, notebook_id=notebook_id,
                 chunks=[{"content": "第1页：考点", "page": 1}],
             )
-            await _seed_points(db, file_id=file_id, status="ok", points=[])
+            await _seed_points(
+                db, file_id=file_id, notebook_id=notebook_id, status="ok", points=[]
+            )
 
             async with _client(monkeypatch, db, tmp_path) as client:
                 body = (await client.get(
@@ -363,7 +415,10 @@ async def test_other_users_notebook_is_404(monkeypatch, tmp_path):
                 chunks=[{"content": "第1页：考点", "page": 1}],
             )
             await _seed_points(
-                db, file_id=file_id, status="ok",
+                db,
+                file_id=file_id,
+                notebook_id=notebook_id,
+                status="ok",
                 points=[{"point": "秘密考点", "page": 1}],
             )
 
@@ -394,7 +449,11 @@ async def test_file_from_another_notebook_is_404(monkeypatch, tmp_path):
                 chunks=[{"content": "第1页：考点", "page": 1}],
             )
             await _seed_points(
-                db, file_id=file_id, status="ok", points=[{"point": "考点", "page": 1}]
+                db,
+                file_id=file_id,
+                notebook_id=mine,
+                status="ok",
+                points=[{"point": "考点", "page": 1}],
             )
 
             async with _client(monkeypatch, db, tmp_path) as client:

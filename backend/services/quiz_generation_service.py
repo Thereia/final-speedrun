@@ -1179,7 +1179,13 @@ class QuizGenerationService:
         # 用本模块的 prompt 与 `_ask_json`，所以这里 import 不构成环。
         from services.file_points_service import FilePointsService
 
+        from services.file_points_service import STATUS_OK as FILE_POINTS_OK
+
         self._file_points = FilePointsService(session_factory=session_factory)
+        # `ensure_file_points` 的「可用」只有一个读法（`status == "ok"`）。存成实例
+        # 属性而不是每次拿字符串比：这个字符串在服务层是常量，在这条链路上出现两次
+        # 以上，抄错一次就是「永远拿不到清单」的静默降级。
+        self._file_points_ok = FILE_POINTS_OK
 
     @staticmethod
     def _parse_uuid(value: str, message: str) -> uuid.UUID:
@@ -1777,6 +1783,7 @@ class QuizGenerationService:
         )
         await self._seed_file_points(
             set_id=set_id,
+            notebook_id=notebook_id,
             file_ids=file_ids,
             deadline_at=budget,
             source=source,
@@ -1826,24 +1833,34 @@ class QuizGenerationService:
         self,
         *,
         set_id: str,
+        notebook_id: str,
         file_ids: list[str],
         deadline_at: float,
         source: str,
     ) -> None:
-        """把选中文件的**文件级清单**复制进这张套卡的知识点表（Q2 §4）。
+        """把选中文件的**笔记本级清单**复制进这张套卡的知识点表（P1 §3.3）。
 
-        三件事按顺序：
+        四件事按顺序：
 
-        1. 对每份文件并行 `ensure_file_points`，**全局**信号量封顶 `EXTRACT_CONCURRENCY`
-           （`gather(return_exceptions=True)`：一份文件超时只影响它自己）
-        2. 拿到清单的，过滤掉这张套卡里已经有的（补缺额重跑时 `_load_points` 非空）
-        3. 一次 `_save_points` 批量写进 `quiz_set_knowledge_points`
+        1. 对每份文件并行 `ensure_file_points(file, notebook)`，**全局**信号量封顶
+           `EXTRACT_CONCURRENCY`（`gather(return_exceptions=True)`：一份文件超时只
+           影响它自己）
+        2. 状态不是 `ok` 的跳过（`empty` / `no_text_layer` / `failed` / `gave_up`
+           都说「这份资料拿不到清单」，下游自然退回按套抽样）
+        3. 拿到清单的，**按 `contributions` 逐条**复制：一个 (点, 文件) 一行
+        4. 过滤掉这张套卡里已经有的（补缺额重跑时 `_load_points` 非空），
+           一次 `_save_points` 批量写进 `quiz_set_knowledge_points`
+
+        为什么第 3 步是「一个 (点, 文件) 一行」，而不是「一个点一行」：一个概念可能
+        同时出现在两份课件里。若只落一行，那个点只会挂到某一份文件与它的一节上，
+        另一份文件的节会被下游 `_prepare_from_units` 的 `missing` 判成「没提炼过」，
+        于是重复提炼或退回抽样——而它明明已经提炼过了。
 
         为什么只对 `source="material"` 做：试卷的单元是**页**，它的知识点语义是
         「这一页考的是什么」（`mode="exam"` 那条 prompt），而文件级清单按批提炼、会把
         页语义压平；Q1 的 E1/E2 钉的就是页级考点。试卷照旧走按页抽样提炼。
 
-        「拿不到」的三种情况都只记一条 `file_points_unavailable` 并原样放过——
+        「拿不到」的四种情况都只记一条 `file_points_unavailable` 并原样放过——
         下游自然退回按套抽样，本套题照出。**不在这里降级出题**：那会把「哪几个单元
         缺知识点」这份判断复制到这里，与 `_prepare_from_units` 的 `missing` 打架。
         """
@@ -1853,7 +1870,7 @@ class QuizGenerationService:
         results = await asyncio.gather(
             *[
                 self._file_points.ensure_file_points(
-                    str(file_id), deadline_at=deadline_at
+                    str(file_id), str(notebook_id), deadline_at=deadline_at
                 )
                 for file_id in file_ids
             ],
@@ -1884,12 +1901,18 @@ class QuizGenerationService:
                     "file_points_unavailable", set_id=str(set_id), file_id=str(file_id)
                 )
                 continue
-            if not result:
+            status, _point_ids = result
+            if status != self._file_points_ok:
                 logger.info(
-                    "file_points_unavailable", set_id=str(set_id), file_id=str(file_id)
+                    "file_points_unavailable",
+                    set_id=str(set_id),
+                    file_id=str(file_id),
+                    status=status,
                 )
                 continue
-            for point in result:
+            for point in await self._file_points.contributions(
+                notebook_id=str(notebook_id), file_id=str(file_id)
+            ):
                 key = (
                     str(point["file_id"]),
                     point["section_idx"],

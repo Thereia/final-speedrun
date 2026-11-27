@@ -1,23 +1,26 @@
-"""文件级知识点：一份资料提炼一次、覆盖全文、跨套卡复用（Q2）。
+"""笔记本级知识点：一本笔记里一个概念一行，文件只是证据来源（P1）。
 
-## 为什么要有这一层
+## 这一层现在管什么
 
-Q2 之前知识点是**出题时按套卡提炼**的（`quiz_set_knowledge_points`），三个后果：
-同一份课件每套题重算一次（每次都烧模型调用）、只基于每文件 5 段抽样（57 页的课件是
-5/58 块）、用户看不到清单。这一层把提炼挪到**文件**粒度并缓存：
+    notebook_knowledge_points   一个概念在一本笔记本里一行（UNIQUE (notebook_id, point_key)）
+    knowledge_point_evidence   这个点在哪些块里出现过（一行一个 (点, 块)）
+    notebook_knowledge_extractions  一份资料在一本笔记本里的提炼状态
 
-    出题时检查这份文件有清单吗？
-      有 → 直接读（0 次模型调用）
-      没有 → 现场提炼，落缓存；本套题照常出
+归属是**笔记本**而不是文件。Q2 那套 `file_knowledge_*`（按文件存）解决不了三件事：
+两份课件里的同一个概念是两条互不相认的行、出题只能按文件覆盖、同一份文件在两本
+笔记本里的提炼状态会串。旧表本单一张不删（`migrations/026` 只做加法，027 才删）。
 
-代价写在明处（`docs/plan-q-side.md` §2.1）：第一次用到这份资料的那套题会明显变慢。
-兜底也写在明处：拿不到清单 → 调用方退回按套抽样（`base` 路径），本套题照出。
+**代价要写在明处**：`quiz_set_knowledge_points` 上那几个冗余列（file_id / section_idx /
+page / chapter）在证据变化后可能过期。施工单 §2.4 明文接受，P1.5 再收敛成纯推导。
+好处是本单的改动面从「改 6 个读者」缩回「改 1 处写入」。
 
 ## 三条不许退让的约定
 
-1. **`None` 与 `[]` 不是一回事。** `None` = 拿不到（调用方必须退回抽样），`[]` =
-   提炼成功但一个点都没有（调用方不该把它当成功）。对外一律用 `None` 表示拿不到：
-   返回 `[]` 让调用方自己猜，就是把这个判断藏进下一次读代码的人脑子里。
+1. **状态是 `(status, point_ids)` 两段，不是 `None` 或 `[]`。** 拿不到清单时 `status`
+   说原因（`empty` / `no_text_layer` / `failed` / `gave_up`），`point_ids` 是空列表。
+   旧版用 `None` 表示拿不到、用 `[]` 表示「提炼成功但没有点」——那两个返回值长得太像，
+   调用方只要有一处把 `[]` 当失败，就会白烧一次模型调用。现在「能不能用」只看
+   `status == "ok"`，没有第二种读法。
 2. **上限按批算，不按单元算。** `_normalize_points` 里那条 `POINTS_PER_EXCERPT = 2`
    是**每个单元**（节 / 页）的封顶，它的 `_unit_key` 在无节路径上是 `(file_id, page)`。
    文件级的一批跨多页、甚至没有页码，套用它会**把一整批（甚至整份文件）压到 2 个
@@ -31,8 +34,8 @@ Q2 之前知识点是**出题时按套卡提炼**的（`quiz_set_knowledge_point
 ## 状态机
 
     （无记录）──提炼成功且有点──→ ok
-        │              └─0 点─→ empty（retry_count+1；>=2 → gave_up）
-        ├──没有文字块───────────→ no_text_layer（终态，不再试）
+        │              └─0 点─→ empty（不重试；读侧直接短路）
+        ├──没有文字块───────────→ no_text_layer（终态，但指纹变了就作废）
         └──超时 / 网关错 / 坏 JSON─→ failed（retry_count+1；>=2 → gave_up）
 
 `failed` 同时是**在途**状态：提炼开始时先把行写成 `failed` 并填 `batch_total`，
@@ -40,12 +43,25 @@ Q2 之前知识点是**出题时按套卡提炼**的（`quiz_set_knowledge_point
 只有它同时说「还不是成功」和「可以重试」；进程中途崩掉留下的也正是这个状态，
 下次出题自然重试。
 
+## 指纹与终态的关系
+
+`chunks_fingerprint` 是「这份文件现在是哪个形状」的可判断事实，口径只有一个
+（`_chunk_fingerprint`）。读侧先比指纹、再按 `status` 短路：指纹不一致（含 NULL）
+就等于「文件变了」，任何终态都作废。少了这一条，S4 删块就会被写成 `no_text_layer`，
+之后补回块也**永久不再提炼**。
+
 ## 幂等
 
-写入是**单事务里先 DELETE 再写**，所以同一份文件连跑两次条目集合一致（`ON CONFLICT
-DO NOTHING` 只作并发兜底：两个请求同时首次提炼一份文件，最坏多花一次调用）。
-`SELECT FOR UPDATE` 这类锁一律不用：提炼期间模型调用可能几十秒，那段时间持有行锁
-正是 R1 拆掉的坑。
+写入是**单事务里先 DELETE 证据再写**，所以同一份文件连跑两次条目集合一致。
+删除只动「本笔记本 + 本文件」自己的证据行：一份文件可以被两本笔记本引用，
+按 `chunk_id` 无差别删会把另一个笔记本的点挖空。
+
+**串行化用事务级 advisory lock，不用行锁。** `_store` 在全局信号量之外（信号量只包住
+模型调用），同一笔记本的两个文件可以并发写 + GC；GC 在 READ COMMITTED 下看不到另一个
+事务未提交的证据，于是**共享点会被误删**。按笔记本加 `pg_advisory_xact_lock`
+（`storage/database.py` 的建表锁是同一手法），只锁写库那几毫秒，不锁模型调用。
+`SELECT FOR UPDATE` 一律不用：提炼期间模型调用可能几十秒，那段时间持有行锁正是 R1
+拆掉的坑。
 """
 
 from __future__ import annotations
@@ -104,6 +120,8 @@ STATUS_EMPTY = "empty"
 STATUS_NO_TEXT = "no_text_layer"
 STATUS_FAILED = "failed"
 STATUS_GAVE_UP = "gave_up"
+# 只出现在读侧返回值里，从不落库：还没有任何状态行（这份资料没提炼过）
+STATUS_MISSING = "missing"
 
 # 一次提炼调用的 stage 名。与按套卡那条路径的 `knowledge_points` **分开**：
 # 「第二套题不再提炼」这条验收就是看日志里有没有新的一批这个 stage。
@@ -237,7 +255,8 @@ def _locate(payload: dict, chunks: list[dict]) -> list[dict]:
     模型给的章节名在 56 个二级标题的课件上常常只是同一个词，而完整路径能看出属于哪一章。
 
     行里带一个 `fragment`：它是 `_spread_across_fragments` 的唯一分组依据，落库时
-    不读它（`_store` 只取自己认识的那几列）。
+    不读它（`_store` 只取自己认识的那几列）。`chunk_id` / `chunk_index` 是 P1 加上的：
+    证据行要挂到块上，而「这个点的主证据」定义成该文件内 `MIN(chunk_index)` 的那一块。
     """
     by_fragment = {number: chunk for number, chunk in enumerate(chunks, start=1)}
     rows: list[dict] = []
@@ -261,6 +280,8 @@ def _locate(payload: dict, chunks: list[dict]) -> list[dict]:
             {
                 "fragment": fragment,
                 "file_id": str(chunk["file_id"]),
+                "chunk_id": chunk["id"],
+                "chunk_index": int(chunk.get("chunk_index") or 0),
                 # 页码以片段自己的页为准：模型写错页码不该把知识点挂错页。
                 # DOCX 没有页，这里就是 NULL
                 "page": chunk.get("page_number"),
@@ -335,7 +356,7 @@ def _normalize_file_points(
 
 
 def _merge_across_batches(rows: list[dict]) -> list[dict]:
-    """跨批只按 `(section_idx, point_key)` 收敛，**不做跨节合并**。
+    """跨批只按 `(section_idx, point_key)` 收敛，**不在这一层做跨节合并**。
 
     曾经这里「同一概念只留第一次出现」——那是错的：`point_key` 是归一化名，
     「React（前端框架）」与「ReAct（agent 范式）」会归一成同一个键，后一条静默消失
@@ -344,6 +365,10 @@ def _merge_across_batches(rows: list[dict]) -> list[dict]:
 
     仍然收敛的是**同一节里重复出现**的那一份：一个批可能并了好几个小节，模型在相邻
     两小节里对同一个概念各回一次时，那一对确实是重复。
+
+    P1 的合并发生在**上一层**（`_store`：归一化同名 → 一个点，别名留痕），不是这里。
+    这一层保持「一行一个出处」：合并掉的行带着不同的 `chunk_id`，正好是那个点的
+    多条证据；在这里就合并会把证据丢掉一条。
     """
     kept: list[dict] = []
     seen: set[tuple[object, str]] = set()
@@ -356,13 +381,117 @@ def _merge_across_batches(rows: list[dict]) -> list[dict]:
     return kept
 
 
+@dataclass
+class PointGroup:
+    """一次提炼里**同一个归一化键**的全部出现。
+
+    - `names`：出现过的写法，第一次出现的排第一（它就是主名）。同一个概念在两节被
+      写成「React」和「ReAct」时这里是两个名字，落库时第二个进 `aliases`。
+    - `chunk_ids`：全部证据块（按首次出现去重）——一个概念在两节都讲时两条都留。
+    - `first_index`：最早出现的块号，用来把点排成文档序。
+    """
+
+    point_key: str
+    names: list[str] = field(default_factory=list)
+    chunk_ids: list[uuid.UUID] = field(default_factory=list)
+    first_index: int = 0
+
+
+def _group_by_point(rows: list[dict]) -> list[PointGroup]:
+    """把「一行一个出处」按 `point_key` 收成组，按文档序返回。
+
+    `notebook_knowledge_points` 的唯一键是 `(notebook_id, point_key)`，所以同一个键
+    在一次提炼里可能出现多次：概念在两节都讲（`_merge_across_batches` 刻意不合并
+    跨节同名），或者模型在两次调用里把同一个概念写成两种拼法。收成组是落库那一步的
+    前提——不收的话 `ON CONFLICT ... DO UPDATE` 会报「同一行被影响两次」，后一条还会
+    把前一条的证据挤掉。
+
+    **两种拼法都要留下**（施工单 §7.1）：只留主名会让 `aliases` 永远为空，
+    而「合并了哪些写法」正是这套数据里唯一能事后追查的痕迹。
+    """
+    groups: dict[str, PointGroup] = {}
+    for row in rows:
+        key = row["point_key"]
+        group = groups.get(key)
+        if group is None:
+            group = PointGroup(point_key=key, first_index=row["chunk_index"])
+            groups[key] = group
+        if row["point"] not in group.names:
+            group.names.append(row["point"])
+        if row["chunk_id"] not in group.chunk_ids:
+            group.chunk_ids.append(row["chunk_id"])
+        group.first_index = min(group.first_index, row["chunk_index"])
+    return sorted(groups.values(), key=lambda group: (group.first_index, group.point_key))
+
+
+# ----------------------------------------------------------------------
+# SQL：写入那一段（单事务，见模块 docstring 的「幂等」）
+# ----------------------------------------------------------------------
+
+# 换证据：只删「本笔记本 + 本文件」自己的证据行。
+#
+# **不能**写成 `WHERE chunk_id IN (SELECT id FROM chunks WHERE file_id = :f)`：
+# 一份文件可以被两本笔记本引用、chunks 是共用的，按 chunk_id 无差别删会把另一个
+# 笔记本的点挖空，随后那次 GC 把它们全删掉。加 `point_id` 的归属条件才只动自己。
+DELETE_EVIDENCE_SQL = """
+    DELETE FROM knowledge_point_evidence e
+     USING notebook_knowledge_points p
+     WHERE e.point_id = p.id
+       AND p.notebook_id = :notebook_id
+       AND e.chunk_id IN (SELECT id FROM chunks WHERE file_id = :file_id)
+"""
+
+# 写点：INSERT 侧 `aliases` 传 `'[]'`（**不能传 NULL**：`jsonb || NULL` 返回 NULL，
+# 合并的那一支会撞 NOT NULL）。
+#
+# 别名拼的是「本次进入的 name」，且只在它 ≠ 已有 `name` 时追加。`|| EXCLUDED.aliases`
+# 那一版永远是空操作（INSERT 侧是 `[]`）；若改成把「本次 name」塞进 aliases 再并，
+# 同一写法在两份课件各出现一次（最常见的合并场景）就会把主名记成假别名。
+#
+# 多一个 `aliases @> jsonb_build_array(EXCLUDED.name)` 的判断：同一对被合并的写法
+# 在第二次提炼时会再进来一遍，没有它 aliases 会每次重提都长一格（S4 重切、失败重试
+# 都会重提）。它只是「不重复追加」，不改变主名与别名的语义。
+UPSERT_POINT_SQL = """
+    INSERT INTO notebook_knowledge_points AS nkp
+        (id, notebook_id, point_key, name, aliases, created_at)
+    VALUES
+        (:id, :notebook_id, :point_key, :name, '[]'::jsonb, :created_at)
+    ON CONFLICT (notebook_id, point_key) DO UPDATE SET
+        aliases = CASE
+            WHEN nkp.name = EXCLUDED.name THEN nkp.aliases
+            WHEN nkp.aliases @> jsonb_build_array(EXCLUDED.name) THEN nkp.aliases
+            ELSE nkp.aliases || jsonb_build_array(EXCLUDED.name)
+        END
+    RETURNING id, name
+"""
+
+INSERT_EVIDENCE_SQL = """
+    INSERT INTO knowledge_point_evidence (id, point_id, chunk_id, created_at)
+    VALUES (:id, :point_id, :chunk_id, :created_at)
+    ON CONFLICT (point_id, chunk_id) DO NOTHING
+"""
+
+# 共享点的 GC：删掉本笔记本里**一条证据都没有**的点。
+#
+# 必须和写证据在同一个事务、同一把 advisory lock 之内：另一个文件的提炼若正处在
+# 「点已插入、证据还没写」的中间态，这条 DELETE 会把它刚建的点删掉（READ COMMITTED
+# 看不到未提交的行）。锁把这一段串起来之后，这条 SQL 只可能看到完整的结果。
+GC_POINTS_SQL = """
+    DELETE FROM notebook_knowledge_points p
+     WHERE p.notebook_id = :notebook_id
+       AND NOT EXISTS (
+           SELECT 1 FROM knowledge_point_evidence e WHERE e.point_id = p.id
+       )
+"""
+
+
 # ----------------------------------------------------------------------
 # 服务
 # ----------------------------------------------------------------------
 
 
 class FilePointsService:
-    """文件级知识点的读写入口（`ensure_file_points` 是唯一对外的那一个）。"""
+    """笔记本级知识点的读写入口（`ensure_file_points` 是唯一会触发提炼的那一个）。"""
 
     def __init__(self, session_factory=get_session) -> None:
         self._session = session_factory
@@ -370,11 +499,16 @@ class FilePointsService:
     # -- 对外 ---------------------------------------------------------
 
     async def ensure_file_points(
-        self, file_id: str, *, deadline_at: float
-    ) -> list[dict] | None:
-        """拿到这份文件的知识点清单；拿不到返回 `None`（调用方退回抽样）。
+        self, file_id: str, notebook_id: str, *, deadline_at: float
+    ) -> tuple[str, list[str]]:
+        """拿到这份文件在**这本笔记本里**贡献的知识点：`(status, point_ids)`。
 
         `deadline_at` 是**绝对时刻**（`time.monotonic()` 口径），从出题链路一路传下来。
+
+        为什么是两段而不是 `list | None`：旧版用 `None` 表示拿不到、`[]` 表示
+        「提炼成功但没有点」，两个返回值长得太像——调用方只要有一处把 `[]` 当失败，
+        就会为一份已经判过 `empty` 的文件白烧一次模型调用。现在「能不能用」只有一个
+        读法：`status == "ok"`。
 
         分派规则（施工单 §3.1）：
 
@@ -383,58 +517,128 @@ class FilePointsService:
         ==================  ============================================
         `ok` 且有行          直接读，0 次模型调用
         `ok` 但 0 行         异常残留，按 `empty` 处理（不直接当成功）
-        `empty`             直接 `None`（终态，**不重试**）
-        `failed`            `retry_count < 2` 重试，否则 `None`
-        `gave_up`           直接 `None`
-        `no_text_layer`     直接 `None`（终态，不再试）
+        `empty`             直接返回（终态，**不重试**）
+        `failed`            `retry_count < 2` 重试，否则转 `gave_up`
+        `gave_up`           直接返回
+        `no_text_layer`     直接返回（终态，不再试）
         （无记录）           走提炼
         ==================  ============================================
 
         `empty` 不重试的理由：同样的输入、同样的温度，模型第二次回空数组的概率极高，
         重试只是白花钱。它和 `gave_up` 在读侧是同一个结论（拿不到），区别只在
         「为什么」——所以详情页要显示哪一句还得看 `status`。
-
-        为什么 `no_text_layer` 也返回 `None` 而不是空列表：扫描件没有可提炼的文字，
-        调用方要的是「退回抽样」（这条资料的题照出），而空列表会被读成「提炼成功、
-        只是没有点」。`None` 与 `[]` 的区别就是这一层唯一要守住的约定。
         """
         fid = _uuid_or_none(file_id)
-        if fid is None:
-            return None
+        nid = _uuid_or_none(notebook_id)
+        if fid is None or nid is None:
+            return (STATUS_MISSING, [])
 
-        state = await self._load_state(fid)
+        state = await self._load_state(fid, nid)
         if state is not None:
             status = state["status"]
             if status == STATUS_OK:
-                points = await self._load_points(fid)
-                if points:
-                    return points
+                point_ids = await self._load_point_ids(nid, fid)
+                if point_ids:
+                    return (STATUS_OK, point_ids)
                 # `ok` 却说没有行：异常残留（历史 bug / 手工删数据）。按 `empty` 处理，
                 # 不能因为状态写着 ok 就返回空清单冒充成功；顺手把状态改正，否则这行
                 # 以后每次都走一遍「ok 但没行」的分支
-                logger.warning("file_points_ok_without_rows", file_id=str(fid))
+                logger.warning(
+                    "file_points_ok_without_rows",
+                    file_id=str(fid),
+                    notebook_id=str(nid),
+                )
                 await self._write_state(
                     fid,
+                    nid,
                     status=STATUS_EMPTY,
                     batch_total=int(state["batch_total"] or 0),
                     batch_done=int(state["batch_done"] or 0),
                     truncated=bool(state["truncated"]),
+                    fingerprint=state.get("chunks_fingerprint"),
                     error="状态为 ok 但没有任何知识点行（残留）",
                 )
-                return None
+                return (STATUS_EMPTY, [])
             if status in (STATUS_NO_TEXT, STATUS_GAVE_UP, STATUS_EMPTY):
-                return None
+                return (status, [])
 
             if int(state["retry_count"] or 0) >= MAX_RETRIES:
-                # 状态还停在 empty / failed 而次数已用尽：补齐终态，下次不再进这里
+                # 状态还停在 failed 而次数已用尽：补齐终态，下次不再进这里
                 await self._mark_gave_up(
-                    fid, error=state.get("error_message") or "连续失败次数已到上限"
+                    fid,
+                    nid,
+                    error=state.get("error_message") or "连续失败次数已到上限",
+                    fingerprint=state.get("chunks_fingerprint"),
                 )
-                return None
+                return (STATUS_GAVE_UP, [])
 
-        return await self._extract(fid, deadline_at=deadline_at)
+        return await self._extract(fid, nid, deadline_at=deadline_at)
 
-    async def read_points(self, file_id: str) -> dict:
+    async def contributions(
+        self, *, notebook_id: str, file_id: str
+    ) -> list[dict]:
+        """这份文件在**这本笔记本里**贡献了哪些点（施工单 §4 的唯一数据源）。
+
+        每条带「主证据」推导出来的那几列：`chapter` 取该文件内 `MIN(chunk_index)`
+        那一块的 `heading_path`（无结构 PDF 是 NULL，兜底 `未标注` ——
+        `quiz_set_knowledge_points.chapter` 是 NOT NULL，不兜底会在写套卡时 500）。
+
+        只读，不触发提炼：出题链路先 `ensure_file_points`，成功了再来这里取详情；
+        详情页（`read_points`）也走它，用户点开资料时不该开始几十秒的提炼。
+
+        Returns:
+            `[{point_id, point, point_key, chapter, page, section_idx, chunk_id}, ...]`，
+            按文档序（主证据的 `chunk_index`）。
+        """
+        fid = _uuid_or_none(file_id)
+        nid = _uuid_or_none(notebook_id)
+        if fid is None or nid is None:
+            return []
+
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT DISTINCT ON (p.id)
+                               p.id            AS point_id,
+                               p.name          AS point,
+                               p.point_key     AS point_key,
+                               c.id            AS chunk_id,
+                               c.chunk_index   AS chunk_index,
+                               c.heading_path  AS heading_path,
+                               c.page_number   AS page_number,
+                               c.section_idx   AS section_idx
+                          FROM notebook_knowledge_points p
+                          JOIN knowledge_point_evidence e ON e.point_id = p.id
+                          JOIN chunks c ON c.id = e.chunk_id
+                         WHERE p.notebook_id = :notebook_id
+                           AND c.file_id = :file_id
+                         ORDER BY p.id, c.chunk_index, c.id
+                        """
+                    ),
+                    {"notebook_id": nid, "file_id": fid},
+                )
+            ).mappings().all()
+
+        rows = sorted(rows, key=lambda row: (row["chunk_index"], row["point"]))
+        return [
+            {
+                "point_id": str(row["point_id"]),
+                # `file_id` 一并给出：调用方（`_seed_file_points`）要按
+                # 「(点, 文件) 一行」把它写进套卡表，双写的老列里的 file_id 就是它
+                "file_id": str(fid),
+                "point": row["point"],
+                "point_key": row["point_key"],
+                "chapter": (row["heading_path"] or "").strip() or "未标注",
+                "page": row["page_number"],
+                "section_idx": row["section_idx"],
+                "chunk_id": str(row["chunk_id"]),
+            }
+            for row in rows
+        ]
+
+    async def read_points(self, file_id: str, notebook_id: str) -> dict:
         """只读一份文件的清单与状态（详情页折叠区用，绝不触发提炼）。
 
         Returns:
@@ -442,28 +646,33 @@ class FilePointsService:
             没有任何记录时 `status` 是 `missing`——不是 `ok`，也不能装作 0 个点。
         """
         empty = {
-            "status": "missing",
+            "status": STATUS_MISSING,
             "truncated": False,
             "points": [],
             "batch_total": 0,
             "batch_done": 0,
         }
         fid = _uuid_or_none(file_id)
-        if fid is None:
+        nid = _uuid_or_none(notebook_id)
+        if fid is None or nid is None:
             return empty
 
-        state = await self._load_state(fid)
+        state = await self._load_state(fid, nid)
         if state is None:
             return empty
 
         points: list[dict] = []
         status = state["status"]
         if status == STATUS_OK:
-            points = await self._load_points(fid)
+            points = await self.contributions(notebook_id=str(nid), file_id=str(fid))
             if not points:
                 # 与 ensure_file_points 同一口径：ok 但 0 行不是成功
                 status = STATUS_EMPTY
-                logger.warning("file_points_ok_without_rows", file_id=str(fid))
+                logger.warning(
+                    "file_points_ok_without_rows",
+                    file_id=str(fid),
+                    notebook_id=str(nid),
+                )
 
         return {
             "status": status,
@@ -479,31 +688,50 @@ class FilePointsService:
     # -- 提炼 ---------------------------------------------------------
 
     async def _extract(
-        self, file_id: uuid.UUID, *, deadline_at: float
-    ) -> list[dict] | None:
-        """按批提炼一份文件并落库；拿不到返回 `None`。"""
+        self, file_id: uuid.UUID, notebook_id: uuid.UUID, *, deadline_at: float
+    ) -> tuple[str, list[str]]:
+        """按批提炼一份文件并落库；返回 `(status, point_ids)`。
+
+        **提炼在事务外**：整段的模型调用（可能几十秒）不持有任何数据库事务，
+        只在最后落库时开一个短事务（`_store`）。这是 R1 拆掉的坑：一个事务从入口
+        包到 commit、中间夹着多次模型调用，池 20 + 溢出 10，点 20 张卡就能把库抽干。
+        """
         chunks = await self._load_chunks(file_id)
+        fingerprint = await self._fingerprint(file_id)
         if not chunks:
-            # 扫描件（432 页图像型的那种）：没有可用文字块，先走这一步就不再花模型调用
+            # 扫描件（432 页图像型的那种）：没有可用文字块，先走这一步就不再花模型调用。
+            #
+            # **指纹照写**，理由见施工单 §3.4：`no_text_layer` 是终态，但它是
+            # 「这一版分块没有文字」的终态，不是「这份文件永远没有文字」。指纹一存，
+            # S4 补回块之后那一次读写就算得出「文件变了」，终态自然作废。
             await self._write_state(
                 file_id,
+                notebook_id,
                 status=STATUS_NO_TEXT,
                 batch_total=0,
                 batch_done=0,
                 truncated=False,
+                fingerprint=fingerprint,
             )
-            logger.info("file_points_no_text_layer", file_id=str(file_id))
-            return None
+            logger.info(
+                "file_points_no_text_layer",
+                file_id=str(file_id),
+                notebook_id=str(notebook_id),
+                fingerprint=fingerprint,
+            )
+            return (STATUS_NO_TEXT, [])
 
         plan = _plan_batches(chunks)
         # 在途状态：`failed` + batch_total，卡片据此显示「正在整理（1/3）」。
         # 崩在这里也不会留下假的 ok（进程被杀 → 下次出题按 failed 重试）
         await self._write_state(
             file_id,
+            notebook_id,
             status=STATUS_FAILED,
             batch_total=plan.total,
             batch_done=0,
             truncated=plan.truncated,
+            fingerprint=fingerprint,
             error=None,
         )
 
@@ -534,25 +762,29 @@ class FilePointsService:
                     )
                     status = await self._record_failure(
                         file_id,
+                        notebook_id,
                         error=str(exc),
                         batch_total=plan.total,
                         batch_done=done,
                         truncated=plan.truncated,
+                        fingerprint=fingerprint,
                     )
                     if status == STATUS_GAVE_UP:
                         logger.warning(
                             "file_points_gave_up", file_id=str(file_id), batch=batch_no
                         )
-                    return None
+                    return (status, [])
 
                 done += 1
                 if done < plan.total:
                     await self._write_state(
                         file_id,
+                        notebook_id,
                         status=STATUS_FAILED,
                         batch_total=plan.total,
                         batch_done=done,
                         truncated=plan.truncated,
+                        fingerprint=fingerprint,
                         error=None,
                     )
 
@@ -574,21 +806,31 @@ class FilePointsService:
             # 同样输入同样温度，第二次大概率还是空数组，重试只是白花钱
             await self._record_empty(
                 file_id,
+                notebook_id,
                 batch_total=plan.total,
                 batch_done=done,
                 truncated=plan.truncated,
+                fingerprint=fingerprint,
             )
-            return None
+            return (STATUS_EMPTY, [])
 
-        await self._store(file_id, kept, plan=plan, done=done)
+        point_ids = await self._store(
+            file_id,
+            notebook_id,
+            kept,
+            plan=plan,
+            done=done,
+            fingerprint=fingerprint,
+        )
         logger.info(
             "file_points_extracted",
             file_id=str(file_id),
+            notebook_id=str(notebook_id),
             batches=plan.total,
-            points=len(kept),
+            points=len(point_ids),
             truncated=plan.truncated,
         )
-        return await self._load_points(file_id)
+        return (STATUS_OK, point_ids)
 
     async def _extract_batch(
         self,
@@ -656,6 +898,11 @@ class FilePointsService:
         PG 的 `btrim(x)` 默认只去掉空格，`"\\n\\t"` 这种正文它算「有内容」，
         而 Python 的 `strip()` 才算得出「整块都是空白」。两边各判一次就会不一致，
         不一致的表现是：扫描件被判成「有文字」，白烧一次模型调用。
+
+        P1 起「同一件事还有第二个读者」——`_chunk_fingerprint` 里那条
+        `regexp_replace(content, '^\\s+|\\s+$', '', 'g') <> ''`。两条判据必须等价
+        （PG 的 `\\s` 与 Python `strip()` 的空白集合一致），所以那一条也写在注释里
+        交叉指过来：谁要改其中一条，另一条必须跟着改。
         """
         async with self._session() as session:
             rows = (
@@ -677,161 +924,239 @@ class FilePointsService:
             ).mappings().all()
         return [dict(row) for row in rows if (row["content"] or "").strip()]
 
-    async def _load_state(self, file_id: uuid.UUID) -> dict | None:
+    async def _fingerprint(self, file_id: uuid.UUID) -> str:
+        """当前分块指纹（口径在模块级的 `_chunk_fingerprint`，这里只借一个会话）。
+
+        刻意不做方法级实现：写侧、读侧、迁移脚本必须拿到**同一个串**，
+        多一份实现就多一个「每读必重提」的机会。
+        """
+        async with self._session() as session:
+            return await _chunk_fingerprint(session, file_id)
+
+    async def _load_state(
+        self, file_id: uuid.UUID, notebook_id: uuid.UUID
+    ) -> dict | None:
+        """这份资料在**这本笔记本里**的状态行（主键是 `(notebook_id, file_id)`）。
+
+        `chunks_fingerprint` 一起读出来：读侧要拿它和当前块比对，而「读状态」与
+        「读指纹」分成两次查库会让中间那一刻的重切插进来，得到一对不匹配的值。
+        """
         async with self._session() as session:
             row = (
                 await session.execute(
                     text(
                         """
                         SELECT status, extracted_at, batch_total, batch_done,
-                               truncated, retry_count, error_message
-                        FROM file_knowledge_extractions
-                        WHERE file_id = :file_id
+                               truncated, retry_count, chunks_fingerprint,
+                               error_message
+                        FROM notebook_knowledge_extractions
+                        WHERE notebook_id = :notebook_id AND file_id = :file_id
                         """
                     ),
-                    {"file_id": file_id},
+                    {"notebook_id": notebook_id, "file_id": file_id},
                 )
             ).mappings().first()
         return dict(row) if row is not None else None
 
-    async def _load_points(self, file_id: uuid.UUID) -> list[dict]:
-        """按文档序读清单，形状与 `_save_points` 要的一致（可直接复制进套卡表）。"""
+    async def _load_point_ids(
+        self, notebook_id: uuid.UUID, file_id: uuid.UUID
+    ) -> list[str]:
+        """这份文件在本书笔记本里贡献了哪些点（按该文件内主证据的文档序）。
+
+        「贡献」= 有至少一条证据落在这份文件的块上。所以同一本笔记本里由另一份课件
+        贡献的同名点不会出现在这里——这正是「文件只是证据来源」的意思。
+        """
         async with self._session() as session:
             rows = (
                 await session.execute(
                     text(
                         """
-                        SELECT file_id, point, chapter, section_idx, page, order_index
-                        FROM file_knowledge_points
-                        WHERE file_id = :file_id
-                        ORDER BY order_index
+                        SELECT p.id::text       AS point_id,
+                               MIN(c.chunk_index) AS first_index
+                          FROM notebook_knowledge_points p
+                          JOIN knowledge_point_evidence e ON e.point_id = p.id
+                          JOIN chunks c ON c.id = e.chunk_id
+                         WHERE p.notebook_id = :notebook_id
+                           AND c.file_id = :file_id
+                         GROUP BY p.id, p.name
+                         ORDER BY first_index, p.name
                         """
                     ),
-                    {"file_id": file_id},
+                    {"notebook_id": notebook_id, "file_id": file_id},
                 )
-            ).mappings().all()
-        return [
-            {
-                "file_id": str(row["file_id"]),
-                "page": row["page"],
-                "chapter": row["chapter"],
-                "point": row["point"],
-                "section_idx": row["section_idx"],
-            }
-            for row in rows
-        ]
+            ).all()
+        return [str(row[0]) for row in rows]
 
     async def _store(
         self,
         file_id: uuid.UUID,
-        points: list[dict],
+        notebook_id: uuid.UUID,
+        rows: list[dict],
         *,
         plan: BatchPlan,
         done: int,
-    ) -> None:
-        """单事务：先 DELETE 这份文件的行，再按文档序写入，最后更新状态。
+        fingerprint: str,
+    ) -> list[str]:
+        """单事务：换证据 → UPSERT 点 → 写证据 → GC 孤儿点 → 更新状态。
 
-        DELETE 是「重跑连跑两次条目集合一致」的来路：只靠 `ON CONFLICT DO NOTHING`
-        的话，第二次提炼出的一组不同的点会**并集**到第一次上，条目只增不减。
-        `ON CONFLICT` 留着只作并发兜底（两个请求同时首次提炼同一份文件）。
+        五步必须在**同一个事务**里，而且事务开头就按笔记本抢 advisory lock
+        （`pg_advisory_xact_lock(hashtext(notebook_id))`）：
+
+        - 分开提交会出现「证据没了、点还在」的中间态，读侧那一瞬间看到的是空清单
+        - GC 在 READ COMMITTED 下看不到别的未提交事务写的证据。同一笔记本的两份课件
+          同时提炼时（一份共享点），GC 会把另一个事务刚建的点当成「没有证据」删掉。
+          锁只覆盖写库这几毫秒，模型调用早在事务外跑完了
+        - `hashtext` 的碰撞只是让两本笔记本多排一次队，不影响正确性
+
+        为什么要先 DELETE 证据：只靠 `ON CONFLICT DO NOTHING` 的话，第二次提炼出的
+        一组不同的点会**并集**到第一次上，条目只增不减。「重跑两次结果一致」这条
+        性质就是 DELETE 挣来的（`ON CONFLICT` 只作并发兜底）。
+
+        Returns:
+            本文档贡献的 point_id 列表（按主证据的文档序）。
         """
         now = datetime.now(timezone.utc)
+        groups = _group_by_point(rows)
+
         async with self._session() as session:
             await session.execute(
-                text("DELETE FROM file_knowledge_points WHERE file_id = :file_id"),
-                {"file_id": file_id},
+                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+                {"key": str(notebook_id)},
             )
-            for order_index, point in enumerate(points):
-                await session.execute(
-                    text(
-                        """
-                        INSERT INTO file_knowledge_points
-                            (id, file_id, point_key, point, chapter, section_idx, page,
-                             order_index, created_at)
-                        VALUES
-                            (:id, :file_id, :point_key, :point, :chapter, :section_idx,
-                             :page, :order_index, :created_at)
-                        ON CONFLICT (file_id, section_key, point_key) DO NOTHING
-                        """
-                    ),
-                    {
-                        "id": uuid.uuid4(),
-                        "file_id": file_id,
-                        "point_key": point["point_key"],
-                        "point": point["point"],
-                        "chapter": point["chapter"],
-                        "section_idx": point["section_idx"],
-                        "page": point["page"],
-                        "order_index": order_index,
-                        "created_at": now,
-                    },
-                )
+            await session.execute(
+                text(DELETE_EVIDENCE_SQL),
+                {"notebook_id": notebook_id, "file_id": file_id},
+            )
+
+            point_ids: dict[str, uuid.UUID] = {}
+            for group in groups:
+                # 一个键的**每种写法各跑一次** UPSERT：第一次是 INSERT（主名），
+                # 之后每次撞同一行、`EXCLUDED.name` 是不同的写法 → 进 aliases。
+                # 只跑主名的话，同一次提炼里的第二种拼法会静默消失，aliases 永远是空。
+                for name in group.names:
+                    existing = (
+                        await session.execute(
+                            text(UPSERT_POINT_SQL),
+                            {
+                                "id": uuid.uuid4(),
+                                "notebook_id": notebook_id,
+                                "point_key": group.point_key,
+                                "name": name,
+                                "created_at": now,
+                            },
+                        )
+                    ).mappings().first()
+                    point_ids[group.point_key] = existing["id"]
+                    if existing["name"] != name:
+                        # 施工单 §7.1 的「留痕」：合并被接受，但必须能在日志里查到
+                        # 「哪个文件的哪种写法被并进了哪个主名」
+                        logger.info(
+                            "knowledge_point_merged",
+                            notebook_id=str(notebook_id),
+                            file_id=str(file_id),
+                            point_key=group.point_key,
+                            kept=existing["name"],
+                            merged=name,
+                        )
+
+            for group in groups:
+                for chunk_id in group.chunk_ids:
+                    await session.execute(
+                        text(INSERT_EVIDENCE_SQL),
+                        {
+                            "id": uuid.uuid4(),
+                            "point_id": point_ids[group.point_key],
+                            "chunk_id": chunk_id,
+                            "created_at": now,
+                        },
+                    )
+
+            await session.execute(
+                text(GC_POINTS_SQL), {"notebook_id": notebook_id}
+            )
+
             await session.execute(
                 text(
                     """
-                    INSERT INTO file_knowledge_extractions AS e
-                        (file_id, status, extracted_at, batch_total, batch_done,
-                         truncated, retry_count, error_message)
+                    INSERT INTO notebook_knowledge_extractions
+                        (notebook_id, file_id, status, extracted_at, batch_total,
+                         batch_done, truncated, retry_count, chunks_fingerprint,
+                         error_message)
                     VALUES
-                        (:file_id, :status, :extracted_at, :batch_total, :batch_done,
-                         :truncated, 0, NULL)
-                    ON CONFLICT (file_id) DO UPDATE SET
+                        (:notebook_id, :file_id, :status, :extracted_at, :batch_total,
+                         :batch_done, :truncated, 0, :fingerprint, NULL)
+                    ON CONFLICT (notebook_id, file_id) DO UPDATE SET
                         status = EXCLUDED.status,
                         extracted_at = EXCLUDED.extracted_at,
                         batch_total = EXCLUDED.batch_total,
                         batch_done = EXCLUDED.batch_done,
                         truncated = EXCLUDED.truncated,
                         retry_count = 0,
+                        chunks_fingerprint = EXCLUDED.chunks_fingerprint,
                         error_message = NULL
                     """
                 ),
                 {
+                    "notebook_id": notebook_id,
                     "file_id": file_id,
                     "status": STATUS_OK,
                     "extracted_at": now,
                     "batch_total": plan.total,
                     "batch_done": done,
                     "truncated": plan.truncated,
+                    "fingerprint": fingerprint,
                 },
             )
             await session.commit()
 
+        return [str(point_ids[group.point_key]) for group in groups]
+
     async def _write_state(
         self,
         file_id: uuid.UUID,
+        notebook_id: uuid.UUID,
         *,
         status: str,
         batch_total: int,
         batch_done: int,
         truncated: bool,
+        fingerprint: str | None,
         error: str | None = None,
     ) -> None:
-        """覆盖写法（不动 `retry_count`）：进度、终态、废弃态都走它。"""
+        """覆盖写法（不动 `retry_count`）：进度、终态、废弃态都走它。
+
+        每次写都带上指纹。少了它，一行「状态已定但指纹是 NULL」会让读侧每次都判
+        「文件变了」→ 每读必重提，而且不报错：表现只是「怎么又慢了一次」。
+        """
         async with self._session() as session:
             await session.execute(
                 text(
                     """
-                    INSERT INTO file_knowledge_extractions
-                        (file_id, status, extracted_at, batch_total, batch_done,
-                         truncated, retry_count, error_message)
+                    INSERT INTO notebook_knowledge_extractions
+                        (notebook_id, file_id, status, extracted_at, batch_total,
+                         batch_done, truncated, retry_count, chunks_fingerprint,
+                         error_message)
                     VALUES
-                        (:file_id, :status, NULL, :batch_total, :batch_done,
-                         :truncated, 0, :error_message)
-                    ON CONFLICT (file_id) DO UPDATE SET
+                        (:notebook_id, :file_id, :status, NULL, :batch_total,
+                         :batch_done, :truncated, 0, :fingerprint, :error_message)
+                    ON CONFLICT (notebook_id, file_id) DO UPDATE SET
                         status = EXCLUDED.status,
                         extracted_at = NULL,
                         batch_total = EXCLUDED.batch_total,
                         batch_done = EXCLUDED.batch_done,
                         truncated = EXCLUDED.truncated,
+                        chunks_fingerprint = EXCLUDED.chunks_fingerprint,
                         error_message = EXCLUDED.error_message
                     """
                 ),
                 {
+                    "notebook_id": notebook_id,
                     "file_id": file_id,
                     "status": status,
                     "batch_total": batch_total,
                     "batch_done": batch_done,
                     "truncated": truncated,
+                    "fingerprint": fingerprint,
                     "error_message": error,
                 },
             )
@@ -840,11 +1165,13 @@ class FilePointsService:
     async def _record_failure(
         self,
         file_id: uuid.UUID,
+        notebook_id: uuid.UUID,
         *,
         error: str,
         batch_total: int,
         batch_done: int,
         truncated: bool,
+        fingerprint: str | None,
     ) -> str:
         """一次失败：`retry_count += 1`，到 `MAX_RETRIES` 转 `gave_up`。
 
@@ -854,20 +1181,24 @@ class FilePointsService:
         """
         return await self._bump_retry(
             file_id,
+            notebook_id,
             status=STATUS_FAILED,
             error=error,
             batch_total=batch_total,
             batch_done=batch_done,
             truncated=truncated,
+            fingerprint=fingerprint,
         )
 
     async def _record_empty(
         self,
         file_id: uuid.UUID,
+        notebook_id: uuid.UUID,
         *,
         batch_total: int,
         batch_done: int,
         truncated: bool,
+        fingerprint: str | None,
     ) -> None:
         """提炼成功但 0 个点：写 `empty`，**不写 ok、也不加 `retry_count`**。
 
@@ -875,26 +1206,30 @@ class FilePointsService:
         内容没有可提炼的概念）。把它算进失败次数，会让一份「两次都是空」的文件变成
         `gave_up`，而 `gave_up` 在界面上说的是「连续两次没整理成功」——那是在撒谎。
 
-        `empty` 本身是终态：读侧直接返回 `None`，不再自动重试。
+        `empty` 本身是终态：读侧在指纹一致时直接返回，不再自动重试。
         """
         await self._write_state(
             file_id,
+            notebook_id,
             status=STATUS_EMPTY,
             batch_total=batch_total,
             batch_done=batch_done,
             truncated=truncated,
+            fingerprint=fingerprint,
             error="模型没有提炼出任何知识点",
         )
 
     async def _bump_retry(
         self,
         file_id: uuid.UUID,
+        notebook_id: uuid.UUID,
         *,
         status: str,
         error: str | None,
         batch_total: int,
         batch_done: int,
         truncated: bool,
+        fingerprint: str | None,
     ) -> str:
         """失败与空清单共用的那一步：次数 +1，然后按次数决定要不要转 `gave_up`。
 
@@ -905,42 +1240,48 @@ class FilePointsService:
             await session.execute(
                 text(
                     """
-                    INSERT INTO file_knowledge_extractions
-                        (file_id, status, extracted_at, batch_total, batch_done,
-                         truncated, retry_count, error_message)
+                    INSERT INTO notebook_knowledge_extractions
+                        (notebook_id, file_id, status, extracted_at, batch_total,
+                         batch_done, truncated, retry_count, chunks_fingerprint,
+                         error_message)
                     VALUES
-                        (:file_id, :status, NULL, :batch_total, :batch_done,
-                         :truncated, 1, :error_message)
-                    ON CONFLICT (file_id) DO UPDATE SET
+                        (:notebook_id, :file_id, :status, NULL, :batch_total,
+                         :batch_done, :truncated, 1, :fingerprint, :error_message)
+                    ON CONFLICT (notebook_id, file_id) DO UPDATE SET
                         status = EXCLUDED.status,
                         extracted_at = NULL,
                         batch_total = EXCLUDED.batch_total,
                         batch_done = EXCLUDED.batch_done,
                         truncated = EXCLUDED.truncated,
-                        retry_count = file_knowledge_extractions.retry_count + 1,
+                        retry_count = notebook_knowledge_extractions.retry_count + 1,
+                        chunks_fingerprint = EXCLUDED.chunks_fingerprint,
                         error_message = EXCLUDED.error_message
                     """
                 ),
                 {
+                    "notebook_id": notebook_id,
                     "file_id": file_id,
                     "status": status,
                     "batch_total": batch_total,
                     "batch_done": batch_done,
                     "truncated": truncated,
+                    "fingerprint": fingerprint,
                     "error_message": error,
                 },
             )
             await session.execute(
                 text(
                     """
-                    UPDATE file_knowledge_extractions
+                    UPDATE notebook_knowledge_extractions
                        SET status = :gave_up
-                     WHERE file_id = :file_id
+                     WHERE notebook_id = :notebook_id
+                       AND file_id = :file_id
                        AND retry_count >= :max_retries
                     """
                 ),
                 {
                     "gave_up": STATUS_GAVE_UP,
+                    "notebook_id": notebook_id,
                     "file_id": file_id,
                     "max_retries": MAX_RETRIES,
                 },
@@ -948,29 +1289,45 @@ class FilePointsService:
             final = (
                 await session.execute(
                     text(
-                        "SELECT status FROM file_knowledge_extractions"
-                        " WHERE file_id = :file_id"
+                        "SELECT status FROM notebook_knowledge_extractions"
+                        " WHERE notebook_id = :notebook_id AND file_id = :file_id"
                     ),
-                    {"file_id": file_id},
+                    {"notebook_id": notebook_id, "file_id": file_id},
                 )
             ).scalar()
             await session.commit()
         return str(final)
 
-    async def _mark_gave_up(self, file_id: uuid.UUID, *, error: str) -> None:
+    async def _mark_gave_up(
+        self,
+        file_id: uuid.UUID,
+        notebook_id: uuid.UUID,
+        *,
+        error: str,
+        fingerprint: str | None,
+    ) -> None:
         """把已经用尽次数的行补齐终态（幂等：重复调用写同一个值）。"""
         async with self._session() as session:
             await session.execute(
                 text(
                     """
-                    UPDATE file_knowledge_extractions
+                    UPDATE notebook_knowledge_extractions
                        SET status = :gave_up,
                            extracted_at = NULL,
+                           chunks_fingerprint = COALESCE(
+                               chunks_fingerprint, :fingerprint
+                           ),
                            error_message = COALESCE(error_message, :error)
-                     WHERE file_id = :file_id
+                     WHERE notebook_id = :notebook_id AND file_id = :file_id
                     """
                 ),
-                {"gave_up": STATUS_GAVE_UP, "file_id": file_id, "error": error},
+                {
+                    "gave_up": STATUS_GAVE_UP,
+                    "notebook_id": notebook_id,
+                    "file_id": file_id,
+                    "fingerprint": fingerprint,
+                    "error": error,
+                },
             )
             await session.commit()
 
