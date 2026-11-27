@@ -96,6 +96,13 @@ class RenameQuizSetRequest(BaseModel):
     title: str
 
 
+class QuizSetExamSplit(BaseModel):
+    """「正在整理试卷（done/total）」的两个数：已读完的页 / 这份卷的总页数。"""
+
+    done: int
+    total: int
+
+
 class QuizSetItem(BaseModel):
     """套卡实体（规格 §2.1 的字段，卡片渲染用）。"""
 
@@ -117,6 +124,9 @@ class QuizSetItem(BaseModel):
     # 出题用的资料 id（Q2 §5）：卡片按它查「这份资料的清单是不是正在现场提炼」，
     # 有进度就把「已生成 0/5」换成「正在整理这份资料的知识点（1/3）」
     source_file_ids: list[str] = []
+    # 试卷还在切题时的进度（P2 §7）：`{"done": 2, "total": 4}` → 卡片显示
+    # 「正在整理试卷（2/4）」。没在切题时是 null（那时卡片该说「已生成 x/y」）
+    exam_split: QuizSetExamSplit | None = None
 
 
 class QuizSetListResponse(BaseModel):
@@ -160,6 +170,13 @@ class QuizSetQuizItem(BaseModel):
     explanation: str | None = None
     latest_attempt: QuizSetLatestAttempt | None = None
     knowledge_point_id: str | None = None
+    # 出处的三级回退（P2 §7）：标签 → join 题目 → source_pages 的页码。
+    # `source_question_label` 是写时抄下来的「第 3 题（第 2 问）」，重切删掉那一行
+    # 之后它还在；按页出题的题没有它，退回页码。
+    source_question_label: str | None = None
+    # 页码可以含 null：DOCX 没有页，`source_pages` 与 `source_chunk_ids` 一样按证据
+    # 下标一一对应、不做过滤（过滤会让后面的页码整体错位）
+    source_pages: list[int | None] = []
 
 
 class QuizSetKnowledgePointItem(BaseModel):

@@ -59,6 +59,7 @@ from exceptions import (
     ValidationError,
 )
 from services.answer_text import normalize_answer, normalize_question
+from services.exam_split_service import EXAM_LAYOUT_BY_QUESTION, ExamSplitService
 from services.quiz_set_service import LeaseLost
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet, QuizSetKnowledgePoint
@@ -342,6 +343,10 @@ def _evidence_items(evidence: list[dict] | None) -> list[dict]:
     契约是 ingestion.search() 的行：text / doc_title / page_number / file_id，
     抽样行还多一个 chunk_id。真实检索行里正文列叫 content，所以两个键都接；
     其余字段按原样取，缺就是 None。
+
+    `question_label` 是试卷按题出题时那一题的标签（「第 3 题（第 2 问）」）：它有两个
+    用处——prompt 的题材提示（`_render_topic_hint`）与 `quizzes.source_question_label`
+    的抄写。其它来源的片段没有这个键，取到 None 就是「不是按题出的」。
     """
     items: list[dict] = []
     for row in evidence or []:
@@ -352,6 +357,7 @@ def _evidence_items(evidence: list[dict] | None) -> list[dict]:
                 "page_number": row.get("page_number"),
                 "file_id": row.get("file_id"),
                 "chunk_id": row.get("chunk_id"),
+                "question_label": row.get("question_label"),
             }
         )
     return items
@@ -478,15 +484,21 @@ def _render_topic_hint(
 ) -> str:
     """开头那句「生成一道 … 的 ?? 题目」里的 ??。
 
-    优先级：知识点所在章节 → 调用方给的方向 → 「课件片段」（有片段没知识点，
-    即降级路径）→ 兜底的「数据库系统」（凭常识出题）。
+    优先级：按题出的试卷 → 按页出的试卷 → 知识点所在章节 → 调用方给的方向 →
+    「课件片段」（有片段没知识点，即降级路径）→ 兜底的「数据库系统」（凭常识出题）。
 
     有片段时绝不能落回「数据库系统」：真实链路上就是这样给编译原理的课件出了一道
     「关系数据库中主键约束」的题。
     """
-    # 试卷先判：它的知识点 chapter 固定「未标注」（§4.2），落到下面那支会写成
-    # 「课件」，而 prompt 里另一个模型会照抄成「生成一道 课件 题目」
+    # 试卷先判，且**按路径分支**（P2 §6.3）：按题出题时引用是「第 3 题（第 2 问）」，
+    # 按页出题还是「第 N 页」。两条路都落不到下面那支（试卷没有 chapter）。
     if source == "past_exam":
+        label = next(
+            (item["question_label"] for item in items if item.get("question_label")),
+            None,
+        )
+        if label:
+            return f"试卷{label}"
         page = next(
             (item["page_number"] for item in items if item["page_number"] is not None),
             None,
@@ -689,6 +701,20 @@ def _page_from_raw(value: object) -> int | None:
         return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
+
+
+def question_label(number: int, sub_number: int) -> str:
+    """试卷的题 → 引用文案「第 3 题（第 2 问）」（P2 §3.6）。
+
+    这不是展示层的小事：`quizzes.exam_question_id` 是 `ON DELETE SET NULL`，重切删旧题
+    之后那个指针就没了。标签在写题行时**抄下来**，所以「引用第 3 题」不会变成「（未知）」
+    ——与 `source_pages` / `source_chunk_ids` 拷贝而不是 join 是同一个理由。
+
+    长度上限 20（列宽）：`第 12 题（第 12 问）` 是 15 个字。
+    """
+    if sub_number:
+        return f"第 {number} 题（第 {sub_number} 问）"
+    return f"第 {number} 题"
 
 
 def _normalize_points(
@@ -1182,6 +1208,12 @@ class QuizGenerationService:
         from services.file_points_service import STATUS_OK as FILE_POINTS_OK
 
         self._file_points = FilePointsService(session_factory=session_factory)
+        # 试卷切题：只用来「出题兜底时补切」与读布局（懒切限量在服务自己里）
+        self._exam_split = ExamSplitService(session_factory=session_factory)
+        # 闭集分类：按题出题前把「这卷的题」对齐「这本笔记本的点」（P2 §5）
+        from services.exam_classify_service import ExamClassifyService
+
+        self._exam_classify = ExamClassifyService(session_factory=session_factory)
         # `ensure_file_points` 的「可用」只有一个读法（`status == "ok"`）。存成实例
         # 属性而不是每次拿字符串比：这个字符串在服务层是常量，在这条链路上出现两次
         # 以上，抄错一次就是「永远拿不到清单」的静默降级。
@@ -1790,21 +1822,16 @@ class QuizGenerationService:
         )
 
         if source == "past_exam":
-            units = await self._exam_units(
-                notebook_id=notebook_id, user_id=user_id, file_ids=file_ids
+            return await self._prepare_from_exams(
+                set_id=set_id,
+                notebook_id=notebook_id,
+                user_id=user_id,
+                file_ids=file_ids,
+                count=count,
+                topic=topic,
+                source=source,
+                deadline_at=budget,
             )
-            if units:
-                return await self._prepare_from_units(
-                    set_id=set_id,
-                    notebook_id=notebook_id,
-                    user_id=user_id,
-                    file_ids=file_ids,
-                    units=units,
-                    count=count,
-                    topic=topic,
-                    mode="exam",
-                    source=source,
-                )
         else:
             sections = await self.list_sections(file_ids=file_ids)
             if sections:
@@ -1828,6 +1855,151 @@ class QuizGenerationService:
             topic=topic,
             mode="material",
         )
+
+    # ------------------------------------------------------------------
+    # 试卷：按题 / 按页两条路径，各出 sources 再拼（P2 §6.1）
+    # ------------------------------------------------------------------
+
+    async def _prepare_from_exams(
+        self,
+        *,
+        set_id: str,
+        notebook_id: str,
+        user_id: str,
+        file_ids: list[str],
+        count: int,
+        topic: str | None,
+        source: str,
+        deadline_at: float,
+    ) -> dict:
+        """试卷出题：先补切未切的卷，再**按文件**分派到题目路径 / 页路径。
+
+        为什么要分派而不是全走一条路：切得出题的卷应该按题出（引用是「第 3 题」），
+        切不动的卷只能按页（引用退到页码）。同一套题里两份卷可能各走一条路，所以两边
+        各出一份 sources，按可用单元数的比例分配名额，拼起来截到 `count`。
+
+        名额的算法有一处有意的不对称：题目路径没填满的名额**回流**给页路径。比例只是
+        起点，最终要的是「凑够 count 道」，而回流不会让任何一边超配。
+        """
+        # ① 懒切：每次最多 2 份未切的卷，用剩余预算的一半（§4.1）
+        await self._exam_split.ensure_split_for_quiz(
+            file_ids=file_ids, deadline_at=deadline_at
+        )
+        layouts = await self._exam_layouts(file_ids)
+        by_question = [
+            file_id
+            for file_id in file_ids
+            if layouts.get(str(file_id)) == EXAM_LAYOUT_BY_QUESTION
+        ]
+        by_page = [file_id for file_id in file_ids if file_id not in by_question]
+
+        sources: list[dict] = []
+        notes: list[str] = []
+
+        page_units: list[dict] = []
+        if by_page:
+            page_units = await self._exam_units(
+                notebook_id=notebook_id, user_id=user_id, file_ids=by_page
+            )
+
+        if by_question:
+            # ② 闭集分类（P2 §5）：这道题考的是这本笔记本里的哪个**已有点**。放在这里
+            # 是唯一知道「哪些卷按题出」的地方；两个指纹都一致时它零调用返回
+            await self._exam_classify.ensure_classified(
+                notebook_id=notebook_id,
+                file_ids=by_question,
+                deadline_at=deadline_at,
+            )
+            count_q = await self._question_share(
+                by_question, page_units=len(page_units), count=count
+            )
+            prepared = await self._prepare_from_questions(
+                set_id=set_id,
+                notebook_id=notebook_id,
+                file_ids=by_question,
+                count=count_q,
+            )
+            sources.extend(prepared["sources"])
+            if prepared.get("note"):
+                notes.append(prepared["note"])
+
+        if page_units:
+            # 题目路径没填满的名额回流给页路径（每边至少 1 由上面的分配保证）
+            count_p = max(count - len(sources), 0)
+            if count_p:
+                prepared = await self._prepare_from_units(
+                    set_id=set_id,
+                    notebook_id=notebook_id,
+                    user_id=user_id,
+                    file_ids=by_page,
+                    units=page_units,
+                    count=count_p,
+                    topic=topic,
+                    mode="exam",
+                    source=source,
+                )
+                sources.extend(prepared["sources"])
+                if prepared.get("note"):
+                    notes.append(prepared["note"])
+
+        if not sources:
+            # 两边都没出到东西：说不出「为什么」就是一句最差的结果
+            notes.append("这份试卷既切不出题、也没有可出题的页")
+
+        return {
+            "sources": sources[:count],
+            "note": "；".join(dict.fromkeys(notes)) or None,
+        }
+
+    async def _question_share(
+        self, file_ids: list[str], *, page_units: int, count: int
+    ) -> int:
+        """题目路径分几道：按两边可用单元数比例，每边至少 1（§6.1）。
+
+        可用单元数在题目侧是「这卷有多少道题」——比「有多少个有证据的点」更稳：
+        分类还没跑的时候那个数是 0，会让「按题出题」永远拿不到名额。
+        """
+        if count <= 1 or page_units <= 0:
+            return count
+        questions = await self._question_count(file_ids)
+        if questions <= 0:
+            return 1
+        share = round(count * questions / (questions + page_units))
+        # 每边至少 1，且不能把另一边的名额吃光
+        return min(max(share, 1), count - 1)
+
+    async def _question_count(self, file_ids: list[str]) -> int:
+        if not file_ids:
+            return 0
+        async with self._session() as session:
+            return int(
+                (
+                    await session.execute(
+                        text(
+                            "SELECT count(*) FROM exam_questions "
+                            "WHERE file_id = ANY(CAST(:file_ids AS uuid[]))"
+                        ),
+                        {"file_ids": list(file_ids)},
+                    )
+                ).scalar()
+                or 0
+            )
+
+    async def _exam_layouts(self, file_ids: list[str]) -> dict[str, str | None]:
+        """这批文件的切题布局（不在库里的文件不会出现在结果里）。"""
+        if not file_ids:
+            return {}
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT id::text AS file_id, exam_layout FROM files "
+                        "WHERE id = ANY(CAST(:file_ids AS uuid[]))"
+                    ),
+                    {"file_ids": list(file_ids)},
+                )
+            ).mappings().all()
+        return {row["file_id"]: row["exam_layout"] for row in rows}
 
     async def _seed_file_points(
         self,
@@ -2047,6 +2219,258 @@ class QuizGenerationService:
             "note": None,
         }
 
+    # ------------------------------------------------------------------
+    # 2.6 按题出题（P2 §6.2）：卷子切得出题时走这条，不再按页提炼考点
+    # ------------------------------------------------------------------
+
+    async def _prepare_from_questions(
+        self,
+        *,
+        set_id: str,
+        notebook_id: str,
+        file_ids: list[str],
+        count: int,
+    ) -> dict:
+        """按题出题：把笔记本里的点搬进套卡，筛「有试卷证据」的点，一点一题。
+
+        与按页那条路的区别不只是粒度：**这条路不提炼任何知识点、不调模型**（除了后面
+        真正的出题调用）。试卷不再自己造点——它对齐的是课件提炼出来的那一套（§0）。
+
+        Returns:
+            `{"sources": [...], "note": ...}`，每个 source 除知识点与证据外还带
+            `exam_question_id` / `source_question_label`（要一路传到 quizzes 行上）。
+        """
+        await self._seed_points_from_material(
+            set_id=set_id, notebook_id=notebook_id
+        )
+        points = await self._load_points(set_id)
+        by_point = await self._questions_by_point(
+            notebook_id=notebook_id, file_ids=file_ids
+        )
+        eligible = [
+            point
+            for point in points
+            if str(point.get("point_id") or "") in by_point
+        ]
+        if not eligible:
+            logger.warning(
+                "quiz_exam_questions_unclassified",
+                set_id=str(set_id),
+                files=len(file_ids),
+                points=len(points),
+            )
+            return {"sources": [], "note": "试卷的题还没对上笔记本里的知识点"}
+
+        used = await self._point_usage(set_id)
+        plan = _plan_quiz_sources(eligible, used, count)
+
+        # ④ 规划内去重**必须用内存集合**：整个计划在 prepare 里一次算完，`quizzes` 行是
+        # 之后一道一道插的，规划期内 `NOT EXISTS (SELECT 1 FROM quizzes …)` 永远为真，
+        # 同一道题会被出两次（§6.2）
+        seen = await self._used_exam_questions(set_id)
+
+        sources: list[dict] = []
+        for point in plan:
+            candidates = [
+                question
+                for question in by_point.get(str(point.get("point_id") or ""), [])
+                if question["id"] not in seen
+            ]
+            if not candidates:
+                continue
+            question = candidates[0]
+            seen.add(question["id"])
+            sources.append(
+                {
+                    "knowledge_point": point,
+                    "evidence": [
+                        {
+                            "content": question["stem"],
+                            "page_number": question["page_from"],
+                            "file_id": question["file_id"],
+                            "doc_title": question["doc_title"],
+                            "chunk_id": None,
+                            "question_label": question["label"],
+                        }
+                    ],
+                    "exam_question_id": question["id"],
+                    "source_question_label": question["label"],
+                }
+            )
+
+        note = None
+        if len(sources) < count:
+            note = (
+                f"试卷里只有 {len(sources)} 道题对上了知识点"
+                f"（每个知识点最多 {MAX_QUIZZES_PER_POINT} 题），本次只出 "
+                f"{len(sources)} 道"
+            )
+            logger.warning(
+                "quiz_exam_questions_shortfall",
+                set_id=str(set_id),
+                planned=len(sources),
+                requested=count,
+                points=len(eligible),
+            )
+        return {"sources": sources, "note": note}
+
+    async def _seed_points_from_material(
+        self, *, set_id: str, notebook_id: str
+    ) -> int:
+        """把笔记本级知识点**只读**搬进这张套卡的知识点表（P2 §6.4）。
+
+        为什么是「搬运」而不是放开 `_seed_file_points` 的 `source != "material"` 早退：
+        `ensure_file_points` 不看 category，放开后每份试卷会被按批提炼、写进**同一个**
+        笔记本池子——「试卷不造点」当场破，而且用卷子自己提炼的点给卷子的题分类，是
+        自己解释自己。
+
+        三条 SQL 细节都不能省：
+
+        - `ORDER BY p.id, c.chunk_index, c.id`：不然「取哪一行证据」是实现相关的，
+          每次跑可能挑到不同证据行，`page` / `section_idx` 就漂
+        - `chapter` 兜底 `未标注`：`quiz_set_knowledge_points.chapter` 是 NOT NULL，
+          无结构 PDF 的 `heading_path` 是 NULL，不兜底写套卡直接 500
+        - `f.category <> 'exam'` + `JOIN chunks`（INNER）：题目证据行的 `chunk_id` 是空，
+          两个条件各挡一层，同时把「卷子自己的证据」排除在外
+
+        Returns:
+            这次新搬进来几行（已经有的一行不动）。
+        """
+        existing = {
+            str(point["point_id"])
+            for point in await self._load_points(set_id)
+            if point.get("point_id")
+        }
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT DISTINCT ON (p.id)
+                               p.id   AS point_id,
+                               p.name AS point,
+                               c.file_id,
+                               c.page_number,
+                               c.section_idx,
+                               COALESCE(NULLIF(btrim(c.heading_path), ''), '未标注')
+                                      AS heading_path
+                          FROM notebook_knowledge_points p
+                          JOIN knowledge_point_evidence e ON e.point_id = p.id
+                          JOIN chunks c ON c.id = e.chunk_id
+                          JOIN files f ON f.id = c.file_id AND f.category <> 'exam'
+                         WHERE p.notebook_id = :notebook_id
+                         ORDER BY p.id, c.chunk_index, c.id
+                        """
+                    ),
+                    {"notebook_id": uuid.UUID(str(notebook_id))},
+                )
+            ).mappings().all()
+
+        fresh = [
+            {
+                "file_id": str(row["file_id"]),
+                "page": row["page_number"],
+                "chapter": row["heading_path"],
+                "point": row["point"],
+                "section_idx": row["section_idx"],
+                "point_id": str(row["point_id"]),
+            }
+            for row in rows
+            if str(row["point_id"]) not in existing
+        ]
+        if not fresh:
+            return 0
+        await self._save_points(set_id, fresh)
+        logger.info(
+            "quiz_exam_points_copied", set_id=str(set_id), points=len(fresh)
+        )
+        return len(fresh)
+
+    async def _questions_by_point(
+        self, *, notebook_id: str, file_ids: list[str]
+    ) -> dict[str, list[dict]]:
+        """这批卷的题按「笔记本级知识点」分组（分类的结果就是这个映射）。
+
+        一道题可以挂多个点（§5.2 的 points 是数组），所以这里按 (题, 点) 展开再分组：
+        同一个点下面每道题只出现一次，题与点的对应关系由 `knowledge_point_evidence`
+        唯一决定。
+        """
+        if not file_ids:
+            return {}
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT q.id::text          AS id,
+                               q.file_id::text     AS file_id,
+                               q.number            AS number,
+                               q.sub_number        AS sub_number,
+                               q.stem              AS stem,
+                               q.page_from         AS page_from,
+                               e.point_id::text    AS point_id,
+                               COALESCE(nf.display_name, f.original_filename)
+                                                   AS doc_title
+                          FROM exam_questions q
+                          JOIN files f ON f.id = q.file_id
+                          LEFT JOIN notebook_files nf
+                            ON nf.file_id = q.file_id
+                           AND nf.notebook_id = :notebook_id
+                          JOIN knowledge_point_evidence e ON e.exam_question_id = q.id
+                         WHERE q.file_id = ANY(CAST(:file_ids AS uuid[]))
+                         ORDER BY q.file_id, q.number, q.sub_number
+                        """
+                    ),
+                    {
+                        "notebook_id": uuid.UUID(str(notebook_id)),
+                        "file_ids": list(file_ids),
+                    },
+                )
+            ).mappings().all()
+
+        grouped: dict[str, list[dict]] = {}
+        seen: set[tuple[str, str]] = set()
+        for row in rows:
+            key = (row["point_id"], row["id"])
+            if key in seen:
+                continue
+            seen.add(key)
+            grouped.setdefault(row["point_id"], []).append(
+                {
+                    "id": row["id"],
+                    "file_id": row["file_id"],
+                    "number": row["number"],
+                    "sub_number": row["sub_number"],
+                    "stem": row["stem"],
+                    "page_from": row["page_from"],
+                    "doc_title": row["doc_title"],
+                    "label": question_label(row["number"], row["sub_number"]),
+                }
+            )
+        return grouped
+
+    async def _used_exam_questions(self, set_id: str) -> set[str]:
+        """这套卡已经用过哪些题（补缺额时不能再出同一道）。
+
+        只在**进入规划之前**读一次：规划是内存里的计划，`quizzes` 行是之后才插的，
+        所以循环里再查库拿不到规划内刚选过的题（§6.2 ④）。
+        """
+        try:
+            sid = uuid.UUID(str(set_id))
+        except (ValueError, AttributeError, TypeError):
+            return set()
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        "SELECT exam_question_id::text AS question_id FROM quizzes "
+                        "WHERE set_id = :set_id AND exam_question_id IS NOT NULL"
+                    ),
+                    {"set_id": sid},
+                )
+            ).scalars().all()
+        return {row for row in rows if row}
+
     async def _exam_units(
         self, *, notebook_id: str, user_id: str, file_ids: list[str]
     ) -> list[dict]:
@@ -2229,7 +2653,7 @@ class QuizGenerationService:
                 await session.execute(
                     text(
                         """
-                        SELECT id, file_id, page, chapter, point, section_idx
+                        SELECT id, file_id, page, chapter, point, section_idx, point_id
                         FROM quiz_set_knowledge_points
                         WHERE set_id = :set_id
                         ORDER BY created_at, id
@@ -2246,6 +2670,9 @@ class QuizGenerationService:
                 "chapter": row["chapter"],
                 "point": row["point"],
                 "section_idx": row["section_idx"],
+                # 笔记本级那一行（P1 双写的另一半）。按题出题要靠它去查「这道题考的是
+                # 哪个点」，老行这里是 None（P2 之前没有这道桥）
+                "point_id": str(row["point_id"]) if row["point_id"] else None,
             }
             for row in rows
         ]
@@ -2332,6 +2759,8 @@ class QuizGenerationService:
         source: str = "material",
         blocked_question: str | None = None,
         duplicate_retries: int = 1,
+        exam_question_id: str | None = None,
+        source_question_label: str | None = None,
         *,
         slot: int,
         lease_token: int,
@@ -2367,6 +2796,10 @@ class QuizGenerationService:
             avoid_questions: 这套里已经出过的题干，prompt 里用来防重复
             blocked_question: 上一版撞了重复的那道题干（重问时作为「换考法」的靶子）
             duplicate_retries: 撞重复后还能重问几次（默认 1：只重问一次）
+            exam_question_id: 这道题出自试卷的哪一道题（P2 §6.3）。按页出题与课件出题
+                都不传它，NULL 就是「不是按题出的」
+            source_question_label: 写时抄下的「第 3 题（第 2 问）」。与 `exam_question_id`
+                必须一起给：指针会被 `ON DELETE SET NULL` 清掉，标签不会
             slot: 这道题写进套卡的哪一位（`0 … requested_count-1`）
             lease_token: 这次认领的令牌；写入被它挡住说明卡已经不归我了
 
@@ -2452,6 +2885,8 @@ class QuizGenerationService:
                     explanation=generated.get("explanation"),
                     evidence=evidence,
                     knowledge_point=knowledge_point,
+                    exam_question_id=exam_question_id,
+                    source_question_label=source_question_label,
                 )
                 if quiz is None:
                     # 这个位置已经有题了：这一位算完成，不再重试（重试只会再撞一次）
@@ -2576,6 +3011,8 @@ class QuizGenerationService:
         explanation: str | None = None,
         evidence: list[dict] | None = None,
         knowledge_point: dict | None = None,
+        exam_question_id: str | None = None,
+        source_question_label: str | None = None,
     ) -> dict | None:
         """把这一道题写进套卡的第 `slot` 位（自己开一个短事务）。
 
@@ -2646,6 +3083,8 @@ class QuizGenerationService:
             source_pages=source_pages,
             source_file_id=_optional_uuid(source_file_id),
             knowledge_point_id=_optional_uuid(point_id),
+            exam_question_id=_optional_uuid(exam_question_id),
+            source_question_label=source_question_label,
         )
 
         # 一条语句两件事：租约条件（我**现在**还有没有资格为这张卡写产物）与
@@ -2662,13 +3101,15 @@ class QuizGenerationService:
             INSERT INTO quizzes (
                 id, set_id, slot, question, correct_answer, options, explanation,
                 created_at, updated_at, source_chunk_ids, source_pages,
-                source_file_id, knowledge_point_id
+                source_file_id, knowledge_point_id,
+                exam_question_id, source_question_label
             )
             SELECT :id, :set_id, :slot, :question, :correct_answer,
                    CAST(:options AS jsonb), :explanation,
                    :created_at, :updated_at,
                    CAST(:source_chunk_ids AS jsonb), CAST(:source_pages AS jsonb),
-                   :source_file_id, :knowledge_point_id
+                   :source_file_id, :knowledge_point_id,
+                   :exam_question_id, :source_question_label
               FROM quiz_sets s
              WHERE s.id = :set_id
                AND s.status = 'running'
@@ -2692,6 +3133,8 @@ class QuizGenerationService:
             "source_pages": _json_or_none(source_pages),
             "source_file_id": quiz.source_file_id,
             "knowledge_point_id": quiz.knowledge_point_id,
+            "exam_question_id": quiz.exam_question_id,
+            "source_question_label": quiz.source_question_label,
             "lease_token": int(lease_token),
         }
 
@@ -2814,6 +3257,11 @@ def _quiz_row(quiz: Quiz) -> dict:
         "knowledge_point_id": (
             str(quiz.knowledge_point_id) if quiz.knowledge_point_id else None
         ),
+        # 按题出题的出处（P2 §6.3）：worker 的日志与「这道题来自哪一道题」都读它
+        "exam_question_id": (
+            str(quiz.exam_question_id) if quiz.exam_question_id else None
+        ),
+        "source_question_label": quiz.source_question_label,
     }
 
 

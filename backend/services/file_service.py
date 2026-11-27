@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError
 
 from exceptions import NotFoundException, ValidationError
 from parsers.ingestion import FileIngestionService
+from services.exam_split_service import schedule_split as schedule_exam_split
 from services.file_points_service import FilePointsService
 from services.file_store import (
     FILE_STORE_DIR,
@@ -164,6 +165,16 @@ class FileService:
 
         await self._attach_file(notebook_id, file_id, safe_name)
         await self._touch_notebook(notebook_id)
+
+        if category == "exam" and not deduped:
+            # 上传成功后后台切题（P2 §4.1）：不阻塞上传响应，失败也只落日志。
+            #
+            # 两个「不排期」的情形都是刻意的：
+            # - 视觉没配（`schedule_split` 自己返回 None）：最常见的部署形态，排一个必然
+            #   什么都不写的任务只是噪音
+            # - 命中内容寻址（`deduped`）：同一份卷第二次上传不落盘、不解析，也就不会
+            #   重切；「存量卷还没切」由出题那条兜底路径负责（每次最多 2 份）
+            schedule_exam_split(str(file_id), session_factory=self._session)
 
         return {
             "file_id": str(file_id),

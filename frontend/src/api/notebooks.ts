@@ -38,6 +38,17 @@ export interface NotebookFile {
   added_at: string
   /** 是否参与本笔记本检索；停用不等于删除 */
   is_enabled?: boolean
+  /**
+   * 试卷怎么导入的（P2 §7）：`null` = 还没切（出题时补切）、`by_question` = 已按题
+   * 导入、`by_page` = 按页导入。课件恒为 null。
+   */
+  exam_layout?: 'by_question' | 'by_page' | null
+  /** 切出/导入的单元数：按题导入时报题数，按页导入时报页数 */
+  exam_question_count?: number
+  exam_page_count?: number
+  /** 这本笔记本里这卷的分类结果（未归类比例高时详情页给一行提示） */
+  exam_classified_count?: number
+  exam_unclassified_count?: number
 }
 
 /** 单个笔记本详情（含文件列表） */
