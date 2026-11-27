@@ -51,8 +51,8 @@
 
 ## 数字
 
-- 后端：默认 `pytest` **442 passed / ~14s**；`-m integration` **203 passed / ~57s**（全绿，无已知 flake）
-- 前端：40 文件 / **337 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
+- 后端：默认 `pytest` **456 passed / ~15s**；`-m integration` **236 passed / ~69s**（全绿，无已知 flake）
+- 前端：43 文件 / **366 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
 - 浏览器用例：
   - `frontend/e2e/quiz-history-verify.mjs` 13 项（做题历史页）
   - `frontend/e2e/quiz-sets-verify.mjs` 29 项（试题集，契约 mock 验全部卡片分支 + 刷新后仍是已答）
