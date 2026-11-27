@@ -1,205 +1,239 @@
-# P1 施工单：知识点升到笔记本级
+# P1 施工单：知识点升到笔记本级（v2，按 GLM 评审重写）
 
-> 2026-11-27。上游决策：`docs/plan-q-side.md` 之后的三轮讨论（探针 `docs/probe-exam-split.md`）。
-> 迁移编号：**026**（024 判卷口径、025 文件级知识点）。
+> 2026-11-27。迁移编号 **026**。
+> v2 相对 v1 的改动集中在五处：证据表外键、幂等顺序、读者清单、重提链路、验收对象。
 
 ---
 
 ## 0. 一句话
 
-**知识点从"文件所有"改成"笔记本所有"。** 文件只是知识点的**证据来源**之一，不再拥有知识点。
+**知识点从"文件所有"改成"笔记本所有"；文件只是证据来源。**
 
 ---
 
-## 1. 现在是什么样（要改掉的）
+## 1. 现状与病灶
 
-| | 现状 |
-|---|---|
-| 知识点归属 | `file_knowledge_points(file_id, point_key, ...)` —— 一份文件一套 |
-| 后果 1 | 两份课件都讲"进程调度" → 两条记录，互不相认 |
-| 后果 2 | 出题只能按文件出，勾 3 份课件就是 3 套独立的点 |
-| 后果 3 | 试卷没有知识点（它不落点），两边无法对齐 |
-| 提炼状态 | `file_knowledge_extractions(file_id)` —— 只有文件维度 |
+| | 现状 | 后果 |
+|---|---|---|
+| 知识点归属 | `file_knowledge_points(file_id, ...)` | 两份课件讲同一概念 → 两条，互不相认 |
+| 出题 | 按文件出，勾 3 份就是 3 套独立的点 | 无法跨文件覆盖 |
+| 试卷 | 不落点 | 两边无法对齐（P2 才处理） |
+| 提炼状态 | `file_knowledge_extractions(file_id)` | 同一文件在两本笔记本里会串 |
 
 ---
 
-## 2. 目标数据模型
+## 2. 数据模型
 
-### 2.1 新表 `notebook_knowledge_points`（知识点本体）
+### 2.1 新表 `notebook_knowledge_points`
 
 ```
-id            uuid    PK
-notebook_id   uuid    NOT NULL  → notebooks(id) ON DELETE CASCADE
-point_key     varchar(200) NOT NULL   -- 归一化名，判重键
-name          varchar(200) NOT NULL   -- 原始名，展示用
-first_seen_at timestamptz NOT NULL
+id            uuid PK
+notebook_id   uuid NOT NULL → notebooks(id) ON DELETE CASCADE
+point_key     varchar(200) NOT NULL   -- 归一化名（复用现有 _point_key）
+name          varchar(200) NOT NULL   -- 首次出现的原始写法
+aliases       jsonb NOT NULL DEFAULT '[]'  -- 被合并进来的其他写法
 created_at    timestamptz NOT NULL
 UNIQUE (notebook_id, point_key)
+INDEX (notebook_id)
 ```
 
-**为什么 `name` 和 `point_key` 两个**：判重靠归一化（去空白标点、全角转半角、小写），展示要保留原始写法。归一化函数**复用** `services/answer_text.py` 的内核，新增 `normalize_point_name`（只做归一化，不剥题号）。
+**`aliases` 是 v2 新增**：合并时把其他写法记进去（`["ReAct", "ReAct 范式"]`），界面上可以显示"也叫……"。
 
-### 2.2 新表 `knowledge_point_evidence`（这个点在哪出现过）
+### 2.2 新表 `knowledge_point_evidence`（P1 只存课件证据）
 
 ```
-id                uuid   PK
-point_id          uuid   NOT NULL → notebook_knowledge_points(id) ON DELETE CASCADE
-chunk_id          uuid   NULL     → chunks(id) ON DELETE CASCADE
-exam_question_id  uuid   NULL     → exam_questions(id) ON DELETE CASCADE   -- P2 才有值
-created_at        timestamptz NOT NULL
-CHECK (chunk_id IS NOT NULL) <> (exam_question_id IS NOT NULL)
+id          uuid PK
+point_id    uuid NOT NULL → notebook_knowledge_points(id) ON DELETE CASCADE
+chunk_id    uuid NOT NULL → chunks(id) ON DELETE CASCADE
+created_at  timestamptz NOT NULL
 UNIQUE (point_id, chunk_id)
-UNIQUE (point_id, exam_question_id)
+INDEX (chunk_id)          -- §3.2 按 chunk_id 删证据要走它；PG 外键列不自动建索引
 ```
 
-**硬约束**：一条证据**恰好**指向一个块**或**一道题。
+**v2 的关键改动：P1 不建 `exam_question_id`。**
 
-**注意 `chunk_id` 的级联删除**：S4 老数据重切会删旧块 → 证据跟着消失 → 点变孤儿。这不是 bug，是维护任务本来要处理的事（见 §7.3）。
+原因：`exam_questions` 表要 P2 才建，现在写外键迁移直接报 `relation does not exist`。P2 再加列、加 FK、加 `CHECK (chunk_id IS NOT NULL) <> (exam_question_id IS NOT NULL)`。
+
+P1 期间"一条证据恰好指向一个块"由 `chunk_id NOT NULL` 保证。
 
 ### 2.3 改造 `file_knowledge_extractions` → `notebook_knowledge_extractions`
 
-**主键从 `file_id` 变成 `(notebook_id, file_id)`**，其余列沿用 025 的：
-
 ```
-notebook_id   uuid  NOT NULL
-file_id       uuid  NOT NULL
-status        varchar(16)   -- ok / empty / no_text_layer / failed / gave_up
-batch_total   smallint
-batch_done    smallint
-truncated     boolean
-retry_count   smallint
-extracted_at  timestamptz
-error_message text
 PRIMARY KEY (notebook_id, file_id)
+status           varchar(16)   -- ok / empty / no_text_layer / failed / gave_up
+batch_total      smallint
+batch_done       smallint
+truncated        boolean
+retry_count      smallint
+chunks_fingerprint varchar(80)  -- v2 新增：提炼时的块快照，见 §3.4
+extracted_at     timestamptz
+error_message    text
 ```
 
-**为什么必须带笔记本**：同一份文件在「编译原理」和「期末复习」两本笔记本里要各提炼一次，只用 `file_id` 记状态会串。提炼结果的块版本（判断"块被重切过要重提"）用 `files.chunker_version` 比对，不新增列。
+**`chunks_fingerprint` 为什么必须有**：v1 说"用 `files.chunker_version` 比对"，但**没有记下提炼时的版本**就没有另一边可比。fingerprint = `chunker_version + 块数 + 最大 chunk_index` 的短哈希；读侧发现与当前块不一致 → 判定"块被重切过"，重提。这直接修掉 S4 之后"永久不再提炼"的死路。
 
-### 2.4 `quiz_set_knowledge_points` 瘦身
+### 2.4 `quiz_set_knowledge_points` 瘦身（只加不删）
 
 ```
-现在：set_id, file_id, page, section_idx, chapter, point, created_at
-改成：set_id, point_id（→ notebook_knowledge_points）, created_at
+新增：point_id uuid NULL → notebook_knowledge_points(id)
+保留：file_id / page / section_idx / chapter / point（老列，本单不删）
 ```
 
-- `quizzes.knowledge_point_id` 的外键**不动**，仍指向这张表
-- 名字、页码、节号、章节**全部从 `point_id` + 证据推导**，不再存副本
+**双写期规则（必须写进代码注释）**：
 
-### 2.5 删表
+- 新写入：只填 `point_id`，老列留 NULL
+- 老行：`point_id IS NULL`，读侧**回退读老列**
+- `quizzes.knowledge_point_id` 外键不动
 
-`DROP TABLE file_knowledge_points`（数据先搬到新表，见 §6）。
+**读者清单（v2 新增，逐条要改）**：
+
+| 读者 | 位置 | 改法 |
+|---|---|---|
+| `_load_points` | `quiz_generation_service.py`（出题计划读点） | 读 `point_id`，JOIN 证据取节 |
+| `_section_usage` | 同上，按节统计已用 | `point_id` 为空时回退老 `section_idx` |
+| `_weak_sections` | 同上，薄弱节聚合 | 同上；**不回退会让薄弱节统计静默归零** |
+| `_knowledge_points` | `quiz_set_service.py`，详情接口 | 从证据推导 chapter/page，为空回退老列 |
+| `scripts/q1_acceptance_a6.py` | 验收脚本 | 同步 |
+| `test_quiz_q1_acceptance.py` | 两处断言 | 同步 |
 
 ---
 
-## 3. 提炼流程（改哪几处）
+## 3. 提炼流程
 
-### 3.1 入口
-
-`services/file_points_service.py` 改造：
-
-- `ensure_file_points(file_id, notebook_id, *, deadline_at)` —— 参数加笔记本
-- 读 `notebook_knowledge_extractions(notebook_id, file_id)`
-- 写：先写 `notebook_knowledge_points`（同名合并），再写 `knowledge_point_evidence`
-- **不再返回"点清单"**，改返回 `(status, points)`，其中 points 是本文件贡献的点 id
-
-### 3.2 幂等（重跑同一份文件）
+### 3.1 入口签名
 
 ```
-单事务内：
-  1. DELETE FROM knowledge_point_evidence
+ensure_file_points(file_id, notebook_id, *, deadline_at) -> (status, point_ids)
+```
+
+**沿用现有并行 gather**（不改成"逐个"）。
+
+### 3.2 幂等（v2 重写：提炼在事务外）
+
+```
+① 事务外：读块、分批、逐批调模型 → 得到 [{point_name, chunk_id}]
+   （每批数十秒，绝不能持锁跨事务）
+② 单个事务内原子完成：
+     DELETE FROM knowledge_point_evidence
        WHERE chunk_id IN (SELECT id FROM chunks WHERE file_id=:f)
-  2. 重新提炼 → INSERT 点（ON CONFLICT (notebook_id, point_key) DO NOTHING）
-  3. INSERT 证据（ON CONFLICT DO NOTHING）
-  4. GC：DELETE FROM notebook_knowledge_points
-         WHERE notebook_id=:n AND id NOT IN (SELECT point_id FROM knowledge_point_evidence)
-  5. 更新 notebook_knowledge_extractions
+     UPSERT 点（ON CONFLICT (notebook_id, point_key) DO NOTHING；
+                 已存在时把新写法 append 进 aliases）
+     INSERT 证据（ON CONFLICT DO NOTHING）
+     GC：DELETE 点 WHERE notebook_id=:n AND id NOT IN (SELECT point_id FROM evidence)
+     UPDATE 状态行（status / 进度 / fingerprint）
 ```
 
-**第 4 步是新增的**：点没有证据就删。否则重跑之后旧点会永远留在库里。
-
-### 3.3 出题时怎么读
-
-`prepare_quiz_sources` 的三条路径（有节 / 无节 / 试卷）改成：
+**为什么必须这样**（GLM 指出的丢点窗口）：
 
 ```
-① 对选中文件逐个 ensure_file_points(notebook_id, file_id)
-② 汇总这批文件贡献的点 → 这些是"本次可考的点"
-③ 按节配额时：从证据里取 chunk.section_idx（一个点可能有多块，取第一节）
-④ 复制进 quiz_set_knowledge_points（只写 set_id + point_id）
+v1 写法 = 单事务里"先删证据 → 再调模型"
+  ├─ 真单事务：模型调用期间持锁数十秒（现有代码明确拆掉的坑）
+  └─ 拆开事务：DELETE 先提交 → 提炼超时 → 这份文件的证据全没了
+                → 下一次别的文件成功跑，GC 就把这个点删掉
+                → 一次瞬时失败 = 永久丢点
 ```
 
-**必须保留的现有行为**（不许改）：
+### 3.3 出题取节（v2 改：点属于它**所有**证据所在的节）
 
-- 勾选校验的五重条件（属于本笔记本、已启用、类型匹配、有向量、题型合法）
-- 免勾选时用该笔记本该来源下全部可用文件
-- 按节等距、每节 ≤2 题、每点 ≤2 题
-- 拿不到知识点 → 退回按套抽样提炼（老路径）
+```
+v1：一个点取第一节
+v2：一个点属于它全部证据所在的节集合（band 集合）
+```
+
+原因：v1 会把跨节点的 band 钉死在最早那节，靠后的节池变薄 → 触发 `quiz_sources_shortfall`；更糟的是 `_prepare_from_units` 的 `missing` 判据会把"节里没点"当成"没提炼过"，对那些节**再跑一遍抽样提炼**，白烧调用。
+
+**展示用的"主证据"单独定一条确定性规则**：`MIN(chunk_index)` 的那个块，只给详情页，不参与配额。
+
+### 3.4 重提链路（v2 新增）
+
+读侧判定顺序：
+
+```
+状态行不存在                    → 提炼
+status = no_text_layer / gave_up → 返回 None（终态）
+status = failed / empty          → retry_count < 2 时重提
+status = ok                      → 比对 chunks_fingerprint：
+                                    一致   → 直接用
+                                    不一致 → 重提（块被重切过）
+status = ok 但证据行数为 0        → 判定为"块被换掉了"，重提（不是 empty）
+```
+
+最后两条是 v2 修的：v1 会把"ok 但没证据"写成 `empty` 终态，S4 之后这份文件就永久不再提炼。
 
 ---
 
-## 4. 接口变化
+## 4. 接口
 
 `GET /api/notebooks/{id}/files/{file_id}/knowledge-points`
 
-- 语义改成：**这份文件贡献了哪些知识点**（通过证据反查）
-- 响应字段不变（`point` / `chapter` / `page`），`chapter` 从证据块的 `heading_path` 取
-- 新增 `shared: true|false`：这个点是否也被本笔记本其他文件贡献（用户能看出"这是公共概念"）
+- 语义：**这份文件贡献了哪些点**
+- 字段：`point` / `chapter` / `page` / **`shared`**（这个点是否也被本笔记本其他文件贡献）
+- 老行（无证据可推）回退读老列
 
 ---
 
 ## 5. 迁移 026
 
-按顺序（全部在 `backend/migrations/026_notebook_knowledge_points.py`，可重复执行）：
+文件：`backend/migrations/026_notebook_knowledge_points.py`
 
-1. 建 `notebook_knowledge_points`
-2. 建 `knowledge_point_evidence`
-3. **数据搬运**：对每个已有的 `file_knowledge_points` 行
-   - 找到它所属文件的每个所属笔记本（`notebook_files`）
-   - 按 `normalize_point_name(point)` 合并进 `notebook_knowledge_points`
-   - 用它的 `(file_id, section_idx, page)` 找回那个块（`chunks`），写证据
-   - **找不到块的（老数据可能没有）** → 跳过并计数，记日志，不阻断迁移
-4. 建 `notebook_knowledge_extractions`，从 `file_knowledge_extractions` 按"文件所属笔记本"展开复制
-5. `quiz_set_knowledge_points`：加 `point_id` 列，回填（老行按 `set_id + 归一化名字` 匹配新点），再考虑删旧列（**本单只加不删**，删列留到下一单）
-6. `DROP TABLE file_knowledge_points`
+1. 建两张新表
+2. 建 `notebook_knowledge_extractions`（新形状），从旧表按"文件所属笔记本"展开复制
+3. **数据搬运**（点与证据同事务成对建）：
+   - 每个旧 `file_knowledge_points` 行 → 找它所属文件的每个笔记本
+   - `normalize` 后 UPSERT 点（已存在则 append alias）
+   - 用 `(file_id, section_idx, page)` 找回块 → 建证据
+   - **找不到块 → 整行不建**（点也不建），计数并记日志
+4. `quiz_set_knowledge_points` 加 `point_id` 列并回填（按 `set_id + 归一化名字` 匹配）；匹配不上留 NULL
+5. `DROP TABLE file_knowledge_points`、`DROP TABLE file_knowledge_extractions`
+6. 全部包 `to_regclass` 守卫（旧表已不存在时跳过），可重复执行
+7. **新库路径**：走 `create_all`，没有旧表，第 3–5 步全部跳过
 
-**回填的可对账数字**（验收要用）：迁移前 `file_knowledge_points` 的行数、迁移后新点的行数、证据行数、跳过的行数。
+**备份**：`backend/.backups/026/`（gitignore），导出 `file_knowledge_points` 与 `file_knowledge_extractions` 两份 JSON。**不放 `docs/`**（那是代码树，不该有运行时数据）。
 
----
-
-## 6. 验收
-
-| # | 用例 | 断言 |
-|---|---|---|
-| 1 | 两份课件都含"进程调度" | 笔记本里**只有 1 条**；证据 **2 条**，指向两个不同文件 |
-| 2 | 出题勾选这两份课件 | 题目能跨文件取材（`source_file_ids` 有两个） |
-| 3 | 同一文件在两本笔记本 | 两本各有一份点；状态表两行 |
-| 4 | 重跑提炼 | 点集合与证据集合**不变**（幂等）；无孤儿点 |
-| 5 | 点失去所有证据 | 被 GC 删掉（构造：删块后重跑） |
-| 6 | 迁移 | 行数对账：搬运行数 = 新证据行数；跳过行数有日志 |
-| 7 | 不回归 | 两套测试全绿（456 / 236）；前端 366 |
-| 8 | **改前红** | 现有"两份课件同名概念"用例在改前是 2 条 → 改后 1 条 |
+**对账（验收要用）**：搬运前行数 / 新点数 / 证据行数 / 跳过的整行数。
 
 ---
 
-## 7. 风险与回滚
+## 6. 验收（v2 重写）
 
-### 7.1 主要风险
+| # | 用例 | 断言 | 改前 |
+|---|---|---|---|
+| 1 | 两份课件含同一概念 | 笔记本里 **1 条**，证据 **2 条**，`aliases` 有记录 | 2 条（红） |
+| 2 | 勾两份课件出题 | `quizzes.source_chunk_ids` **跨两个文件的块**（不是看 `source_file_ids`——那是用户勾了什么，断言输入等于没证） | — |
+| 3 | 同一文件在两本笔记本 | 两本各一份点；状态表两行 | — |
+| 4 | 重跑提炼 | 点集与证据集不变；无孤儿点 | — |
+| 5 | **共享点 GC** | 点被文件A、B共享 → A 重提后不再含它、B 仍含 → **点必须活** | — |
+| 6 | **S4 重提链路** | 删掉块再读 → 判定为需要重提（不是 `empty` 终态） | 现在永久不再提炼（红） |
+| 7 | 双写期老行 | `point_id IS NULL` 的老套卡，详情仍能显示章节/页码 | — |
+| 8 | 新库 | 空库跑 `create_all` + 026，形状正确、无报错 | — |
+| 9 | 迁移对账 | 搬运行数 = 证据行数；跳过数有日志 | — |
+| 10 | 不回归 | 两套测试全绿（**不写具体数字**，本单会重写几个测试文件） | — |
+
+---
+
+## 7. 风险与裁决
+
+### 7.1 同形不同义：**接受合并，但留痕**（v2 明示裁决）
+
+`React`（前端框架）与 `ReAct`（agent 范式）归一化后都是 `react`，在笔记本内会合并。
+
+025 的旧设计把 `section_idx` 放进唯一键来回避这件事（并有测试钉着）。v2 的裁决：
+
+- **接受合并**，理由：笔记本内同名归一化即视为同一概念；拆开需要"消歧维度"，而提炼时没有可靠维度可给
+- **留痕**：`aliases` 记录被合并的写法，`knowledge_point_merged` 日志记录两侧原名与来源文件
+- **重写** `test_file_points_service.py:513` 那条测试：它钉的是"跨节不合并"，在笔记本级已不适用；改成"跨文件合并 + aliases 有两条 + 日志有记录"
+
+### 7.2 其它风险
 
 | 风险 | 处置 |
 |---|---|
-| 迁移丢数据 | 迁移前把 `file_knowledge_points` 整表导出到 `docs/migration-026-backup/`（JSON），并给出恢复脚本 |
-| 点被过度合并（跨课程同名） | 唯一范围限在笔记本内；不同笔记本不合并 |
-| 出题取节变慢 | 证据 → 块的 JOIN 加索引 `(point_id)`；实测要点 |
-| `quiz_set_knowledge_points` 双写期 | 本单加列不删列，新旧并存一版；读路径只读新列 |
-
-### 7.2 回滚
-
-- 迁移可逆脚本 `026_rollback.py`：重建 `file_knowledge_points` 并从备份恢复
-- 代码回滚：本单改动集中在 `file_points_service` / `prepare_quiz_sources`，revert 即可
+| 迁移丢数据 | 备份到 `backend/.backups/026/` + 回滚脚本（旧 DDL 逐列复刻，含 `section_key` 生成列） |
+| 详情接口推导变慢 | 一次 LATERAL/DISTINCT ON 联查，几百行毫秒级；实现后实测一次并记录 |
+| 薄弱节静默归零 | §2.4 读者清单逐条改，`point_id IS NULL` 回退老列 |
 
 ### 7.3 与 S4 的关系
 
-S4 重切会删旧块 → 证据级联删除。**S4 之后必须对受影响的笔记本重跑提炼**，否则点会变孤儿。这条写进 S4 的施工单，不在本单实现。
+S4 删块 → 证据级联清空 → `chunks_fingerprint` 不一致 → **自动重提**。这条链路本单已保证，S4 不再需要特殊处理。
 
 ---
 
@@ -207,19 +241,18 @@ S4 重切会删旧块 → 证据级联删除。**S4 之后必须对受影响的�
 
 | 提交 | 内容 |
 |---|---|
-| c1 | 迁移 026（两张新表 + 状态表改造）+ 备份导出 |
-| c2 | `normalize_point_name` + 服务层改成写笔记本级 |
-| c3 | 出题读新表（三条路径）+ 复制进套卡 |
-| c4 | 接口语义切换（贡献视图 + `shared`） |
+| c1 | 迁移 026（两张表 + 状态表改造 + 备份） |
+| c2 | 复用 `_point_key`；服务层写笔记本级（事务外提炼 + 原子换证据 + GC） |
+| c3 | 出题三条路径读新表；`point_id` 双写；`_section_usage` / `_weak_sections` 回退 |
+| c4 | 接口贡献视图 + `shared` |
 | c5 | 数据搬运与对账脚本 |
-| c6 | 取证：两份课件同名点合并、跨文件取材、幂等 |
+| c6 | 取证：跨文件合并、共享点 GC、S4 重提、aliases |
 
 ---
 
 ## 9. 不做
 
-- 试卷题库（P2）
-- 试卷标知识点（P2）
+- 试卷题库与试卷标点（P2）
 - 问答按勾选资料限定（P3）
 - 判分改序号（P4）
 - 删除 `quiz_set_knowledge_points` 的旧列（下一单）
