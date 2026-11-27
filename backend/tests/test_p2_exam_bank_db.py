@@ -26,7 +26,13 @@ import pytest
 from sqlalchemy import CheckConstraint, UniqueConstraint, text
 from sqlalchemy.exc import IntegrityError
 
-from notebook_test_utils import fetch_all, make_db, requires_db, unique_user
+from notebook_test_utils import (
+    cleanup_user,
+    fetch_all,
+    make_db,
+    requires_db,
+    unique_user,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -132,48 +138,76 @@ async def _seed_chunk(db, file_id) -> uuid.UUID:
 
 @requires_db
 @pytest.mark.asyncio
-async def test_migration_028_is_idempotent():
-    """#21：连跑两次都成功，第二次一张表都不建。"""
+async def test_migration_028_is_idempotent(monkeypatch):
+    """#21：连跑两次都成功，第二次一张表都不建。
+
+    第二次必须**在已经有「题目证据行」的库上**跑通：那类行 `chunk_id` 是空的，而
+    「chunk_id 为空即脏数据」这条前置断言只在 028 之前成立。把它写成无条件校验，
+    重跑会直接 `RuntimeError`——「可重复执行」当场破。
+    """
     migration = _load_migration()
+    user = unique_user("t_p2_m21")
 
     async with make_db() as db:
-        await migration.apply(session_factory=db)
-        second = await migration.apply(session_factory=db)
+        try:
+            seeded = await _seed_exam_with_question(db, user)
+            async with db() as session:
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO knowledge_point_evidence
+                            (id, point_id, chunk_id, exam_question_id, created_at)
+                        VALUES (:id, :point_id, NULL, :question_id,
+                                now() AT TIME ZONE 'UTC')
+                        """
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "point_id": seeded["point_id"],
+                        "question_id": seeded["question_id"],
+                    },
+                )
+                await session.commit()
 
-        assert second.tables == [], f"第二次仍建了表：{second.tables}"
-        assert second.evidence_without_chunk == 0
+            await migration.apply(session_factory=db)
+            second = await migration.apply(session_factory=db)
 
-        tables = await fetch_all(
-            db,
-            """
-            SELECT table_name FROM information_schema.tables
-             WHERE table_name IN ('exam_questions', 'exam_page_extractions',
-                                  'exam_classifications')
-            """,
-        )
-        assert {row["table_name"] for row in tables} == {
-            "exam_questions",
-            "exam_page_extractions",
-            "exam_classifications",
-        }
+            assert second.tables == [], f"第二次仍建了表：{second.tables}"
+            assert second.evidence_without_chunk >= 1, "题目证据行被当成脏数据了"
 
-        columns = await fetch_all(
-            db,
-            """
-            SELECT table_name, column_name FROM information_schema.columns
-             WHERE (table_name = 'files' AND column_name = 'exam_layout')
-                OR (table_name = 'quizzes' AND column_name IN
-                    ('exam_question_id', 'source_question_label'))
-                OR (table_name = 'knowledge_point_evidence'
-                    AND column_name = 'exam_question_id')
-            """,
-        )
-        assert {(row["table_name"], row["column_name"]) for row in columns} == {
-            ("files", "exam_layout"),
-            ("quizzes", "exam_question_id"),
-            ("quizzes", "source_question_label"),
-            ("knowledge_point_evidence", "exam_question_id"),
-        }
+            tables = await fetch_all(
+                db,
+                """
+                SELECT table_name FROM information_schema.tables
+                 WHERE table_name IN ('exam_questions', 'exam_page_extractions',
+                                      'exam_classifications')
+                """,
+            )
+            assert {row["table_name"] for row in tables} == {
+                "exam_questions",
+                "exam_page_extractions",
+                "exam_classifications",
+            }
+
+            columns = await fetch_all(
+                db,
+                """
+                SELECT table_name, column_name FROM information_schema.columns
+                 WHERE (table_name = 'files' AND column_name = 'exam_layout')
+                    OR (table_name = 'quizzes' AND column_name IN
+                        ('exam_question_id', 'source_question_label'))
+                    OR (table_name = 'knowledge_point_evidence'
+                        AND column_name = 'exam_question_id')
+                """,
+            )
+            assert {(row["table_name"], row["column_name"]) for row in columns} == {
+                ("files", "exam_layout"),
+                ("quizzes", "exam_question_id"),
+                ("quizzes", "source_question_label"),
+                ("knowledge_point_evidence", "exam_question_id"),
+            }
+        finally:
+            await cleanup_user(db, user)
 
 
 @requires_db
@@ -204,26 +238,29 @@ async def test_one_target_check_rejects_null_and_double():
                 )
                 await session.commit()
 
-        # 两列都空：这个点从哪来解释不了
-        with pytest.raises(IntegrityError, match="one_target"):
-            await _insert(None, None, seeded["point_id"])
+        try:
+            # 两列都空：这个点从哪来解释不了
+            with pytest.raises(IntegrityError, match="one_target"):
+                await _insert(None, None, seeded["point_id"])
 
-        # 两列都有值：两个来源被合成一行，删一个目标会连带删另一个的证据
-        chunk_id = await _seed_chunk(db, seeded["file_id"])
-        with pytest.raises(IntegrityError, match="one_target"):
-            await _insert(chunk_id, seeded["question_id"], seeded["point_id"])
+            # 两列都有值：两个来源被合成一行，删一个目标会连带删另一个的证据
+            chunk_id = await _seed_chunk(db, seeded["file_id"])
+            with pytest.raises(IntegrityError, match="one_target"):
+                await _insert(chunk_id, seeded["question_id"], seeded["point_id"])
 
-        # 只有题目：合法（这正是 P2 新增的那条路）
-        await _insert(None, seeded["question_id"], seeded["point_id"])
-        stored = await fetch_all(
-            db,
-            "SELECT chunk_id, exam_question_id FROM knowledge_point_evidence "
-            "WHERE point_id = :point_id",
-            {"point_id": seeded["point_id"]},
-        )
-        assert len(stored) == 1
-        assert stored[0]["chunk_id"] is None
-        assert stored[0]["exam_question_id"] == seeded["question_id"]
+            # 只有题目：合法（这正是 P2 新增的那条路）
+            await _insert(None, seeded["question_id"], seeded["point_id"])
+            stored = await fetch_all(
+                db,
+                "SELECT chunk_id, exam_question_id FROM knowledge_point_evidence "
+                "WHERE point_id = :point_id",
+                {"point_id": seeded["point_id"]},
+            )
+            assert len(stored) == 1
+            assert stored[0]["chunk_id"] is None
+            assert stored[0]["exam_question_id"] == seeded["question_id"]
+        finally:
+            await cleanup_user(db, user)
 
 
 @requires_db
@@ -233,21 +270,24 @@ async def test_sub_number_zero_prevents_duplicate_questions():
     user = unique_user("t_p2_sub0")
     async with make_db() as db:
         seeded = await _seed_exam_with_question(db, user)
-        with pytest.raises(IntegrityError, match="uq_exam_questions_file_number_sub"):
-            async with db() as session:
-                await session.execute(
-                    text(
-                        """
-                        INSERT INTO exam_questions
-                            (id, file_id, number, label, sub_number, stem,
-                             page_from, page_to, created_at)
-                        VALUES (:id, :file_id, 3, '三、', 2, '重复题', 1, 1,
-                                now() AT TIME ZONE 'UTC')
-                        """
-                    ),
-                    {"id": uuid.uuid4(), "file_id": seeded["file_id"]},
-                )
-                await session.commit()
+        try:
+            with pytest.raises(IntegrityError, match="uq_exam_questions_file_number_sub"):
+                async with db() as session:
+                    await session.execute(
+                        text(
+                            """
+                            INSERT INTO exam_questions
+                                (id, file_id, number, label, sub_number, stem,
+                                 page_from, page_to, created_at)
+                            VALUES (:id, :file_id, 3, '三、', 2, '重复题', 1, 1,
+                                    now() AT TIME ZONE 'UTC')
+                            """
+                        ),
+                        {"id": uuid.uuid4(), "file_id": seeded["file_id"]},
+                    )
+                    await session.commit()
+        finally:
+            await cleanup_user(db, user)
 
 
 @requires_db

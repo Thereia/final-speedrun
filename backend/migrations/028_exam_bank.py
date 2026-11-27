@@ -249,7 +249,14 @@ async def apply(session_factory=get_session) -> MigrationReport:
     report = MigrationReport(executed=True)
 
     async with session_factory() as session:
-        # 0. 前置断言：脏行存在时 CHECK 会 23514 并锁表，先自己说清楚
+        # 0. 前置断言：脏行存在时 CHECK 会 23514 并锁表，先自己说清楚。
+        #
+        # **只在 `exam_question_id` 还不存在的库上校验**：这条列一旦加上，「`chunk_id`
+        # 为空」就是题目证据行的正常形状（题在页上、不在块里），再把它当脏数据会让
+        # 重跑本脚本直接失败——而那正是「可重复执行」的反面。
+        column_added = await _column_exists(
+            session, EVIDENCE_TABLE, "exam_question_id"
+        )
         if await _table_exists(session, EVIDENCE_TABLE):
             report.evidence_without_chunk = int(
                 (
@@ -262,7 +269,7 @@ async def apply(session_factory=get_session) -> MigrationReport:
                 ).scalar()
                 or 0
             )
-            if report.evidence_without_chunk:
+            if report.evidence_without_chunk and not column_added:
                 raise RuntimeError(
                     "knowledge_point_evidence 里有 "
                     f"{report.evidence_without_chunk} 行 chunk_id 为空："
