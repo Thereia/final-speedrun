@@ -235,6 +235,9 @@ def _locate(payload: dict, chunks: list[dict]) -> list[dict]:
 
     `chapter` 优先取该块的 `heading_path`（S1/S3 已落库），拿不到才用模型给的——
     模型给的章节名在 56 个二级标题的课件上常常只是同一个词，而完整路径能看出属于哪一章。
+
+    行里带一个 `fragment`：它是 `_spread_across_fragments` 的唯一分组依据，落库时
+    不读它（`_store` 只取自己认识的那几列）。
     """
     by_fragment = {number: chunk for number, chunk in enumerate(chunks, start=1)}
     rows: list[dict] = []
@@ -256,6 +259,7 @@ def _locate(payload: dict, chunks: list[dict]) -> list[dict]:
         chapter = heading or str(raw.get("chapter") or "").strip() or "未标注"
         rows.append(
             {
+                "fragment": fragment,
                 "file_id": str(chunk["file_id"]),
                 # 页码以片段自己的页为准：模型写错页码不该把知识点挂错页。
                 # DOCX 没有页，这里就是 NULL
@@ -267,6 +271,37 @@ def _locate(payload: dict, chunks: list[dict]) -> list[dict]:
             }
         )
     return rows
+
+
+def _spread_across_fragments(rows: list[dict], limit: int) -> list[dict]:
+    """在片段之间**轮流**取到 `limit` 条：先每个片段一条，再回头给第二条。
+
+    为什么不是「按顺序取前 limit 条」：一批 6 个片段、模型每片段回 2 个点，前 6 条
+    全部来自前 3 个片段。真实语料上量出来的后果是——6 块的 PDF 只覆盖第 1..3 页
+    （全文 1..6 页），即「只有前几页」，正是施工单 §6-2 要修的那个毛病。
+
+    上限本身不变（`POINTS_PER_BATCH`），变的只是**留下哪几条**：同样是 6 条，铺在
+    6 个片段上比挤在前 3 个片段上更接近「覆盖全文」。片段顺序 = 文档序，所以这条
+    规则也是确定的、可复现的。
+    """
+    by_fragment: dict[int, list[dict]] = {}
+    for row in rows:
+        by_fragment.setdefault(row["fragment"], []).append(row)
+
+    picked: list[dict] = []
+    round_no = 0
+    while len(picked) < limit:
+        added = False
+        for group in by_fragment.values():
+            if len(picked) >= limit:
+                break
+            if round_no < len(group):
+                picked.append(group[round_no])
+                added = True
+        if not added:
+            break
+        round_no += 1
+    return picked
 
 
 def _normalize_file_points(
@@ -285,6 +320,8 @@ def _normalize_file_points(
     同批去重的键是 `(section_idx, point_key)`，**不是** `point_key`：同一节里说两遍
     「死锁」是重复，而「React」在 3 节、「ReAct」在 5 节是两个概念。按 point_key
     去重会把后者静默吃掉（同形不同义），这是这套数据里最难发现的一种丢失。
+
+    超上限时由 `_spread_across_fragments` 决定留哪几条，不是简单地砍掉尾巴。
     """
     kept: list[dict] = []
     seen: set[tuple[object, str]] = set()
@@ -292,11 +329,9 @@ def _normalize_file_points(
         key = (row["section_idx"], row["point_key"])
         if key in seen:
             continue
-        if len(kept) >= limit:
-            continue
         seen.add(key)
         kept.append(row)
-    return kept
+    return _spread_across_fragments(kept, limit)
 
 
 def _merge_across_batches(rows: list[dict]) -> list[dict]:

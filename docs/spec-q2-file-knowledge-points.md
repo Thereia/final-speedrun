@@ -99,6 +99,9 @@ async def ensure_file_points(file_id, *, deadline_at) -> list[dict] | None
 复用 `_extract_knowledge_points` 的 prompt 与解析，**但必须新写 `_normalize_file_points`，不能直接调 `_normalize_points`**：
 
 - **上限按批算，不按单元算**：每批最多 `POINTS_PER_BATCH = 6` 个点；整份文件最多 `POINTS_PER_FILE = 40` 个点
+- **超上限时在片段之间轮流取**（先每片段一条，再回头发第二条），不是按顺序砍尾巴：
+  一批 6 个片段、每片段 2 个点时，砍尾巴会让 6 条全来自前 3 个片段，真实语料上就是
+  「6 块的 PDF 只覆盖第 1..3 页」——正是 §6-2 要修的「只有前几页」。上限不变，变的只是留哪几条
 - **禁止沿用 `POINTS_PER_EXCERPT = 2` 的单元封顶**：`_normalize_points` 的 `_unit_key` 在无节路径是 `(file_id, page)`，文件级批次跨多页甚至无页码，套用它会把一整批（甚至整份文件）压到 2 个点
 - 批内去重的键是 `(section_idx, point_key)`，**不是** `point_key`：同一节说两遍是重复，而「React」在 3 节、「ReAct」在 5 节是两个概念
 

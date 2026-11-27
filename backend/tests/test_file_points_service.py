@@ -763,6 +763,36 @@ async def test_read_points_never_extracts(db, chat):
 
 
 @pytest.mark.unit
+def test_normalize_spreads_the_cap_across_fragments_not_the_tail():
+    """超上限时**轮流取**，不是砍尾巴：6 个片段 × 2 个点、上限 6 → 每个片段各 1 条。
+
+    按顺序取前 6 条的话，6 条全来自前 3 个片段；真实语料上量出来的后果是「6 块的 PDF
+    只覆盖第 1..3 页」（全文 1..6 页），正是施工单 §6-2 要修的「只有前几页」。
+    上限本身不变，变的只是留下哪几条。
+    """
+    chunks = [_chunk(index, page=index + 1) for index in range(6)]
+    payload = _payload(*[(index + 1, f"考点{index}-{slot}") for index in range(6) for slot in (1, 2)])
+
+    points = module._normalize_file_points(payload, chunks, limit=6)
+
+    assert len(points) == POINTS_PER_BATCH
+    # 六个片段各留下第一条：页码就是 1..6，一条都不少
+    assert [point["page"] for point in points] == [1, 2, 3, 4, 5, 6]
+    assert [point["point"] for point in points] == [f"考点{index}-1" for index in range(6)]
+
+
+@pytest.mark.unit
+def test_spread_gives_second_points_when_there_is_room():
+    """上限比片段数宽时，回头发第二条；顺序仍是文档序。"""
+    chunks = [_chunk(index, page=index + 1) for index in range(2)]
+    payload = _payload((1, "甲"), (2, "乙"), (1, "甲二"), (2, "乙二"))
+
+    points = module._normalize_file_points(payload, chunks, limit=3)
+
+    assert [point["point"] for point in points] == ["甲", "乙", "甲二"]
+
+
+@pytest.mark.unit
 def test_points_per_file_cap_is_forty():
     """每文件上限 40 是常量，且小于「10 批 × 6」的理论上限（多出来的只是行数）。"""
     assert POINTS_PER_FILE == 40
