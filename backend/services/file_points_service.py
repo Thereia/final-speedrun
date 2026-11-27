@@ -282,40 +282,43 @@ def _normalize_file_points(
     文件级的一批跨多页甚至没有页码，套用它会把一整批压到 2 个点——57 页的课件
     （3 批）因此只出 6 个点，比改造前还少。
 
-    同批内按 `point_key` 去重（保留第一次出现），超出 `limit` 的丢掉。
+    同批去重的键是 `(section_idx, point_key)`，**不是** `point_key`：同一节里说两遍
+    「死锁」是重复，而「React」在 3 节、「ReAct」在 5 节是两个概念。按 point_key
+    去重会把后者静默吃掉（同形不同义），这是这套数据里最难发现的一种丢失。
     """
     kept: list[dict] = []
-    seen: set[str] = set()
+    seen: set[tuple[object, str]] = set()
     for row in _locate(payload, chunks):
-        if row["point_key"] in seen:
+        key = (row["section_idx"], row["point_key"])
+        if key in seen:
             continue
         if len(kept) >= limit:
             continue
-        seen.add(row["point_key"])
+        seen.add(key)
         kept.append(row)
     return kept
 
 
-def _merge_across_batches(rows: list[dict]) -> tuple[list[dict], int]:
-    """跨批去重：同一概念在别的批（别的节）再次出现时只留**第一次出现**的那条。
+def _merge_across_batches(rows: list[dict]) -> list[dict]:
+    """跨批只按 `(section_idx, point_key)` 收敛，**不做跨节合并**。
 
-    保留第一次出现的行，连带它的 `section_idx` / `page`——「这个概念是哪一节讲
-    的第一个讲法」比「最后一次」更有用（薄弱节聚合按 `section_idx` 走）。
+    曾经这里「同一概念只留第一次出现」——那是错的：`point_key` 是归一化名，
+    「React（前端框架）」与「ReAct（agent 范式）」会归一成同一个键，后一条静默消失
+    且没有任何痕迹。改成各留一条之后，同一个概念在两节都讲会存两条（清单里看起来
+    重复），这比丢知识点轻。
 
-    这是**已知取舍**（施工单 §3.4）：后出现的语境被丢掉，同一个词在两节里真是两个
-    不同考点的情形会被合并。中文教材里同一个词在不同章节指不同考点的比例很低，
-    而重复行会让「每个知识点最多出 2 题」这条规则被同一个概念重复占用名额。
+    仍然收敛的是**同一节里重复出现**的那一份：一个批可能并了好几个小节，模型在相邻
+    两小节里对同一个概念各回一次时，那一对确实是重复。
     """
     kept: list[dict] = []
-    seen: set[str] = set()
-    merged = 0
+    seen: set[tuple[object, str]] = set()
     for row in rows:
-        if row["point_key"] in seen:
-            merged += 1
+        key = (row["section_idx"], row["point_key"])
+        if key in seen:
             continue
-        seen.add(row["point_key"])
+        seen.add(key)
         kept.append(row)
-    return kept, merged
+    return kept
 
 
 # ----------------------------------------------------------------------
@@ -345,11 +348,16 @@ class FilePointsService:
         ==================  ============================================
         `ok` 且有行          直接读，0 次模型调用
         `ok` 但 0 行         异常残留，按 `empty` 处理（不直接当成功）
-        `empty` / `failed`  `retry_count < 2` 重试，否则 `None`
+        `empty`             直接 `None`（终态，**不重试**）
+        `failed`            `retry_count < 2` 重试，否则 `None`
         `gave_up`           直接 `None`
         `no_text_layer`     直接 `None`（终态，不再试）
         （无记录）           走提炼
         ==================  ============================================
+
+        `empty` 不重试的理由：同样的输入、同样的温度，模型第二次回空数组的概率极高，
+        重试只是白花钱。它和 `gave_up` 在读侧是同一个结论（拿不到），区别只在
+        「为什么」——所以详情页要显示哪一句还得看 `status`。
 
         为什么 `no_text_layer` 也返回 `None` 而不是空列表：扫描件没有可提炼的文字，
         调用方要的是「退回抽样」（这条资料的题照出），而空列表会被读成「提炼成功、
@@ -366,12 +374,20 @@ class FilePointsService:
                 points = await self._load_points(fid)
                 if points:
                     return points
-                # `ok` 却说没有行：异常残留（历史 bug / 手工删数据）。按 empty 处理，
-                # 不能因为状态写着 ok 就返回一个空清单冒充成功
+                # `ok` 却说没有行：异常残留（历史 bug / 手工删数据）。按 `empty` 处理，
+                # 不能因为状态写着 ok 就返回空清单冒充成功；顺手把状态改正，否则这行
+                # 以后每次都走一遍「ok 但没行」的分支
                 logger.warning("file_points_ok_without_rows", file_id=str(fid))
-            elif status == STATUS_NO_TEXT:
+                await self._write_state(
+                    fid,
+                    status=STATUS_EMPTY,
+                    batch_total=int(state["batch_total"] or 0),
+                    batch_done=int(state["batch_done"] or 0),
+                    truncated=bool(state["truncated"]),
+                    error="状态为 ok 但没有任何知识点行（残留）",
+                )
                 return None
-            elif status == STATUS_GAVE_UP:
+            if status in (STATUS_NO_TEXT, STATUS_GAVE_UP, STATUS_EMPTY):
                 return None
 
             if int(state["retry_count"] or 0) >= MAX_RETRIES:
@@ -505,12 +521,7 @@ class FilePointsService:
                         error=None,
                     )
 
-        merged, dropped = _merge_across_batches(collected)
-        if dropped:
-            # 跨节同名：只留第一次出现，后出现的丢弃。取舍写在 _merge_across_batches
-            logger.info(
-                "file_points_merged", file_id=str(file_id), merged=dropped
-            )
+        merged = _merge_across_batches(collected)
         kept = merged[:POINTS_PER_FILE]
         if len(merged) > POINTS_PER_FILE:
             logger.info(
@@ -524,14 +535,14 @@ class FilePointsService:
             # 有文字层、模型也好好回了，就是一个点都没提炼出来：这是 `empty`，
             # **不是 `ok`**。写 ok 会让「0 个点的成功」在下一次出题时被当成缓存命中
             logger.warning("file_points_empty", file_id=str(file_id), batches=done)
-            status = await self._record_empty(
+            # 递增 `retry_count` 会把它算进「连续失败」，而空清单不是失败、也不重试：
+            # 同样输入同样温度，第二次大概率还是空数组，重试只是白花钱
+            await self._record_empty(
                 file_id,
                 batch_total=plan.total,
                 batch_done=done,
                 truncated=plan.truncated,
             )
-            if status == STATUS_GAVE_UP:
-                logger.warning("file_points_gave_up", file_id=str(file_id))
             return None
 
         await self._store(file_id, kept, plan=plan, done=done)
@@ -705,7 +716,7 @@ class FilePointsService:
                         VALUES
                             (:id, :file_id, :point_key, :point, :chapter, :section_idx,
                              :page, :order_index, :created_at)
-                        ON CONFLICT (file_id, point_key) DO NOTHING
+                        ON CONFLICT (file_id, section_key, point_key) DO NOTHING
                         """
                     ),
                     {
@@ -822,15 +833,22 @@ class FilePointsService:
         batch_total: int,
         batch_done: int,
         truncated: bool,
-    ) -> str:
-        """提炼成功但 0 个点：写 `empty` + `retry_count += 1`，**不写 ok**。"""
-        return await self._bump_retry(
+    ) -> None:
+        """提炼成功但 0 个点：写 `empty`，**不写 ok、也不加 `retry_count`**。
+
+        `retry_count` 记的是「连续失败次数」，空清单不是失败（模型好好回了，只是这段
+        内容没有可提炼的概念）。把它算进失败次数，会让一份「两次都是空」的文件变成
+        `gave_up`，而 `gave_up` 在界面上说的是「连续两次没整理成功」——那是在撒谎。
+
+        `empty` 本身是终态：读侧直接返回 `None`，不再自动重试。
+        """
+        await self._write_state(
             file_id,
             status=STATUS_EMPTY,
-            error="模型没有提炼出任何知识点",
             batch_total=batch_total,
             batch_done=batch_done,
             truncated=truncated,
+            error="模型没有提炼出任何知识点",
         )
 
     async def _bump_retry(

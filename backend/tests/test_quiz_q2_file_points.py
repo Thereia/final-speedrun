@@ -415,6 +415,90 @@ async def test_mixed_files_decide_per_file(chat):
 
 
 # ==========================================================================
+# §4.2 复制：跨文件不去重
+# ==========================================================================
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_same_normalized_name_from_two_files_both_land(monkeypatch):
+    """跨文件不去重：A 文件给「React」、B 文件给「ReAct」，两条都进套卡表。
+
+    归一化后两者同键（react）。按 `point_key` 去重会把 B 的那条挤掉——那是跨文件的
+    错误合并，用户看到的清单会少一个他明确传上来的概念。真出了两道考同一概念的题，
+    由现有的题干查重兜底（重问一次），这是已知的、可接受的代价。
+    """
+    import re
+
+    user = unique_user("t_q2_crossfile")
+
+    class _NamedChat:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+            self.quiz_calls = 0
+
+        def text_with_finish_reason(
+            self, messages, *, session_id=None, temperature=None, max_tokens=None,
+            deadline_at=None, stage=None,
+        ):
+            prompt = messages[0]["content"]
+            self.calls.append(stage or "")
+            if stage == "file_knowledge_points":
+                # 片段正文里写着 `MARKER:<名字>`，替身照着回一个点
+                hit = re.search(r"MARKER:(\S+)", prompt)
+                name = hit.group(1) if hit else "考点"
+                return json.dumps(
+                    {"knowledge_points": [{"fragment": 1, "point": name}]},
+                    ensure_ascii=False,
+                ), "stop"
+            if stage == "knowledge_points":
+                return json.dumps({"knowledge_points": []}), "stop"
+            self.quiz_calls += 1
+            return _quiz_payload("choice", self.quiz_calls), "stop"
+
+    stub = _NamedChat()
+    from services import quiz_generation_service as module
+
+    monkeypatch.setattr(module, "get_chat_client", lambda: stub)
+
+    async with make_db() as db:
+        try:
+            notebook_id = await _notebook(db, user, "Q2 跨文件")
+            frontend = await _seed_file(
+                db, user_id=user, notebook_id=notebook_id, filename="前端.pdf",
+                chunks=[{"content": "MARKER:React 是一个前端框架", "page": 1}],
+            )
+            agent = await _seed_file(
+                db, user_id=user, notebook_id=notebook_id, filename="agent.pdf",
+                chunks=[{"content": "MARKER:ReAct 是一种 agent 范式", "page": 1}],
+            )
+            created = await _create_set(
+                db,
+                notebook_id=notebook_id,
+                user=user,
+                file_ids=[frontend, agent],
+                count=2,
+            )
+            from services.quiz_generation_service import QuizGenerationService
+
+            await QuizGenerationService(session_factory=db).prepare_quiz_sources(
+                set_id=created["id"],
+                notebook_id=notebook_id,
+                user_id=user,
+                file_ids=[frontend, agent],
+                count=2,
+                deadline_at=time.monotonic() + 60,
+            )
+
+            points = await _set_points(db, created["id"])
+            # 两个概念归一化后同键（react），但来自不同文件 → 两条都在
+            assert sorted(row["point"] for row in points) == ["ReAct", "React"]
+            assert len({str(row["file_id"]) for row in points}) == 2
+        finally:
+            await cleanup_user(db, user)
+
+
+# ==========================================================================
 # 试卷不参与（刻意的收窄，理由见 `_seed_file_points` docstring）
 # ==========================================================================
 

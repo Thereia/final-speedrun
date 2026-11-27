@@ -19,6 +19,7 @@ import uuid
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from exceptions import DeadlineExceeded
 from notebook_test_utils import cleanup_user, fetch_all, make_db, requires_db, unique_user
@@ -207,18 +208,25 @@ def test_normalize_drops_invented_fragment_numbers():
 
 
 @pytest.mark.unit
-def test_normalize_dedupes_by_point_key_and_keeps_original_wording():
-    """同批里「LL(1) 判定条件」与「ll1 判定条件」是同一个点：只留一条，写法留原始的。"""
-    chunks = [_chunk(0, page=1), _chunk(1, page=2)]
+def test_normalize_dedupes_same_section_but_keeps_other_sections():
+    """同一节里说两遍是重复；不同节里同名各留一条（同形不同义不能合并）。
 
+    「LL(1) 判定条件」与「ll1 判定条件」归一化后同键，同节 → 只留第一条（写法留原始的）；
+    而 3 节的「React」和 5 节的「ReAct」归一化后也同键，但节不同 → 两条都要留。
+    """
+    same_section = [_chunk(0, page=1, section=2), _chunk(1, page=1, section=2)]
     points = module._normalize_file_points(
-        _payload((1, "LL(1) 判定条件"), (2, "ll1 判定条件")), chunks
+        _payload((1, "LL(1) 判定条件"), (2, "ll1 判定条件")), same_section
     )
-
     assert len(points) == 1
     assert points[0]["point"] == "LL(1) 判定条件"
-    # 保留的是**第一次出现**的那条，连它的页码一起
     assert points[0]["page"] == 1
+
+    two_sections = [_chunk(0, section=3), _chunk(1, section=5)]
+    points = module._normalize_file_points(
+        _payload((1, "React"), (2, "ReAct")), two_sections
+    )
+    assert [point["point"] for point in points] == ["React", "ReAct"]
 
 
 @pytest.mark.unit
@@ -234,19 +242,22 @@ def test_point_key_normalizes_width_case_and_punctuation():
 
 
 @pytest.mark.unit
-def test_merge_across_batches_keeps_first_occurrence():
-    """同一概念在两节出现：只留第一次那条（含它的 section_idx / page）。"""
+def test_merge_across_batches_keeps_same_name_in_different_sections():
+    """跨批：同一归一化名在不同节各留一条；同一节重复的才收敛。"""
     rows = [
         {"point_key": "死锁", "point": "死锁", "section_idx": 1, "page": None},
         {"point_key": "活锁", "point": "活锁", "section_idx": 1, "page": None},
         {"point_key": "死锁", "point": "死锁", "section_idx": 4, "page": None},
+        {"point_key": "死锁", "point": "死锁", "section_idx": 4, "page": None},
     ]
 
-    kept, merged = module._merge_across_batches(rows)
+    kept = module._merge_across_batches(rows)
 
-    assert [row["point"] for row in kept] == ["死锁", "活锁"]
-    assert kept[0]["section_idx"] == 1
-    assert merged == 1
+    assert [(row["point"], row["section_idx"]) for row in kept] == [
+        ("死锁", 1),
+        ("活锁", 1),
+        ("死锁", 4),
+    ]
 
 
 # ==========================================================================
@@ -440,18 +451,18 @@ async def test_extract_writes_ok_and_full_file_order(db, chat):
 
 @requires_db
 @pytest.mark.asyncio
-async def test_cross_section_duplicates_keep_first_and_are_logged(db, chat):
-    """跨节同名只保留第一次出现：第二批重复的那条被丢弃，条目里只有一份。"""
+async def test_same_name_in_two_sections_keeps_both(db, chat):
+    """跨节同名**各留一条**：两节里的同名概念不合并（同形不同义不许静默消失）。"""
     user = unique_user("t_q2_fp")
-    # 两份剧本：第一批给「死锁」，第二批再给「死锁」（同名，不同节）
+    # 两份剧本：第一批给「React」（第 0 节），第二批给「ReAct」（第 1 节）
     stub = chat(
         [
             json.dumps(
-                {"knowledge_points": [{"fragment": 1, "point": "死锁"}]},
+                {"knowledge_points": [{"fragment": 1, "point": "React"}]},
                 ensure_ascii=False,
             ),
             json.dumps(
-                {"knowledge_points": [{"fragment": 1, "point": "死锁"}]},
+                {"knowledge_points": [{"fragment": 1, "point": "ReAct"}]},
                 ensure_ascii=False,
             ),
         ]
@@ -462,8 +473,8 @@ async def test_cross_section_duplicates_keep_first_and_are_logged(db, chat):
             user_id=user,
             chunks=[
                 # 两节各自 2500 字 → 两批
-                {"content": "字" * 2500, "section": 0, "heading": "第0节"},
-                {"content": "字" * 2500, "section": 1, "heading": "第1节"},
+                {"content": "字" * 2500, "section": 0, "heading": "第0节 前端"},
+                {"content": "字" * 2500, "section": 1, "heading": "第1节 agent"},
             ],
         )
         service = FilePointsService(session_factory=db)
@@ -474,9 +485,13 @@ async def test_cross_section_duplicates_keep_first_and_are_logged(db, chat):
 
         assert len(stub.calls) == 2, "两节该分两批"
         assert points is not None
-        assert [point["point"] for point in points] == ["死锁"]
-        assert points[0]["section_idx"] == 0, "留的是第一次出现那条（第 0 节）"
-        assert points[0]["chapter"] == "第0节"
+        # 归一化后两个名字同键（react），但节不同 → 两条都在，各带自己的节与章
+        assert [(point["point"], point["section_idx"]) for point in points] == [
+            ("React", 0),
+            ("ReAct", 1),
+        ]
+        assert points[0]["chapter"] == "第0节 前端"
+        assert points[1]["chapter"] == "第1节 agent"
     finally:
         await cleanup_user(db, user)
 
@@ -554,8 +569,8 @@ async def test_no_text_layer_is_terminal_and_returns_none(db, chat):
 
 @requires_db
 @pytest.mark.asyncio
-async def test_empty_result_is_empty_not_ok_and_gives_up_on_second(db, chat):
-    """7b：模型回空列表 → `empty`（不是 `ok`）+ `retry_count=1`；第二次仍空 → `gave_up`。"""
+async def test_empty_result_is_empty_and_terminal_not_retried(db, chat):
+    """7b：模型回空列表 → `empty`（不是 `ok`）；**不重试**，第二次 0 次新调用。"""
     user = unique_user("t_q2_fp")
     stub = chat([json.dumps({"knowledge_points": []})])
     try:
@@ -568,20 +583,16 @@ async def test_empty_result_is_empty_not_ok_and_gives_up_on_second(db, chat):
         assert await service.ensure_file_points(file_id, deadline_at=deadline()) is None
         state = await _state(db, file_id)
         assert state["status"] == "empty", "0 个点不是 ok"
-        assert state["retry_count"] == 1
+        # 空清单不是失败，不能算进「连续失败次数」
+        assert state["retry_count"] == 0
         assert await _points(db, file_id) == []
-
-        # 第二次仍空 → gave_up
-        assert await service.ensure_file_points(file_id, deadline_at=deadline()) is None
-        state = await _state(db, file_id)
-        assert state["status"] == "gave_up"
-        assert state["retry_count"] == MAX_RETRIES
-        assert stub.calls, "给了文字块就该真的问过模型"
-
-        # gave_up 之后不再自动重试：第三次 0 次新调用
         calls = len(stub.calls)
+        assert calls == 1
+
+        # 终态：第二次不再提炼（同样输入同样温度，第二次大概率还是空数组）
         assert await service.ensure_file_points(file_id, deadline_at=deadline()) is None
-        assert len(stub.calls) == calls
+        assert len(stub.calls) == calls, "empty 不该重试"
+        assert (await _state(db, file_id))["status"] == "empty"
     finally:
         await cleanup_user(db, user)
 
@@ -619,8 +630,8 @@ async def test_failure_counts_then_gives_up_and_never_marks_ok(db, chat):
 
 @requires_db
 @pytest.mark.asyncio
-async def test_ok_status_with_no_rows_is_treated_as_empty(db, chat):
-    """7c：`status='ok'` 但 0 行 → 按 `empty` 处理，不直接当成功。"""
+async def test_ok_status_with_no_rows_is_corrected_to_empty(db, chat):
+    """7c：`status='ok'` 但 0 行 → 按 `empty` 处理：返回 None、状态改正、不重试。"""
     user = unique_user("t_q2_fp")
     stub = chat([_points_payload])
     try:
@@ -643,23 +654,25 @@ async def test_ok_status_with_no_rows_is_treated_as_empty(db, chat):
             await session.commit()
         service = FilePointsService(session_factory=db)
 
-        # 不许返回空列表冒充成功；也不许因为状态是 ok 就跳过提炼
+        # 不许返回空列表冒充成功；也不许把它当缓存命中（empty 是终态，不是成功）
         points = await service.ensure_file_points(
             file_id, deadline_at=__import__("time").monotonic() + 60
         )
 
-        assert points, "ok 但 0 行是异常残留，应当重新提炼"
-        assert stub.calls, "应当真的问过模型"
-        # 只读接口也不能把 ok+0 行演成「成功、0 个点」
-        assert (await service.read_points(file_id))["status"] == "ok"
+        assert points is None
+        assert stub.calls == [], "empty 是终态，不该再花一次调用"
+        # 状态被改正：以后不再走「ok 但没行」这条分支
+        assert (await _state(db, file_id))["status"] == "empty"
+        # 只读接口同样报 empty（不把残留演成成功）
+        assert (await service.read_points(file_id))["status"] == "empty"
     finally:
         await cleanup_user(db, user)
 
 
 @requires_db
 @pytest.mark.asyncio
-async def test_ok_residue_that_keeps_failing_gives_up(db, chat):
-    """ok 但 0 行 + 次数已用尽 → 直接 `gave_up`，不再提炼。"""
+async def test_ok_residue_with_used_up_retries_stays_empty(db, chat):
+    """ok 但 0 行、且次数已用尽 → 仍是 `empty`（不是 gave_up：空清单不算失败）。"""
     user = unique_user("t_q2_fp")
     stub = chat([_points_payload])
     try:
@@ -685,7 +698,7 @@ async def test_ok_residue_that_keeps_failing_gives_up(db, chat):
             file_id, deadline_at=__import__("time").monotonic() + 60
         ) is None
         assert stub.calls == []
-        assert (await _state(db, file_id))["status"] == "gave_up"
+        assert (await _state(db, file_id))["status"] == "empty"
     finally:
         await cleanup_user(db, user)
 
@@ -754,6 +767,72 @@ def test_points_per_file_cap_is_forty():
     """每文件上限 40 是常量，且小于「10 批 × 6」的理论上限（多出来的只是行数）。"""
     assert POINTS_PER_FILE == 40
     assert POINTS_PER_FILE < MAX_BATCHES * POINTS_PER_BATCH
+
+
+# ==========================================================================
+# 7. 唯一键：`(file_id, section_key, point_key)`
+# ==========================================================================
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_unique_key_allows_same_normalized_name_in_different_sections(db):
+    """**库层的判据**：同一个归一化名在不同节各存一条，在同一节第二条撞唯一键。
+
+    「React（前端框架）」与「ReAct（agent 范式）」归一化后同键：`(file_id, point_key)`
+    会把后一条静默吃掉，带上节号才留得住。这条用例直接打表，不经服务——它钉的是
+    约束本身，将来谁改了唯一键，这里第一个红。
+    """
+    user = unique_user("t_q2_uq")
+    try:
+
+        async def insert(point_key: str, section_idx: int | None) -> None:
+            async with db() as session:
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO file_knowledge_points
+                            (id, file_id, point_key, point, chapter, section_idx, page,
+                             order_index, created_at)
+                        VALUES (:id, :file_id, :key, :key, '未标注', :section, NULL,
+                                :order, now())
+                        """
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "file_id": uuid.UUID(file_id),
+                        "key": point_key,
+                        "section": section_idx,
+                        "order": 0,
+                    },
+                )
+                await session.commit()
+
+        file_id = str(
+            await _seed_file(db, user_id=user, chunks=[{"content": "有正文", "page": 1}])
+        )
+
+        # 不同节：两条都在（section_idx 一个是 NULL 一个是 0，也要算不同）
+        await insert("react", None)
+        await insert("react", 5)
+        await insert("react", 6)
+        rows = await fetch_all(
+            db,
+            "SELECT section_idx, section_key FROM file_knowledge_points"
+            " WHERE file_id = :id ORDER BY section_key",
+            {"id": uuid.UUID(file_id)},
+        )
+        assert [(row["section_idx"], row["section_key"]) for row in rows] == [
+            (None, -1),
+            (5, 5),
+            (6, 6),
+        ]
+
+        # 同一节再来一次：撞唯一键
+        with pytest.raises(IntegrityError):
+            await insert("react", 5)
+    finally:
+        await cleanup_user(db, user)
 
 
 # ==========================================================================

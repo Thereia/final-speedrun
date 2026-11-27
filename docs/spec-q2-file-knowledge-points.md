@@ -32,17 +32,30 @@ CREATE TABLE IF NOT EXISTS file_knowledge_points (
     file_id       uuid NOT NULL REFERENCES files(id) ON DELETE CASCADE,
     point_key     varchar(200) NOT NULL,   -- 归一化名，去重用
     point         varchar(200) NOT NULL,   -- 原始名
+    chapter       varchar(200) NOT NULL DEFAULT '未标注',
     section_idx   integer,                 -- 有节时填
+    section_key   integer GENERATED ALWAYS AS (COALESCE(section_idx, -1)) STORED,
     page          integer,                 -- PDF 有页码时填
     order_index   integer NOT NULL,        -- 文档序，出题按它挑
-    created_at    timestamptz NOT NULL,
-    UNIQUE (file_id, point_key)
+    created_at    timestamptz NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_file_knowledge_points_file
     ON file_knowledge_points (file_id, order_index);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_file_knowledge_points_file_section_key
+    ON file_knowledge_points (file_id, section_key, point_key);
 ```
 
 **为什么 `point_key` 单独一列**：去重靠它；`point` 保留原始写法用于展示。
+
+**为什么唯一键带 `section_idx`（用 `section_key` 把 NULL 当 -1 参与）**：
+`(file_id, point_key)` 会把「React（前端框架）」与「ReAct（agent 范式）」这类**同形
+不同义**的概念归一化后合并，后一条静默消失。带上节号之后，只要不在同一节就各留一条。
+代价：同一概念在 ch3/ch4 都讲时存两条（清单里看起来重复），这比丢知识点轻。
+不用 `NULLS NOT DISTINCT`：那是整套索引的口径开关，且 `ON CONFLICT` 的推断目标写成
+生成列最直白。
+
+**为什么有 `chapter` 列**：§3.3 要求它优先取块的 `heading_path`，§4.2 要求复制进套卡
+表时带上它——两件事都得在提炼时记下来，事后 join 块表猜不到「没有节」的格式。
 
 ---
 
@@ -57,13 +70,18 @@ async def ensure_file_points(file_id, *, deadline_at) -> list[dict] | None
 - 先查 `file_knowledge_extractions`
   - `status='ok'` → 读 `file_knowledge_points`，返回
   - `status='no_text_layer'` → 返回 `[]`（终态，不再试）
-  - `status='empty'`（有文字但提炼出 0 点）→ `retry_count < 2` 时重试，否则返回 `None`
+  - `status='empty'`（有文字但提炼出 0 点）→ **终态，直接 `None`，不重试**
   - `status='failed'` → `retry_count < 2` 时重试，否则返回 `None`
   - `status='gave_up'` → 直接返回 `None`
   - `status='ok'` 但**行数 = 0** → 视为异常残留，按 `empty` 处理
   - 无记录 → 走提炼
 - **返回 `None` 一律表示「拿不到」，调用方退回抽样**；绝不返回空列表冒充成功
-- 提炼成功但 0 个点 → 写 `status='empty'`、`retry_count += 1`，**不写 ok**
+- 提炼成功但 0 个点 → 写 `status='empty'`，**不写 `ok`、不加 `retry_count`**
+
+**为什么 `empty` 不重试**：同样输入、同样温度，模型第二次回空数组的概率极高，重试只是
+白花钱。它在读侧与 `gave_up` 结论相同（拿不到），区别只在「为什么」——所以界面文案要
+看 `status`。`retry_count` 记的是**连续失败次数**，空清单不是失败，不能算进去（否则
+「两次都是空」会被说成「连续两次没整理成功」）。
 
 ### 3.2 分批 `_plan_batches(file_id, chunks)`
 
@@ -82,6 +100,7 @@ async def ensure_file_points(file_id, *, deadline_at) -> list[dict] | None
 
 - **上限按批算，不按单元算**：每批最多 `POINTS_PER_BATCH = 6` 个点；整份文件最多 `POINTS_PER_FILE = 40` 个点
 - **禁止沿用 `POINTS_PER_EXCERPT = 2` 的单元封顶**：`_normalize_points` 的 `_unit_key` 在无节路径是 `(file_id, page)`，文件级批次跨多页甚至无页码，套用它会把一整批（甚至整份文件）压到 2 个点
+- 批内去重的键是 `(section_idx, point_key)`，**不是** `point_key`：同一节说两遍是重复，而「React」在 3 节、「ReAct」在 5 节是两个概念
 
 其余不变：
 
@@ -91,8 +110,11 @@ async def ensure_file_points(file_id, *, deadline_at) -> list[dict] | None
 
 ### 3.4 写入（幂等）
 
-- `INSERT ... ON CONFLICT (file_id, point_key) DO NOTHING`
-- **跨节同名**：同一概念在两节出现时只保留**第一次出现**的那条（含它的 `section_idx`/`page`），后出现的丢弃并记 `file_points_merged`（日志）。已知取舍，写进注释
+- `INSERT ... ON CONFLICT (file_id, section_key, point_key) DO NOTHING`
+- **跨节同名各留一条**（唯一键带节号）：同一个概念在两节出现时存两条，各带自己的
+  `section_idx` / `page` / `chapter`。**不做「只留第一次出现」的合并**：那样会把
+  「React」与「ReAct」这类同形不同义的概念静默吃掉。清单里看起来重复是可接受的代价
+- 同一节内重复出现的才收敛（一个批并了多个小节时会出现）
 - 每批写完后更新 `batch_done`；整份写完后更新 `status`、`truncated`、`extracted_at`
 - **重跑**：单事务里先 `DELETE ... WHERE file_id=:f` 再写，保证连跑两次条目集合一致；`ON CONFLICT` 只作并发兜底
 
@@ -121,6 +143,7 @@ worker._prepare_sources → prepare_quiz_sources(deadline_at = monotonic() + 300
 | 该文件没有可用文字块 | `status='no_text_layer'`（终态） |
 | 超时 | `status='failed'` + 可重试标记 |
 | 模型回坏 JSON / 空正文 | `retry_count += 1`；**`retry_count >= 2` 转 `status='gave_up'`** |
+| 模型好好回了但 0 个点 | `status='empty'`（终态，不重试、不加 `retry_count`） |
 | 5xx / 429 | 走 `call_with_policy` 的退避；用尽后按上一行 |
 
 ---
@@ -137,6 +160,10 @@ worker._prepare_sources → prepare_quiz_sources(deadline_at = monotonic() + 300
 ### 4.2 复制进按套卡的表
 
 - 把文件级点批量 `INSERT INTO quiz_set_knowledge_points`（带 `file_id` / `section_idx` / `page` / `chapter`）
+- **跨文件不去重**：A 文件有「React」、B 文件有「ReAct」时各进一条。按归一化名去重会把
+  B 的那条挤掉，是跨文件的错误合并。复制时只用 `(file_id, section_idx, point)` 跳过
+  「这张套卡已经有的那一条」，那是补缺额重跑时的幂等，不是语义去重
+- 真出了两道考察同一概念的题，靠现有的「题干归一化查重」兜底（命中就重问一次）
 - **不改 `quizzes.knowledge_point_id` 的外键**，下游 JOIN 一行不改
 
 ### 4.3 抽样降级
@@ -166,7 +193,7 @@ worker._prepare_sources → prepare_quiz_sources(deadline_at = monotonic() + 300
 | 5 | 竞态 | 两个请求同时首次用同一文件 → 不报错、无重复行 | — |
 | 6 | 扫描件 | `status='no_text_layer'`、不报错、退回抽样 | — |
 | 7 | 兜底 | 提炼两次都失败 → `status='gave_up'`，本套照常出题（走抽样）+ 卡片有原因 | — |
-| 7b | 有文字但 0 点 | 模型返回空列表 → `status='empty'`（不是 `ok`）、本套退回抽样；第二次仍空则 `gave_up` | — |
+| 7b | 有文字但 0 点 | 模型返回空列表 → `status='empty'`（不是 `ok`）、本套退回抽样；**第二次不再调模型** | — |
 | 7c | 空残留 | `status='ok'` 但 0 行 → 按 `empty` 处理，不直接当成功 | — |
 | 8 | 不回归 | 两套测试全绿（442 / 203） | — |
 

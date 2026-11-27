@@ -3,6 +3,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Column,
+    Computed,
     DateTime,
     ForeignKey,
     Index,
@@ -878,17 +879,33 @@ class FileKnowledgePoint(Base):
     )
     # 有节时填（S1/S3 落库的 chunks.section_idx）；无节格式（当前 PDF）恒 NULL
     section_idx = Column(Integer)
+    # 去重键里的节号：`section_idx` 为 NULL 时用 -1 参与。**不用 `NULLS NOT DISTINCT`**：
+    # 那是整套唯一索引的口径开关（PG 15+），以后别人再加一个唯一索引会连带继承语义；
+    # 而且 `ON CONFLICT (…)` 的推断目标写成生成列最直白——列名就是冲突目标。
+    #
+    # 为什么唯一键要带上节号：`(file_id, point_key)` 会把「React（前端框架）」和
+    # 「ReAct（agent 范式）」这类**同形不同义**的概念归一化后合并，后一条静默消失。
+    # 带上节号之后，只要它们不在同一节就各留一条；代价是同一个概念在 ch3/ch4 都讲时
+    # 会存两条（清单里看着重复），这比丢知识点轻。
+    section_key = Column(
+        Integer, Computed("COALESCE(section_idx, -1)", persisted=True)
+    )
     # PDF 有页码时填；DOCX 没有页，恒 NULL
     page = Column(Integer)
-    # 文档顺序：出题按它挑，详情页按它列。跨节合并后仍按「第一次出现」的位置排
+    # 文档顺序：出题按它挑，详情页按它列
     order_index = Column(Integer, nullable=False)
     created_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
     )
 
     __table_args__ = (
-        UniqueConstraint(
-            "file_id", "point_key", name="uq_file_knowledge_points_file_key"
+        # 唯一性靠 (文件, 节, 归一化名)：去重、并发兜底的 `ON CONFLICT` 都指向它
+        Index(
+            "uq_file_knowledge_points_file_section_key",
+            "file_id",
+            "section_key",
+            "point_key",
+            unique=True,
         ),
         # 读侧永远按「这份文件 + 文档序」取，索引与它对齐
         Index("ix_file_knowledge_points_file", "file_id", "order_index"),

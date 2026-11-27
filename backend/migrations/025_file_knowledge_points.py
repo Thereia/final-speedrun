@@ -111,10 +111,10 @@ CREATE_TABLE_STATEMENTS = (
         point         varchar(200) NOT NULL,
         chapter       varchar(200) NOT NULL DEFAULT '未标注',
         section_idx   integer,
+        section_key   integer GENERATED ALWAYS AS (COALESCE(section_idx, -1)) STORED,
         page          integer,
         order_index   integer NOT NULL,
-        created_at    timestamptz NOT NULL,
-        CONSTRAINT uq_file_knowledge_points_file_key UNIQUE (file_id, point_key)
+        created_at    timestamptz NOT NULL
     )
     """,
 )
@@ -124,18 +124,29 @@ CREATE_INDEX_STATEMENTS = (
     CREATE INDEX IF NOT EXISTS ix_file_knowledge_points_file
         ON {POINTS_TABLE} (file_id, order_index)
     """,
+    # 唯一性：文件 + 节 + 归一化名。**不是 (file_id, point_key)**——那会把
+    # 「React（前端框架）」与「ReAct（agent 范式）」这类同形不同义的概念合并掉，
+    # 后一条静默消失。带上节号之后，不在同一节就各留一条。
+    f"""
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_file_knowledge_points_file_section_key
+        ON {POINTS_TABLE} (file_id, section_key, point_key)
+    """,
 )
 
 # 与 CREATE_TABLE_STATEMENTS 一一对应，只用于报告「这次真正建了哪几张表」
 CREATED_TABLES = (EXTRACTIONS_TABLE, POINTS_TABLE)
 
-# 补列：`chapter` 是施工单 §2 建表语句之外刻意加的一列（§4.2 要复制 chapter，
-# §3.3 要 chapter 优先取 heading_path，两件事都得在提炼时记下来）。本脚本第一次
-# 落地时还没有它，而 `CREATE TABLE IF NOT EXISTS` 不会给已存在的表补列，所以单独
-# 一条 `ADD COLUMN IF NOT EXISTS`——与 024 处理「库已经建过表」是同一手法。
-ADD_COLUMN_STATEMENTS = (
+# 补列 / 改约束：本脚本第一次落地时是 (file_id, point_key) 的唯一约束、且没有
+# chapter 与 section_key。`CREATE TABLE IF NOT EXISTS` 不会给已存在的表补列，
+# 所以单独一组 `IF NOT EXISTS` 语句——与 024 处理「库已经建过表」是同一手法。
+ALTER_STATEMENTS = (
     f"ALTER TABLE {POINTS_TABLE} ADD COLUMN IF NOT EXISTS chapter"
     " varchar(200) NOT NULL DEFAULT '未标注'",
+    f"ALTER TABLE {POINTS_TABLE} ADD COLUMN IF NOT EXISTS section_key integer"
+    " GENERATED ALWAYS AS (COALESCE(section_idx, -1)) STORED",
+    # 旧唯一约束要让位：换成带节号的那一个（先删后建，顺序不能反）
+    f"ALTER TABLE {POINTS_TABLE}"
+    " DROP CONSTRAINT IF EXISTS uq_file_knowledge_points_file_key",
 )
 
 
@@ -171,10 +182,12 @@ async def apply(session_factory=get_session) -> MigrationReport:
                 report.tables.append(table)
             await session.execute(text(statement))
 
-        for statement in CREATE_INDEX_STATEMENTS:
+        # 先补列再建索引：唯一索引引用 `section_key`，而新库建表时它已经在表里、
+        # 老库要靠这几条 ALTER 补上。顺序反了会在老库上报「列不存在」
+        for statement in ALTER_STATEMENTS:
             await session.execute(text(statement))
 
-        for statement in ADD_COLUMN_STATEMENTS:
+        for statement in CREATE_INDEX_STATEMENTS:
             await session.execute(text(statement))
 
         for table in CREATED_TABLES:

@@ -1861,7 +1861,14 @@ class QuizGenerationService:
         )
 
         existing = await self._load_points(set_id)
-        have = {(str(point["file_id"]), point["point"]) for point in existing}
+        # 已经复制过的不再复制（补缺额重跑会再走一次这里）。键里带 `section_idx`：
+        # 同一份文件里「React」（第 3 节）与「ReAct」（第 5 节）是两个概念，按归一化
+        # 名去重会把后一个挤掉；跨文件也一律不去重，各文件的点都进套卡表。
+        # 真出了两道考察同一概念的题，由现有的「题干归一化查重」兜底（会重问一次）。
+        have = {
+            (str(point["file_id"]), point["section_idx"], point["point"])
+            for point in existing
+        }
 
         collected: list[dict] = []
         for file_id, result in zip(file_ids, results):
@@ -1883,7 +1890,11 @@ class QuizGenerationService:
                 )
                 continue
             for point in result:
-                key = (str(point["file_id"]), point["point"])
+                key = (
+                    str(point["file_id"]),
+                    point["section_idx"],
+                    point["point"],
+                )
                 if key in have:
                     continue
                 have.add(key)
