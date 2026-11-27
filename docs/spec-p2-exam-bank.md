@@ -43,14 +43,46 @@ UNIQUE (file_id, number, sub_number)
 INDEX (file_id, number)
 ```
 
-### 2.2 `knowledge_point_evidence` 扩一列（P1 预留的位置）
+### 2.2 `knowledge_point_evidence` 扩列（P1 预留的位置）
 
+现有形状（`migrations/026`，已上线）：
+
+```sql
+chunk_id  uuid NOT NULL REFERENCES chunks(id) ON DELETE CASCADE
+CONSTRAINT uq_knowledge_point_evidence_point_chunk UNIQUE (point_id, chunk_id)
+CREATE INDEX ix_knowledge_point_evidence_chunk ON (chunk_id)
 ```
-新增：exam_question_id uuid NULL → exam_questions(id) ON DELETE CASCADE
-新增 CHECK：(chunk_id IS NOT NULL) <> (exam_question_id IS NOT NULL)
-新增 UNIQUE (point_id, exam_question_id)
-保留：chunk_id 改为 NULL 可空（原来 NOT NULL）
+
+要做的四步：
+
+```sql
+-- 1. 放松 NOT NULL（不是重建表）
+ALTER TABLE knowledge_point_evidence ALTER COLUMN chunk_id DROP NOT NULL;
+
+-- 2. 加列
+ALTER TABLE knowledge_point_evidence
+  ADD COLUMN IF NOT EXISTS exam_question_id uuid
+    REFERENCES exam_questions(id) ON DELETE CASCADE;
+
+-- 3. 恰好一个非空
+ALTER TABLE knowledge_point_evidence
+  ADD CONSTRAINT ck_knowledge_point_evidence_one_target
+  CHECK ((chunk_id IS NOT NULL) <> (exam_question_id IS NOT NULL));
+
+-- 4. 同一 (点, 题) 只记一次
+ALTER TABLE knowledge_point_evidence
+  ADD CONSTRAINT uq_knowledge_point_evidence_point_question
+  UNIQUE (point_id, exam_question_id);
+
+CREATE INDEX IF NOT EXISTS ix_knowledge_point_evidence_question
+  ON knowledge_point_evidence (exam_question_id);
 ```
+
+**注意三条**：
+
+- 现有唯一约束名是 `uq_knowledge_point_evidence_point_chunk`、索引名 `ix_knowledge_point_evidence_chunk`，新的另起名（上面已写），不要复用。
+- `ADD CONSTRAINT` 重复执行会报错，必须先查 `pg_constraint` 存在性（照 026 的 `to_regclass` 风格写守卫）。
+- 第 3 步的 CHECK 在**已有数据**上会立刻校验：现有行 `exam_question_id` 全为 NULL、`chunk_id` 全非空，所以成立。但**如果将来有脏行两列都空**，这一步会失败——迁移前先 `SELECT count(*) WHERE chunk_id IS NULL` 断言为 0。
 
 一条证据要么指向课件块、要么指向试卷题。**"点 → 出处"这个风向不变。**
 
@@ -114,6 +146,22 @@ exam_layout  varchar(16) NULL   -- null / by_question / by_page
 
 **全量、不分片**：一次把该卷所有未标题目标完，避免"部分标完"的状态。
 
+**触发查询（形状写死）**：
+
+```sql
+SELECT q.id, q.file_id, q.number, q.sub_number, q.stem
+  FROM exam_questions q
+  JOIN files f ON f.id = q.file_id
+ WHERE f.id = ANY(CAST(:file_ids AS uuid[]))
+   AND f.exam_layout = 'by_question'
+   AND NOT EXISTS (
+         SELECT 1 FROM knowledge_point_evidence e
+          WHERE e.exam_question_id = q.id)
+ ORDER BY q.file_id, q.number, q.sub_number
+```
+
+**必须有 `ix_knowledge_point_evidence_question (exam_question_id)`**（§2.2 第 4 步建），否则 `NOT EXISTS` 每次全表扫证据表。
+
 ### 4.2 调用形式
 
 ```
@@ -150,9 +198,27 @@ exam_layout  varchar(16) NULL   -- null / by_question / by_page
 
 **整条退回现状**：`sample_exam_pages` 按页覆盖，`mode="exam"` 按页现提炼知识点。一行不改。
 
-### 5.3 笔记学术语
+### 5.3 新增第三档 `mode="exam_bank"`
 
-**试卷点不再是"每套临时造的点"**：出题计划里 `mode` 仍可能是 `exam`（回退路径），但走题库时用 `mode="section"` 的配额逻辑（点 + 证据）。
+**不能用 `mode="section"` 顶替。** 代码里 `mode` 同时决定四件事（`quiz_generation_service.py`）：
+
+| 位置 | `section` | `exam` |
+|---|---|---|
+| `:578-580` | `chapter` 用 `heading_path` | 固定「未标注」、`section_idx` 留 NULL |
+| `:751-757` | 按节定位片段 | 按页定位片段 |
+| `:1957-1977` | 薄弱节参与 | 页级单元、薄弱节不参与 |
+
+把试卷塞进 `section` 会把「章节名」和「按页定位」一起改掉。所以新增第三档：
+
+```
+mode = "exam_bank"
+  配额：复用 section 的算法（按点、每点 ≤2 题）
+  章节：固定「未标注」、section_idx = NULL（同 exam）
+  定位：题目级（exam_question_id 直接给出，不需要按页找片段）
+  薄弱节：不参与（留给 Q3）
+```
+
+实现上就是 `mode` 的分支从两档变三档，**不重写 `_plan_section_quotas`**。
 
 ---
 
@@ -182,11 +248,11 @@ exam_layout  varchar(16) NULL   -- null / by_question / by_page
 | 1 | 4 份可切卷 | `exam_layout='by_question'`，题数与探针一致（3 大题 12 小问等） |
 | 2 | 2 份不可切卷 | `exam_layout='by_page'`，出题行为与今天逐项相同 |
 | 3 | 答案卷 | 判成答案卷，不建题；或答案配到对应题上（按顺序） |
-| 4 | 分类 | 一次调用标完整卷；未归类的题为空数组；重跑不重复 |
+| 4 | 分类 | 分类后该卷**每道题都能从「某个知识点」检索到**（未归类的除外）；重跑不产生新映射调用 |
 | 5 | 出题（有课件） | 题目引用是「第 N 题」，且题干来自 `exam_questions` |
 | 6 | 出题（无课件） | 整条回退按页，与现状一致 |
 | 7 | 未归类告警 | 构造 3/12 未归类 → 触发 `exam_unclassified_high` |
-| 8 | 证据唯一 | 同一 (点, 题) 只一条 |
+| 8 | 证据唯一 | 同一 (点, 题) 只一条；`chunk_id` 与 `exam_question_id` 不会同时为空或同时非空 |
 | 9 | 不回归 | 两套测试全绿（不写具体数字） |
 
 ---
@@ -196,9 +262,10 @@ exam_layout  varchar(16) NULL   -- null / by_question / by_page
 | 风险 | 处置 |
 |---|---|
 | 切错（把答案当题） | 四道自校验 + 答案区标记；不过就 `by_page` |
+| 分类输出被截断 | **不是风险**：`max_tokens=32000`、末尾强制只返回 JSON、截断单独记日志（`quiz_generation_service.py:15` 的既有约定）。历史上 1000 tokens 截断的事故已修 |
 | 分类把题标错 | 只记录映射，不改题干；错标只影响"按点选题"，不影响题本身 |
 | 试卷点全空（课件没覆盖） | 未归类告警 + 回退按页 |
-| 大规模分类成本 | 按卷分批，一巻一次；版本比对避免重复 |
+| 大规模分类成本 | 按卷分批，一卷一次；`NOT EXISTS` 保证已标过的不再调 |
 
 ---
 
