@@ -567,6 +567,18 @@ class QuizSetKnowledgePoint(Base):
     section_idx = Column(Integer)
     chapter = Column(String(200), nullable=False, default="未标注")
     point = Column(String(200), nullable=False)
+    # 指向笔记本级的那一个点（P1）。**老行是 NULL**，读侧照旧读上面那几个冗余列；
+    # 新行同时填它与冗余列（双写，见 services/file_points_service 的 `contributions`）。
+    #
+    # 为什么是 ON DELETE SET NULL 而不是 RESTRICT：共享点的 GC 会删掉「没有任何
+    # 证据」的点，若这里是 RESTRICT，删文件 → 证据级联删 → 点变孤儿 → GC 删点会
+    # 被这里挡住，一次删文件就变成 500。SET NULL 之后行的冗余列还在，详情页照旧
+    # 显示章节与页码，丢的只是那条「指向哪一行」的指针。
+    point_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebook_knowledge_points.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     created_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
     )
@@ -909,4 +921,146 @@ class FileKnowledgePoint(Base):
         ),
         # 读侧永远按「这份文件 + 文档序」取，索引与它对齐
         Index("ix_file_knowledge_points_file", "file_id", "order_index"),
+    )
+
+
+# ----------------------------------------------------------------------
+# P1：知识点升到笔记本级（迁移 026）
+#
+# 上面两张 `file_knowledge_*` 表是 Q2 的形状——知识点按**文件**存。它解决不了三件事：
+# 两份课件里的同一个概念是两条互不相认的行、出题只能按文件覆盖、同一份文件在两本
+# 笔记本里的提炼状态会串。下面三张表把归属换成**笔记本**，文件降级成证据来源。
+#
+# 旧表**本单一张都不删**（删旧表是 027 的事，代码上线并观察一天之后才跑）：迁移
+# 完成到新代码上线之间的那段时间，老代码还在读写它们。
+# ----------------------------------------------------------------------
+
+
+class NotebookKnowledgePoint(Base):
+    """笔记本级知识点：一个概念在一本笔记本里只有一行。
+
+    唯一键是 `(notebook_id, point_key)`，**刻意不带节号**（与 `file_knowledge_points`
+    的 `(file_id, section_key, point_key)` 相反）：这一层的语义就是「跨文件、跨节
+    同名即同一概念」。代价是同形不同义（React 前端框架 / ReAct agent 范式）会被合并，
+    处置写在施工单 §7.1：`name` 留第一次进来的写法，被合并掉的写法进 `aliases`，
+    并记一条 `knowledge_point_merged` 日志——接受合并，但必须留痕。
+
+    `point_key` 与 `name` 分两列：去重靠前者（归一化名），展示靠后者（原始写法）。
+    """
+
+    __tablename__ = "notebook_knowledge_points"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    notebook_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    # 归一化名（`_point_key`：全角转半角、大小写折叠、去空白与标点），只用来去重
+    point_key = Column(String(200), nullable=False)
+    # 原始写法（第一次提炼时模型的写法），展示用
+    name = Column(String(200), nullable=False)
+    # 被合并掉的其它写法。**NOT NULL 且默认 '[]'**：`jsonb || NULL` 返回 NULL，
+    # 一旦允许 NULL，任何一次「合并」都会撞 NOT NULL 而不是留下别名
+    aliases = Column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "notebook_id",
+            "point_key",
+            name="uq_notebook_knowledge_points_notebook_key",
+        ),
+    )
+
+
+class KnowledgePointEvidence(Base):
+    """知识点的证据：这个点在哪些块里出现过（P1 只有课件证据）。
+
+    为什么单独一张表而不是在点上记 `file_id`：一个点可能同时出现在两份课件里，
+    而「换证据」这件事是**按文件**做的（重新提炼一份文件只该动它自己的证据行）。
+    一行一个 `(点, 块)`，重新提炼就是删掉这份文件的块对应的行再插回来。
+
+    `chunk_id` 上的索引不是多余的：换证据那一步按 `chunk_id` 删，而外键列**不会**
+    自动建索引，缺了它每次提炼都是全表扫。
+    """
+
+    __tablename__ = "knowledge_point_evidence"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    point_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebook_knowledge_points.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    chunk_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("chunks.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    created_at = Column(
+        DateTime(timezone=True), nullable=False, default=_utcnow_aware
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "point_id", "chunk_id", name="uq_knowledge_point_evidence_point_chunk"
+        ),
+        Index("ix_knowledge_point_evidence_chunk", "chunk_id"),
+    )
+
+
+class NotebookKnowledgeExtraction(Base):
+    """一份资料在**一本笔记本里**的提炼状态（主键是 `(notebook_id, file_id)`）。
+
+    与 `file_knowledge_extractions` 的唯一区别就是多了 `notebook_id` 这一维：
+    同一份文件被两本笔记本引用时，两本各有自己的状态、进度与重试次数。
+
+    `chunks_fingerprint` 是本单新加的那一列，口径写死在
+    `services/file_points_service._chunk_fingerprint()`（写侧读侧共用同一个函数，
+    任何一侧自己写 SQL 都会造成「每读必重提」）。它的作用是把「文件变了」变成
+    一个可判断的事实：指纹不一致（含 NULL）就一律重提，指纹一致才按 `status` 短路。
+    """
+
+    __tablename__ = "notebook_knowledge_extractions"
+
+    notebook_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("notebooks.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    file_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("files.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    # 值域与 `file_knowledge_extractions.status` 一致，同样不建 CHECK（同 024 的理由：
+    # 下一次状态变化不该再要一条迁移）
+    status = Column(String(16), nullable=False)
+    # NULL = 还没有一次完整成功的提炼（`ok` 的行才写它）
+    extracted_at = Column(DateTime(timezone=True))
+    batch_total = Column(
+        SmallInteger, nullable=False, default=0, server_default=text("0")
+    )
+    batch_done = Column(
+        SmallInteger, nullable=False, default=0, server_default=text("0")
+    )
+    truncated = Column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    retry_count = Column(
+        SmallInteger, nullable=False, default=0, server_default=text("0")
+    )
+    # 见类 docstring：`{chunker_version}:{非空白块数}:{最大块号}`。NULL 只可能出现在
+    # 026 没跑到位的库上，读侧把 NULL 当「不一致」处理（重提一次就补上）
+    chunks_fingerprint = Column(String(80))
+    error_message = Column(Text)
+
+    __table_args__ = (
+        # 读侧总按「这份文件在这本笔记本里的状态」取；删文件时的级联也走它
+        Index("ix_notebook_knowledge_extractions_file", "file_id"),
     )

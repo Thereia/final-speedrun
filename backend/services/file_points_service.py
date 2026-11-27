@@ -983,5 +983,63 @@ def _uuid_or_none(value: object) -> uuid.UUID | None:
         return None
 
 
+# ----------------------------------------------------------------------
+# 分块指纹：写侧、读侧、迁移脚本**共用这一个函数**
+# ----------------------------------------------------------------------
+
+# 「这一块有文字」的判据。`btrim()` 只去空格，`"\n\t"` 这种整块空白的正文它算
+# 「有内容」；`strip()` 才算得出「整块都是空白」。两侧各判一次就会不一致，不一致的
+# 表现是「扫描件被判成有文字，白烧一次模型调用」。所以这里用 `regexp_replace` 的
+# `\s` —— 与 Python `str.strip()` 的空白集合（空格 / \t / \n / \r / \f / \v）一致。
+_HAS_TEXT_SQL = r"regexp_replace(c.content, '^\s+|\s+$', '', 'g') <> ''"
+
+# 没有任何块 / 文件行不存在时的指纹。**恒定值**：0 块的文件，无论什么时候看都是
+# 这个串，所以「0 块」这件事本身可以被指纹表达出来（见 `_extract` 的 0 块分支）。
+FINGERPRINT_EMPTY = "0:0:-1"
+
+CHUNK_FINGERPRINT_SQL = f"""
+    SELECT coalesce(f.chunker_version, 0)                       AS version,
+           count(c.id) FILTER (WHERE {_HAS_TEXT_SQL})           AS n,
+           coalesce(
+               max(c.chunk_index) FILTER (WHERE {_HAS_TEXT_SQL}),
+               -1
+           )                                                    AS max_idx
+      FROM files f
+      LEFT JOIN chunks c ON c.file_id = f.id
+     WHERE f.id = :file_id
+     GROUP BY f.chunker_version
+"""
+
+
+async def _chunk_fingerprint(session, file_id: object) -> str:
+    """这份文件当前的分块指纹：`{chunker_version}:{非空白块数}:{最大块号}`。
+
+    **写侧、读侧、迁移脚本都只许调它**，任何一侧自己写 SQL 都会造成「每读必重提」
+    （两侧算出来的串差一个字符，读侧就永远认为文件变了），而且不报错、不告警。
+
+    `chunker_version` 取 `files.chunker_version`：S4 重切会改这个号，于是「同块数、
+    同最大块号但换了一套切法」也能被认出来。
+
+    **已知局限（写进代码而不是只写进文档）**：不含内容哈希。内容变了但块数与最大块号
+    恰好不变时判「一致」。当前这不成问题——文件按 sha256 去重、内容不可变，改内容
+    等于换 `file_id`；唯一漏判是「S4 同版本号重切且块数恰好不变」，概率低且 S4 会
+    重置状态行。真要收紧就换成 `md5(string_agg(content, '' ORDER BY chunk_index))`，
+    代价是每读一次要扫全文。
+
+    文件行不存在时返回 `FINGERPRINT_EMPTY`（与「0 块」同一个串）：调用方拿到的
+    是一份可比较的事实，不是异常。
+    """
+    fid = _uuid_or_none(file_id)
+    if fid is None:
+        return FINGERPRINT_EMPTY
+    row = (
+        await session.execute(text(CHUNK_FINGERPRINT_SQL), {"file_id": fid})
+    ).mappings().first()
+    if row is None:
+        return FINGERPRINT_EMPTY
+    max_idx = row["max_idx"]
+    return f"{int(row['version'] or 0)}:{int(row['n'] or 0)}:{int(max_idx if max_idx is not None else -1)}"
+
+
 # 单例：与 `quiz_generation_service` / `file_service` 同一写法，调用方不用自己 new
 file_points_service = FilePointsService()

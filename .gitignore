@@ -18,6 +18,8 @@ graphify-out/
 
 # 运行时数据
 backend/uploads/
+# 迁移前的表导出（026 起）：一次性产物，可重跑生成，体积大，不入库
+backend/.backups/
 frontend/shots/
 # 浏览器验证截图：可重跑生成，体积大，不入库
 frontend/e2e/shots/
