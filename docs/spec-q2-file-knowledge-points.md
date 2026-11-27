@@ -18,11 +18,12 @@
 ```sql
 CREATE TABLE IF NOT EXISTS file_knowledge_extractions (
     file_id        uuid PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
-    status         varchar(16) NOT NULL,   -- ok / no_text_layer / failed
+    status         varchar(16) NOT NULL,   -- ok / empty / no_text_layer / failed / gave_up
     extracted_at   timestamptz,
     batch_total    smallint NOT NULL DEFAULT 0,
-    batch_done     smallint NOT NULL DEFAULT 0,
+    batch_done     smallint NOT NULL DEFAULT 0,   -- 每批完成后更新，供卡片进度
     truncated      boolean NOT NULL DEFAULT false,
+    retry_count    smallint NOT NULL DEFAULT 0,   -- 连续失败次数，>=2 转 gave_up
     error_message  text
 );
 
@@ -56,9 +57,13 @@ async def ensure_file_points(file_id, *, deadline_at) -> list[dict] | None
 - 先查 `file_knowledge_extractions`
   - `status='ok'` → 读 `file_knowledge_points`，返回
   - `status='no_text_layer'` → 返回 `[]`（终态，不再试）
-  - `status='failed'` 且 `error_message` 标记为「不可自动重试」→ 返回 `None`
-  - 无记录 / 可重试 → 走提炼
-- 返回 `None` 表示「拿不到」→ 调用方退回抽样路径
+  - `status='empty'`（有文字但提炼出 0 点）→ `retry_count < 2` 时重试，否则返回 `None`
+  - `status='failed'` → `retry_count < 2` 时重试，否则返回 `None`
+  - `status='gave_up'` → 直接返回 `None`
+  - `status='ok'` 但**行数 = 0** → 视为异常残留，按 `empty` 处理
+  - 无记录 → 走提炼
+- **返回 `None` 一律表示「拿不到」，调用方退回抽样**；绝不返回空列表冒充成功
+- 提炼成功但 0 个点 → 写 `status='empty'`、`retry_count += 1`，**不写 ok**
 
 ### 3.2 分批 `_plan_batches(file_id, chunks)`
 
@@ -73,7 +78,12 @@ async def ensure_file_points(file_id, *, deadline_at) -> list[dict] | None
 
 ### 3.3 提炼一批
 
-复用现有 `_extract_knowledge_points` 的 prompt 与解析（`_normalize_points` 的编号定位那套），但：
+复用 `_extract_knowledge_points` 的 prompt 与解析，**但必须新写 `_normalize_file_points`，不能直接调 `_normalize_points`**：
+
+- **上限按批算，不按单元算**：每批最多 `POINTS_PER_BATCH = 6` 个点；整份文件最多 `POINTS_PER_FILE = 40` 个点
+- **禁止沿用 `POINTS_PER_EXCERPT = 2` 的单元封顶**：`_normalize_points` 的 `_unit_key` 在无节路径是 `(file_id, page)`，文件级批次跨多页甚至无页码，套用它会把一整批（甚至整份文件）压到 2 个点
+
+其余不变：
 
 - 输入是一批块（不是 5 段抽样的结果）
 - 要求返回 `{"knowledge_points": [{"fragment": n, "point": "...", "chapter": "..."}]}`
@@ -82,8 +92,9 @@ async def ensure_file_points(file_id, *, deadline_at) -> list[dict] | None
 ### 3.4 写入（幂等）
 
 - `INSERT ... ON CONFLICT (file_id, point_key) DO NOTHING`
-- 整份文件写完后更新 `file_knowledge_extractions`（`status='ok'`、`batch_done`、`truncated`）
-- **重跑**：先删该文件旧行再写（或靠 DO NOTHING 收敛），保证连跑两次条目集合一致
+- **跨节同名**：同一概念在两节出现时只保留**第一次出现**的那条（含它的 `section_idx`/`page`），后出现的丢弃并记 `file_points_merged`（日志）。已知取舍，写进注释
+- 每批写完后更新 `batch_done`；整份写完后更新 `status`、`truncated`、`extracted_at`
+- **重跑**：单事务里先 `DELETE ... WHERE file_id=:f` 再写，保证连跑两次条目集合一致；`ON CONFLICT` 只作并发兜底
 
 ### 3.5 并发
 
@@ -91,9 +102,17 @@ async def ensure_file_points(file_id, *, deadline_at) -> list[dict] | None
 EXTRACT_CONCURRENCY = 3        # 全局 asyncio.Semaphore
 ```
 
-- 全局信号量，**不是**"每请求内部取 min"
-- 每文件预算 `_EXTRACT_BUDGET_S = 120s`；整批兜底 300s
-- 某文件超时/失败：只影响它自己
+- 全局信号量，**不是**"每请求内部取 min"；fan-out 写在 `prepare_quiz_sources` 内：对选中文件 `asyncio.gather(*[ensure_file_points(f, deadline_at=...) ...], return_exceptions=True)`，由信号量封顶
+- **预算用 `deadline_at` 逐层下传，不用 `asyncio.wait_for`**：
+
+```
+worker._prepare_sources → prepare_quiz_sources(deadline_at = monotonic() + 300)
+   → ensure_file_points(deadline_at=同一个)
+      → 每批 _extract_knowledge_points(deadline_at = min(整批deadline, monotonic() + 120))
+```
+
+  `call_with_policy` 已按 `deadline_at` 收敛并抛 `DeadlineExceeded`，穿下去就自然成立；`wait_for` 会与外层预算打架，不要用
+- 某文件超时/失败：只影响它自己（`gather(return_exceptions=True)`）
 
 ### 3.6 失败分类
 
@@ -101,7 +120,7 @@ EXTRACT_CONCURRENCY = 3        # 全局 asyncio.Semaphore
 |---|---|
 | 该文件没有可用文字块 | `status='no_text_layer'`（终态） |
 | 超时 | `status='failed'` + 可重试标记 |
-| 模型回坏 JSON / 空正文 | 可重试；**连续 2 次**失败后标「不可自动重试」 |
+| 模型回坏 JSON / 空正文 | `retry_count += 1`；**`retry_count >= 2` 转 `status='gave_up'`** |
 | 5xx / 429 | 走 `call_with_policy` 的退避；用尽后按上一行 |
 
 ---
@@ -143,10 +162,12 @@ EXTRACT_CONCURRENCY = 3        # 全局 asyncio.Semaphore
 | 1 | 同一份 57 页课件出两套题 | 第一套落库条目 ≥ 9；第二套**无新的提炼调用**（`quiz_llm_call` 无该 stage） | 每套都有提炼调用（红） |
 | 2 | 覆盖率 | 清单的 `page` 覆盖全文范围（不是只有前几页） | 只有 5 段（红） |
 | 3 | 幂等 | 同一文件连跑两次，条目集合一致 | — |
-| 4 | 并发 | 5 个文件同时首次出题，总耗时 < 串行 1/2；一个注入超时不影响其余 | — |
+| 4 | 并发 | 用**注入延迟的替身模型**断言：5 个文件首次提炼时，同时处于提炼中的文件数 **≤ 3 且 > 1**；一个注入超时不影响其余落库 | 今天串行（红） |
 | 5 | 竞态 | 两个请求同时首次用同一文件 → 不报错、无重复行 | — |
 | 6 | 扫描件 | `status='no_text_layer'`、不报错、退回抽样 | — |
-| 7 | 兜底 | 提炼两次都失败 → 本套照常出题（走抽样）+ 卡片有原因 | — |
+| 7 | 兜底 | 提炼两次都失败 → `status='gave_up'`，本套照常出题（走抽样）+ 卡片有原因 | — |
+| 7b | 有文字但 0 点 | 模型返回空列表 → `status='empty'`（不是 `ok`）、本套退回抽样；第二次仍空则 `gave_up` | — |
+| 7c | 空残留 | `status='ok'` 但 0 行 → 按 `empty` 处理，不直接当成功 | — |
 | 8 | 不回归 | 两套测试全绿（442 / 203） | — |
 
 ---
