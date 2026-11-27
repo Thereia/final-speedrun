@@ -154,23 +154,36 @@ def get_chat_client() -> "ChatClient":
 def get_vision_client() -> "ChatClient | None":
     """视觉模型客户端；`chat_vision_model` 为空时返回 None（= 视觉不可用）。
 
-    端点、base_url、api_key 全部沿用 chat 那套，只换模型名：试卷切题与问答用的是
-    同一个 OpenAI 兼容端点，另立一套地址与密钥只会多一处会配错、且没人测的配置。
+    端点、base_url、api_key **以及请求头**全部沿用 chat 那套，只换模型名：试卷切题与
+    问答用的是同一个 OpenAI 兼容端点，另立一套地址、密钥与请求头只会多出几处会静默
+    配错、且没人测的配置。
+
+    **会话级请求头必须一起继承**（`chat_session_header` + `chat_headers`）：有些转发
+    通道（opencode zen）对**每一条**请求都要求 `x-opencode-session`，缺了直接 400。
+    第一版这里走 `create_chat_client(model=...)` 的显式分支，把这两个头丢掉了，于是
+    「配了模型名却永远 401/400」——真卷 eval 第一次跑就撞上了。现在与 chat 那条装配
+    逐项对齐：同一个 `ChatClient` 构造，只有 model 不同。
 
     为什么不是「在 ChatClient 上加一个 model 参数」：`llm/chat.py` 一行不改（P2 §1）——
     多模态的 `content` 数组本来就原样透传，客户端不需要知道这条消息里有图。换模型是
     **装配**的事，装配在这一层。
-
-    为什么 `create_chat_client` 的显式分支会丢掉 `session_header`：视觉调用不带
-    会话标识（一张试卷的每一页是独立请求，没有「同一段对话」可复用），所以不需要
-    那个头。
     """
+    from llm.chat import ChatClient
+
     s = get_settings()
     if not s.chat_vision_model:
         return None
-    return create_chat_client(
-        base_url=s.chat_base_url,
-        api_key=s.chat_api_key or None,
+    if s.chat_api_key:
+        return ChatClient(
+            base_url=s.chat_base_url,
+            api_key=s.chat_api_key,
+            model=s.chat_vision_model,
+            session_header=s.chat_session_header or None,
+            default_headers=s.chat_headers or None,
+        )
+    return ChatClient(
+        base_url=ZHIPU_OPENAI_BASE_URL,
+        api_key=s.zhipu_api_key,
         model=s.chat_vision_model,
     )
 

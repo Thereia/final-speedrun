@@ -547,7 +547,12 @@ class ExamSplitService:
         for attempt in (1, 2):
             try:
                 content, finish_reason = await exam_vision.ask_json(
-                    png, prompt, deadline_at=_page_deadline(deadline_at)
+                    png,
+                    prompt,
+                    # 一张卷 = 一个网关会话：同一份卷的每一页共用这个标识，
+                    # 转发通道（opencode zen）靠它路由，缺了直接 400
+                    session_id=f"exam-{file_id}",
+                    deadline_at=_page_deadline(deadline_at),
                 )
                 payload = _parse_payload(content)
                 logger.info(
@@ -749,7 +754,21 @@ class ExamSplitService:
         return LAYOUT_BY_QUESTION
 
     async def _settle(self, session, file_id: uuid.UUID, rows: list[dict], layout: str):
-        """同一个事务里换题 + 清令牌 + 写布局（三个写入必须一起成立）。"""
+        """同一个事务里换题 + 清令牌 + 写布局（三个写入必须一起成立）。
+
+        **开头抢一把按文件的 advisory lock**（`pg_advisory_xact_lock(hashtext(file_id))`）：
+        两条路（上传后台切 / 出题兜底切）会同时切同一份卷，而重切是「先删后插」。
+        没有这把锁时第二个事务的 INSERT 会先被第一个挡住、等它提交后再撞
+        `uq_exam_questions_file_number_sub`——用户看到的是「出题失败」，日志里是一条
+        唯一约束冲突。
+
+        这把锁**不是租约**：它只覆盖写库这几毫秒（模型调用早在事务外跑完了），
+        用来让两个执行者的「删 + 插」不交错，不是用来表达「谁在负责这份卷」。
+        """
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {"key": str(file_id)},
+        )
         await self._replace_questions(session, file_id, rows)
         await session.execute(
             text("DELETE FROM exam_classifications WHERE file_id = :file_id"),

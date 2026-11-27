@@ -138,6 +138,9 @@ async def vision_available(deadline_at: float | None = None) -> bool:
         await asyncio.to_thread(
             client.text_with_finish_reason,
             image_message(_PROBE_PROMPT, _probe_png()),
+            # 探测也要带会话头：转发通道对每一条请求都要求它，漏了会把「端点收不收图」
+            # 误判成「端点不可用」
+            session_id="exam-probe",
             temperature=0.0,
             max_tokens=2048,
             deadline_at=budget,
@@ -171,6 +174,7 @@ async def ask_json(
     *,
     deadline_at: float,
     max_tokens: int = PAGE_MAX_TOKENS,
+    session_id: str | None = None,
 ) -> tuple[str | None, str | None]:
     """把一页图交给视觉模型，返回 `(正文, finish_reason)`；解析留给调用方。
 
@@ -182,6 +186,10 @@ async def ask_json(
     `finish_reason='length'` + 正文 None）。调用方一律写
     `if content is None or not content.strip()`，直接 `content.strip()` 会 AttributeError。
 
+    `session_id` 是转发通道的会话级请求头（一张卷 = 一个会话）。有些网关对每一条请求
+    都要求它、缺了直接 400，所以调用方必须给一个**稳定**的值（同一份卷同一串），
+    不要用随机数——那等于每页开一个新会话。
+
     `stage="exam_split"` 是日志与错误信息的来源标记：一次切题是一串同 stage 的调用，
     按页码区分靠调用方自己记日志。
     """
@@ -192,6 +200,7 @@ async def ask_json(
     return await asyncio.to_thread(
         client.text_with_finish_reason,
         image_message(prompt, png),
+        session_id=session_id,
         temperature=_VISION_TEMPERATURE,
         max_tokens=max_tokens,
         deadline_at=deadline_at,

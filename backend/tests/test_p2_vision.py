@@ -66,6 +66,7 @@ class _Client:
         self.calls.append(
             {
                 "messages": messages,
+                "session_id": session_id,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
                 "deadline_at": deadline_at,
@@ -228,3 +229,49 @@ def test_chat_client_modules_are_untouched():
     ).read_text(encoding="utf-8")
     for forbidden in ("image_url", "chat_vision_model", "vision"):
         assert forbidden not in source, f"llm/chat.py 里出现了 {forbidden}"
+
+
+def test_vision_client_inherits_the_chat_session_header(monkeypatch):
+    """视觉客户端必须继承 chat 的会话级请求头（真卷 eval 撞出来的回归）。
+
+    转发通道（opencode zen）对**每一条**请求都要求 `x-opencode-session`，缺了直接
+    400。第一版用 `create_chat_client(model=...)` 的显式分支装配，把 `session_header`
+    与静态头丢掉了，于是「配了视觉模型名却永远 400」——而探针会把它记成
+    `exam_vision_unavailable`，看起来像「这个部署没有视觉」。
+    """
+    import config
+
+    settings = types.SimpleNamespace(
+        chat_vision_model="hungerg-free",
+        chat_base_url="https://gateway.example/v1",
+        chat_api_key="k",
+        chat_model="chat-model",
+        chat_session_header="x-opencode-session",
+        chat_headers={"x-app": "final-speedrun"},
+        zhipu_api_key="z",
+    )
+    monkeypatch.setattr(config, "get_settings", lambda: settings)
+    config.get_vision_client.cache_clear()
+    try:
+        client = config.get_vision_client()
+        assert client is not None
+        assert client._session_header == "x-opencode-session", (
+            "视觉客户端丢了会话头：转发通道会 400"
+        )
+        assert client._model == "hungerg-free", "模型名必须是 chat_vision_model"
+    finally:
+        config.get_vision_client.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_ask_json_forwards_the_session_id(probe, monkeypatch):
+    """`session_id` 一路传到客户端：一张卷一个网关会话，缺了会被通道 400。"""
+    _settings(monkeypatch, "glm-4v-flash")
+    client = _Client()
+    _client(monkeypatch, client)
+
+    await exam_vision.ask_json(
+        b"png", "第 1 页", deadline_at=1e9, session_id="exam-abc"
+    )
+
+    assert client.calls[0]["session_id"] == "exam-abc"
