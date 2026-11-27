@@ -49,11 +49,18 @@ class PageImagesResponse(BaseModel):
 
 
 class KnowledgePointItem(BaseModel):
-    """清单里的一条。`page` 只在 PDF 有意义（DOCX 恒 null）。"""
+    """清单里的一条。`page` 只在 PDF 有意义（DOCX 恒 null）。
+
+    `shared=True` 表示这个概念在本笔记本的**别的文件**里也有证据（P1 §4）：答这道题
+    可能需要另一份资料。它不改变「这一行属于谁」——本文件这一行的章节与页码永远是
+    本文件那一块的。老行（`point_id IS NULL`）照旧读自己的冗余列，`shared` 恒 false：
+    那时候没有跨文件的证据表，也不知道别的文件是否讲过同一个概念。
+    """
 
     point: str
     chapter: str
     page: int | None
+    shared: bool = False
 
 
 class FileKnowledgePointsResponse(BaseModel):

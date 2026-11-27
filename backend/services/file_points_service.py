@@ -603,12 +603,15 @@ class FilePointsService:
         那一块的 `heading_path`（无结构 PDF 是 NULL，兜底 `未标注` ——
         `quiz_set_knowledge_points.chapter` 是 NOT NULL，不兜底会在写套卡时 500）。
 
+        `shared` = 这个点在本笔记本的**别的文件**里也有证据。它只回答「答这题需要
+        另一份资料吗」，不改变这一行属于谁：本文件贡献的那一行照旧只有本文件的主证据。
+
         只读，不触发提炼：出题链路先 `ensure_file_points`，成功了再来这里取详情；
         详情页（`read_points`）也走它，用户点开资料时不该开始几十秒的提炼。
 
         Returns:
-            `[{point_id, point, point_key, chapter, page, section_idx, chunk_id}, ...]`，
-            按文档序（主证据的 `chunk_index`）。
+            `[{point_id, file_id, point, point_key, chapter, page, section_idx,
+            chunk_id, shared}, ...]`，按文档序（主证据的 `chunk_index`）。
         """
         fid = _uuid_or_none(file_id)
         nid = _uuid_or_none(notebook_id)
@@ -628,7 +631,14 @@ class FilePointsService:
                                c.chunk_index   AS chunk_index,
                                c.heading_path  AS heading_path,
                                c.page_number   AS page_number,
-                               c.section_idx   AS section_idx
+                               c.section_idx   AS section_idx,
+                               EXISTS (
+                                   SELECT 1
+                                     FROM knowledge_point_evidence other_e
+                                     JOIN chunks other_c ON other_c.id = other_e.chunk_id
+                                    WHERE other_e.point_id = p.id
+                                      AND other_c.file_id <> :file_id
+                               )               AS shared
                           FROM notebook_knowledge_points p
                           JOIN knowledge_point_evidence e ON e.point_id = p.id
                           JOIN chunks c ON c.id = e.chunk_id
@@ -654,6 +664,7 @@ class FilePointsService:
                 "page": row["page_number"],
                 "section_idx": row["section_idx"],
                 "chunk_id": str(row["chunk_id"]),
+                "shared": bool(row["shared"]),
             }
             for row in rows
         ]
@@ -664,6 +675,8 @@ class FilePointsService:
         Returns:
             `{"status", "truncated", "points", "batch_total", "batch_done"}`。
             没有任何记录时 `status` 是 `missing`——不是 `ok`，也不能装作 0 个点。
+            每条 point 是 `{point, chapter, page, shared}`：`shared` 表示这个概念在
+            本笔记本的**别的文件**里也有证据（施工单 §4）。
         """
         empty = {
             "status": STATUS_MISSING,
@@ -698,7 +711,12 @@ class FilePointsService:
             "status": status,
             "truncated": bool(state["truncated"]),
             "points": [
-                {"point": row["point"], "chapter": row["chapter"], "page": row["page"]}
+                {
+                    "point": row["point"],
+                    "chapter": row["chapter"],
+                    "page": row["page"],
+                    "shared": row["shared"],
+                }
                 for row in points
             ],
             "batch_total": int(state["batch_total"] or 0),

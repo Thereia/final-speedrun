@@ -242,8 +242,18 @@ async def test_returns_points_with_chapter_and_page(monkeypatch, tmp_path):
             assert body["status"] == "ok"
             assert body["truncated"] is False
             assert body["points"] == [
-                {"point": "正则表达式", "chapter": "第1章 词法分析", "page": 3},
-                {"point": "DFA 最小化", "chapter": "第1章 词法分析", "page": 9},
+                {
+                    "point": "正则表达式",
+                    "chapter": "第1章 词法分析",
+                    "page": 3,
+                    "shared": False,
+                },
+                {
+                    "point": "DFA 最小化",
+                    "chapter": "第1章 词法分析",
+                    "page": 9,
+                    "shared": False,
+                },
             ]
             assert body["batch_total"] == 1
             assert body["batch_done"] == 1
@@ -393,6 +403,110 @@ async def test_ok_status_with_zero_rows_is_not_reported_as_ok(monkeypatch, tmp_p
 
             assert body["status"] == "empty"
             assert body["points"] == []
+        finally:
+            await cleanup_user(db, user)
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_shared_point_is_marked_on_both_files(monkeypatch, tmp_path):
+    """同一个概念被两份文件证据支撑 → 两条都标 `shared=true`（施工单 §4）。
+
+    `shared` 回答的是「答这道题需要另一份资料吗」，所以**两边都标**：
+    从 A 的视角看它也被 B 讲，从 B 的视角看它也被 A 讲。只有一边标等于在说
+    「这个概念属于 A」——恰恰是 P1 要取消的那种归属。
+    """
+    user = unique_user("t_p1_shared")
+    async with make_db() as db:
+        try:
+            notebook_id = await _seed_notebook(db, user)
+            first = await _seed_file(
+                db, user_id=user, notebook_id=notebook_id, filename="课件A.docx",
+                chunks=[{"content": "A 讲死锁", "page": 1}],
+            )
+            second = await _seed_file(
+                db, user_id=user, notebook_id=notebook_id, filename="课件B.docx",
+                chunks=[{"content": "B 也讲死锁", "page": 2}],
+            )
+            point_id = uuid.uuid4()
+            async with db() as session:
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO notebook_knowledge_points
+                            (id, notebook_id, point_key, name, aliases, created_at)
+                        VALUES (:id, :notebook_id, '死锁', '死锁', '[]'::jsonb, now())
+                        """
+                    ),
+                    {"id": point_id, "notebook_id": uuid.UUID(notebook_id)},
+                )
+                # 两份文件各给一条证据，各自带自己的页与章节
+                for file_id, page, heading in ((first, 1, "第1章"), (second, 2, "第2章")):
+                    chunk_id = uuid.uuid4()
+                    await session.execute(
+                        text(
+                            """
+                            INSERT INTO chunks
+                                (id, file_id, chunk_index, content, embedding,
+                                 page_number, section_idx, heading_path, created_at)
+                            VALUES (:id, :file_id, 0, '死锁', CAST(:embedding AS vector),
+                                    :page, NULL, :heading, now() AT TIME ZONE 'UTC')
+                            """
+                        ),
+                        {
+                            "id": chunk_id,
+                            "file_id": uuid.UUID(file_id),
+                            "embedding": _one_hot(page),
+                            "page": page,
+                            "heading": heading,
+                        },
+                    )
+                    await session.execute(
+                        text(
+                            """
+                            INSERT INTO knowledge_point_evidence
+                                (id, point_id, chunk_id, created_at)
+                            VALUES (:id, :point_id, :chunk_id, now())
+                            """
+                        ),
+                        {"id": uuid.uuid4(), "point_id": point_id, "chunk_id": chunk_id},
+                    )
+                    await session.execute(
+                        text(
+                            """
+                            INSERT INTO notebook_knowledge_extractions
+                                (notebook_id, file_id, status, extracted_at, batch_total,
+                                 batch_done, truncated, retry_count,
+                                 chunks_fingerprint, error_message)
+                            VALUES (:notebook_id, :file_id, 'ok', now(), 1, 1, false, 0,
+                                    NULL, NULL)
+                            """
+                        ),
+                        {
+                            "notebook_id": uuid.UUID(notebook_id),
+                            "file_id": uuid.UUID(file_id),
+                        },
+                    )
+                await session.commit()
+
+            async with _client(monkeypatch, db, tmp_path) as client:
+                bodies = []
+                for file_id in (first, second):
+                    bodies.append(
+                        (
+                            await client.get(
+                                f"/api/notebooks/{notebook_id}/files/{file_id}"
+                                "/knowledge-points",
+                                headers=headers_for(user),
+                            )
+                        ).json()
+                    )
+
+            # 两边各看到一条「死锁」，都标 shared=true，但各自的页码/章节是自己的
+            assert [body["points"] for body in bodies] == [
+                [{"point": "死锁", "chapter": "第1章", "page": 1, "shared": True}],
+                [{"point": "死锁", "chapter": "第2章", "page": 2, "shared": True}],
+            ]
         finally:
             await cleanup_user(db, user)
 
