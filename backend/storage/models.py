@@ -738,6 +738,12 @@ class UserQuizHistory(Base):
         String(10), nullable=False, default="done", server_default="done"
     )
     judge_reason = Column(Text, nullable=True)  # 判卷理由
+    # 判卷三档（032）：`correct` / `partial` / `incorrect`。
+    # **不能**从 `is_correct` 推：`partial` 落 `is_correct = false`，与 `incorrect` 同形，
+    # 而读侧要按三档分叉（判对 / partial 不给参考答案，判错才给）。
+    # 可空 = 这一行还没有结论（`judge_status` 是 `pending` / `failed`），不给 DEFAULT：
+    # 一个默认值会把「没判出来」记成「答错了」。
+    judge_verdict = Column(String(16), nullable=True)
     # 时间数据
     time_spent_seconds = Column(Integer, nullable=False)
     attempt_number = Column(Integer, nullable=False)  # 第 1、2、3... 次做
