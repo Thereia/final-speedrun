@@ -218,22 +218,67 @@ class FakeNotebookService:
 
 
 class FakeIngestion:
-    """内存版笔记本内检索；rows 按 notebook_id 分开，天然能断言"互不串"。"""
+    """内存版笔记本内检索；rows 按 notebook_id 分开，天然能断言"互不串"。
+
+    `file_ids` 与真实实现同义：None 不限定，给了就只回这些文件的行（预检索与
+    补搜共用这一份过滤，所以「范围一路窄到底」能在 API 层被断言）。
+    """
 
     def __init__(self) -> None:
         self.rows: dict[str, list[dict]] = {}
+        self.exams: dict[str, list[dict]] = {}
         self.calls: list[dict] = []
+        self.exam_calls: list[dict] = []
 
     def seed(self, notebook_id: str, rows: list[dict]) -> None:
         self.rows.setdefault(notebook_id, []).extend(rows)
 
+    def seed_exams(self, notebook_id: str, rows: list[dict]) -> None:
+        """试卷名单（`read_document` 用）。字段形状与 list_exam_files 一致。"""
+        self.exams.setdefault(notebook_id, []).extend(rows)
+
     async def search(
-        self, *, query: str, notebook_id: str, user_id: str, limit: int = 5
+        self,
+        *,
+        query: str,
+        notebook_id: str,
+        user_id: str,
+        limit: int = 5,
+        file_ids: list[str] | None = None,
     ) -> list[dict]:
         self.calls.append(
-            {"query": query, "notebook_id": notebook_id, "user_id": user_id, "limit": limit}
+            {
+                "query": query,
+                "notebook_id": notebook_id,
+                "user_id": user_id,
+                "limit": limit,
+                "file_ids": file_ids,
+            }
         )
-        return list(self.rows.get(notebook_id, []))
+        rows = self.rows.get(notebook_id, [])
+        if file_ids is not None:
+            scoped = set(file_ids)
+            rows = [row for row in rows if row.get("file_id") in scoped]
+        return list(rows)
+
+    async def list_exam_files(
+        self,
+        notebook_id: str,
+        user_id: str,
+        file_ids: list[str] | None = None,
+    ) -> list[dict]:
+        self.exam_calls.append(
+            {
+                "notebook_id": notebook_id,
+                "user_id": user_id,
+                "file_ids": file_ids,
+            }
+        )
+        rows = self.exams.get(notebook_id, [])
+        if file_ids is not None:
+            scoped = set(file_ids)
+            rows = [row for row in rows if row.get("file_id") in scoped]
+        return list(rows)
 
 
 # --------------------------------------------------------------------------
@@ -258,6 +303,8 @@ class InMemoryChatRepository:
         self.write_calls: list[dict] = []
         # 每次成功轮一条终态运行记录（与真实仓储 generation_runs 同形）
         self.runs: list[dict] = []
+        # notebook_id -> {file_id: {"category", "is_enabled"}}：eligible_file_ids 的底表
+        self.files: dict[str, dict[str, dict]] = {}
         self._clock = datetime(2026, 1, 1, 12, 0, 0)
 
     def _tick(self) -> datetime:
@@ -270,6 +317,35 @@ class InMemoryChatRepository:
 
     async def load_messages(self, notebook_id: str) -> list[dict]:
         return list(self.messages.get(notebook_id, []))
+
+    def seed_file(
+        self,
+        notebook_id: str,
+        file_id: str,
+        *,
+        category: str = "material",
+        is_enabled: bool = True,
+    ) -> None:
+        """铺一份资料进这本笔记本（判 file_ids 归属用）。"""
+        self.files.setdefault(notebook_id, {})[file_id] = {
+            "category": category,
+            "is_enabled": is_enabled,
+        }
+
+    async def eligible_file_ids(
+        self, notebook_id: str, user_id: str, file_ids: list[str]
+    ) -> list[str]:
+        """与真实 SQL 同口径：只回本笔记本里已启用的那几份。
+
+        其他笔记本的资料天然不在这个字典里，所以「别人的 id」会缺席 → 调用方 404。
+        真实实现还多一道 `user_id` 判定，靠 FakeNotebookService 的归属校验兜住。
+        """
+        owned = self.files.get(notebook_id, {})
+        return [
+            file_id
+            for file_id in file_ids
+            if owned.get(file_id, {}).get("is_enabled", False)
+        ]
 
     async def write_turn(
         self,
