@@ -100,20 +100,16 @@ describe('GET /quiz-sets', () => {
 })
 
 describe('POST /quiz-sets', () => {
-  it('请求体是 notebook_id / requested_count / source（难度不在里面了）', async () => {
+  it('请求体只有 notebook_id / requested_count（难度与来源都不在里面了）', async () => {
     http.post.mockResolvedValue({
       data: { ...RAW_SET, status: 'pending', generated_count: 0, completed_at: null },
     })
 
-    const created = await createQuizSet('nb-1', {
-      count: 4,
-      source: 'material',
-    })
+    const created = await createQuizSet('nb-1', { count: 4 })
 
     expect(http.post).toHaveBeenCalledWith('/quiz-sets', {
       notebook_id: 'nb-1',
       requested_count: 4,
-      source: 'material',
     })
     // 建完就是 pending：前端立刻渲染灰卡，不等生成
     expect(created.status).toBe('pending')
@@ -124,7 +120,6 @@ describe('POST /quiz-sets', () => {
 
     await createQuizSet('nb-1', {
       count: 3,
-      source: 'material',
       fileIds: ['f-lex', 'f-parse'],
       topic: '第 3 章 LR 分析',
     })
@@ -132,7 +127,6 @@ describe('POST /quiz-sets', () => {
     expect(http.post).toHaveBeenCalledWith('/quiz-sets', {
       notebook_id: 'nb-1',
       requested_count: 3,
-      source: 'material',
       file_ids: ['f-lex', 'f-parse'],
       topic: '第 3 章 LR 分析',
     })
@@ -143,13 +137,14 @@ describe('POST /quiz-sets', () => {
 
     await createQuizSet('nb-1', {
       count: 2,
-      source: 'past_exam',
       fileIds: [],
       // 空串也不该出现：留空就是「按整份资料覆盖」
       topic: '   ',
     })
 
     const body = http.post.mock.calls[0]?.[1] as Record<string, unknown>
+    // S5：出题只有课件一条路，请求体里绝不该再出现 source
+    expect('source' in body).toBe(false)
     expect('file_ids' in body).toBe(false)
     expect('topic' in body).toBe(false)
   })
@@ -263,6 +258,9 @@ describe('GET /quiz-sets/{id}', () => {
       page: 3,
       chapter: '语法分析',
       point: 'LL(1) 判定条件',
+      // S5：参考题按笔记本级那一行的 id 查；老知识点没有它（null）也没有参考题
+      point_id: null,
+      reference_questions: [],
     })
     expect(detail.knowledge_points[1]?.page).toBeNull()
     expect(detail.quizzes[0]?.knowledge_point_id).toBe('kp-1')

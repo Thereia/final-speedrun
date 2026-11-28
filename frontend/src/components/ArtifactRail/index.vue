@@ -24,7 +24,6 @@ import {
   extractionProgressText,
   isExtractionInFlight,
 } from '../../lib/file-knowledge-points'
-import { examSplitText } from '../../lib/exam-import'
 import { useNotebooksStore } from '../../stores/notebooks'
 import { useQuizSetsStore } from '../../stores/quizSets'
 import ConfirmDialog from '../ui/ConfirmDialog.vue'
@@ -138,14 +137,8 @@ function iconOf(set: QuizSet): string {
 function metaOf(set: QuizSet): string {
   const kind = cardKindOf(set)
   if (kind === 'generating') {
-    // P2：试卷要先切题才出得了题。这时「已生成 0/5」看着像坏了，说出真相更好：
-    // 「正在整理试卷（2/4）」。后端给进度（它知道有几页、切到哪页了）
-    const split = examSplitText(set.exam_split)
-    if (split) {
-      return split
-    }
-    // Q2：别的都没变的时候，卡在「已生成 0/5」上看着像坏了。真相是第一次用这份
-    // 资料出题要先整理知识点（几十秒），把这件事说出来比让用户猜强
+    // 卡在「已生成 0/5」上看着像坏了。真相是第一次用这份资料出题要先整理知识点
+    // （几十秒），把这件事说出来比让用户猜强
     const extraction = extractionTextOf(set)
     return extraction ?? progressTextOf(set)
   }

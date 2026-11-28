@@ -6,17 +6,17 @@ let dialogIdSeed = 0
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import type { NotebookFile } from '../../api/notebooks'
-import type { CreateQuizSetOptions, QuizKind, QuizSetSource } from '../../api/quiz-sets'
+import type { CreateQuizSetOptions, QuizKind } from '../../api/quiz-sets'
 import { QUIZ_SET_MAX_COUNT, QUIZ_SET_MIN_COUNT } from '../../stores/quizSets'
 
 /**
- * 生成试题集表单：数量 / 来源 + 资料多选 + 可选方向。
+ * 生成试题集表单：数量 / 题型 + 资料多选 + 可选方向。
  *
  * 难度下拉**删掉了**（§5）：档位由模型自己写、写完还能被另一个模型推翻，两个环节
  * 都被调研否掉；留一个下拉框，用户只会以为自己在控制什么。
  *
- * 用「来源」而不是「类型」：合表后题目不再分类，课件题 / 试卷题的区别落在套卡上；
- * 少了这一项就永远生成不出试卷题，那条路径等于死的。
+ * 「来源」也删掉了（S5）：出题只有课件一条路。试卷切成题之后挂到知识点上当**参考题**，
+ * 不参与生成——留一个「试卷」选项只会让人以为能拿真题出新题。
  *
  * 「资料」这一项只管这一次出题用哪几份（§2.1）：它和右栏那份 `is_enabled`
  * （问答检索范围）是两套勾选，不能复用——为出题取消勾选不该连带改掉问答范围。
@@ -24,20 +24,12 @@ import { QUIZ_SET_MAX_COUNT, QUIZ_SET_MIN_COUNT } from '../../stores/quizSets'
 const props = defineProps<{
   open: boolean
   submitting: boolean
-  /** 当前笔记本的文件（未按来源过滤）：表单自己按「来源」筛出这次能选的那一批 */
+  /** 当前笔记本的文件：表单自己只留课件那批（试卷不能作为出题来源） */
   files?: NotebookFile[]
 }>()
 const emit = defineEmits<{ confirm: [options: CreateQuizSetOptions]; cancel: [] }>()
 
-interface Option<T> {
-  value: T
-  label: string
-}
-
-const SOURCES: Option<QuizSetSource>[] = [
-  { value: 'material', label: '课件' },
-  { value: 'past_exam', label: '试卷' },
-]
+/**
 
 /**
  * 题型是「选择有什么」，不是「选择只要什么」（用户原话，§6）：勾了两种就应该两种
@@ -73,7 +65,6 @@ const uid = `quiz-generate-${++dialogIdSeed}`
 const titleId = `${uid}-title`
 
 const count = ref<number>(DEFAULT_COUNT)
-const source = ref<QuizSetSource>('material')
 /** 默认两种都要：与后端省略时的默认一致，所以省略也等价（这里显式带上更好读） */
 const quizTypes = ref<QuizKind[]>(['single_choice', 'fill_blank'])
 /** 可选方向：空串 = 按整份资料覆盖（提交时不带 topic） */
@@ -88,25 +79,16 @@ const topic = ref('')
  */
 const deselectedIds = ref<string[]>([])
 
-/** 本次来源对应的文件：试卷只列 exam，课件列其余（与 FilePanel / 产物区同一口径） */
-const candidates = computed<NotebookFile[]>(() => {
-  const files = props.files ?? []
-  return source.value === 'past_exam'
-    ? files.filter((file) => file.category === 'exam')
-    : files.filter((file) => file.category !== 'exam')
-})
+/** 能出题的资料只有课件（与 FilePanel / 产物区同一口径）：试卷不能作为出题来源 */
+const candidates = computed<NotebookFile[]>(() =>
+  (props.files ?? []).filter((file) => file.category !== 'exam'),
+)
 
 /**
  * 有切片才能出题。现有「笔记本详情」只给 `chunk_count`，看不到 embedding 是否回填，
  * 所以这里只能拦住「根本没有切片」这一种；向量缺失由后端 400 兜底（§2.2 规则 5）。
- *
- * 只对课件判定：试卷走「读卷 → 仿写」，本来就整份不切片
- * （库里试卷的 chunk_count 一直是 0），照抄这条会把整条试卷路径锁死。
  */
 function isUsable(file: NotebookFile): boolean {
-  if (source.value === 'past_exam') {
-    return true
-  }
   return Number(file.chunk_count) > 0
 }
 
@@ -166,7 +148,7 @@ function onConfirm(): void {
     return
   }
   const picked = usableIds.value.filter(isSelected)
-  // 契约（§2.1）：`file_ids` 省略或空数组都等于「该来源下全部已启用课件」。
+  // 契约（§2.1）：`file_ids` 省略或空数组都等于「全部已启用课件」。
   // 既然同义就只留一种写法：全选不传（后端走默认路径），一份都不勾按契约也是
   // 「全部可用资料」，同样不传——绝不发一个会被读成「什么都没选」的空数组。
   const fileIds =
@@ -175,17 +157,11 @@ function onConfirm(): void {
   const types = TYPE_ORDER.filter((type) => quizTypes.value.includes(type))
   emit('confirm', {
     count: normalizedCount.value,
-    source: source.value,
     quizTypes: types,
     ...(fileIds ? { fileIds } : {}),
     ...(topic.value.trim() ? { topic: topic.value.trim() } : {}),
   })
 }
-
-// 换来源就是换一批文件：上一批的取消勾选不该跟过来（新一批默认全选）
-watch(source, () => {
-  deselectedIds.value = []
-})
 
 // 每次打开都回到默认值：上次关掉时的选择不该偷偷留着
 watch(
@@ -195,7 +171,6 @@ watch(
       return
     }
     count.value = DEFAULT_COUNT
-    source.value = 'material'
     quizTypes.value = ['single_choice', 'fill_blank']
     topic.value = ''
     deselectedIds.value = []
@@ -253,21 +228,6 @@ watch(
         </div>
         <p v-if="!canSubmit" class="quiz-generate__note">至少选一种题型。</p>
 
-        <span class="quiz-generate__label">来源</span>
-        <div class="quiz-generate__row" role="group" aria-label="来源">
-          <button
-            v-for="option in SOURCES"
-            :key="option.value"
-            type="button"
-            class="quiz-generate__choice quiz-generate__source"
-            :class="{ 'quiz-generate__choice--on': source === option.value }"
-            :aria-pressed="source === option.value"
-            @click="source = option.value"
-          >
-            {{ option.label }}
-          </button>
-        </div>
-
         <label class="quiz-generate__label" :for="`${uid}-topic`">方向（可选）</label>
         <input
           :id="`${uid}-topic`"
@@ -296,11 +256,9 @@ watch(
             </span>
           </li>
         </ul>
-        <p v-else class="quiz-generate__note">
-          {{ source === 'past_exam' ? '这个笔记本还没有试卷资料' : '这个笔记本还没有课件资料' }}
-        </p>
+        <p v-else class="quiz-generate__note">这个笔记本还没有课件资料</p>
         <p v-if="candidates.length > 0" class="quiz-generate__note">
-          默认全选；一份都不勾等于用全部可用资料出题。
+          默认全选；一份都不勾等于用全部可用课件出题。
         </p>
 
         <div class="quiz-generate__actions">

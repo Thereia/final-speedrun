@@ -33,7 +33,7 @@ const MATERIALS: NotebookFile[] = [
   file({ file_id: 'f-raw', title: '第 5 章 语法制导翻译.pdf', chunk_count: 0 }),
 ]
 const EXAM: NotebookFile[] = [
-  // 试卷整份不切片（库里就是 0），它走「读卷 → 仿写」，不能被切片数禁用
+  // 试卷不能作为出题来源（S5）：它切成题之后只当知识点的参考题
   file({ file_id: 'f-exam', title: '2025 期末真题.pdf', category: 'exam', chunk_count: 0 }),
 ]
 
@@ -100,11 +100,12 @@ describe('生成表单：资料多选', () => {
     const options = await confirm(wrapper)
 
     // 难度整条删掉（§5），题型是「允许哪些」（§6）：默认两种都允许
+    // 「来源」也删掉了（S5）：出题只有课件一条路，请求体里不该再出现 source
     expect(options).toEqual({
       count: 5,
-      source: 'material',
       quizTypes: ['single_choice', 'fill_blank'],
     })
+    expect('source' in options).toBe(false)
     expect('fileIds' in options).toBe(false)
     expect('difficulty' in options).toBe(false)
   })
@@ -133,36 +134,28 @@ describe('生成表单：资料多选', () => {
     expect('fileIds' in options).toBe(false)
   })
 
-  it('来源换成试卷后只列 exam 文件，且不因不切片被禁用', async () => {
+  it('试卷根本不出现在「资料」里（S5：试卷不能作为出题来源）', async () => {
     const wrapper = mountDialog([...MATERIALS, ...EXAM])
-    await flushPromises()
-    expect(document.querySelectorAll('.quiz-generate__file')).toHaveLength(3)
-
-    el<HTMLButtonElement>('.quiz-generate__source:nth-child(2)').click()
     await flushPromises()
 
     const rows = document.querySelectorAll('.quiz-generate__file')
-    expect(rows).toHaveLength(1)
-    expect(checkboxOf('f-exam').disabled).toBe(false)
-    expect(checkboxOf('f-exam').checked).toBe(true)
-    expect(document.querySelectorAll('.quiz-generate__file-reason')).toHaveLength(0)
+    expect(rows).toHaveLength(3)
+    expect(document.querySelector('.quiz-generate__file-input[data-file-id="f-exam"]')).toBeNull()
+    // 也没有「来源」这一行：留一个切不过去的开关比没有更糟
+    expect(document.querySelector('.quiz-generate__source')).toBeNull()
 
-    // 换一批文件就回到「默认全选」：上一批的取消勾选不跟过来
     const options = await confirm(wrapper)
-    expect(options.source).toBe('past_exam')
+    expect('source' in options).toBe(false)
     expect('fileIds' in options).toBe(false)
   })
 
-  it('这个来源下一份资料都没有时给一句话，不是空白一片', async () => {
-    mountDialog(MATERIALS)
-    await flushPromises()
-
-    el<HTMLButtonElement>('.quiz-generate__source:nth-child(2)').click()
+  it('一份课件都没有时给一句话，不是空白一片', async () => {
+    mountDialog(EXAM)
     await flushPromises()
 
     expect(document.querySelectorAll('.quiz-generate__file')).toHaveLength(0)
     expect(document.querySelector('.quiz-generate__note')?.textContent).toContain(
-      '还没有试卷资料',
+      '还没有课件资料',
     )
   })
 })

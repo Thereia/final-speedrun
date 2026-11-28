@@ -20,6 +20,7 @@ import {
   examImportText,
   examPendingText,
   examUnclassifiedText,
+  referenceQuestionsText,
 } from '../../lib/exam-import'
 
 const props = defineProps<{ notebookId: string }>()
@@ -375,6 +376,13 @@ function examWarningOf(file: NotebookFile): string | null {
                     <span v-if="pointMetaText(point)" class="file-panel__points-meta">
                       {{ pointMetaText(point) }}
                     </span>
+                    <!-- 参考题（S5）：这个点以前考过的真题。只读，不参与出题 -->
+                    <span
+                      v-if="referenceQuestionsText(point.reference_questions)"
+                      class="file-panel__points-references"
+                    >
+                      {{ referenceQuestionsText(point.reference_questions) }}
+                    </span>
                   </li>
                 </ul>
                 <p v-if="!shouldShowPoints(pointsOf(file))" class="file-panel__points-note">
@@ -387,7 +395,9 @@ function examWarningOf(file: NotebookFile): string | null {
       </template>
     </div>
 
-    <p class="file-panel__note">课件参与向量检索；试卷不切块，模型按文件名与页码读取。</p>
+    <p class="file-panel__note">
+      课件参与向量检索与出题；试卷不切块，切成题之后只作为知识点的参考题。
+    </p>
 
     <ConfirmDialog
       :open="pendingDelete !== null"
@@ -692,6 +702,15 @@ function examWarningOf(file: NotebookFile): string | null {
 .file-panel__points-meta {
   color: var(--color-text-faint);
   font-size: 11px;
+}
+
+/* 参考题：比章节/页码再弱一档——它是「以前考过」，不是这份资料的属性 */
+.file-panel__points-references {
+  flex-basis: 100%;
+  padding-left: 10px;
+  color: var(--color-text-faint);
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 .file-panel__check {

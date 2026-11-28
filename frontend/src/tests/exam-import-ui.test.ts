@@ -103,15 +103,16 @@ describe('文件详情：试卷导入成什么样', () => {
     expect(wrapper.get('[data-file-id="f-exam"]').text()).toContain('按页导入，共 4 页')
   })
 
-  it('还没切过时只说「下次出题时会整理」', async () => {
+  it('还没切过时只说「还没整理成题目」，不承诺下次出题会整理', async () => {
     notebooksApi.getNotebook.mockResolvedValue(
       detail({ exam_layout: null, exam_question_count: 0 }),
     )
     const wrapper = await mountPanel()
 
-    expect(wrapper.get('[data-file-id="f-exam"]').text()).toContain(
-      '下次用它出题时会整理成题目',
-    )
+    const text = wrapper.get('[data-file-id="f-exam"]').text()
+    expect(text).toContain('还没整理成题目')
+    // S5 之后试卷不参与出题，那句「下次用它出题时会整理成题目」是假的
+    expect(text).not.toContain('出题')
   })
 })
 
@@ -141,14 +142,7 @@ describe('题目：出处那一行', () => {
     })
   }
 
-  it('按题出题的卷显示「来自第 3 题（第 2 问）」', () => {
-    const wrapper = mountQuestion(
-      question({ source_question_label: '第 3 题（第 2 问）', source_pages: [2] }),
-    )
-    expect(wrapper.text()).toContain('来自第 3 题（第 2 问）')
-  })
-
-  it('按页出题的卷退回页码', () => {
+  it('老试卷卡（题目行上已没有「第 3 题」那一列）显示页码', () => {
     const wrapper = mountQuestion(question({ source_pages: [2] }))
     expect(wrapper.text()).toContain('来自第 2 页')
   })

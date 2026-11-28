@@ -141,11 +141,35 @@ export type FileKnowledgePointStatus =
   | 'gave_up'
   | 'missing'
 
+/**
+ * 这个知识点以前考过的一道真题（S5）。
+ *
+ * 只读参考：试卷不再是出题来源，它切成题之后挂到知识点上，标明「这个点考过什么」。
+ * 后端**不返回**题干与答案（40 个点 × 3 道就是几十 KB），列表只要这四项。
+ */
+export interface ReferenceQuestion {
+  /** 第几题（大题号） */
+  number: number
+  /** 第几问；0 = 这道题没有小问 */
+  sub_number: number
+  /** 这一题从第几页开始 */
+  page_from: number | null
+  /** 哪份卷（本笔记本里的展示名）；文件被删了是 null，那时只显示题号 */
+  file_name: string | null
+}
+
 export interface FileKnowledgePointItem {
   point: string
   chapter: string
   /** PDF 有页码；DOCX 没有这一列，恒 null */
   page: number | null
+  /**
+   * 笔记本级知识点那一行的 id（`notebook_knowledge_points.id`）。
+   * 参考题就是按它查的；老行没有它（null）。
+   */
+  point_id?: string | null
+  /** S5：这个点以前考过的真题。没切过卷、没标过就是空数组 */
+  reference_questions?: ReferenceQuestion[]
 }
 
 export interface FileKnowledgePoints {
