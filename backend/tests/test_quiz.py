@@ -47,7 +47,12 @@ async def _insert_quiz(
     difficulty="medium",
     source="material",
 ) -> str:
-    """造一道题：016 之后题目必须挂在套卡上，所以先建一张已完成的套卡再挂题。"""
+    """造一道题：016 之后题目必须挂在套卡上，所以先建一张已完成的套卡再挂题。
+
+    题型固定 `single_choice`：这批用例验的是作答次数 / 统计口径 / 越权，它们都靠
+    「提交当场就判出对错」才成立；填空题现在过模型（`test_fill_blank_judge.py`），
+    用它当「一道简单的题」会顺带调一次真模型。
+    """
     set_id = uuid.uuid4()
     quiz_id = uuid.uuid4()
     async with db() as session:
@@ -78,7 +83,7 @@ async def _insert_quiz(
             text(
                 """
                 INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty, quiz_type)
-                VALUES (:id, :set_id, 0, :q, :a, :d, 'fill_blank')
+                VALUES (:id, :set_id, 0, :q, :a, :d, 'single_choice')
                 """
             ),
             {"id": quiz_id, "set_id": set_id, "q": question, "a": answer, "d": difficulty},

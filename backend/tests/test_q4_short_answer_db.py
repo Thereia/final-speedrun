@@ -3,6 +3,9 @@
 钉的是用户能观测到的东西：库里的那一列、提交响应、判卷的三种结局、重判的并发、
 统计的分母、以及「判卷期间不占连接」。
 
+填空题是后补进判卷的（Q4 当时只有简答过模型），它那一份验收在
+`test_fill_blank_judge.py`；这里只保留「选择题仍是文本比较」的那一条。
+
 | 验收 | 用例 |
 |---|---|
 | #2 题型写进库、与 `slot % len()` 一致 | `test_generated_quizzes_record_their_type` |
@@ -15,7 +18,7 @@
 | #12a 重判幂等 | `test_regrade_only_works_on_failed_rows` |
 | #12b 并发重判只调一次模型 | `test_concurrent_regrade_calls_the_model_once` |
 | #13 统计分母只算已判 | `test_failed_judgement_is_not_in_the_denominator` |
-| #14 选择/填空不回归 | `test_choice_and_fill_blank_stay_text_compare` |
+| #14 选择题仍是文本比较（填空题已改判卷，见 `test_fill_blank_judge.py`） | `test_choice_stays_text_compare` |
 | #15 判卷在事务外 | `test_judging_holds_no_connection` |
 """
 
@@ -500,7 +503,11 @@ async def test_concurrent_regrade_calls_the_model_once(db, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_failed_judgement_is_not_in_the_denominator(db, monkeypatch):
-    """验收 #13：一题 done + 一题 failed → 套卡正确率的分母是 1，不是 2。"""
+    """验收 #13：一题 done + 一题 failed → 套卡正确率的分母是 1，不是 2。
+
+    两题都是「要过模型」的题型（填空 / 简答），正是这一点让这条口径有意义：
+    判卷失败的那题既不进分子也不进分母。
+    """
     seed = await _seed(db, count=2)
     done_quiz = await _add_quiz(
         db, set_id=seed["set_id"], slot=0, quiz_type="fill_blank",
@@ -510,7 +517,8 @@ async def test_failed_judgement_is_not_in_the_denominator(db, monkeypatch):
         db, set_id=seed["set_id"], slot=1, quiz_type="short_answer", question="简答题"
     )
     try:
-        # 第 0 题：填空，当场判对
+        # 第 0 题：填空，判出结论（填空题现在是调模型判的）
+        _use(monkeypatch, _StubJudge(_verdict("correct", ["原子的"], [], "答对了")))
         await _submit(db, seed, done_quiz, "原子的")
         # 第 1 题：判卷失败
         _use(monkeypatch, _StubJudge(RuntimeError("模型挂了")))
@@ -535,17 +543,17 @@ async def test_failed_judgement_is_not_in_the_denominator(db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_choice_and_fill_blank_stay_text_compare(db, monkeypatch):
-    """验收 #14：选择 / 填空仍是文本比较，**一次模型都不调**。"""
-    seed = await _seed(db, count=2)
+async def test_choice_stays_text_compare(db, monkeypatch):
+    """验收 #14：选择题仍是文本比较，**一次模型都不调**。
+
+    填空题原本也在这条里；它现在过模型（`test_fill_blank_judge.py`），所以「当场判」
+    这条路只剩选择题：有真正的标准答案，没有模糊地带。
+    """
+    seed = await _seed(db, count=1)
     choice = await _add_quiz(
         db, set_id=seed["set_id"], slot=0, quiz_type="single_choice",
         question="1NF 要求什么？", correct_answer="原子",
         options="'[\"原子\", \"非空\", \"唯一\", \"有序\"]'::jsonb",
-    )
-    blank = await _add_quiz(
-        db, set_id=seed["set_id"], slot=1, quiz_type="fill_blank",
-        question="1NF 要求属性值都是____。", correct_answer="原子的",
     )
     stub = _StubJudge(_verdict("correct", [], [], "不该被调到"))
     _use(monkeypatch, stub)
@@ -554,11 +562,11 @@ async def test_choice_and_fill_blank_stay_text_compare(db, monkeypatch):
         assert right["is_correct"] is True
         assert right["judge_status"] == "done"
 
-        wrong = await _submit(db, seed, blank, "分子的")
+        wrong = await _submit(db, seed, choice, "分子的")
         assert wrong["is_correct"] is False
         assert wrong["judge_status"] == "done"
 
-        assert stub.calls == 0, "选择/填空不该调判卷模型"
+        assert stub.calls == 0, "选择题不该调判卷模型"
         rows = await _history(db, seed["user"])
         assert [row["judge_status"] for row in rows] == ["done", "done"]
     finally:
@@ -592,6 +600,8 @@ async def test_aggregate_flags_unjudged_questions(db, monkeypatch, tmp_path):
     ]
 
     try:
+        # 2 题填空判对、3 题简答判卷失败：两批都是调模型判的，只是模型给的结论不同
+        _use(monkeypatch, _StubJudge(_verdict("correct", ["原子的"], [], "答对了")))
         for quiz_id in fills:
             await _submit(db, seed, quiz_id, "原子的")  # 2 题判对
         _use(monkeypatch, _StubJudge(RuntimeError("模型挂了")))

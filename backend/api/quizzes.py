@@ -56,9 +56,9 @@ class SubmitAnswerRequest(BaseModel):
 class SubmitAnswerResponse(BaseModel):
     """提交答案的响应。
 
-    `is_correct` **可空**（Q4）：简答题的判卷失败时它是 NULL——那是「还没判出对错」，
-    不是「答错了」。`judge_status` 说不清这一行现在是哪一种：`done`（有结论，选择/
-    填空与判成的简答）或 `failed`（判卷失败，可以点重判）。
+    `is_correct` **可空**（Q4）：要过模型的题（填空 / 简答）判卷失败时它是 NULL——那是
+    「还没判出对错」，不是「答错了」。`judge_status` 说不清这一行现在是哪一种：`done`
+    （有结论，选择题当场判完 / 填空与简答判出场了）或 `failed`（判卷失败，可以点重判）。
     """
 
     is_correct: bool | None

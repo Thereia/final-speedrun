@@ -5,10 +5,16 @@
 题目只有一张表 `quizzes`，归属套卡 `quiz_sets`；做题历史写 `quiz_id` 与冗余的
 `set_id`（按套统计不用 JOIN）。旧的两个 FK 列还在库里（017 才删），新行不写它们。
 
-## 判卷（Q4）
+## 判卷（Q4 起步，填空这一半后补）
 
-选择题 / 填空题不变：当场 `normalize_answer` 文本比较，`judge_status='done'`。
-简答题调模型（`services/quiz_judge_service.py`），判不出来就落 `failed`、可以重判。
+选择题不过模型：它有真正的标准答案，当场 `normalize_answer` 文本比较，
+`judge_status='done'`。填空题与简答题都调模型（`services/quiz_judge_service.py`），
+判不出来就落 `failed`、可以重判。
+
+填空题从「当场文本比较」改成「调模型」这件事有两个直接后果，都在这份文件里：
+
+1. 提交路径会等最多 10 秒，所以那次调用必须待在两个短事务**之间**（见下面那条约束）；
+2. 它现在也会失败（429 / 超时 / 坏 JSON），于是 `failed` + 重判对它同样成立。
 
 **模型调用必须在事务外**（施工单 §4.1b）：写成两个短事务 + 中间一段无事务的模型
 调用。10s 全程占一条连接 + 一个事务，并发一上来就吃光连接池。这个结构也让「以后改
@@ -42,7 +48,7 @@ from exceptions import (
 from services.answer_text import normalize_answer
 from services.quiz_judge_service import (
     JudgeUnavailable,
-    judge_short_answer,
+    judge_answer,
     judge_verdict_to_result,
 )
 from storage.database import get_session
@@ -56,16 +62,16 @@ _LEGACY_TYPE_BY_SOURCE = {
     "past_exam": "past_exam_quiz",
 }
 
-# 需要模型判卷的题型。取值来自 `quizzes.quiz_type`（迁移 030），**不再猜 options**：
-# 填空与简答的 options 都是 NULL，猜不出来。
-SHORT_ANSWER = "short_answer"
+# 唯一**不**过模型的题型。它有真正的标准答案，文本比较就够，也没有模糊地带；
+# 其余（填空 / 简答）都要模型判——填空题的答案虽短，但「说得对」不等于「写得一样」。
+SINGLE_CHOICE = "single_choice"
 
 # 判卷失败时给学生看的那句话。落 `failed` 的行 `is_correct` 是 NULL，界面不能只说
 # 「答错了」——那会把「没判出来」记成「答错」，而正确率又不统计它。
 JUDGE_FAILED_REASON = "判卷失败，可点重判"
 
-# 判卷状态机（024）：提交时写 pending（简答）或 done（选择/填空），判完回填 done，
-# 判不出来落 failed。统计只认 done（`_latest_attempts` 与历史查询都这么过滤）。
+# 判卷状态机（024）：提交时写 pending（要模型判的题）或 done（选择当场判完），判完回填
+# done，判不出来落 failed。统计只认 done（`_latest_attempts` 与历史查询都这么过滤）。
 JUDGE_DONE = "done"
 JUDGE_PENDING = "pending"
 JUDGE_FAILED = "failed"
@@ -98,9 +104,10 @@ class QuizSubmissionService:
 
         Returns:
             {
-                "is_correct": bool | None,   # None = 判卷失败（简答），可重判
+                "is_correct": bool | None,   # None = 判卷失败（填空/简答），可重判
                 "judge_status": "done" | "failed",
-                "judge_reason": str | None,  # 部分正确时带「命中 2/3 条要点，缺：…」
+                "judge_reason": str | None,  # 部分正确时带「命中 2/3 条要点，缺：…」，
+                                             # 涉及数值时带「数值核对：作答 … / 参考答案 …」
                 "correct_answer": str,
                 "user_answer": str,
                 "attempt_number": int,
@@ -122,7 +129,7 @@ class QuizSubmissionService:
         if quiz_type not in _LEGACY_TYPE_BY_SOURCE.values():
             raise ValidationError(f"无效的题目类型：{quiz_type}")
 
-        # ---- 事务 1：落一行作答、让客户端能立刻读到（简答是 pending）-----------
+        # ---- 事务 1：落一行作答、让客户端能立刻读到（要判卷的题是 pending）------
         async with self._session() as session:
             quiz = await session.get(Quiz, self._parse_uuid(quiz_id, "题目不存在"))
             if quiz is None:
@@ -154,13 +161,15 @@ class QuizSubmissionService:
 
             # 判卷依据是**这一题实际出的题型**（`quizzes.quiz_type`，迁移 030），
             # 不再猜 options：填空与简答的 options 都是 NULL。
-            needs_judge = quiz.quiz_type == SHORT_ANSWER
+            # 只有选择题不过模型：它有真正的标准答案，文本比较就够，没有模糊地带。填空
+            # 虽然答案短，但「说得对」不等于「写得一样」（同义词、另一种数值写法都算对）。
+            needs_judge = quiz.quiz_type != SINGLE_CHOICE
 
             # correct_answer 024 起可空：读侧兜空串，不让 None.strip() 打成 500。
-            # 简答题的正解那一列装的是**要点式参考答案**，是判卷的输入，不做文本比较。
+            # 需要模型判卷的题，这一列装的是**参考答案**，是判卷的输入，不做文本比较。
             correct_answer = (quiz.correct_answer or "").strip()
             user_answer_stripped = user_answer.strip()
-            # 选择/填空当场判：两侧走同一个归一化（剥选项前缀 / 全角转半角 / 去空白
+            # 选择当场判：两侧走同一个归一化（剥选项前缀 / 全角转半角 / 去空白
             # 标点 / casefold）。改成文本全等时，prompt 示例教的 `options: ["A) …"]` +
             # 裸 correct_answer 会让「选中正确选项」被判错。
             is_correct = (
@@ -179,7 +188,7 @@ class QuizSubmissionService:
                 user_answer=user_answer,
                 correct_answer=correct_answer,
                 is_correct=is_correct,
-                # 选择/填空当场就是 done；简答先 pending，判完在事务 2 回填
+                # 选择当场就是 done；要过模型的题先 pending，判完在事务 2 回填
                 judge_status=judge_status,
                 time_spent_seconds=time_spent_seconds,
                 attempt_number=attempt_number,
@@ -201,6 +210,9 @@ class QuizSubmissionService:
                 "explanation": quiz.explanation,
             }
             question_text = quiz.question
+            # 题型只在这一段（还持有 ORM 会话时）取一次：判卷 prompt 要按题型措辞，
+            # 而事务外那个 session 已经关了，回头再读 `quiz.quiz_type` 是在赌没被 expire
+            actual_quiz_type = quiz.quiz_type
 
         logger.info(
             "quiz_answer_submitted",
@@ -211,7 +223,7 @@ class QuizSubmissionService:
             judge_status=judge_status,
         )
 
-        # ---- 事务外：简答调模型（最长 10s，全程不持有连接/事务）----------------
+        # ---- 事务外：填空 / 简答调模型（最长 10s，全程不持有连接/事务）---------
         if needs_judge:
             judged = await self._judge_and_store(
                 history_id=history_id,
@@ -219,6 +231,7 @@ class QuizSubmissionService:
                 question=question_text,
                 reference_answer=correct_answer,
                 user_answer=user_answer_stripped,
+                quiz_type=actual_quiz_type,
             )
             is_correct = judged["is_correct"]
             judge_status = judged["judge_status"]
@@ -242,8 +255,9 @@ class QuizSubmissionService:
         question: str,
         reference_answer: str,
         user_answer: str,
+        quiz_type: str,
     ) -> dict:
-        """判一道简答并把结论落库：模型调用在事务外，回写走**第二个短事务**。
+        """判一道填空 / 简答并把结论落库：模型调用在事务外，回写走**第二个短事务**。
 
         两个失败面分开处理，别混：
 
@@ -256,10 +270,11 @@ class QuizSubmissionService:
         「is_correct 写了、状态还是 pending」的中间态。
         """
         try:
-            verdict = await judge_short_answer(
+            verdict = await judge_answer(
                 question=question,
                 reference_answer=reference_answer,
                 user_answer=user_answer,
+                quiz_type=quiz_type,
             )
             is_correct, reason = judge_verdict_to_result(verdict)
             status = JUDGE_DONE
@@ -269,6 +284,7 @@ class QuizSubmissionService:
                 "quiz_judge_failed",
                 quiz_id=quiz_id,
                 history_id=str(history_id),
+                quiz_type=quiz_type,
                 error=str(exc),
             )
 
@@ -297,6 +313,7 @@ class QuizSubmissionService:
             "quiz_judged",
             quiz_id=quiz_id,
             history_id=str(history_id),
+            quiz_type=quiz_type,
             judge_status=status,
             is_correct=is_correct,
         )
@@ -307,7 +324,7 @@ class QuizSubmissionService:
         }
 
     async def regrade(self, set_id: str, quiz_id: str, user_id: str) -> dict:
-        """重判一道简答题：**先 claim 再调模型**（施工单 §4.4）。
+        """重判一道要过模型的题（填空 / 简答）：**先 claim 再调模型**（施工单 §4.4）。
 
         ```
         ① UPDATE … SET judge_status='pending' WHERE id=:id AND judge_status='failed'
@@ -337,8 +354,11 @@ class QuizSubmissionService:
                 raise NotFoundException(f"题目不存在：{quiz_id}")
             if quiz_set.user_id != user_id:
                 raise PermissionException(f"无权访问试题集 {set_id}")
-            if quiz.quiz_type != SHORT_ANSWER:
-                raise ConflictError("只有简答题需要重判：选择题与填空题是当场判的")
+            # 选择题没有可重判的东西：它是当场文本比较判完的，`judge_status` 只会是
+            # done，走不到下面；但先按题型挡一下，别让「重判选择题」变成一句
+            # 「已经判完了」——那是两件不同的事。
+            if quiz.quiz_type == SINGLE_CHOICE:
+                raise ConflictError("选择题有标准答案，是当场判的，不需要重判")
 
             latest = (
                 await session.execute(
@@ -365,6 +385,7 @@ class QuizSubmissionService:
             history_id = latest["id"]
             question_text = quiz.question
             reference_answer = (quiz.correct_answer or "").strip()
+            actual_quiz_type = quiz.quiz_type
 
             # 学生答案以**那条记录**为准（用户可能已经改过题目？题不可改，但仍以
             # 记录为准：判卷的对象是那一次作答，不是当前题目）
@@ -387,6 +408,7 @@ class QuizSubmissionService:
             question=question_text,
             reference_answer=reference_answer,
             user_answer=user_answer,
+            quiz_type=actual_quiz_type,
         )
 
     async def _claim_for_regrade(self, history_id: uuid.UUID) -> bool:

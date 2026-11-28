@@ -379,7 +379,7 @@ async def regrade_quiz(
     quiz_id: str,
     current_user: str = Depends(get_current_user),
 ):
-    """重判一道简答题（施工单 §4.4）。
+    """重判一道要过模型的题（填空 / 简答，施工单 §4.4）。
 
     三个失败面各有各的状态码：
 
@@ -389,7 +389,7 @@ async def regrade_quiz(
     - 200：判出了结论；判不出来也是 200，响应里 `judge_status='failed'`，此时
       `is_correct` 是 null（「没判出对错」不是「答错了」）
 
-    只有简答题走这个端点：选择/填空是当场文本比较判的，没有可重判的东西。
+    选择题不走这个端点：它有标准答案，提交时就文本比较判完了，没有可重判的东西。
     """
     return RegradeResponse(
         **await quiz_submission_service.regrade(set_id, quiz_id, current_user)

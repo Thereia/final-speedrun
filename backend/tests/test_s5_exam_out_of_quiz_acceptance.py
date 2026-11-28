@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import sys
 import uuid
 from pathlib import Path
@@ -209,6 +210,30 @@ async def _stub_classifier(monkeypatch, calls: list[dict], *, map_first: bool = 
         return {"mapping": mapping}
 
     monkeypatch.setattr(classify_module.ExamClassifyService, "_ask_parsed", _ask)
+
+
+def _stub_judge_correct(monkeypatch) -> None:
+    """把判卷的模型调用换成「判对」的替身（填空题也过模型了，这条链同样不许发网络请求）。
+
+    只用在这条「老卡还能做」的用例上：它要的是历史里有一行 `done`，不是判卷准不准。
+    """
+
+    class _Judge:
+        def text_with_finish_reason(
+            self, messages, *, session_id=None, temperature=None, max_tokens=None,
+            deadline_at=None, stage=None
+        ):
+            return (
+                json.dumps(
+                    {"verdict": "correct", "covered": [], "missing": [], "reason": "答对了"},
+                    ensure_ascii=False,
+                ),
+                "stop",
+            )
+
+    from services import quiz_judge_service as judge_module
+
+    monkeypatch.setattr(judge_module, "get_chat_client", lambda: _Judge())
 
 
 # ==========================================================================
@@ -713,11 +738,16 @@ async def _real_past_exam_cards_loose(*, db_available: bool) -> list[dict]:
 @requires_db
 @pytest.mark.asyncio
 async def test_10_past_exam_card_is_still_answerable(monkeypatch, tmp_path, no_worker):
-    """#10：`submit?quiz_type=past_exam_quiz` 仍然成功，历史里仍显示为试卷题。"""
+    """#10：`submit?quiz_type=past_exam_quiz` 仍然成功，历史里仍显示为试卷题。
+
+    老卡里的题是填空题，填空题现在过判卷模型（Q4 之后），所以判卷也打桩：这条验的是
+    「老卡还能做」，不是判得对不对。
+    """
     user = unique_user("t_s5_c10")
     async with make_db() as db:
         try:
             async with make_client(monkeypatch, db, tmp_path / "store") as (client, *_):
+                _stub_judge_correct(monkeypatch)
                 headers = headers_for(user)
                 notebook_id = await _notebook(db, user, "S5 #10")
                 _set_id, quiz_ids = await _seed_past_exam_card(

@@ -18,7 +18,7 @@ import pytest
 from services.quiz_judge_service import (
     JudgeUnavailable,
     JudgeVerdict,
-    judge_short_answer,
+    judge_answer,
     judge_verdict_to_result,
     render_judge_prompt,
 )
@@ -31,6 +31,7 @@ def test_judge_prompt_carries_question_reference_and_answer():
         question="LL(1) 为什么要求消除左递归？",
         reference_answer=_REFERENCE,
         user_answer="因为 FIRST 集会有交集",
+        quiz_type="short_answer",
     )
     assert "LL(1) 为什么要求消除左递归？" in prompt
     assert _REFERENCE in prompt
@@ -108,8 +109,11 @@ async def test_bad_json_is_retried_once(monkeypatch):
     )
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
 
-    verdict = await judge_short_answer(
-        question="题干", reference_answer=_REFERENCE, user_answer="答案"
+    verdict = await judge_answer(
+        question="题干",
+        reference_answer=_REFERENCE,
+        user_answer="答案",
+        quiz_type="short_answer",
     )
     assert verdict.verdict == "correct"
     assert stub.calls == 2
@@ -124,8 +128,11 @@ async def test_bad_json_twice_is_a_failure(monkeypatch):
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
 
     with pytest.raises(JudgeUnavailable):
-        await judge_short_answer(
-            question="题干", reference_answer=_REFERENCE, user_answer="答案"
+        await judge_answer(
+            question="题干",
+            reference_answer=_REFERENCE,
+            user_answer="答案",
+            quiz_type="short_answer",
         )
     assert stub.calls == 2
 
@@ -140,8 +147,11 @@ async def test_upstream_error_is_a_failure(monkeypatch):
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
 
     with pytest.raises(JudgeUnavailable):
-        await judge_short_answer(
-            question="题干", reference_answer=_REFERENCE, user_answer="答案"
+        await judge_answer(
+            question="题干",
+            reference_answer=_REFERENCE,
+            user_answer="答案",
+            quiz_type="short_answer",
         )
     # 上游自己的重试在 llm.policy 里；这里没有「再调一次」的理由
     assert stub.calls == 1
@@ -156,6 +166,11 @@ async def test_unknown_verdict_is_a_failure(monkeypatch):
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
 
     with pytest.raises(JudgeUnavailable):
-        await judge_short_answer(
-            question="题干", reference_answer=_REFERENCE, user_answer="答案"
+        await judge_answer(
+            question="题干",
+            reference_answer=_REFERENCE,
+            user_answer="答案",
+            quiz_type="short_answer",
         )
+
+
