@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Final Speedrun · 产品原型</title>
+<style>
+  :root{
+    --bg:#ffffff; --bg-2:#fafaf9; --line:#e8e6e1; --line-2:#f1efeb;
+    --ink:#1c1b19; --ink-2:#57534c; --ink-3:#8d877d;
+    --green:#2d6a4f; --green-2:#24614a; --green-soft:#eef4f0;
+    --amber:#8a5a12; --amber-soft:#fbf3e5;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{
+    margin:0; background:var(--bg); color:var(--ink);
+    font:13px/1.55 -apple-system,"Segoe UI",system-ui,"Microsoft YaHei",sans-serif;
+    display:flex; flex-direction:column; overflow:hidden;
+  }
+  button{font:inherit; cursor:pointer}
+  input,textarea,select{font:inherit}
+  .muted{color:var(--ink-3)}
+  .mono{font-family:ui-monospace,Consolas,monospace}
+
+  /* ---------- 顶栏 ---------- */
+  .top{
+    display:flex; align-items:center; gap:10px;
+    padding:10px 16px; border-bottom:1px solid var(--line); flex:0 0 auto;
+  }
+  .brand{font-weight:700; font-size:14.5px; letter-spacing:.2px}
+  .brand span{font-weight:400; color:var(--ink-3); font-size:12px; margin-left:8px}
+  .top .right{margin-left:auto; display:flex; gap:6px; align-items:center}
+  .icon{
+    width:28px; height:28px; border:1px solid var(--line); background:#fff;
+    border-radius:6px; display:grid; place-items:center; color:var(--ink-2); font-size:12px;
+  }
+  .avatar{width:28px; height:28px; border-radius:50%; background:#333; color:#fff; display:grid; place-items:center; font-size:11px}
+
+  /* ---------- 三栏 ---------- */
+  .app{flex:1 1 auto; display:grid; grid-template-columns:236px 1fr 268px; min-height:0}
+  .col{min-height:0; overflow:auto}
+  .col-l{border-right:1px solid var(--line); background:var(--bg-2)}
+  .col-r{border-left:1px solid var(--line); background:var(--bg-2)}
+
+  /* ---------- 左栏 ---------- */
+  .sec{padding:12px 12px 6px}
+  .sec-hd{display:flex; align-items:center; justify-content:space-between; margin-bottom:8px}
+  .sec-hd h3{margin:0; font-size:11.5px; font-weight:600; color:var(--ink-2); letter-spacing:.3px}
+  .mini{
+    border:1px solid var(--line); background:#fff; color:var(--ink-2);
+    border-radius:5px; padding:2px 8px; font-size:11.5px;
+  }
+  .mini:hover{border-color:var(--green); color:var(--green)}
+
+  .nb{padding:8px 9px; border-radius:6px; border:1px solid transparent; cursor:pointer; margin-bottom:4px}
+  .nb:hover{background:#fff; border-color:var(--line)}
+  .nb.on{background:#fff; border-color:var(--line); box-shadow:0 1px 2px rgba(0,0,0,.03)}
+  .nb .t{font-size:12.5px; font-weight:600}
+  .nb .m{font-size:11px; color:var(--ink-3); margin-top:1px}
+
+  /* 产物卡 */
+  .art{
+    border:1px solid var(--line); background:#fff; border-radius:7px;
+    padding:9px 10px; margin-bottom:8px;
+  }
+  .art .hd{display:flex; align-items:center; gap:7px}
+  .glyph{
+    width:19px;height:19px;border-radius:4px;background:var(--green-soft);
+    color:var(--green); display:grid; place-items:center; font-size:10.5px; font-weight:700; flex:0 0 auto;
+  }
+  .art .nm{font-size:12px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .art .meta{font-size:11px; color:var(--ink-3); margin:3px 0 7px 26px}
+  .art .ops{display:flex; gap:5px; margin-left:26px}
+  .art .ops button{
+    border:1px solid var(--line); background:#fff; color:var(--ink-2);
+    border-radius:4px; padding:1.5px 7px; font-size:11px;
+  }
+  .art .ops button:hover{border-color:var(--green); color:var(--green)}
+  .art.gen .hd .nm{color:var(--ink-2)}
+  .bar{height:3px; background:var(--line-2); border-radius:2px; margin:6px 0 0 26px; overflow:hidden}
+  .bar i{display:block; height:100%; width:40%; background:var(--green); border-radius:2px;
+         animation:slide 1.6s ease-in-out infinite}
+  @keyframes slide{0%{margin-left:-40%}100%{margin-left:100%}}
+
+  /* ---------- 中栏 ---------- */
+  .main{display:flex; flex-direction:column; min-height:0}
+  .main-hd{
+    display:flex; align-items:center; gap:12px; padding:9px 18px;
+    border-bottom:1px solid var(--line); flex:0 0 auto;
+  }
+  .tabs{display:flex; gap:2px}
+  .tabs button{
+    border:0; background:transparent; color:var(--ink-3); padding:4px 10px;
+    border-radius:5px; font-size:12.5px;
+  }
+  .tabs button.on{background:var(--green-soft); color:var(--green); font-weight:600}
+  .range{font-size:11.5px; color:var(--ink-3)}
+  .main-hd .exp{margin-left:auto; border:1px solid var(--line); background:#fff;
+    color:var(--ink-2); border-radius:5px; padding:3px 9px; font-size:11.5px}
+
+  .pane{flex:1 1 auto; overflow:auto; padding:18px 22px}
+
+  /* 对话 */
+  .msg{max-width:760px}
+  .msg .who{font-size:11px; color:var(--ink-3); margin-bottom:6px}
+  .msg h4{margin:14px 0 6px; font-size:13px}
+  .msg p{margin:6px 0}
+  .msg ul{margin:6px 0; padding-left:20px}
+  .msg li{margin:3px 0}
+  .cite{color:var(--green); font-size:11px; vertical-align:super}
+  .user-said{
+    max-width:760px; margin:14px 0 18px; padding:9px 12px;
+    background:var(--bg-2); border:1px solid var(--line-2); border-radius:7px; font-size:12.5px;
+  }
+
+  /* 输入框 */
+  .composer{flex:0 0 auto; padding:10px 18px 14px; border-top:1px solid var(--line)}
+  .box{border:1px solid var(--line); border-radius:9px; background:#fff; padding:9px 11px}
+  .box textarea{
+    width:100%; border:0; outline:0; resize:none; height:38px; font-size:13px; color:var(--ink);
+  }
+  .box .row{display:flex; align-items:center; gap:8px; margin-top:6px}
+  .chip{
+    border:1px solid var(--line); background:#fff; color:var(--ink-2);
+    border-radius:20px; padding:2px 9px; font-size:11.5px;
+  }
+  .send{
+    margin-left:auto; background:var(--green); color:#fff; border:0;
+    border-radius:6px; padding:5px 16px; font-size:12.5px;
+  }
+  .send:hover{background:var(--green-2)}
+
+  /* ---------- 知识点视图 ---------- */
+  .kp-tools{display:flex; gap:6px; margin-bottom:14px}
+  .kp-tools button{
+    border:1px solid var(--line); background:#fff; color:var(--ink-2);
+    border-radius:5px; padding:3px 10px; font-size:12px;
+  }
+  .kp-tools button.on{background:var(--ink); border-color:var(--ink); color:#fff}
+  .chap{font-size:12px; font-weight:600; color:var(--ink-2); margin:18px 0 2px;
+        padding-bottom:5px; border-bottom:1px solid var(--line-2)}
+  .chap:first-of-type{margin-top:0}
+  .kp{
+    display:grid; grid-template-columns:1fr 150px 74px; gap:12px; align-items:center;
+    padding:9px 2px; border-bottom:1px solid var(--line-2);
+  }
+  .kp:hover{background:var(--bg-2)}
+  .kp .nm{font-size:12.5px}
+  .kp .ev{font-size:11px; color:var(--ink-3); margin-top:2px}
+  .kp .ev em{font-style:normal; color:var(--ink-2)}
+  .kp .ev .sep{color:var(--line); margin:0 6px}
+  .badge{font-size:10.5px; padding:1.5px 7px; border-radius:3px}
+  .b-w{background:var(--amber-soft); color:var(--amber)}
+  .b-n{background:#f1efec; color:#6d675e}
+  .b-o{background:var(--green-soft); color:var(--green)}
+  .rec{font-size:11px; color:var(--ink-3); margin-top:3px}
+  .kp .act{text-align:right}
+  .kp .act button{
+    border:1px solid var(--line); background:#fff; color:var(--ink-2);
+    border-radius:4px; padding:2px 9px; font-size:11.5px;
+  }
+  .kp .act button:hover{border-color:var(--green); color:var(--green)}
+
+  /* ---------- 右栏 ---------- */
+  .doc{display:grid; grid-template-columns:16px 1fr; gap:0 7px; padding:6px 4px; border-radius:5px}
+  .doc:hover{background:#fff}
+  .doc input{margin:3px 0 0}
+  .doc .nm{font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .doc .mt{grid-column:2; font-size:10.5px; color:var(--ink-3)}
+  .doc .mt.warn{color:var(--amber)}
+  .grp{display:flex; align-items:center; gap:6px; margin:12px 0 4px}
+  .grp b{font-size:11.5px; color:var(--ink-2); font-weight:600}
+  .grp .pill{font-size:10px; padding:1px 6px; border-radius:3px; background:var(--green-soft); color:var(--green)}
+  .grp .pill.gray{background:#f1efec; color:#6d675e}
+  .note{font-size:10.5px; color:var(--ink-3); margin:6px 0 0; line-height:1.5}
+  .foot{font-size:10.5px; color:var(--ink-3); padding:8px 12px 14px; border-top:1px solid var(--line-2); margin-top:10px}
+
+  /* ---------- 弹框 ---------- */
+  .mask{
+    position:fixed; inset:0; background:rgba(28,27,25,.28);
+    display:none; align-items:center; justify-content:center; z-index:50;
+  }
+  .mask.on{display:flex}
+  .dlg{
+    width:660px; max-width:calc(100vw - 48px); max-height:calc(100vh - 64px);
+    background:#fff; border-radius:12px; box-shadow:0 18px 50px rgba(0,0,0,.18);
+    display:flex; flex-direction:column; overflow:hidden;
+  }
+  .dlg-hd{display:flex; align-items:center; padding:16px 20px 10px}
+  .dlg-hd h3{margin:0; font-size:15px; font-weight:600}
+  .dlg-hd .x{
+    margin-left:auto; width:26px; height:26px; border:1px solid var(--line);
+    background:#fff; border-radius:50%; color:var(--ink-2); font-size:13px; line-height:1;
+  }
+  .dlg-bd{padding:6px 20px 10px; overflow:auto}
+  .row2{display:grid; grid-template-columns:1fr 1fr; gap:20px; margin-bottom:16px}
+  .fld > label{display:block; font-size:12px; color:var(--ink-2); margin-bottom:7px}
+  .seg{display:flex; border:1px solid var(--line); border-radius:7px; overflow:hidden; background:#fff}
+  .seg button{flex:1; border:0; background:#fff; padding:6px 0; font-size:12.5px; color:var(--ink-2)}
+  .seg button + button{border-left:1px solid var(--line)}
+  .seg button.on{background:#f0efec; color:var(--ink); font-weight:600}
+  .chks{display:flex; gap:7px; flex-wrap:wrap}
+  .chk{
+    display:flex; align-items:center; gap:6px; border:1px solid var(--line);
+    background:#fff; border-radius:20px; padding:4px 11px; font-size:12.5px; color:var(--ink-2);
+  }
+  .chk.on{background:var(--green-soft); border-color:#cfe0d7; color:var(--green)}
+  .chk.off{opacity:.45; cursor:not-allowed}
+  .src-list{border:1px solid var(--line); border-radius:8px; padding:8px 10px; max-height:132px; overflow:auto}
+  .src{display:flex; gap:7px; align-items:center; padding:3px 0; font-size:12px}
+  .src .m{color:var(--ink-3); font-size:10.5px; margin-left:auto}
+  .boxed{border:1px solid var(--line); border-radius:8px; padding:8px 10px}
+  .boxed textarea{width:100%; border:0; outline:0; resize:none; height:52px; font-size:12.5px}
+  .ph{color:var(--ink-3); font-size:11.5px; line-height:1.6; margin:0}
+  .dlg-ft{display:flex; align-items:center; gap:12px; padding:12px 20px 16px; border-top:1px solid var(--line-2)}
+  .usage{font-size:11px; color:var(--ink-3)}
+  .usage i{display:inline-block; width:7px; height:7px; border-radius:50%; background:#3b7dd8; margin-right:4px}
+  .usage i.est{background:#a9c6ee}
+  .dlg-ft .sp{margin-left:auto; display:flex; gap:10px}
+  .ghost{border:0; background:transparent; color:var(--ink-2); font-size:12.5px}
+  .primary{background:var(--green); color:#fff; border:0; border-radius:7px; padding:7px 20px; font-size:12.5px}
+  .primary:hover{background:var(--green-2)}
+</style>
+</head>
+<body>
+
+<!-- 顶栏 -->
+<div class="top">
+  <div class="brand">Final Speedrun<span>资料优先的学习助手</span></div>
+  <div class="right">
+    <button class="icon" title="主题">◐</button>
+    <button class="icon" title="设置">⚙</button>
+    <div class="avatar">刘</div>
+  </div>
+</div>
+
+<div class="app">
+
+  <!-- 左栏 -->
+  <div class="col col-l">
+    <div class="sec">
+      <div class="sec-hd"><h3>笔记本</h3><button class="mini">新建笔记本</button></div>
+      <div class="nb on"><div class="t">操作系统原理</div><div class="m">11 个文件 · 6 份试卷 · 今天</div></div>
+      <div class="nb"><div class="t">编译原理</div><div class="m">15 个文件 · 2 条 · 11-24</div></div>
+    </div>
+
+    <div class="sec">
+      <div class="sec-hd"><h3>产物</h3><button class="mini" id="openGen">生成题目</button></div>
+
+      <div class="art">
+        <div class="hd"><div class="glyph">题</div><div class="nm">进程调度 · 5 题</div></div>
+        <div class="meta">选择 3 / 填空 2 · 引用真题 2 · 12:04</div>
+        <div class="ops"><button>改名</button><button>重练</button><button>删除</button></div>
+      </div>
+
+      <div class="art">
+        <div class="hd"><div class="glyph">题</div><div class="nm">死锁 · 5 题</div></div>
+        <div class="meta">选择 5 · 照课件原文 · 11-25</div>
+        <div class="ops"><button>改名</button><button>重练</button><button>删除</button></div>
+      </div>
+
+      <div class="art">
+        <div class="hd"><div class="glyph">笔</div><div class="nm">2PL 讲解 · 视频脚本</div></div>
+        <div class="meta">占位 · 视频功能未做</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 中栏 -->
+  <div class="col main">
+    <div class="main-hd">
+      <div class="tabs">
+        <button class="on" data-pane="chat">对话</button>
+        <button data-pane="kp">知识点 <span class="muted">42</span></button>
+      </div>
+      <div class="range">范围：11 份资料</div>
+      <button class="exp">导出 .md</button>
+    </div>
+
+    <!-- 对话 -->
+    <div class="pane" id="pane-chat">
+      <div class="user-said">这几份期中卷都考什么？帮我看看题型分布</div>
+      <div class="msg">
+        <div class="who">来自 5 份课件 · 6 份试卷（含 10 道已切题）</div>
+        <p>从这几份期中卷看，题型非常固定：都是三道大题，分值 15+35+50 或 20+30+50，考点集中在三块。</p>
+
+        <h4>1. 正规表达式 / 自动机 / 文法互转（约 15–20 分）</h4>
+        <ul>
+          <li>给出正规表达式，画出等价的 DFA 状态转换图<span class="cite">[1]</span></li>
+          <li>给出状态转换图，写出等价的右线性文法与正规表达式<span class="cite">[2]</span></li>
+        </ul>
+
+        <h4>2. LL(1) 相关（约 30–35 分）</h4>
+        <ul>
+          <li>判断给定文法是否 LL(1)，说明理由（公共左因子 / 左递归）</li>
+          <li>提取左公因子、消除左递归，改成等价 LL(1) 文法</li>
+          <li>计算 FIRST 与 FOLLOW 集合，构造 LL(1) 分析表</li>
+        </ul>
+
+        <h4>3. LR 分析（50 分，分值最大）</h4>
+        <ul>
+          <li>构造 LR(1) 项目集规范族与 DFA</li>
+          <li>判断是 LR(1) / LALR(1) / SLR(1)，说明冲突与解决</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- 知识点 -->
+    <div class="pane" id="pane-kp" style="display:none">
+      <div class="kp-tools">
+        <button class="on">全部 42</button>
+        <button>薄弱 8</button>
+        <button>未测 21</button>
+        <button>已掌握 13</button>
+      </div>
+
+      <div class="chap">第 3 章 · 进程调度</div>
+
+      <div class="kp">
+        <div>
+          <div class="nm">进程与线程的区别</div>
+          <div class="ev"><em>课件 p12</em><span class="sep">|</span><em>真题 2022 第 1 题(1)</em></div>
+        </div>
+        <div><span class="badge b-w">薄弱</span><div class="rec">错 2 · 对 1</div></div>
+        <div class="act"><button>出题</button></div>
+      </div>
+
+      <div class="kp">
+        <div>
+          <div class="nm">短作业优先 SJF 与 SRTF</div>
+          <div class="ev"><em>课件 p24</em><span class="sep">|</span><em>真题 2022 第 3 题(2)</em></div>
+        </div>
+        <div><span class="badge b-w">薄弱</span><div class="rec">错 1 · 对 0</div></div>
+        <div class="act"><button>出题</button></div>
+      </div>
+
+      <div class="kp">
+        <div>
+          <div class="nm">优先级调度与多级反馈队列</div>
+          <div class="ev"><em>课件 p31</em></div>
+        </div>
+        <div><span class="badge b-n">未测</span></div>
+        <div class="act"><button>出题</button></div>
+      </div>
+
+      <div class="kp">
+        <div>
+          <div class="nm">进程状态转换</div>
+          <div class="ev"><em>课件 p18</em><span class="sep">|</span><em>真题 2020 第 2 题(1)</em></div>
+        </div>
+        <div><span class="badge b-o">已掌握</span><div class="rec">连对 3</div></div>
+        <div class="act"><button>出题</button></div>
+      </div>
+
+      <div class="chap">第 4 章 · 死锁</div>
+
+      <div class="kp">
+        <div>
+          <div class="nm">死锁的四个必要条件</div>
+          <div class="ev"><em>课件 p52</em><span class="sep">|</span><em>真题 2022 第 4 题</em></div>
+        </div>
+        <div><span class="badge b-n">未测</span></div>
+        <div class="act"><button>出题</button></div>
+      </div>
+
+      <div class="kp">
+        <div>
+          <div class="nm">银行家算法</div>
+          <div class="ev"><em>课件 p58</em></div>
+        </div>
+        <div><span class="badge b-w">薄弱</span><div class="rec">错 3 · 对 2</div></div>
+        <div class="act"><button>出题</button></div>
+      </div>
+
+      <div class="chap">第 3 章 · 词法分析</div>
+
+      <div class="kp">
+        <div>
+          <div class="nm">正规表达式到 DFA</div>
+          <div class="ev"><em>课件 p29</em><span class="sep">|</span><em>真题 2022 第 1 题(1)</em><span class="sep">|</span><em>真题 2020 第 1 题</em></div>
+        </div>
+        <div><span class="badge b-w">薄弱</span><div class="rec">错 2 · 对 0</div></div>
+        <div class="act"><button>出题</button></div>
+      </div>
+
+      <div class="kp">
+        <div>
+          <div class="nm">无符号数的正规文法</div>
+          <div class="ev"><em>课件 p24</em></div>
+        </div>
+        <div><span class="badge b-n">未测</span></div>
+        <div class="act"><button>出题</button></div>
+      </div>
+    </div>
+
+    <!-- 输入框 -->
+    <div class="composer">
+      <div class="box">
+        <textarea placeholder="输入你的问题…（Enter 发送，Shift+Enter 换行）"></textarea>
+        <div class="row">
+          <button class="chip">范围：11 份资料</button>
+          <button class="chip">日常理解</button>
+          <button class="send">发送</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 右栏 -->
+  <div class="col col-r">
+    <div class="sec">
+      <div class="sec-hd"><h3>资料 11</h3><button class="mini">上传</button></div>
+
+      <div class="grp"><b>课件</b><span class="pill">向量检索</span></div>
+      <div class="doc"><input type="checkbox" checked><div class="nm">Chapter 03--词法分析.pdf</div><div class="mt">52 节 · 24 个知识点</div></div>
+      <div class="doc"><input type="checkbox" checked><div class="nm">Chapter 02--编译概述.pdf</div><div class="mt">123 节 · 18 个知识点</div></div>
+      <div class="doc"><input type="checkbox" checked><div class="nm">Chapter 01--课程介绍.pdf</div><div class="mt">52 节 · 11 个知识点</div></div>
+      <div class="doc"><input type="checkbox" checked><div class="nm">Chapter 04--语法分析.pdf</div><div class="mt">127 页 · 按页切</div></div>
+      <div class="doc"><input type="checkbox" checked><div class="nm">编译原理与技术第2版.pdf</div><div class="mt">441 页 · 扫描件</div></div>
+
+      <div class="grp"><b>试卷 / 作业</b><span class="pill gray">已并入题库</span></div>
+      <div class="doc"><input type="checkbox" checked><div class="nm">2022-2023 期中试卷 (1).pdf</div><div class="mt">已按题导入 10 题</div></div>
+      <div class="doc"><input type="checkbox" checked><div class="nm">2020-2021 期中试卷.pdf</div><div class="mt">已按题导入 6 题</div></div>
+      <div class="doc"><input type="checkbox" checked><div class="nm">2019-2020 期中答案.pdf</div><div class="mt warn">7 题 · 可能是答案卷</div></div>
+      <div class="doc"><input type="checkbox" checked><div class="nm">2024 期中试卷.pdf</div><div class="mt">切题失败 · 按 5 页</div></div>
+
+      <div class="note">试卷不需要在出题时选：它的题已经按知识点并入题库，出题时自动作为真题证据。</div>
+    </div>
+    <div class="foot">课件参与向量检索；试卷已切题的不再切块。</div>
+  </div>
+</div>
+
+<!-- 出题弹框 -->
+<div class="mask" id="mask">
+  <div class="dlg">
+    <div class="dlg-hd">
+      <h3>生成题目</h3>
+      <button class="x" id="closeGen">✕</button>
+    </div>
+
+    <div class="dlg-bd">
+      <div class="row2">
+        <div class="fld">
+          <label>题量</label>
+          <div class="seg" id="segCount">
+            <button>3</button><button class="on">5</button><button>10</button>
+          </div>
+        </div>
+        <div class="fld">
+          <label>题型（可多选，会混出）</label>
+          <div class="chks" id="segType">
+            <button class="chk on">选择题</button>
+            <button class="chk on">填空题</button>
+            <button class="chk off" title="留给下一版">简答题</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="fld" style="margin-bottom:16px">
+        <label>来源（只选课件）</label>
+        <div class="src-list">
+          <div class="src"><input type="checkbox" checked>Chapter 03--词法分析.pdf<span class="m">52 节</span></div>
+          <div class="src"><input type="checkbox" checked>Chapter 02--编译概述.pdf<span class="m">123 节</span></div>
+          <div class="src"><input type="checkbox" checked>Chapter 01--课程介绍.pdf<span class="m">52 节</span></div>
+          <div class="src"><input type="checkbox" checked>Chapter 04--语法分析.pdf<span class="m">按页</span></div>
+          <div class="src"><input type="checkbox" checked>编译原理与技术第2版.pdf<span class="m">扫描件</span></div>
+        </div>
+        <p class="ph" style="margin-top:6px">6 份试卷已并入题库，出题时会自动作为真题证据，这里不用选。</p>
+      </div>
+
+      <div class="fld">
+        <label>主题（选填）</label>
+        <div class="boxed">
+          <textarea placeholder="例如：只考进程调度；或者：重点考 LR 分析的冲突判断"></textarea>
+          <p class="ph">不填就按知识点覆盖均匀出题。</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="dlg-ft">
+      <div class="usage"><i></i>已使用 <i class="est"></i>估算用量</div>
+      <div class="sp">
+        <button class="ghost" id="cancelGen">稍后生成</button>
+        <button class="primary" id="doGen">立即生成</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+  // 中间 tab
+  document.querySelectorAll('.tabs button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      document.querySelectorAll('.tabs button').forEach(function (x) { x.classList.remove('on'); });
+      b.classList.add('on');
+      var pane = b.dataset.pane;
+      document.getElementById('pane-chat').style.display = pane === 'chat' ? '' : 'none';
+      document.getElementById('pane-kp').style.display = pane === 'kp' ? '' : 'none';
+    });
+  });
+
+  // 知识点筛选（仅视觉）
+  document.querySelectorAll('.kp-tools button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      document.querySelectorAll('.kp-tools button').forEach(function (x) { x.classList.remove('on'); });
+      b.classList.add('on');
+    });
+  });
+
+  // 弹框
+  var mask = document.getElementById('mask');
+  document.getElementById('openGen').addEventListener('click', function () { mask.classList.add('on'); });
+  document.getElementById('closeGen').addEventListener('click', function () { mask.classList.remove('on'); });
+  document.getElementById('cancelGen').addEventListener('click', function () { mask.classList.remove('on'); });
+  mask.addEventListener('click', function (e) { if (e.target === mask) mask.classList.remove('on'); });
+
+  // 题量 / 题型
+  document.querySelectorAll('#segCount button').forEach(function (b) {
+    b.addEventListener('click', function () {
+      document.querySelectorAll('#segCount button').forEach(function (x) { x.classList.remove('on'); });
+      b.classList.add('on');
+    });
+  });
+  document.querySelectorAll('#segType .chk').forEach(function (b) {
+    b.addEventListener('click', function () {
+      if (b.classList.contains('off')) return;
+      b.classList.toggle('on');
+    });
+  });
+
+  // 立即生成 → 关弹框，产物区出现生成中卡片
+  document.getElementById('doGen').addEventListener('click', function () {
+    mask.classList.remove('on');
+    var list = document.querySelector('.sec .art').parentNode;
+    var card = document.createElement('div');
+    card.className = 'art gen';
+    card.innerHTML =
+      '<div class="hd"><div class="glyph">题</div><div class="nm">生成中…</div></div>' +
+      '<div class="meta">正在整理试卷 · 逐题生成（0/5）</div>' +
+      '<div class="bar"><i></i></div>';
+    list.insertBefore(card, list.querySelector('.art'));
+  });
+</script>
+</body>
+</html>
