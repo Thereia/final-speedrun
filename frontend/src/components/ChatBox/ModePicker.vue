@@ -11,10 +11,12 @@ interface ModeOption {
 }
 
 /** 与后端 learning_path 枚举一致：C 日常理解 / A 深度理解 / B 考试专注 */
+// 三条 hint 是用户看到的说明，必须与 `agent/nodes.py` 真正注入的指令一致
+// （B 原来写「答案要点必须指回页码」，而 S5 之后试卷不再按页出题、引用改成章节或题号）
 const options: ModeOption[] = [
   { value: 'C', icon: '日', label: '日常理解', hint: '直接回答，可用常识与网络' },
-  { value: 'A', icon: '深', label: '深度理解', hint: '直觉 → 原理 → 适用条件，事实须指回资料' },
-  { value: 'B', icon: '考', label: '考试专注', hint: '要点结构，答案要点必须指回页码' },
+  { value: 'A', icon: '深', label: '深度理解', hint: '先直觉或类比，再讲原理与推导，最后说适用条件' },
+  { value: 'B', icon: '考', label: '考试专注', hint: '先给可作答的结论或要点（分点），再列易错点与记忆点' },
 ]
 
 const notebooksStore = useNotebooksStore()
