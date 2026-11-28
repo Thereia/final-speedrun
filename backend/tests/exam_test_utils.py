@@ -98,6 +98,9 @@ class ScriptedVision:
         self.script = dict(script or {})
         self.pages: list[int] = []
         self.probes = 0
+        # 每一页请求要到的 token 预算（按调用次序）。配方可以读 `budgets[-1]`
+        # 表达「预算够才读得出字」，那是「思考烧光预算」这个真实现象的唯一入口。
+        self.budgets: list[int] = []
 
     # 与 ChatClient.text_with_finish_reason 同签名（多模态 messages 原样收下）
     def text_with_finish_reason(
@@ -118,6 +121,7 @@ class ScriptedVision:
         prompt = parts[0]["text"] if isinstance(parts, list) else parts
         page = page_of(prompt)
         self.pages.append(page)
+        self.budgets.append(int(max_tokens or 0))
 
         recipe = self.script.get(page, {"page_role": "answers", "questions": []})
         if callable(recipe) and not isinstance(recipe, type):
