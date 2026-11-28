@@ -186,4 +186,13 @@ describe('生成表单：方向', () => {
     const options = await confirm(wrapper)
     expect('topic' in options).toBe(false)
   })
+
+  it('文案写明只影响倾向、不限制考点范围（Q3 起它是选点的软因子）', async () => {
+    mountDialog(MATERIALS)
+    await flushPromises()
+
+    const label = document.querySelector('label[for$="-topic"]')?.textContent ?? ''
+    expect(label).toContain('只影响题目倾向')
+    expect(label).toContain('不限制考点范围')
+  })
 })

@@ -1,19 +1,24 @@
 """题目生成服务：按勾选资料出题 + LLM 生成题目 + 失败重试。
 
-## 一次「按资料出题」的完整链（docs/quiz-gen-from-materials.md）
+## 一次「按资料出题」的完整链
 
 1. **校验**：`validate_file_ids()` 在接口落库前跑，把越权/未启用/没向量/类型不符的
    文件挡在 400（§2.2）。它返回「这次真正要用的文件 id」，接口把它写进
    `quiz_sets.source_file_ids`。**试卷不是出题来源**（S5）：它切成题之后挂到知识点上
    当参考题，不参与生成
-2. **抽样**：`sample_chunks()` 一条 SQL 按页码分层取样（§3.1），PDF 覆盖 min..max
-   页，DOCX 退回按 chunk_index 等距
-3. **提炼**：`prepare_quiz_sources()` 把样本交给模型提炼知识点（§3.2），落进
-   `quiz_set_knowledge_points`；同一张套卡重跑时复用已有知识点，不重复烧额度
-4. **分配**：一题一个知识点轮流取，同一个点最多 2 题（§4）；分配不写库，是
-   「这份计划 + 已出题计数」算出来的
+2. **题库**：`prepare_quiz_sources()` 先 `_seed_file_points` 让每份文件并行
+   `ensure_file_points`（文件级清单，跨套复用）并复制进 `quiz_set_knowledge_points`
+3. **选点**（Q3）：`_point_candidates` 一条 SQL 派生每个点的状态（薄弱 / 套龄 /
+   曝光 / 文件 / 节），`point_selection.select_points` 迭代取前 2 随机 1 个。
+   **所有约束都是乘性因子，没有硬拦**——分数恒正，所以候选永不为空、`M` 道永远
+   出得满（施工单 §1.4 ②）
+4. **证据**：`_point_evidence` 只从 `knowledge_point_evidence` 取块，且限定在勾选的
+   文件里
 5. **生成**：prompt 带知识点 + 支撑片段（带页码）+ 已出题题干（防重复），
    `max_tokens=32000`，末尾要求只返回 JSON；截断单独记日志
+
+一个候选都拿不到时退回 `_prepare_degraded`（抽样 → 按套提炼 → 轮流分配）：那条路
+的点没有笔记本级身份，进不了选点统计，但它保证「一张卡不会是 0 道题」。
 
 ## 没勾资料时
 
@@ -58,6 +63,7 @@ from exceptions import (
     UpstreamError,
     ValidationError,
 )
+from services import point_selection
 from services.answer_text import normalize_answer, normalize_question
 from services.quiz_set_service import LeaseLost
 from storage.database import get_session
@@ -251,25 +257,8 @@ _LLM_MAX_TOKENS = 32000
 # 每个文件取几段（§3.1 的 N）。默认 5：够覆盖一章，又不至于让提炼 prompt 爆掉
 SAMPLED_SEGMENTS = 5
 
-# 同一个知识点最多出几道题（§8 已定）
-MAX_QUIZZES_PER_POINT = 2
-
-# 同一节最多出几道题。与上一条同为 2 但不是同一条规则：上面限的是「一个知识点出几题」，
-# 这里限的是「一节出几题」。一节最多吐 2 个知识点（POINTS_PER_EXCERPT），不设节上限
-# 就会出到 4 题，而「这章考了 4 道、那章 0 道」正是按节分题要修的毛病。
-MAX_QUIZZES_PER_SECTION = 2
-
-# 每节取几段证据：首段 + 中间段（≥2 段时恰好 2 段）。够了——再多也读不出新信息，
-# 只会把 prompt 挤满。
-EVIDENCE_PER_SECTION = 2
-
-# 薄弱节的最小尝试次数：一节通常只出 1–2 题，一次手滑就是 100% 错误率，而这一节此后
-# 再也不会多出题 → 样本永远是 1 → 它会**永久**霸占薄弱名额。≥2 要求至少两次独立证据。
-# 不取 3：一张 5 题的卡里一节平均 1–2 题，要求 3 等于「上线后头几张卡永远没有薄弱节」。
-MIN_WEAKNESS_ATTEMPTS = 2
-
-# 每个片段/页最多提炼几个知识点（§3.2 的约束 2）。与上一条同为 2 但不是同一条规则：
-# 上面限的是「一个知识点出几题」，这里限的是「一页吐几个概念」
+# 每个片段/页最多提炼几个知识点（§3.2 的约束 2）。与「一个点出几题」不是同一条规则：
+# 这里限的是「一页吐几个概念」
 POINTS_PER_EXCERPT = 2
 
 # 一个知识点往 prompt 里塞几段支撑片段：再多也读不出新信息，只会挤掉题干
@@ -448,29 +437,6 @@ def _render_grounding_requirement(
     return "\n".join(lines) + "\n" if lines else ""
 
 
-def _render_topic_hint(
-    topic: str | None,
-    knowledge_point: dict | None,
-    items: list[dict],
-) -> str:
-    """开头那句「生成一道 … 的 ?? 题目」里的 ??。
-
-    优先级：知识点所在章节 → 调用方给的方向 →「课件片段」（有片段没知识点，即降级
-    路径）→ 兜底的「数据库系统」（凭常识出题）。
-
-    有片段时绝不能落回「数据库系统」：真实链路上就是这样给编译原理的课件出了一道
-    「关系数据库中主键约束」的题。
-    """
-    if knowledge_point:
-        chapter = (knowledge_point.get("chapter") or "").strip()
-        return chapter if chapter and chapter != "未标注" else "课件"
-    if topic:
-        return f"主题：{topic}"
-    if items:
-        return "课件片段"
-    return _DEFAULT_TOPIC
-
-
 def _render_quiz_prompt(
     *,
     topic: str | None,
@@ -483,11 +449,34 @@ def _render_quiz_prompt(
     """渲染出题 prompt。纯函数：同样的入参永远得到同一段文字。
 
     `quiz_type` 决定要求段与示例块（§6.7）。
+
+    开头那句「生成一道 … 的 ?? 题目」里的 ?? 按这个顺序取（Q3 起的口径）：
+
+    1. 知识点所在章节（主路径每一题都有知识点，所以这是常态）
+    2. 「课件片段」——有片段没知识点，即降级路径
+    3. 用户填的方向——只在**凭常识出题**（连片段都没有）时当 flavor
+    4. 兜底的「数据库系统」
+
+    `topic` 的**选点**作用不在这里：它是 `point_selection.topic_factor`（×1.5 的软
+    因子，匹配不上就是 1.0），管的是「先考哪几个点」，不是「能考哪些点」。所以
+    prompt 里它最多是一句方向提示，界面文案也不承诺「只考这个方向」。
+
+    有片段时绝不能落回「数据库系统」：真实链路上就是这样给编译原理的课件出了一道
+    「关系数据库中主键约束」的题。
     """
     items = _evidence_items(evidence)
     requirement = _QUIZ_REQUIREMENTS.get(quiz_type, _QUIZ_CHOICE_REQUIREMENTS)
+    if knowledge_point:
+        chapter = (knowledge_point.get("chapter") or "").strip()
+        topic_hint = chapter if chapter and chapter != "未标注" else "课件"
+    elif items:
+        topic_hint = "课件片段"
+    elif topic:
+        topic_hint = f"主题：{topic}"
+    else:
+        topic_hint = _DEFAULT_TOPIC
     return _QUIZ_PROMPT_TEMPLATE.format(
-        topic_hint=_render_topic_hint(topic, knowledge_point, items),
+        topic_hint=topic_hint,
         knowledge_point_block=_render_knowledge_point_block(knowledge_point),
         evidence_block=_render_evidence_block(items),
         blocked_block=_render_blocked_block(blocked_question),
@@ -750,10 +739,11 @@ def _normalize_points(
 def _support_evidence(point: dict, chunks: list[dict]) -> list[dict]:
     """给知识点挑支撑片段：同**单元**优先（同节 / 同页），其次同文件任意一段。
 
-    抽样阶段已经把证据取回来了，所以这里只是内存里筛，不再发 SQL——每道题都去查一次
-    库，题数一多就是 N+1。
+    **只在降级路径上用了**（`_prepare_degraded`）：那条路的点来自「按套抽样提炼」，
+    没有 `knowledge_point_evidence` 行可查，证据只能从抽样池里按单元现筛。主路径
+    的收口在 `_point_evidence`（一条 SQL 按点的证据行取块），两者不要混用。
 
-    按节分题时先比 `section_idx`：DOCX 没有页码，只比页会让整份文件的片段都算「同页」，
+    按节比 `section_idx`：DOCX 没有页码，只比页会让整份文件的片段都算「同页」，
     题目就可能配上另一节的内容。
     """
     band = _point_band(point)
@@ -767,15 +757,17 @@ def _plan_quiz_sources(
     points: list[dict],
     used: dict[str, int],
     count: int,
-    per_point_limit: int = MAX_QUIZZES_PER_POINT,
+    per_point_limit: int = 2,
 ) -> list[dict]:
-    """轮流分配知识点：先给每个点 1 题，再给还能用的点第 2 题（§4）。
+    """轮流分配知识点：先给每个点 1 题，再给还能用的点第 2 题。
+
+    **只在降级路径上用了**（`_prepare_degraded`）。主路径由
+    `point_selection.select_points` 取代，那里点内是 `0.25` 缩水（不设上限、也不
+    会少出题）；这一条仍留着「同一点最多 2 题」，因为降级路径没有缩水因子可依。
 
     `used` 是这张套卡里每个知识点**已经**出了几题。每一轮都从「出得最少的点」
     开始：新卡时大家都是 0，退化成按提炼顺序轮流；补缺额时则是接着上次的进度排，
     不会因为重跑一次就把前几个点出到第 2 遍。
-
-    知识点不够时少出题，而不是把同一个点出第三次——§8 已定。
     """
     taken = dict(used)
     plan: list[dict] = []
@@ -804,8 +796,8 @@ def _plan_quiz_sources(
 def _unit_key(unit: dict) -> tuple[str, int | None]:
     """单元（节 / 页）的身份：`(文件 id, 节号或页号)`。
 
-    这一对就是全部聚合的键：`_section_usage`（这张卡已经在哪些节出过题）、
-    `_weak_sections`（答题历史按节聚合）、以及知识点落库时的 `section_idx`。
+    这一对是**节因子**与降级路径挑证据的键（`point_selection.section_key` 与它同
+    口径），也是知识点落库时的 `section_idx`。
 
     两种单元的字段名不同（`section_idx` / `page_number`），这里收口一次：往上层传的
     永远是这一对。
@@ -827,245 +819,6 @@ def _point_band(point: dict) -> tuple[str, int | None]:
     另一个键上，配额找不到自己的点，只能少出题）。
     """
     return _unit_key(point)
-
-
-def _qualifies_as_weak(info: dict) -> bool:
-    """这一节算不算薄弱：至少 2 次独立证据，且真的错过。
-
-    - `attempted < MIN_WEAKNESS_ATTEMPTS`：一节通常只出 1–2 题，一次手滑就是 100% 错误率，
-      而这一节此后再也不会多出题 → 样本永远是 1 → 它会**永久**霸占薄弱名额。
-    - `wrong == 0`：一题没错的节不是薄弱节，它只是「做过的节」。不排掉的话，薄弱名额会
-      被「做过且全对」的节占满（排序键里错误率为 0 的节照样能入选）。
-
-    判定只写这一处：`_weak_sections`（SQL 层）与 `_plan_section_quotas`（排序层）都调它。
-    """
-    return (
-        int(info.get("attempted") or 0) >= MIN_WEAKNESS_ATTEMPTS
-        and int(info.get("wrong") or 0) > 0
-    )
-
-
-def _spread_indexes(size: int, picks: int) -> list[int]:
-    """在 `0..size-1` 上等距取 `picks` 个下标，**两端都取到**。
-
-    为什么不是施工单写的 `floor(k*S/M)`：那个式子永远取不到最后一个（S=12、M=4 时是
-    0/3/6/9），而这条规则存在的理由正是「别把题挤在开头」。A1 的判据
-    （`min(section_idx) <= 1`、`max >= 10`）也只有两端都取到才成立。
-    `picks == size` 时退化成每个都取一次。
-    """
-    if picks <= 0:
-        return []
-    if picks == 1:
-        return [0]
-    return [(k * (size - 1)) // (picks - 1) for k in range(picks)]
-
-
-def _plan_section_quotas(
-    units: list[dict],
-    count: int,
-    used_sections: dict[tuple[str, int | None], int] | None = None,
-    weak_sections: dict[tuple[str, int | None], dict] | None = None,
-) -> list[dict]:
-    """把「要出几题」摊到节（或页）上；返回 `[{unit…, quota}]`，`sum(quota) <= count`。
-
-    三条规则按优先级串起来（§2.2 + §7.4）：
-
-    1. **覆盖轮每份文件先占 1 节**（`N >= F` 时）：勾了 3 份资料，题目全来自第 1 份
-       等于没勾。`N < F` 时名额不够，只能挑——含薄弱节的文件排在前面，先取它的薄弱节。
-    2. **薄弱节优先占位、上限一半**：`ceil(N/2)`。没有上限时，一个错得多的节会吃掉
-       全部名额，这套题就不再覆盖资料、只覆盖错的题。
-    3. **其余名额等距铺开**：`S >= 剩余` 时在未入选的单元上等距取；`S < 剩余` 时先把
-       每个单元各给 1 题，再按「薄弱优先、其次 `char_total` 降序」补第 2 题。
-
-    `used_sections` 是这张卡**已经**出过几题：到达 `MAX_QUIZZES_PER_SECTION` 的单元
-    不再入选（否则补缺额又会把前几节填满，后面的节永远没题）。
-
-    冷启动（`weak_sections` 为空）不是一条 `if` 分支：同一个函数、同一段循环，只是薄弱
-    列表没有元素，排序键自然退化成文档序 / `char_total`。
-    """
-    if count <= 0 or not units:
-        return []
-
-    used = used_sections or {}
-    weak = weak_sections or {}
-
-    # 去重 + 过滤掉已经填满的单元；保持文档序（`list_sections` 已按请求的文件顺序重排）
-    unit_by_key: dict[tuple[str, int | None], dict] = {}
-    order: list[tuple[str, int | None]] = []
-    for unit in units:
-        key = _unit_key(unit)
-        if key in unit_by_key:
-            continue
-        if used.get(key, 0) >= MAX_QUIZZES_PER_SECTION:
-            continue
-        unit_by_key[key] = unit
-        order.append(key)
-    if not order:
-        return []
-
-    def room(key) -> int:
-        return MAX_QUIZZES_PER_SECTION - used.get(key, 0)
-
-    quotas: dict[tuple[str, int | None], int] = {key: 0 for key in order}
-
-    def assigned() -> int:
-        return sum(quotas.values())
-
-    def remaining() -> int:
-        return count - assigned()
-
-    def take_coverage(key) -> bool:
-        """覆盖轮：每个单元最多 1 题（第二题留给第二轮的排序规则）。"""
-        if remaining() <= 0 or quotas.get(key, 0) >= 1 or room(key) < 1:
-            return False
-        quotas[key] += 1
-        return True
-
-    # 薄弱排序：错误率降序 → 出错数降序 → 文档序。样本不足的节不算薄弱（§7.3）。
-    ranked_weak = sorted(
-        (
-            (key, info)
-            for key, info in weak.items()
-            if key in quotas and _qualifies_as_weak(info)
-        ),
-        key=lambda pair: (
-            -int(pair[1]["wrong"]) / max(int(pair[1]["attempted"]), 1),
-            -int(pair[1]["wrong"]),
-            order.index(pair[0]),
-        ),
-    )
-    weak_order = [key for key, _ in ranked_weak]
-    weak_cap = (count + 1) // 2  # ceil(N/2)
-    weak_taken = 0
-
-    files: list[str] = []
-    by_file: dict[str, list] = {}
-    for key in order:
-        by_file.setdefault(key[0], []).append(key)
-        if key[0] not in files:
-            files.append(key[0])
-
-    if count >= len(files):
-        # ① 每份文件先占 1 节（取该文件的首个未入选单元；这一步不看薄弱名单）
-        for file_id in files:
-            if remaining() <= 0:
-                break
-            for key in by_file[file_id]:
-                if take_coverage(key):
-                    break
-        # ② 剩余名额里先放薄弱节，最多占 ceil(N/2)（含上一步意外重合的那一个）
-        weak_taken = sum(quotas.get(key, 0) for key in weak_order)
-        for key in weak_order:
-            if remaining() <= 0 or weak_taken >= weak_cap:
-                break
-            if take_coverage(key):
-                weak_taken += 1
-    else:
-        # ② `N < F`：名额不够，必须挑。含薄弱节的文件排前面，先取它的薄弱节 ——
-        # 这一步是唯一允许「薄弱节压过每文件 1 节」的地方。
-        weak_files = []
-        for key in weak_order:
-            if key[0] not in weak_files:
-                weak_files.append(key[0])
-        ordered_files = weak_files + [f for f in files if f not in weak_files]
-        for file_id in ordered_files:
-            if remaining() <= 0:
-                break
-            weak_key = next(
-                (key for key in by_file[file_id] if key in weak_order), None
-            )
-            if weak_key is not None and weak_taken < weak_cap and take_coverage(weak_key):
-                weak_taken += 1
-                continue
-            for key in by_file[file_id]:
-                if take_coverage(key):
-                    break
-
-    # ③ 等距铺开其余名额。薄弱名额已经用满时，只在**非薄弱节**上抽：上限的意义就是
-    # 「一半补弱、一半覆盖」，如果等距抽又把薄弱节填进来，上限等于没写。
-    pool = [key for key in order if quotas.get(key, 0) == 0]
-    if weak_taken >= weak_cap:
-        covered = [key for key in pool if key not in weak_order]
-        if covered:
-            pool = covered
-    if remaining() > 0 and pool:
-        slots_left = remaining()
-        if slots_left <= len(pool):
-            for index in _spread_indexes(len(pool), slots_left):
-                quotas[pool[index]] += 1
-        else:
-            for key in pool:
-                take_coverage(key)
-
-    # ④ 还不够（单元少于题数的一半）：按「薄弱优先、其次 char_total 降序」补第 2 题
-    if remaining() > 0:
-        weak_set = set(weak_order)
-
-        def second_key(key):
-            unit = unit_by_key[key]
-            return (
-                0 if key in weak_set else 1,
-                -int(unit.get("char_total") or 0),
-                order.index(key),
-            )
-
-        for key in sorted(order, key=second_key):
-            if remaining() <= 0:
-                break
-            spare = room(key) - quotas.get(key, 0)
-            if spare <= 0:
-                continue
-            quotas[key] += min(spare, remaining())
-
-    return [
-        {**unit_by_key[key], "quota": quotas[key]}
-        for key in order
-        if quotas[key] > 0
-    ]
-
-
-def _plan_quizzes_by_section(
-    points: list[dict],
-    quotas: list[dict],
-    used: dict[str, int] | None = None,
-    per_point_limit: int = MAX_QUIZZES_PER_POINT,
-) -> list[dict]:
-    """把「节配额」摊成具体的题计划：一节内轮流用自己的知识点。
-
-    `used` 是每个知识点**已经**出了几题（补缺额时接着上次排）。一节的知识点用完
-    就少出题——不硬造，也不去别的节借知识点（那样「这题考哪一节」就又说不清了）。
-    """
-    remaining_per_point = dict(used or {})
-    by_band: dict[tuple[str, int | None], list[dict]] = {}
-    for point in points:
-        by_band.setdefault(_point_band(point), []).append(point)
-
-    plan: list[dict] = []
-    for unit in quotas:
-        key = _unit_key(unit)
-        own = by_band.get(key) or []
-        if not own:
-            logger.warning(
-                "quiz_section_without_points", file_id=key[0], index=key[1]
-            )
-            continue
-        assigned = 0
-        cursor = 0
-        idle = 0
-        while assigned < int(unit["quota"]) and idle < len(own):
-            point = own[cursor % len(own)]
-            point_id = str(point["id"])
-            if remaining_per_point.get(point_id, 0) < per_point_limit:
-                plan.append(point)
-                remaining_per_point[point_id] = (
-                    remaining_per_point.get(point_id, 0) + 1
-                )
-                assigned += 1
-                idle = 0
-            else:
-                idle += 1
-            cursor += 1
-    return plan
 
 
 def _is_meaningful(text_body: str | None) -> bool:
@@ -1408,221 +1161,7 @@ class QuizGenerationService:
         return [dict(row) for row in rows]
 
     # ------------------------------------------------------------------
-    # 2.5 按节 / 按页取单元（Q1 的选题单位）
-    # ------------------------------------------------------------------
-
-    async def list_sections(self, *, file_ids: list[str]) -> list[dict]:
-        """一条只读 SQL 拿到这批资料的「节」清单（§2.1）。
-
-        返回 0 行 = 这批资料没有节 → 调用方退回现状路径（一条语句都不改）。
-
-        三个刻意的选择：
-
-        - **不过滤 `embedding`**：节是结构，与有没有向量无关。加了那个条件，一份正在
-          回填向量的文件会「少几节能出题」，而用户看不到原因。
-        - **SQL 里按 `(file_id, section_idx)` 排，Python 再按 `file_ids` 的给定顺序重排**：
-          不按 file_id 字典序，否则用户勾选顺序被打乱，题目的文件归属就与选择无关了。
-        - **只看 `section_idx`，不看 `structure_source`**：后者只用于诊断与展示
-          （`docs/interface-chunks-to-quiz.md` §1.1 第 3 条）。
-        """
-        if not file_ids:
-            return []
-        sql = """
-            SELECT c.file_id::text           AS file_id,
-                   c.section_idx             AS section_idx,
-                   MIN(c.heading_path)       AS heading_path,
-                   COUNT(*)                  AS chunk_count,
-                   SUM(char_length(c.content)) AS char_total,
-                   MIN(c.chunk_index)        AS first_index
-              FROM chunks c
-             WHERE c.file_id = ANY(CAST(:file_ids AS uuid[]))
-               AND c.section_idx IS NOT NULL
-             GROUP BY c.file_id, c.section_idx
-             ORDER BY c.file_id, c.section_idx
-        """
-        async with self._session() as session:
-            rows = (
-                await session.execute(text(sql), {"file_ids": list(file_ids)})
-            ).mappings().all()
-        units = [dict(row) for row in rows]
-        order = {str(file_id): index for index, file_id in enumerate(file_ids)}
-        # 用户勾选顺序优先：同一份资料内部的节仍按文档序
-        units.sort(key=lambda unit: (order.get(unit["file_id"], 0), unit["section_idx"]))
-        return units
-
-    async def sample_section_chunks(self, units: list[dict]) -> list[dict]:
-        """逐节取证据：每节的首段 + 中间段（`EVIDENCE_PER_SECTION`）。
-
-        展示层要的是「这一节讲了什么」，所以取的是**同一节里**的头两处，而不是全库抽样。
-        节内只有 1 段时就是那 1 段。
-
-        `(file_id, section_idx)` 用 `VALUES` 连接而不是两个 `ANY`：后者会取到
-        「文件 A 的第 3 节 + 文件 B 的第 3 节」这种交叉配对，凭空多出别的文件的证据。
-        """
-        if not units:
-            return []
-        values = []
-        params: dict = {}
-        for index, unit in enumerate(units):
-            values.append(
-                f"(CAST(:file_{index} AS uuid), CAST(:section_{index} AS integer))"
-            )
-            params[f"file_{index}"] = str(unit["file_id"])
-            params[f"section_{index}"] = int(unit["section_idx"])
-        sql = f"""
-            WITH selected AS (
-                SELECT * FROM (VALUES {", ".join(values)})
-                    AS picked(file_id, section_idx)
-            ),
-            numbered AS (
-                SELECT c.id AS chunk_id,
-                       c.file_id,
-                       c.section_idx,
-                       c.heading_path,
-                       c.page_number,
-                       c.chunk_index,
-                       c.content,
-                       COALESCE(nf.display_name, f.original_filename) AS doc_title,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY c.file_id, c.section_idx
-                           ORDER BY c.chunk_index
-                       ) AS rn,
-                       COUNT(*) OVER (
-                           PARTITION BY c.file_id, c.section_idx
-                       ) AS total
-                  FROM chunks c
-                  JOIN selected s
-                    ON s.file_id = c.file_id AND s.section_idx = c.section_idx
-                  JOIN files f ON f.id = c.file_id
-                  JOIN notebook_files nf ON nf.file_id = c.file_id
-             )
-            SELECT chunk_id, file_id, section_idx, heading_path, page_number,
-                   chunk_index, content, doc_title
-              FROM numbered
-             WHERE rn = 1 OR rn = GREATEST(2, (total + 1) / 2)
-             ORDER BY file_id, section_idx, chunk_index
-        """
-        async with self._session() as session:
-            rows = (
-                await session.execute(text(sql), params)
-            ).mappings().all()
-        return [dict(row) for row in rows]
-
-    async def _section_usage(self, set_id: str) -> dict[tuple[str, int | None], int]:
-        """这张套卡在每个单元（节 / 页）上**已经**出了几题（§2.2 的 `_section_usage`）。
-
-        补缺额时要接着上次排：到达 `MAX_QUIZZES_PER_SECTION` 的节不再入选，只出过 1 题
-        的节仍有资格。没有这一步，第二次跑又把前 N 节填满，后面的节永远没题。
-
-        按 `(file_id, section_idx, page)` 三列分组而不是只按节：DOCX 与无结构的 PDF
-        的 `section_idx` 是 NULL，只按节分组会让整份资料挤成一行。
-        """
-        try:
-            sid = uuid.UUID(str(set_id))
-        except (ValueError, AttributeError, TypeError):
-            return {}
-        async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT kp.file_id::text AS file_id,
-                               kp.section_idx    AS section_idx,
-                               kp.page           AS page,
-                               COUNT(*)          AS used
-                          FROM quizzes q
-                          JOIN quiz_set_knowledge_points kp
-                            ON kp.id = q.knowledge_point_id
-                         WHERE q.set_id = :set_id
-                         GROUP BY kp.file_id, kp.section_idx, kp.page
-                        """
-                    ),
-                    {"set_id": sid},
-                )
-            ).mappings().all()
-        usage: dict[tuple[str, int | None], int] = {}
-        for row in rows:
-            key = _unit_key(
-                {
-                    "file_id": row["file_id"],
-                    "section_idx": row["section_idx"],
-                    "page_number": row["page"],
-                }
-            )
-            usage[key] = usage.get(key, 0) + int(row["used"])
-        return usage
-
-    async def _weak_sections(
-        self, *, notebook_id: str, user_id: str, file_ids: list[str]
-    ) -> dict[tuple[str, int], dict]:
-        """这本笔记里「用户哪几节错得多」（§7.1）：一条 SQL，**不建表**。
-
-        口径三条，缺一条就会把错的数据当成薄弱：
-
-        - 每题只算**最后一次尝试**（`DISTINCT ON (quiz_id)`）：否则「先错后对」会被算成
-          一次错误，而这正是用户重做一次就想修掉的东西。
-        - 限本笔记本 + 本用户：跨笔记本的同一节课内容不同（`files` 按 sha256 去重，但节
-          边界跟切法走），跨用户没有意义。
-        - 只统计**本次勾选的文件**：否则会拿另一门课的错误率来排这节课的节。
-        - 只算**已判**的行（`judge_status = 'done'`，024）：异步判卷的作答在判完之前
-          没有对错，算进来会让「没判」被当成「答错」，把错题复习引到没做错的节上。
-
-        为什么不建 `section_mastery` 表：项目规矩是「能推导的不落列」。这张聚合一屏能看
-        完（题数上限 50/套），现算来得及；建表就要处理「做题时更新」「删卡时回滚」「历史
-        口径变化」三件事，全是新 bug 面。
-
-        返回 `{(file_id, section_idx): {"attempted", "wrong", "heading_path"}}`。样本量
-        门槛（`MIN_WEAKNESS_ATTEMPTS`）不在这里判：排序规则与门槛放在同一个纯函数里，
-        冷启动与"样本不足"才是同一段代码。
-        """
-        if not file_ids:
-            return {}
-        sql = """
-            WITH latest AS (
-                SELECT DISTINCT ON (h.quiz_id) h.quiz_id, h.is_correct
-                  FROM user_quiz_history h
-                 WHERE h.user_id = :user_id
-                   AND h.notebook_id = :notebook_id
-                   AND h.judge_status = 'done'
-                 ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
-            )
-            SELECT kp.file_id::text                AS file_id,
-                   kp.section_idx                  AS section_idx,
-                   MAX(kp.chapter)                 AS heading_path,
-                   COUNT(*)                        AS attempted,
-                   COUNT(*) FILTER (WHERE NOT l.is_correct) AS wrong
-              FROM latest l
-              JOIN quizzes q ON q.id = l.quiz_id
-              JOIN quiz_set_knowledge_points kp ON kp.id = q.knowledge_point_id
-             WHERE kp.section_idx IS NOT NULL
-               AND kp.file_id = ANY(CAST(:file_ids AS uuid[]))
-             GROUP BY kp.file_id, kp.section_idx
-        """
-        async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(sql),
-                    {
-                        "user_id": user_id,
-                        "notebook_id": uuid.UUID(str(notebook_id)),
-                        "file_ids": list(file_ids),
-                    },
-                )
-            ).mappings().all()
-        stats = {
-            (row["file_id"], int(row["section_idx"])): {
-                "attempted": int(row["attempted"]),
-                "wrong": int(row["wrong"]),
-                "heading_path": row["heading_path"],
-            }
-            for row in rows
-        }
-        # 只把「够格算薄弱」的节交出去：调用方拿到的这份名单就是它要用的那一份，
-        # 不需要再记一次 MIN_WEAKNESS_ATTEMPTS（判定见 `_qualifies_as_weak`）
-        return {key: info for key, info in stats.items() if _qualifies_as_weak(info)}
-
-    # ------------------------------------------------------------------
-    # 3. 知识点：提炼、落库、复用
+    # 2.5 选点（Q3 的选题单位是知识点，不是节）
     # ------------------------------------------------------------------
 
     async def prepare_quiz_sources(
@@ -1636,30 +1175,21 @@ class QuizGenerationService:
         topic: str | None = None,
         deadline_at: float | None = None,
     ) -> dict:
-        """一套卡开跑前的资料上下文：选题单位 → 知识点 → 出题计划。
+        """一套卡开跑前的资料上下文：选点 → 从证据表取块 → 出题（施工单 §5）。
 
-        **第一步永远是「文件级清单」**（Q2）：对选中文件并行走
-        `file_points_service.ensure_file_points`，**拿到清单的**先复制进
-        `quiz_set_knowledge_points`，之后三条路径一行都不用改——它们都从
-        `_load_points(set_id)` 读，读到的就是缓存来的点（0 次模型调用）。拿不到的
-        文件保持原样，三条路径自然退回按套抽样提炼（今天的行为）。
+        **只有一条路**（Q3 起）：选题单位是知识点，不是节。
 
-        为什么靠「预先把点写进套卡表」而不是给三条路径各加一个分支：分支要加三处，
-        每处都要重新回答「缺哪几个单元、该不该提炼」，而这条判断已经写在
-        `_prepare_from_units` 的 `missing` 与 `_prepare_from_samples` 的 `not points`
-        里了。预写一次，两处判断都对。
+        1. `_seed_file_points`：对选中文件并行 `ensure_file_points`，拿到清单的按
+           (点, 文件) 复制进 `quiz_set_knowledge_points`。**它只服务详情页展示**
+           （「本套覆盖的知识点」），复制的是**全部候选点**，所以绝不能拿它当曝光信号
+        2. `_point_candidates`：一条 SQL 派生每个点的状态（薄弱 / 套龄 / 曝光 /
+           文件 / 节），点的文件归属按证据块判、且限定在勾选范围内
+        3. `point_selection.select_points`：迭代 `count` 次，每轮取前 2 随机 1 个
+        4. `_point_evidence`：证据只从 `knowledge_point_evidence` 取
 
-        两条路，**按有没有「节」分**（§2.3 / §2.4）：
-
-        - 有节（`list_sections` 非空）：先选节、再只对入选的节提炼知识点。顺序反过来
-          之后，提炼输入的大小随**题数**走（5–10 段），不随节数走（可能 50+），prompt
-          不会爆。
-        - 没有节：退回改造前的「抽样 → 提炼 → 轮流分配」，一条语句都不改（终态路径，
-          不是临时兼容：PDF 在 S3 之前全是 NULL）。
-
-        知识点提炼失败（模型把预算全花在思考上、回不了 JSON、或一个概念都没提炼
-        出来）**不抛异常**：降级成「按片段直接出题」，题目没有知识点指向，用户至少
-        能拿到题 —— 一张卡出 0 道是最差的结果。
+        一个候选都拿不到时（文件级提炼全失败、或证据都不在勾选的文件里）退回
+        `_prepare_degraded`：按片段直接出题，题目没有知识点指向。**一张卡出 0 道
+        是最差的结果**，所以这条兜底不删。
 
         Args:
             deadline_at: 这一步的**绝对**预算终点（`time.monotonic()` 口径）。由
@@ -1669,8 +1199,8 @@ class QuizGenerationService:
 
         Returns:
             `{"sources": [{knowledge_point|None, evidence}, ...], "note": str|None}`。
-            `sources` 第 i 项就是第 i 道题的出题依据，长度可能小于 `count`
-            （知识点不够时按 §8 少出题，不硬造）；`note` 是降级说明，没有降级就是 None
+            主路径的长度**恒等于** `count`：分数恒正 → 候选永不为空 → §4 的
+            「M > N 不 partial、不拒绝建卡」。`note` 是降级说明，没有降级就是 None
         """
         budget = (
             deadline_at if deadline_at is not None else time.monotonic() + _SOURCES_BUDGET_S
@@ -1682,27 +1212,330 @@ class QuizGenerationService:
             deadline_at=budget,
         )
 
-        sections = await self.list_sections(file_ids=file_ids)
-        if sections:
-            return await self._prepare_from_units(
-                set_id=set_id,
-                notebook_id=notebook_id,
-                user_id=user_id,
-                file_ids=file_ids,
-                units=sections,
-                count=count,
-                topic=topic,
-                mode="section",
-            )
-        return await self._prepare_from_samples(
+        candidates = await self._point_candidates(
             set_id=set_id,
             notebook_id=notebook_id,
             user_id=user_id,
             file_ids=file_ids,
-            count=count,
-            topic=topic,
-            mode="material",
         )
+        if not candidates:
+            logger.warning(
+                "quiz_points_unavailable", set_id=str(set_id), files=len(file_ids)
+            )
+            return await self._prepare_degraded(
+                set_id=set_id,
+                notebook_id=notebook_id,
+                user_id=user_id,
+                file_ids=file_ids,
+                count=count,
+                topic=topic,
+            )
+
+        point_counts, file_counts, section_counts = await self._set_usage(set_id)
+        for candidate in candidates:
+            # 本套已出题数：补缺额重跑时 > 0，三个套内因子从这里接上前面的进度
+            candidate["point_cnt"] = point_counts.get(candidate["point_id"], 0)
+            candidate["file_cnt"] = file_counts.get(candidate["file_id"], 0)
+            candidate["sec_cnt"] = section_counts.get(
+                point_selection.section_key(candidate), 0
+            )
+
+        picked = point_selection.select_points(
+            candidates,
+            count,
+            seed=point_selection.selection_seed(
+                user_id=user_id, notebook_id=notebook_id, set_no=str(set_id)
+            ),
+            topic=topic,
+        )
+        rows = await self._ensure_set_rows(set_id, picked)
+        evidence = await self._point_evidence(
+            point_ids=[point["point_id"] for point in picked],
+            file_ids=file_ids,
+            notebook_id=notebook_id,
+        )
+
+        logger.info(
+            "quiz_points_planned",
+            set_id=str(set_id),
+            requested=count,
+            candidates=len(candidates),
+            points=[point["point_id"] for point in picked],
+        )
+        return {
+            "sources": [
+                {
+                    "knowledge_point": rows.get(point["point_id"]),
+                    "evidence": evidence.get(point["point_id"], []),
+                }
+                for point in picked
+            ],
+            "note": None,
+        }
+
+    async def _point_candidates(
+        self, *, set_id: str, notebook_id: str, user_id: str, file_ids: list[str]
+    ) -> list[dict]:
+        """选点的候选行：施工单 §2.1 那条 SQL（一条查完，不建表）。
+
+        **两个 CTE 都必须穿过 `quiz_set_knowledge_points`**：`quizzes.knowledge_point_id`
+        指向的是那张表的**行 id**（每套新建一批行），不是笔记本点 id。按
+        `q.knowledge_point_id` 分组会把同一个笔记本点当成「每套一个不同的点」，于是
+        `used_count` 恒为 1、`sets_since_last_use` 恒为 1、与 `nkp.id` 一个都对不上
+        ——全员 `n=0`、`weak=0.5`，选点静默退化成「全都没考过」的随机（**不报错**）。
+
+        `JOIN LATERAL ... WHERE c.file_id = ANY(:file_ids)` 内连接顺手排掉两类点：
+        「一条证据都没有」与「证据都不在勾选的文件里」。点的文件归属按**证据块**判，
+        这与老 `_section_usage` 按套卡行分组不是一回事（套卡行是复制来的快照）。
+
+        `K = WEAKNESS_WINDOW = 3`：只看最近 3 次作答，所以 `weak ∈ [0.2, 0.8]`。
+
+        **`sets_ordered` 必须排掉当前这一套**（`id <> :set_id`）：套卡行在建卡时就
+        插进去了，算进排名它永远是 `set_index = 1`，于是「上一套考过」变成 2、
+        被读成 `decay(2)=0.8`——`decay(1)=0.5` 永远不会触发，施工单 §1.4 的
+        「刚考过严格排最后」当场失效（`0.8 × 0.8 × 0.909 = 0.582 > 0.5`，刚考过的
+        弱点会压过所有未考点）。排掉之后 `1 = 上一套` 才与施工单的映射一致；
+        `used` 那一段用 LEFT JOIN，让**本套**已有的题照样计进曝光
+        （`MIN(NULL)` 被忽略，套龄只由别的套决定）。
+        """
+        if not file_ids:
+            return []
+        sql = """
+            WITH sets_ordered AS (
+                SELECT id,
+                       ROW_NUMBER() OVER (ORDER BY created_at DESC, id DESC) AS set_index
+                  FROM quiz_sets
+                 WHERE notebook_id = :notebook_id
+                   AND id <> :set_id
+            ),
+            attempts AS (
+                SELECT k.point_id AS point_id,
+                       h.is_correct,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY k.point_id
+                           ORDER BY h.created_at DESC, h.attempt_number DESC
+                       ) AS rn
+                  FROM user_quiz_history h
+                  JOIN quizzes q ON q.id = h.quiz_id
+                  JOIN quiz_set_knowledge_points k ON k.id = q.knowledge_point_id
+                 WHERE h.user_id = :user_id
+                   AND h.notebook_id = :notebook_id
+                   AND h.judge_status = 'done'
+                   AND k.point_id IS NOT NULL
+            ),
+            recent AS (
+                SELECT point_id,
+                       SUM(CASE WHEN NOT is_correct THEN 1 ELSE 0 END) AS wrong,
+                       COUNT(*) AS n
+                  FROM attempts
+                 WHERE rn <= :window
+                 GROUP BY point_id
+            ),
+            used AS (
+                SELECT k.point_id AS point_id,
+                       MIN(so.set_index) AS sets_since_last_use,
+                       COUNT(*)          AS used_count
+                  FROM quizzes q
+                  JOIN quiz_set_knowledge_points k ON k.id = q.knowledge_point_id
+                  LEFT JOIN sets_ordered so ON so.id = q.set_id
+                 WHERE k.point_id IS NOT NULL
+                 GROUP BY k.point_id
+            )
+            SELECT nkp.id::text                          AS point_id,
+                   nkp.name                              AS name,
+                   COALESCE(r.wrong, 0)                  AS wrong,
+                   COALESCE(r.n, 0)                      AS n,
+                   COALESCE(u.sets_since_last_use, 0)    AS sets_since_last_use,
+                   COALESCE(u.used_count, 0)             AS used_count,
+                   ev.file_id::text                      AS file_id,
+                   ev.section_idx                        AS section_idx,
+                   ev.page_number                        AS page,
+                   ev.heading_path                       AS heading_path
+              FROM notebook_knowledge_points nkp
+              LEFT JOIN recent r ON r.point_id = nkp.id
+              LEFT JOIN used   u ON u.point_id = nkp.id
+              JOIN LATERAL (
+                    SELECT c.file_id, c.section_idx, c.page_number, c.heading_path
+                      FROM knowledge_point_evidence e
+                      JOIN chunks c ON c.id = e.chunk_id
+                     WHERE e.point_id = nkp.id
+                       AND c.file_id = ANY(CAST(:file_ids AS uuid[]))
+                     ORDER BY c.chunk_index, c.id
+                     LIMIT 1
+                   ) ev ON true
+             WHERE nkp.notebook_id = :notebook_id
+        """
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(sql),
+                    {
+                        "notebook_id": uuid.UUID(str(notebook_id)),
+                        "user_id": user_id,
+                        "file_ids": list(file_ids),
+                        "set_id": uuid.UUID(str(set_id)),
+                        "window": point_selection.WEAKNESS_WINDOW,
+                    },
+                )
+            ).mappings().all()
+        return [dict(row) for row in rows]
+
+    async def _set_usage(
+        self, set_id: str
+    ) -> tuple[dict[str, int], dict[str, int], dict[tuple[str, int | None], int]]:
+        """这张套卡**已经**出了几题：点 / 文件 / 节三个粒度（三个套内因子的起点）。
+
+        只数真正生成了题的槽（`quizzes`），**不数** `quiz_set_knowledge_points`：
+        后者在选点前就被 `_seed_file_points` 用全部候选点填满了，拿它当「已出题数」
+        等于所有点一开场就被缩过水——审计 F4 那个坑换了个粒度而已。
+
+        返回 `(point_counts, file_counts, section_counts)`，键与
+        `point_selection.section_key` 同一口径（没有节时退回页号）。
+        """
+        try:
+            sid = uuid.UUID(str(set_id))
+        except (ValueError, AttributeError, TypeError):
+            return {}, {}, {}
+        sql = """
+            SELECT kp.point_id::text AS point_id,
+                   kp.file_id::text  AS file_id,
+                   kp.section_idx    AS section_idx,
+                   kp.page           AS page,
+                   COUNT(*)          AS used
+              FROM quizzes q
+              JOIN quiz_set_knowledge_points kp ON kp.id = q.knowledge_point_id
+             WHERE q.set_id = :set_id
+             GROUP BY kp.point_id, kp.file_id, kp.section_idx, kp.page
+        """
+        async with self._session() as session:
+            rows = (
+                await session.execute(text(sql), {"set_id": sid})
+            ).mappings().all()
+
+        points: dict[str, int] = {}
+        files: dict[str, int] = {}
+        sections: dict[tuple[str, int | None], int] = {}
+        for row in rows:
+            used = int(row["used"])
+            if row["point_id"]:
+                points[row["point_id"]] = points.get(row["point_id"], 0) + used
+            files[row["file_id"]] = files.get(row["file_id"], 0) + used
+            key = _unit_key(
+                {
+                    "file_id": row["file_id"],
+                    "section_idx": row["section_idx"],
+                    "page_number": row["page"],
+                }
+            )
+            sections[key] = sections.get(key, 0) + used
+        return points, files, sections
+
+    async def _ensure_set_rows(
+        self, set_id: str, picked: list[dict]
+    ) -> dict[str, dict]:
+        """被选中的点 → 这张套卡里的知识点行（`quiz_set_knowledge_points` 那一行）。
+
+        为什么必须有这一行：`quizzes.knowledge_point_id` 指向的是**套卡表**的行 id，
+        而选点拿到的是笔记本级的点。没有这一行，题目就丢了指向（详情页看不到「这题
+        考哪个点」，`used` / `weak` 两个 CTE 也数不到它）。
+
+        正常路径上这些行已经由 `_seed_file_points` 复制好了（它复制的是全部候选点），
+        这里只补**没有**的那几个——例如文件级提炼此刻失败、但历史证据还在的点。不补
+        会写出重复行，所以先按 `(point_id, file_id)` 查一遍。
+        """
+        existing = await self._load_points(set_id)
+        by_pair: dict[tuple[str, str], dict] = {}
+        by_point: dict[str, dict] = {}
+        for row in existing:
+            if not row["point_id"]:
+                continue
+            by_pair.setdefault((row["point_id"], row["file_id"]), row)
+            by_point.setdefault(row["point_id"], row)
+
+        rows: dict[str, dict] = {}
+        missing: list[dict] = []
+        for point in picked:
+            point_id = str(point["point_id"])
+            if point_id in rows:
+                continue
+            row = by_pair.get((point_id, str(point["file_id"]))) or by_point.get(point_id)
+            if row is None:
+                row = {
+                    "file_id": str(point["file_id"]),
+                    "page": point.get("page"),
+                    "chapter": (point.get("heading_path") or "").strip() or "未标注",
+                    "point": point.get("name") or "",
+                    "section_idx": point.get("section_idx"),
+                    "point_id": point_id,
+                }
+                missing.append(row)
+            rows[point_id] = row
+
+        if missing:
+            for saved in await self._save_points(set_id, missing):
+                rows[str(saved["point_id"])] = saved
+            logger.info(
+                "quiz_points_backfilled", set_id=str(set_id), count=len(missing)
+            )
+        return rows
+
+    async def _point_evidence(
+        self,
+        *,
+        point_ids: list[str],
+        file_ids: list[str],
+        notebook_id: str,
+        limit: int = EVIDENCE_PER_POINT,
+    ) -> dict[str, list[dict]]:
+        """每个被选中的点在这一套里可用的证据块（施工单 §5.1）。
+
+        证据只从 `knowledge_point_evidence` 取：那是「这个点出现在哪些块里」的**唯一**
+        事实来源。老的 `_support_evidence` 是拿抽样池按 (文件, 节) 现猜的，猜错就是
+        「题面讲这节、证据是别的节」——本单要修的正是这个。
+
+        `c.file_id = ANY(:file_ids)` 再限定一次：同一个点的证据可能落在没勾选的文件里
+        （同一本书的两个 PDF），那种块不该进这道题的 prompt。
+
+        每个点最多 `limit` 段：再多也读不出新信息，只会挤掉题干。
+        """
+        if not point_ids or not file_ids:
+            return {}
+        sql = """
+            SELECT e.point_id::text AS point_id,
+                   c.id::text       AS chunk_id,
+                   c.file_id::text  AS file_id,
+                   c.page_number    AS page_number,
+                   c.section_idx    AS section_idx,
+                   c.heading_path   AS heading_path,
+                   c.content        AS content,
+                   COALESCE(nf.display_name, f.original_filename) AS doc_title
+              FROM knowledge_point_evidence e
+              JOIN chunks c ON c.id = e.chunk_id
+              JOIN files f ON f.id = c.file_id
+              LEFT JOIN notebook_files nf ON nf.file_id = c.file_id
+                   AND nf.notebook_id = :notebook_id
+             WHERE e.point_id = ANY(CAST(:point_ids AS uuid[]))
+               AND c.file_id = ANY(CAST(:file_ids AS uuid[]))
+             ORDER BY e.point_id, c.chunk_index, c.id
+        """
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(sql),
+                    {
+                        "notebook_id": uuid.UUID(str(notebook_id)),
+                        "point_ids": list(point_ids),
+                        "file_ids": list(file_ids),
+                    },
+                )
+            ).mappings().all()
+
+        evidence: dict[str, list[dict]] = {}
+        for row in rows:
+            bucket = evidence.setdefault(row["point_id"], [])
+            if len(bucket) < limit:
+                bucket.append(dict(row))
+        return evidence
 
     async def _seed_file_points(
         self,
@@ -1725,14 +1558,18 @@ class QuizGenerationService:
         4. 过滤掉这张套卡里已经有的（补缺额重跑时 `_load_points` 非空），
            一次 `_save_points` 批量写进 `quiz_set_knowledge_points`
 
+        **它只服务两件事**：提炼（题库从哪来，必须留）与详情页的「本套覆盖的知识点」。
+        它复制的是**全部候选点**，所以**绝不参与选点信号**——曝光与套龄只读
+        `quizzes`（实际生成过的题），否则每套一开场所有点就都被算成「刚考过」
+        （审计 F4，验收 #22 钉这条）。
+
         为什么第 3 步是「一个 (点, 文件) 一行」，而不是「一个点一行」：一个概念可能
         同时出现在两份课件里。若只落一行，那个点只会挂到某一份文件与它的一节上，
-        另一份文件的节会被下游 `_prepare_from_units` 的 `missing` 判成「没提炼过」，
-        于是重复提炼或退回抽样——而它明明已经提炼过了。
+        另一份文件里的那个点就少了「本套覆盖」的展示行，也就少了一份题面来源。
 
         「拿不到」的四种情况都只记一条 `file_points_unavailable` 并原样放过——
-        下游自然退回按套抽样，本套题照出。**不在这里降级出题**：那会把「哪几个单元
-        缺知识点」这份判断复制到这里，与 `_prepare_from_units` 的 `missing` 打架。
+        下游自然退回 `_prepare_degraded`，本套题照出。**不在这里降级出题**：那是
+        另一条路径的判断，放在这里会让「本套到底走哪条路」有两个决定点。
         """
         if not file_ids:
             return
@@ -1804,113 +1641,7 @@ class QuizGenerationService:
             points=len(collected),
         )
 
-    async def _prepare_from_units(
-        self,
-        *,
-        set_id: str,
-        notebook_id: str,
-        user_id: str,
-        file_ids: list[str],
-        units: list[dict],
-        count: int,
-        topic: str | None,
-        mode: str,
-    ) -> dict:
-        """按节出题：配额 → 只取入选单元的证据 → 只补缺的知识点 → 排题。
-
-        薄弱节只在**节**这条路上参与（`mode == "section"`）。
-        """
-        used_sections = await self._section_usage(set_id)
-        weak_sections: dict[tuple[str, int], dict] = {}
-        if mode == "section":
-            weak_sections = await self._weak_sections(
-                notebook_id=notebook_id, user_id=user_id, file_ids=file_ids
-            )
-        quotas = _plan_section_quotas(units, count, used_sections, weak_sections)
-        if not quotas:
-            logger.warning(
-                "quiz_sections_exhausted", set_id=str(set_id), units=len(units)
-            )
-            return {"sources": [], "note": "这一套的节都已经出满题了"}
-
-        logger.info(
-            "quiz_sections_planned",
-            set_id=str(set_id),
-            requested=count,
-            sections=[list(_unit_key(unit)) for unit in quotas],
-            quotas={str(list(_unit_key(unit))): unit["quota"] for unit in quotas},
-        )
-
-        # 证据只取入选单元的：整份资料的片段全塞进来，prompt 会爆，也与「这几节」无关
-        chunks = await self.sample_section_chunks(quotas)
-        if not chunks:
-            raise ValidationError("勾选的资料里没有可用的片段（可能还没切块）")
-
-        points = await self._load_points(set_id)
-        have = {_point_band(point) for point in points}
-        missing = [unit for unit in quotas if _unit_key(unit) not in have]
-        if missing:
-            excerpt_chunks = [
-                chunk for chunk in chunks if _unit_key(chunk) in {_unit_key(unit) for unit in missing}
-            ]
-            extracted: list[dict] = []
-            if excerpt_chunks:
-                # 上下文只喂给提炼（决定优先覆盖哪个知识点），不进题目 prompt（§3.4）
-                context = await self.session_context(notebook_id)
-                try:
-                    extracted = await self._extract_knowledge_points(
-                        chunks=excerpt_chunks,
-                        session_id=f"quiz-{set_id}",
-                        topic=topic,
-                        session_context=context,
-                        deadline_at=time.monotonic() + _EXTRACT_BUDGET_S,
-                        mode=mode,
-                    )
-                except (ValidationError, UpstreamError, DeadlineExceeded) as exc:
-                    logger.error(
-                        "quiz_knowledge_points_failed",
-                        set_id=str(set_id),
-                        error=str(exc),
-                    )
-            if extracted:
-                points = points + await self._save_points(set_id, extracted)
-            else:
-                # 提炼失败 / 这一批片段读不出概念：按单元的证据直接出题，不空手而归
-                logger.warning(
-                    "quiz_knowledge_points_degraded",
-                    set_id=str(set_id),
-                    chunks=len(excerpt_chunks or chunks),
-                )
-                sources = []
-                for unit in quotas:
-                    own = [
-                        chunk for chunk in chunks if _unit_key(chunk) == _unit_key(unit)
-                    ]
-                    for _ in range(int(unit["quota"])):
-                        if own:
-                            sources.append({"knowledge_point": None, "evidence": own})
-                return {"sources": sources, "note": "知识点提炼失败，已降级"}
-
-        used_points = await self._point_usage(set_id)
-        plan = _plan_quizzes_by_section(points, quotas, used_points)
-        if len(plan) < count:
-            logger.warning(
-                "quiz_sources_shortfall",
-                set_id=str(set_id),
-                points=len(points),
-                planned=len(plan),
-                requested=count,
-                sections=len(quotas),
-            )
-        return {
-            "sources": [
-                {"knowledge_point": point, "evidence": _support_evidence(point, chunks)}
-                for point in plan
-            ],
-            "note": None,
-        }
-
-    async def _prepare_from_samples(
+    async def _prepare_degraded(
         self,
         *,
         set_id: str,
@@ -1921,7 +1652,19 @@ class QuizGenerationService:
         topic: str | None,
         mode: str = "material",
     ) -> dict:
-        """退回路径（没有节）：抽样 → 提炼 → 轮流分配。行为与 Q1 之前逐项相同。"""
+        """兜底路径（这条笔记本一个能出题的知识点都没有）：抽样 → 提炼 → 轮流分配。
+
+        什么时候走到这里：`_seed_file_points` 一份清单都没拿到（扫描件没有文字层、
+        提炼两次都失败、模型回了空清单），而且历史里也没有带证据的点。
+
+        这一段刻意保持 Q1 时的行为不变：它对「文件级提炼坏了、但按套提炼还能抢救」
+        的课件是唯一一条能出题的路（底层两种提炼的 prompt 与批次都不同）。代价是它
+        产出的点没有笔记本级身份（`point_id` 为 NULL），进不了选点 SQL 的统计——
+        与「P1 之前的老行不进 per-point 统计」同一口径（施工单 §2.3 ①）。
+
+        为什么不把这条也改成「选点」：这里根本没有可用于选点的状态（没有曝光、没有
+        作答历史、没有证据表行），硬套只会把「一张卡 0 道题」的风险换回来。
+        """
         chunks = await self.sample_chunks(
             notebook_id=notebook_id, user_id=user_id, file_ids=file_ids
         )
@@ -2096,9 +1839,9 @@ class QuizGenerationService:
 
         **双写**（施工单 §2.4）：行里同时带 `point_id`（笔记本级那个点）和从主证据
         推导出来的老列（`file_id` / `section_idx` / `page` / `chapter`）。老列不是
-        冗余的装饰：`_weak_sections` 按 `(file_id, section_idx)` 聚合、`_section_usage`
-        按它分组、详情页直接显示它。新行只填 `point_id` 的话，`WHERE section_idx
-        IS NOT NULL` 会把所有新行滤掉，薄弱节统计**静默归零**。
+        冗余的装饰：套内三个因子按 `(file_id, section_idx)` 分组、`_ensure_set_rows`
+        按 `(point_id, file_id)` 找行、详情页直接显示它。新行只填 `point_id` 的话，
+        节因子与文件因子会静默落到垃圾键上。
 
         `point_id` 可空：按套抽样提炼出来的点（降级路径）没有笔记本级那一行，
         它们只有老列。

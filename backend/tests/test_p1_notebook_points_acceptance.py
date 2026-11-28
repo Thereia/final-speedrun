@@ -495,157 +495,199 @@ async def test_acceptance_05_shared_point_survives_gc(db, chat):
 
 
 # ==========================================================================
-# 8. 新行薄弱节：重做错一道 → 下次出题该节被优先
+# 8. 新行进得了 per-point 统计：答错的点是「薄弱点」，两套之后回来
 # ==========================================================================
-
-
-async def _seed_new_row_history(
-    db, *, user, notebook_id, file_id, section_idx, wrong_count=2
-):
-    """造「新行形状」的答题历史：`quiz_set_knowledge_points.point_id` 有值。
-
-    与 `test_quiz_q1_acceptance._seed_history` 的差别只有这一点：那一版造的是
-    P1 之前的行（`point_id IS NULL`）。薄弱节统计若看不见新行，这一条用例就会红——
-    这正是施工单 §2.4 要钉的那条（新行的老列必须双写）。
-    """
-    set_id = uuid.uuid4()
-    row_id = uuid.uuid4()
-    notebook_point_id = uuid.uuid4()
-    async with db() as session:
-        await session.execute(
-            text(
-                """
-                INSERT INTO notebook_knowledge_points
-                    (id, notebook_id, point_key, name, aliases, created_at)
-                VALUES (:id, :notebook_id, :key, :name, '[]'::jsonb,
-                        now() AT TIME ZONE 'UTC')
-                """
-            ),
-            {
-                "id": notebook_point_id,
-                "notebook_id": uuid.UUID(notebook_id),
-                "key": file_points_module._point_key(f"薄弱考点{section_idx}"),
-                "name": f"薄弱考点{section_idx}",
-            },
-        )
-        await session.execute(
-            text(
-                """
-                INSERT INTO quiz_sets
-                    (id, notebook_id, user_id, title, source, requested_count,
-                     generated_count, failed_count, status, origin, auto_retries_used,
-                     created_at)
-                VALUES (:id, :notebook_id, :user_id, '历史卡', 'material', :count,
-                        :count, 0, 'completed', 'generated', 0,
-                        now() AT TIME ZONE 'UTC')
-                """
-            ),
-            {
-                "id": set_id,
-                "notebook_id": uuid.UUID(notebook_id),
-                "user_id": user,
-                "count": wrong_count,
-            },
-        )
-        await session.execute(
-            text(
-                """
-                INSERT INTO quiz_set_knowledge_points
-                    (id, set_id, file_id, page, chapter, point, section_idx,
-                     point_id, created_at)
-                VALUES (:id, :set_id, :file_id, NULL, :chapter, :point, :section,
-                        :point_id, now() AT TIME ZONE 'UTC')
-                """
-            ),
-            {
-                "id": row_id,
-                "set_id": set_id,
-                "file_id": uuid.UUID(file_id),
-                "chapter": f"第{section_idx}节",
-                "point": f"薄弱考点{section_idx}",
-                "section": section_idx,
-                "point_id": notebook_point_id,
-            },
-        )
-        for index in range(wrong_count):
-            quiz_id = uuid.uuid4()
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO quizzes
-                        (id, set_id, slot, question, correct_answer, options,
-                         created_at, updated_at, knowledge_point_id)
-                    VALUES (:id, :set_id, :slot, :question, '答案', NULL,
-                            now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', :point)
-                    """
-                ),
-                {
-                    "id": quiz_id,
-                    "set_id": set_id,
-                    "slot": index,
-                    "question": f"历史题 {section_idx}-{index}-{uuid.uuid4().hex[:6]}",
-                    "point": row_id,
-                },
-            )
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO user_quiz_history
-                        (id, quiz_id, set_id, user_id, notebook_id, user_answer,
-                         correct_answer, is_correct, time_spent_seconds,
-                         attempt_number, created_at)
-                    VALUES (:id, :quiz_id, :set_id, :user_id, :notebook_id, '写错了',
-                            '答案', false, 3, 1, now() AT TIME ZONE 'UTC')
-                    """
-                ),
-                {
-                    "id": uuid.uuid4(),
-                    "quiz_id": quiz_id,
-                    "set_id": set_id,
-                    "user_id": user,
-                    "notebook_id": uuid.UUID(notebook_id),
-                },
-            )
-        await session.commit()
 
 
 @requires_db
 @pytest.mark.asyncio
-async def test_acceptance_08_new_rows_make_the_weak_section_first_choice(db, chat):
-    """8：新行的套卡重做错两道 → 再建一套时那一节进计划（行为断言）。
+async def test_acceptance_08_new_rows_make_the_weak_section_first_choice(
+    db, monkeypatch
+):
+    """8：答错两次的两个点进了 per-point 统计（`weak` 变高），让开一套之后再回来。
 
-    等距计划在 8 节里取 0/1/4/7（`test_quiz_q1_acceptance` 的 F1 已经把这件事钉死），
-    第 5 节不在里面。所以「第 5 节真的出了一道题」只可能是薄弱节优先级起了作用——
-    而这只有在 `_weak_sections` 看得见**新行**（`section_idx` 有值）时才成立。
+    P1 的原意没变：**新行必须能被统计看见**。Q3 换了看得见的方式——不再是按节聚合
+    （`_weak_sections`，已删），而是按点：`quizzes.knowledge_point_id` 指向的是
+    `quiz_set_knowledge_points.id`（每套新建一批行），所以两个 CTE 都必须穿过这张
+    表再按 `point_id` 分组。按 `quizzes.knowledge_point_id` 分组会得到「每套一个新
+    点」：`used_count` 恒为 1、与笔记本点一个都对不上、全员 `weak=0.5`——**不报错**。
+
+    两段断言：
+
+    1. 派生状态（`_point_candidates`）：答错的点 `wrong=n=2`、`used_count=1`、
+       `sets_since_last_use=1`。这条同时钉住「必须排掉当前这一套」：套卡行建卡时
+       就插进去了，算进排名它永远是 `set_index=1`，上一套就被读成 2。
+    2. 行为：它**不是下一套立刻回来**（刚考过的点有 `decay(1)=0.5`，退到未考点之后，
+       施工单 §1.4 ①），隔一套之后作为最高分回来。
     """
+    # 候选点要够多（>= 2 × 题数），否则「4 道题」必然有几道回到刚考过的点上——
+    # 那是 §4 的「M 接近 N」行为，不是这条用例要钉的东西。文件级提炼按批走，而
+    # `_P1Chat` 的点名只带片段号 → 第二批会和第一批撞名被去重，所以这里点名带批次。
+    class _DistinctChat(_P1Chat):
+        def __init__(self) -> None:
+            super().__init__(per_fragment=2)
+            self.batches = 0
+
+        def text_with_finish_reason(self, messages, *, stage=None, **kwargs):
+            if stage == file_points_module.EXTRACT_STAGE:
+                self.batches += 1
+                fragments = messages[0]["content"].count("[片段 ")
+                points = [
+                    {"fragment": fragment, "point": f"考点{self.batches}-{fragment}-{slot}"}
+                    for fragment in range(1, fragments + 1)
+                    for slot in (1, 2)
+                ]
+                return json.dumps({"knowledge_points": points}, ensure_ascii=False), "stop"
+            return super().text_with_finish_reason(messages, stage=stage, **kwargs)
+
+    from services import quiz_generation_service as quiz_module
+
+    # 同一个替身对象：每次调用都 new 一个的话，批次号每份文件都从 1 开始，
+    # 两份文件的点名会撞在一起（同名 = 同一个笔记本点）→ 又只剩 6 个候选
+    stub = _DistinctChat()
+    monkeypatch.setattr(quiz_module, "get_chat_client", lambda: stub)
+
     user = unique_user("t_p1_a8")
     async with make_db() as db:
         try:
             notebook_id = await _notebook(db, user, "P1 验收 8")
-            file_id = await _seed_file(
-                db, user_id=user, notebook_id=notebook_id, filename="八节讲义.docx",
-                chunks=_section_chunks(8),
-            )
-            await _seed_new_row_history(
-                db, user=user, notebook_id=notebook_id, file_id=file_id, section_idx=5
-            )
+            # 两份资料各 6 节：文件级提炼「每批最多 6 个点」，一份只有 6 个候选，
+            # 4 道题会把刚考过的点又拽回来（§4 的 M 接近 N），这条用例要的是 12 个
+            file_ids = [
+                await _seed_file(
+                    db, user_id=user, notebook_id=notebook_id,
+                    filename=f"第{index}份讲义.docx",
+                    chunks=_section_chunks(6, prefix=f"文{index}-第"),
+                )
+                for index in range(2)
+            ]
 
-            created = await _create_set(
-                db, notebook_id=notebook_id, user=user, file_ids=[file_id], count=4
+            first = await _create_set(
+                db, notebook_id=notebook_id, user=user, file_ids=file_ids, count=4
             )
-            await _run_worker(db, created["id"])
-
-            rows = await fetch_all(
+            await _run_worker(db, first["id"])
+            answered = await fetch_all(
                 db,
-                "SELECT kp.section_idx AS section_idx"
+                "SELECT q.id AS quiz_id, kp.point_id::text AS point_id"
                 "  FROM quizzes q"
                 "  JOIN quiz_set_knowledge_points kp ON kp.id = q.knowledge_point_id"
-                " WHERE q.set_id = :id",
-                {"id": uuid.UUID(created["id"])},
+                " WHERE q.set_id = :id AND kp.point_id IS NOT NULL"
+                " ORDER BY q.slot",
+                {"id": uuid.UUID(first["id"])},
             )
-            sections = [row["section_idx"] for row in rows]
-            assert len(rows) == 4, sections
-            assert 5 in sections, f"薄弱节没有被优先：{sections}"
+            assert len(answered) == 4, "主路径该出满 4 题，且每题都挂在笔记本点上"
+            wrong_points = {answered[0]["point_id"], answered[1]["point_id"]}
+
+            async with db() as session:
+                # 同一道题错两次：`attempt_number` 是窗口内计数的键，也被
+                # `ROW_NUMBER()` 用来取「最近 K 次」，所以两次都要落行
+                for row in answered[:2]:
+                    for attempt in (1, 2):
+                        await session.execute(
+                            text(
+                                """
+                                INSERT INTO user_quiz_history
+                                    (id, quiz_id, set_id, user_id, notebook_id,
+                                     user_answer, correct_answer, is_correct,
+                                     time_spent_seconds, attempt_number, created_at)
+                                VALUES (:id, :quiz_id, :set_id, :user_id, :notebook_id,
+                                        '写错了', '答案', false, 3, :attempt,
+                                        now() AT TIME ZONE 'UTC')
+                                """
+                            ),
+                            {
+                                "id": uuid.uuid4(),
+                                "quiz_id": row["quiz_id"],
+                                "set_id": uuid.UUID(first["id"]),
+                                "user_id": user,
+                                "notebook_id": uuid.UUID(notebook_id),
+                                "attempt": attempt,
+                            },
+                        )
+                await session.commit()
+
+            from services import point_selection
+            from services.quiz_generation_service import QuizGenerationService
+
+            service = QuizGenerationService(session_factory=db)
+
+            # ① 派生状态：先建第二套的行但不跑——`sets_ordered` 要排掉「正在出题的
+            #    这一套」，传进去的 set_id 就是它
+            second = await _create_set(
+                db, notebook_id=notebook_id, user=user, file_ids=file_ids, count=4
+            )
+            candidates = await service._point_candidates(
+                set_id=second["id"],
+                notebook_id=notebook_id,
+                user_id=user,
+                file_ids=file_ids,
+            )
+            by_point = {row["point_id"]: row for row in candidates}
+            for point_id in wrong_points:
+                candidate = by_point[point_id]
+                assert (candidate["wrong"], candidate["n"]) == (2, 2), candidate
+                assert candidate["used_count"] == 1, candidate
+                assert candidate["sets_since_last_use"] == 1, candidate
+            never = [row for row in candidates if row["used_count"] == 0]
+            assert never, "12 节该提炼出十来个点，且大部分从没出过题"
+            # 刚考过的弱点仍然排在「从未考过」之后（decay(1) × weak(max) × exposure）
+            for point_id in wrong_points:
+                assert point_selection.point_score(
+                    by_point[point_id]
+                ) < point_selection.point_score(never[0])
+
+            # ② 下一套让开，再下一套回来
+            await _run_worker(db, second["id"])
+            used_second = {
+                row["point_id"]
+                for row in await fetch_all(
+                    db,
+                    "SELECT kp.point_id::text AS point_id"
+                    "  FROM quizzes q"
+                    "  JOIN quiz_set_knowledge_points kp ON kp.id = q.knowledge_point_id"
+                    " WHERE q.set_id = :id",
+                    {"id": uuid.UUID(second["id"])},
+                )
+            }
+            assert not (used_second & wrong_points), (
+                f"刚考过的点不该在下一套里被优先：{used_second & wrong_points}"
+            )
+
+            third = await _create_set(
+                db, notebook_id=notebook_id, user=user, file_ids=file_ids, count=4
+            )
+            again = await service._point_candidates(
+                set_id=third["id"],
+                notebook_id=notebook_id,
+                user_id=user,
+                file_ids=file_ids,
+            )
+            again_by_point = {row["point_id"]: row for row in again}
+            for point_id in wrong_points:
+                assert again_by_point[point_id]["sets_since_last_use"] == 2
+            top_two = sorted(
+                again, key=lambda row: -point_selection.point_score(row)
+            )[:2]
+            assert {row["point_id"] for row in top_two} == wrong_points, (
+                "隔一套之后两个薄弱点该排在最前面："
+                f"{[(row['name'], point_selection.point_score(row)) for row in again[:3]]}"
+            )
+
+            await _run_worker(db, third["id"])
+            used_third = {
+                row["point_id"]
+                for row in await fetch_all(
+                    db,
+                    "SELECT kp.point_id::text AS point_id"
+                    "  FROM quizzes q"
+                    "  JOIN quiz_set_knowledge_points kp ON kp.id = q.knowledge_point_id"
+                    " WHERE q.set_id = :id",
+                    {"id": uuid.UUID(third["id"])},
+                )
+            }
+            assert used_third & wrong_points, (
+                f"薄弱点隔一套也没回来：答错过 {wrong_points}，第三套用的是 {used_third}"
+            )
         finally:
             await cleanup_user(db, user)
 

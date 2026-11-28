@@ -1,10 +1,11 @@
-"""A6 取证脚本（施工单 §12.1）：真链路出一套题，看题目落在几个「节」上。
+"""A6 取证脚本（施工单 §12.1）：真链路出一套题，看题目落在几个「知识点」上。
 
 跑的是什么、什么被替掉了，必须先说清楚：
 
 - **真的**：上传 `tests/fixtures/os-ch3-scheduling.docx` → 真实解析与切分（S1 的
-  `chunks.section_idx` / `heading_path`）→ 入库 → `list_sections` / 配额 / 按节取证据 /
-  知识点落库 / 一题一点 / 落库带租约 → 收尾。
+  `chunks.section_idx` / `heading_path`）→ 入库 → 文件级提炼 → 选点（Q3 的
+  `_point_candidates` + `select_points`）→ 按证据表取块 → 落库带租约 → 收尾。
+  Q3 起铺开的判据是「5 道题落在 5 个不同的知识点上」，节只作为附注打印。
 - **替掉的**：只有模型（问答客户端换成本地剧本）。它会**按 prompt 里真实的片段数**回
   知识点（每片段 2 个），所以「哪些节被选中、每节出几题」全由生产代码决定，不是脚本
   摆出来的。
@@ -41,7 +42,7 @@ from notebook_test_utils import (  # noqa: E402
 
 FIXTURE = BACKEND_ROOT / "tests" / "fixtures" / "os-ch3-scheduling.docx"
 REQUESTED = 5
-EXPECTED_MIN_SECTIONS = 4
+EXPECTED_MIN_POINTS = 4
 
 
 class ScriptedChat:
@@ -62,10 +63,12 @@ class ScriptedChat:
     ):
         prompt = messages[0]["content"]
         self.calls.append(prompt)
-        if stage == "knowledge_points":
+        if stage in ("knowledge_points", "file_knowledge_points"):
+            # Q3 起主路径的题库是**文件级清单**（`file_knowledge_points`），按套提炼
+            # 只剩降级路径用。两档都给同一份剧本，哪条路被走到都不会假失败。
             fragments = prompt.count("[片段 ")
             points = [
-                {"fragment": fragment, "point": f"考点{fragment}-{slot}"}
+                {"fragment": fragment, "point": f"考点{stage[0]}{fragment}-{slot}"}
                 for fragment in range(1, fragments + 1)
                 for slot in (1, 2)
             ]
@@ -136,10 +139,23 @@ async def main() -> int:
                         )
                         file_id = rows[0]["id"]
 
-                    # 夹具能不能产出 ≥4 个非空节（先自证，再看题目分布）
-                    sections = await QuizGenerationService(
-                        session_factory=db
-                    ).list_sections(file_ids=[file_id])
+                    # 夹具能不能产出 ≥4 个非空节（先自证，再看题目分布）。
+                    # Q3 删掉了 `list_sections`（选题单位改成知识点），这里直接查
+                    # `chunks` 做同一件事：它只是夹具自检，不是被测行为。
+                    sections = await _fetch_all(
+                        db,
+                        """
+                        SELECT section_idx,
+                               MIN(heading_path) AS heading_path,
+                               COUNT(*) AS chunk_count,
+                               SUM(char_length(content)) AS char_total
+                          FROM chunks
+                         WHERE file_id = :file_id AND section_idx IS NOT NULL
+                         GROUP BY section_idx
+                         ORDER BY section_idx
+                        """,
+                        {"file_id": uuid.UUID(file_id)},
+                    )
                     print(
                         f"夹具切出的节：{len(sections)} 个；"
                         f"非空节 {sum(1 for s in sections if (s['heading_path'] or '').strip())} 个"
@@ -170,7 +186,8 @@ async def main() -> int:
                     rows = await _fetch_all(
                         db,
                         """
-                        SELECT q.slot, kp.section_idx, kp.chapter, kp.point
+                        SELECT q.slot, kp.section_idx, kp.chapter, kp.point,
+                               kp.point_id
                           FROM quizzes q
                           JOIN quiz_set_knowledge_points kp
                             ON kp.id = q.knowledge_point_id
@@ -187,6 +204,9 @@ async def main() -> int:
                         )
                     )[0]
                     distinct = len({row["section_idx"] for row in rows})
+                    distinct_points = len(
+                        {row["point_id"] for row in rows if row["point_id"]}
+                    )
 
                     print("\n取证 SQL：")
                     print(
@@ -195,16 +215,26 @@ async def main() -> int:
                         f"WHERE q.set_id = '{quiz_set['id']}' ORDER BY q.slot;"
                     )
                     for row in rows:
+                        where = (
+                            "  无节  "
+                            if row["section_idx"] is None
+                            else f"{row['section_idx']:>2} 节"
+                        )
                         print(
-                            f"  slot={row['slot']}  section_idx={row['section_idx']:>2}  "
-                            f"chapter={row['chapter']}  point={row['point']}"
+                            f"  slot={row['slot']}  {where}  "
+                            f"chapter={row['chapter']}  point={row['point']}  "
+                            f"point_id={row['point_id']}"
                         )
                     print(
                         f"\n题目数 {len(rows)} / 请求 {REQUESTED}；"
-                        f"COUNT(DISTINCT section_idx) = {distinct}（要求 >= {EXPECTED_MIN_SECTIONS}）；"
+                        f"COUNT(DISTINCT point_id) = {distinct_points}"
+                        f"（要求 >= {EXPECTED_MIN_POINTS}）；"
+                        f"COUNT(DISTINCT section_idx) = {distinct}（仅记录：Q3 起节不再是"
+                        f"选题单位）；"
                         f"套卡状态 {status['status']}（{status['error_message']}）"
                     )
-                    ok = len(rows) == REQUESTED and distinct >= EXPECTED_MIN_SECTIONS
+                    # Q3：铺开的判据是「5 道题落在 5 个不同的知识点上」
+                    ok = len(rows) == REQUESTED and distinct_points >= EXPECTED_MIN_POINTS
                     print("A6 " + ("通过" if ok else "未通过"))
                     return 0 if ok else 1
         finally:

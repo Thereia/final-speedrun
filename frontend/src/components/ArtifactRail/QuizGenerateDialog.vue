@@ -67,7 +67,12 @@ const titleId = `${uid}-title`
 const count = ref<number>(DEFAULT_COUNT)
 /** 默认两种都要：与后端省略时的默认一致，所以省略也等价（这里显式带上更好读） */
 const quizTypes = ref<QuizKind[]>(['single_choice', 'fill_blank'])
-/** 可选方向：空串 = 按整份资料覆盖（提交时不带 topic） */
+/** 可选方向：空串 = 按整份资料覆盖（提交时不带 topic）
+ *
+ * Q3 起它只是选点时的一个加分项（×1.5，匹配不上就是 1.0）：写「LR 分析」不会把
+ * 考点限制在 LR，只会让相关知识点更容易被先抽到。文案里要说清这一点，否则用户
+ * 会以为填了就只考那一章。
+ */
 const topic = ref('')
 
 /**
@@ -228,7 +233,9 @@ watch(
         </div>
         <p v-if="!canSubmit" class="quiz-generate__note">至少选一种题型。</p>
 
-        <label class="quiz-generate__label" :for="`${uid}-topic`">方向（可选）</label>
+        <label class="quiz-generate__label" :for="`${uid}-topic`">
+          方向（可选，只影响题目倾向，不限制考点范围）
+        </label>
         <input
           :id="`${uid}-topic`"
           v-model="topic"

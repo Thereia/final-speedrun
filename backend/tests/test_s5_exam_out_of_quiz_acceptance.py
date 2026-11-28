@@ -389,7 +389,12 @@ async def test_04_material_quiz_refs_are_chunks_not_exam_questions(chat):
 @requires_db
 @pytest.mark.asyncio
 async def test_15_section_path_still_spreads_across_sections(chat):
-    """#15：课件按节出题的行为没变——5 道题铺到 5 个不同的节。"""
+    """#15：课件出题的行为没变——5 道题铺到 5 个不同的知识点，每题都挂在课件片段上。
+
+    Q3 起选题单位是**知识点**（不再是节）：铺开由「点内每出一题 `×0.25`」保证，
+    所以断言从「5 个不同的节」改成「5 个不同的点」。S5 要钉的那件事没变——
+    出题来源只剩课件（`source_chunk_ids` 全部有值），没有试卷题混进来。
+    """
     user = unique_user("t_s5_c15")
     async with make_db() as db:
         try:
@@ -408,7 +413,9 @@ async def test_15_section_path_still_spreads_across_sections(chat):
             rows = await fetch_all(
                 db,
                 """
-                SELECT kp.section_idx AS section_idx
+                SELECT kp.point_id::text AS point_id,
+                       q.source_chunk_ids,
+                       q.source_file_id::text AS source_file_id
                   FROM quizzes q
                   JOIN quiz_set_knowledge_points kp ON kp.id = q.knowledge_point_id
                  WHERE q.set_id = :id
@@ -416,12 +423,12 @@ async def test_15_section_path_still_spreads_across_sections(chat):
                 """,
                 {"id": uuid.UUID(created["id"])},
             )
-            sections = [row["section_idx"] for row in rows]
-            assert len(sections) == 5, sections
-            assert len(set(sections)) == 5, f"题目挤在同样几节：{sections}"
-            # 出题 prompt 仍然按节头部写（A6 的形状）
-            assert any("[片段 1] 《讲义.docx》第0节" in prompt
-                       for prompt in chat.prompts("knowledge_points")), chat.calls
+            points = [row["point_id"] for row in rows]
+            assert len(points) == 5, points
+            assert len(set(points)) == 5, f"题目挤在同样几个知识点上：{points}"
+            # 出处仍然是课件片段（S5 删掉了试卷那条来源）
+            assert all(row["source_chunk_ids"] for row in rows), rows
+            assert all(row["source_file_id"] == file_id for row in rows), rows
         finally:
             await cleanup_user(db, user)
 
