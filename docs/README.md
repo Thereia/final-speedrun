@@ -36,6 +36,7 @@ docs/
 | Q 出题 | `spec-q1-quiz-redesign` / `spec-q2-file-knowledge-points` / `spec-p1-notebook-points` / `spec-p2-exam-bank` |
 | S5 试卷退出出题 | `spec-s5-exam-out-of-quiz`（v2）+ `s5-red-evidence`（15 条验收的红证据） |
 | Q3 按知识点选点 | `spec-q3-point-selection`（v5）。另见 `research/research-practice-selection.md`（FSRS / SM-2 / Birdbrain / CAT 的机制调研） |
+| Q4 简答 + 判卷 | `spec-q4-short-answer`（v2）+ `q4-red-evidence`（16 条验收的红证据） |
 | Q4 简答 + 判卷 | `spec-q4-short-answer`（v2）尚未移进 archive；红→绿证据见顶层 `q4-red-evidence.md` |
 
 ## research/ —— 调研
