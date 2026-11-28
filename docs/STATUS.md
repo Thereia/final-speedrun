@@ -1,6 +1,6 @@
 # 当前状态（唯一事实源）
 
-> 最后更新：2026-11-28（问答范围落库：迁移 031 给 `messages` 加 `file_ids`、删 `user_quiz_history.judge_confidence`（均已在共享库执行）+ 刷新后「重新生成」沿用库里那份范围；基线 521 / 327 / 前端 424）。
+> 最后更新：2026-11-28（同一天两单：① 问答范围落库——迁移 031 给 `messages` 加 `file_ids`、删 `user_quiz_history.judge_confidence`（均已在共享库执行）+ 刷新后「重新生成」沿用库里那份范围；② 填空题接入判卷——`needs_judge = quiz_type != single_choice`，判卷 prompt 覆盖两题型并写入数值规则，`user_value`/`reference_value` 落进 `judge_reason`，无迁移。基线 532 / 344 / 前端 424）。
 > 本文只写「现在是什么样」；历史过程见 git 提交。
 
 ## 一句话
@@ -39,7 +39,7 @@
 | 试题集页 | `/quiz-sets/:id`：标题可改、按套统计（题数/已做/正确率，另有「N 题未判」）、逐题作答。**作答控件按 `quizzes.quiz_type` 分支**（选择 → 选项按钮、填空 → 单行 input、简答 → 4 行 textarea + 「提交并判卷」），不再按有没有选项猜。提交后显示对错/标准答案/第几次；判卷失败是灰色「判卷失败」+「重判」（不是红色「答错了」），`judge_reason` 原文照排（部分正确时带「命中 2/3 条要点，缺：…」）。**详情按题带回 `latest_attempt`**（该用户最后一次**已判**的作答，没答过是 `null`），所以刷新后答过的题仍是已答状态，「再答一次」才回答题表单 |
 | 出题接资料 | 出题请求带 `file_ids`（勾选子集；缺省=全部可用）与可选 `topic`。服务层校验五件事（归属/启用/类别/向量/存在），越权与不存在分别 403/404，非法一律 400 且不回显 id。**课件要求有向量，试卷（exam）不查 chunks**（试卷本来不切块） |
 | 题型 | `quiz_sets.quiz_types`（JSONB，库级默认 `["single_choice","fill_blank"]`）是**生成前的输入**，worker 按**绝对 `slot`** 取模轮转（`allowed[slot % len(allowed)]`），所以「勾两种 → 5 题」是 选/填/选/填/选，补缺额时同一个位置仍是同一个题型。三种题型全放行（选择 / 填空 / 简答），默认仍是选择 + 填空。模型给的题与请求不符时**降级不丢弃**（要选择却回 `options=null` → 当填空存；要填空却回了选项 → 当选择存），记 `quiz_type_degraded`。**每道题的题型落在 `quizzes.quiz_type`**（迁移 030，varchar(20) NOT NULL 无默认值）：`fill_blank` 与 `short_answer` 的 `options` 都是 NULL，读时推不出来；值取自「定型之后」的产物（`_settled_quiz_type`），不是照抄请求里那一格 |
-| 判卷 | 选择/填空当场文本比较（`normalize_answer`），`judge_status='done'`。简答**提交后同步**调模型判卷（`services/quiz_judge_service.py`，要点覆盖式三档）：`correct` → `is_correct=true`，`partial`/`incorrect` → false，`partial` 的「命中 2/3 条要点，缺：…」写进 `judge_reason`（不单开列）。**模型调用在两个短事务之间**（先落 `pending` 行并提交 → 事务外调模型 10s → 第二事务回写结果与 `done`），不占连接池。坏 JSON 重试一次；429/超时/5xx 直接落 `failed` + `is_correct IS NULL`，提交仍 200。重判 `POST /api/quiz-sets/{set}/quizzes/{qid}/regrade` **claim-first**（`UPDATE … WHERE judge_status='failed'`，0 行立即 409 且不调模型；只认 `failed` 不认 `pending`，理由见 `docs/q4-red-evidence.md`）。统计只认 `done`，并另报「N 题未判」（`stats.unjudged` / `summary.unjudged_quizzes`），界面在正确率旁显示 |
+| 判卷 | **选择题**当场文本比较（`normalize_answer`），`judge_status='done'`；**填空与简答**提交后同步调模型判卷（`services/quiz_judge_service.py`，`needs_judge = quiz_type != 'single_choice'`）。判卷标准全写在 prompt 里、没有一行代码判数值：参考要点只做参考（方向对即可、不要求逐条对齐）、小细节错只纠正不判错、答案短不判错、数值必须严格相等（`12.5` == `十二点五` == `25/2`，`12.5` ≠ `13`），例外是参考答案为无限小数/位数很多时允许四舍五入（`16.666666…` → `16.7`、`19.79486` → `19.8` 算对，`19.7` 算错）。三档 `correct`/`partial`/`incorrect`：只有 `correct` 是 true，`partial` 的「命中 2/3 条要点，缺：…」写进 `judge_reason`；题涉及数值时理由里另缀「数值核对：作答 13 / 参考答案 12.5」（模型给的 `user_value` / `reference_value`，同时进日志），事后能查「12.5 为什么判成这样」。**模型调用在两个短事务之间**（先落 `pending` 行并提交 → 事务外调模型 10s → 第二事务回写结果与 `done`），不占连接池。坏 JSON 重试一次；429/超时/5xx 直接落 `failed` + `is_correct IS NULL`，提交仍 200。重判 `POST /api/quiz-sets/{set}/quizzes/{qid}/regrade` **claim-first**（`UPDATE … WHERE judge_status='failed'`，0 行立即 409 且不调模型；只认 `failed` 不认 `pending`，理由见 `docs/q4-red-evidence.md`），填空与简答都能重判、选择题 409。统计只认 `done`，并另报「N 题未判」（`stats.unjudged` / `summary.unjudged_quizzes`），界面在正确率旁显示 |
 | 按节分题 | 选题单位从「抽样片段」换成「文档里的节」：`list_sections` 一条只读 SQL 拿 `(file_id, section_idx)` 的块数/字数/首块（**不过滤 embedding**，节是结构不是向量），`sample_section_chunks` 每节取首段 + 中间段当证据，`_plan_section_quotas` 摊配额（每份文件先占 1 节 → 薄弱节上限 `ceil(N/2)` → 等距铺开 → 不够再按 `char_total` 补第 2 题），每节上限 2 题。`prepare_quiz_sources` 改成**先选节、再只对入选的节提炼**：提炼输入随题数走（5–10 段），不随节数走。没有节就退回原路径，一行不改 |
 | 薄弱节 | 出题前**现算**（不建表）：`_weak_sections` 按 `(file_id, section_idx)` 聚合错误率，每题只算最后一次尝试、限本笔记本+本用户、只统计本次勾选的文件；`attempted >= 2` 且真的错过才算薄弱。配额里优先占位，上限 `ceil(N/2)`（「一半补弱、一半覆盖」），上限用满后剩余名额只在非薄弱节上等距抽。冷启动（无历史）不是一条 `if`：字符串入参为空就是同一段循环少了元素 |
 | 试卷出题 | 试卷不向量化，它的「节」是**页**：`sample_exam_pages` 按 `(file_id, page_number)` 取原文（`f.category='exam'` 写死在 SQL 里），配额与结构路径共用同一个函数；提炼用「阅卷老师」措辞、`chapter` 固定「未标注」、`section_idx` 留 NULL（页级薄弱点留给 Q3）。`_prepare_sources` 不再对 `source != material` 早退 —— 改前试卷的 prompt 落回兜底主题「数据库系统」，出的题与那张卷子无关 |
@@ -55,7 +55,7 @@
 
 ## 数字
 
-- 后端：默认 `pytest` **521 passed / ~33s**；`-m integration` **327 passed / ~105s**（全绿，无已知 flake）
+- 后端：默认 `pytest` **532 passed / ~17s**；`-m integration` **344 passed / ~101s**（全绿；比 031 那一单多 11 / 17 条，新增的全是填空判卷验收，见 `backend/tests/test_fill_blank_judge.py`）
 - 共享库（`192.168.153.129/final_speedrun`）：027 已执行（2026-11-27），`file_knowledge_points` / `file_knowledge_extractions` 已不存在，删前各 0 行，导出在 `backend/.backups/027/`。三张新表与 `quiz_set_knowledge_points.point_id` 都在，重启时的 `create_all` 不会再建出旧表（`models.py` 里已经没有那两个类）
 - 共享库：**030 已执行（2026-11-28）**，`quizzes.quiz_type` 现在 `varchar(20) NOT NULL`、无默认值。回填 24 行（15 `single_choice` / 9 `fill_blank`，与「有没有 options」逐行一致），第二次跑 `backfilled=0`。**同一份数据按 `slot % len(quiz_types)` 回填会写错 12 行**（`docs/q4-red-evidence.md` §迁移）。任何直接 `INSERT INTO quizzes` 的代码都必须显式写这一列，否则撞 NOT NULL。回退方法：`ALTER TABLE quizzes ALTER COLUMN quiz_type DROP NOT NULL`（再 `DROP COLUMN`）；否则旧代码（不含这一列的 INSERT）插不进题
 - 共享库：**031 已执行（2026-11-28）**，`messages.file_ids` 现在在（`jsonb`，可空，老行全 `NULL`，**不回填**）；`user_quiz_history.judge_confidence` 已删（删前 36 行、该列非空 0 行）。第二次跑报告 `column_added=false` / `judge_confidence_dropped=false`。回退方法：`ALTER TABLE messages DROP COLUMN file_ids` + `ALTER TABLE user_quiz_history ADD COLUMN judge_confidence smallint`（老代码不认这两个变化，回退不影响运行）
@@ -78,7 +78,8 @@
 
 ## 明确没做
 
-- **Q4 只做到这里**：简答题的**草稿保存**（要新表）、**异步判卷 + 队列 + 补判扫描**（同步两短事务够用，见 `docs/q4-red-evidence.md`）、**坏题报告入口**（另排一单，也要迁移）、多模态判卷（手写公式/图）都不做。`judge_confidence`（0–100 把握）按「不做分数，只看对错」的结论**不做，这一列已被迁移 031 删掉**（024 建的死字段，从没被读写过；`judge_status` / `judge_reason` 保留）。已知两条限制写在 `docs/q4-red-evidence.md` 末尾：重判只接 `failed` 不接 `pending`；判卷失败的那一屏刷新后会退回答题表单（详情只回已判作答，024 的口径）
+- **Q4 只做到这里**：填空与简答的**草稿保存**（要新表）、**异步判卷 + 队列 + 补判扫描**（同步两短事务够用，见 `docs/q4-red-evidence.md`）、**坏题报告入口**（另排一单，也要迁移）、多模态判卷（手写公式/图）都不做。`judge_confidence`（0–100 把握）按「不做分数，只看对错」的结论**不做，这一列已被迁移 031 删掉**（024 建的死字段，从没被读写过；`judge_status` / `judge_reason` 保留）。已知两条限制写在 `docs/q4-red-evidence.md` 末尾：重判只接 `failed` 不接 `pending`；判卷失败的那一屏刷新后会退回答题表单（详情只回已判作答，024 的口径）
+- **判分口径还剩三件没做**（`ROADMAP.md` 二、「判分口径重做」）：① 填空/简答还没改**异步**判卷（提交仍然同步等最多 10s）；② 选择题还是比**文本**，没改成比**选项下标** `option_index`；③ 参考要点是生成时一起出的，没有「内部生成、作答前不展示」的独立通道。数值等价与四舍五入**只在 prompt 里**，没有代码兜底——这是用户明确要的口径（代码判数值要为每种题型各写一套规则），代价是模型换版本时要重跑一遍验收用例看 prompt 是否还管用
 - **结构线已落地 S1–S3**：DOCX/Markdown/TXT 按大纲级别 / `#` 切节（迁移 021），PDF 按结构树 / 书签给页贴节（S3）。PDF 的节**精度只到页**：文本型教材里「一页两个小节」认不出（语料里唯一密集分节的那份是扫描件），要做得按 bbox 把页内切开，等真有文本型教材再开单
 - **难度这条链路已删（Q1 c3）**：请求字段、prompt 里的档位段、`_DIFFICULTY_DESCRIPTIONS`、GLM-4 二次校验（含它的独立端点与 60s 预算）全部移除；`quiz_sets.difficulty` / `quizzes.difficulty` 两列留着（新行写 NULL，装着历史值）。老客户端多传 `difficulty` 不 422，只是被忽略
 - **017 未执行**：旧表 `material_quiz` / `past_exam_quiz` / `quiz_generation_job` 与两个旧 FK 列都还在（016 只做加法）。旧生成端点保留并内部转发到试题集，标注 deprecated
@@ -108,3 +109,4 @@
 4. **B. 题目集功能**（3–4 天）：完整产物管线。
 
 交付三个可讲点：对话系统（首字/准确率）、偏好学习（实验验证）、出题系统（自适应难度）。
+
