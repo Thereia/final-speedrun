@@ -30,6 +30,19 @@ questions_fingerprint = 这卷的题集（count + max(created_at)）
 
 **重切与分类的并发不靠锁解决**：重切一份卷可能跨多本笔记本，一把笔记本锁表达不了。
 正确解法是切题那边「同事务删令牌」——幂等靠令牌一致，不靠锁。
+
+## 谁来触发
+
+S5 之前唯一调用方是出题那条路（按题出题前先分类），那条路删了之后**没有任何自动
+入口**——分类是把「已有的题」对齐「已有的点」，它自己不会因为上传而变得有意义。
+
+所以触发点只有一个：**用户打开某份资料的知识点清单时**（
+`GET /api/notebooks/{id}/files/{file_id}/knowledge-points`，见
+`schedule_classify`）。理由是可推出来的：分类需要**两边都在**，题靠切题（上传后
+后台跑）、点靠提炼（首次出题时跑），而「看知识点」是唯一同时需要这两边结果的动作
+——那里要显示「这个点以前考过什么」。
+
+**不做「出题时兜底分类」**：出题已经不看试卷了，把它拉回来只会重新耦合。
 """
 
 from __future__ import annotations
@@ -57,6 +70,10 @@ CLASSIFY_CONCURRENCY = 3
 
 # 单份卷的分类预算（秒）：输入是题干前 80 字 × 十几道题，输出极短
 CLASSIFY_BUDGET_S = 120.0
+
+# 后台那一轮的总预算（秒）：这是**上界**，不是「每本笔记本都跑这么久」。逐卷还有
+# `CLASSIFY_BUDGET_S` 各自收敛，所以给 10 分钟只是「别让它无限期挂着」。
+BACKGROUND_BUDGET_S = 600.0
 
 # 一次分类调用给多少 token（思考 + 正文共享）
 _CLASSIFY_MAX_TOKENS = 8000
@@ -217,6 +234,55 @@ class ExamClassifyService:
             classified=len(results),
         )
         return results
+
+    async def exam_files(self, notebook_id: str) -> list[str]:
+        """这本笔记本里**切得出题**的试卷 id（`exam_layout='by_question'`）。
+
+        为什么只认 `by_question`：按页切的卷没有 `exam_questions` 行，没有任何东西
+        可以对齐知识点（`_pending_files` 里也是同一条判断）。
+        """
+        nid = _uuid_or_none(notebook_id)
+        if nid is None:
+            return []
+        async with self._session() as session:
+            rows = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT f.id::text AS file_id
+                          FROM files f
+                          JOIN notebook_files nf ON nf.file_id = f.id
+                         WHERE nf.notebook_id = :notebook_id
+                           AND f.category = 'exam'
+                           AND f.exam_layout = 'by_question'
+                         ORDER BY f.original_filename, f.id
+                        """
+                    ),
+                    {"notebook_id": nid},
+                )
+            ).scalars().all()
+        return [row for row in rows if row]
+
+    async def has_points(self, notebook_id: str) -> bool:
+        """这本笔记本提炼过知识点没有。没有就不必分类：没有任何东西可对齐。
+
+        不靠调用方判断是因为它得知道「分类需要点」，而那正是本服务的领域知识。
+        """
+        nid = _uuid_or_none(notebook_id)
+        if nid is None:
+            return False
+        async with self._session() as session:
+            return bool(
+                (
+                    await session.execute(
+                        text(
+                            "SELECT 1 FROM notebook_knowledge_points"
+                            " WHERE notebook_id = :notebook_id LIMIT 1"
+                        ),
+                        {"notebook_id": nid},
+                    )
+                ).first()
+            )
 
     # ------------------------------------------------------------------
     # 单卷
@@ -543,6 +609,90 @@ def _uuid_or_none(value: object) -> uuid.UUID | None:
         return uuid.UUID(str(value))
     except (ValueError, AttributeError, TypeError):
         return None
+
+
+# ----------------------------------------------------------------------
+# 懒触发：知识点清单被打开时排一次分类
+# ----------------------------------------------------------------------
+
+# 后台任务的强引用集合。不持引用的话 CPython 会在任务还没跑完时把它连同 coroutine
+# 一起 GC 回收（`quiz_generation_worker.py` 已经栽过一次）。完成后由 done 回调摘掉。
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _log_task_result(task: asyncio.Task) -> None:
+    """done 回调：摘引用 + 取异常落日志（AGENTS.md 契约 6）。
+
+    **必须 `task.exception()`**：后台任务没人 await，不取一次的话异常既不打印也不
+    传播，只剩 asyncio 的 "Task exception was never retrieved"。
+    """
+    _BACKGROUND_TASKS.discard(task)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.exception("exam_classify_crashed", error=str(error))
+
+
+def schedule_classify(
+    notebook_id: str, *, session_factory=None, deadline_at: float | None = None
+) -> asyncio.Task | None:
+    """用户打开知识点清单时把分类排到后台，立刻返回（不阻塞那个 GET）。
+
+    为什么挂在「看知识点」上：分类需要**两边都在**——题靠切题（上传后后台跑），点靠
+    提炼（首次出题时跑）。而「看知识点」是唯一同时需要这两边结果的动作：那里要显示
+    「这个点以前考过什么」。挂在出题上是 S5 之前的样子，出题已经不看试卷了。
+
+    Returns:
+        建出来的任务；没有事件循环（同步脚本里直接调）时返回 None。
+        测试可以 `await asyncio.gather(*_BACKGROUND_TASKS)` 等它跑完。
+    """
+    try:
+        task = asyncio.create_task(
+            _classify_in_background(
+                notebook_id, session_factory=session_factory, deadline_at=deadline_at
+            )
+        )
+    except RuntimeError:
+        logger.warning("exam_classify_not_scheduled", notebook_id=str(notebook_id))
+        return None
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_log_task_result)
+    return task
+
+
+async def _classify_in_background(
+    notebook_id: str, *, session_factory=None, deadline_at: float | None
+) -> None:
+    """后台任务体：**自己开 session**（请求的 session 在响应结束时已经关了）。
+
+    三层早退都是「这次没什么可标的」，不是失败：
+    - 这本笔记本没有知识点：没有任何东西可对齐（分类是闭集选择）
+    - 没有切得出题的卷：按页切的卷没有 `exam_questions` 行
+    - 两个指纹都没变：`ensure_classified` 自己零调用返回（幂等的真正来源）
+    """
+    try:
+        service = ExamClassifyService(session_factory or get_session)
+        if not await service.has_points(notebook_id):
+            logger.info("exam_classify_skipped_no_points", notebook_id=str(notebook_id))
+            return
+        file_ids = await service.exam_files(notebook_id)
+        if not file_ids:
+            logger.info("exam_classify_skipped_no_exams", notebook_id=str(notebook_id))
+            return
+        await service.ensure_classified(
+            notebook_id=notebook_id,
+            file_ids=file_ids,
+            deadline_at=(
+                deadline_at
+                if deadline_at is not None
+                else time.monotonic() + BACKGROUND_BUDGET_S
+            ),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 —— 后台任务不能把异常留成一根静默的线索
+        logger.exception("exam_classify_crashed", notebook_id=str(notebook_id))
 
 
 # 进程级单例：无状态（只有一个 session 工厂）

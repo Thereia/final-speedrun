@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError
 
 from exceptions import NotFoundException, ValidationError
 from parsers.ingestion import FileIngestionService
+from services.exam_classify_service import schedule_classify
 from services.exam_split_service import schedule_split as schedule_exam_split
 from services.file_points_service import FilePointsService
 from services.file_store import (
@@ -349,6 +350,10 @@ class FileService:
         「只读」是刻意的：详情页打开一次就现场提炼是错的——那是出题时的事，而且一份
         教材的清单要几十秒。用户点开资料想看的是已有的结果，没有就说没有。
 
+        **副作用只有一个，而且是后台的**：顺手排一次试卷分类（S5）。分类的结果就是
+        「这个点以前考过什么」（参考题），而这里正是唯一要看它的地方。排期不阻塞这个
+        GET，也不看结果；双指纹保证已标过的不再调模型。
+
         归属校验与 `open_for_download` / `page_image_counts` 同一条：笔记本不存在、
         不是自己的、文件不在这个笔记本里，一律 404「文件不存在」，不给跨笔记本探测
         留信道。
@@ -374,6 +379,9 @@ class FileService:
             ).first()
         if row is None:
             raise NotFoundException("文件不存在")
+
+        # 后台排一次分类（不 await）：参考题是这里才需要的，所以触发点也只能在这里
+        schedule_classify(str(nid), session_factory=self._session)
 
         return await self._file_points.read_points(str(fid), str(nid))
 
