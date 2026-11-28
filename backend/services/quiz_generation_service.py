@@ -2344,8 +2344,12 @@ class QuizGenerationService:
 
         note = None
         if len(sources) < count:
+            # 数字必须是**真实的分类结果**，不是本轮出了几道：拿后者冒充「对上了几道」
+            # 会写出一句与库相反的话（真链路：文案说「只有 0 道题对上」，而同一时刻
+            # `exam_classifications.classified_count=5`、套卡里已有 2 道带引用的题）。
+            total = await self._question_count(file_ids)
             note = (
-                f"试卷里只有 {len(sources)} 道题对上了知识点"
+                f"试卷 {total} 道题里 {len(matched_ids)} 道对上了知识点"
                 f"（每个知识点最多 {MAX_QUIZZES_PER_POINT} 题），本次只出 "
                 f"{len(sources)} 道"
             )
@@ -2355,6 +2359,8 @@ class QuizGenerationService:
                 planned=len(sources),
                 requested=count,
                 points=len(eligible),
+                classified=len(matched_ids),
+                questions=total,
             )
         return {"sources": sources, "note": note}
 

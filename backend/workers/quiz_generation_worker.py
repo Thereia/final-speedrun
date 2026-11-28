@@ -387,8 +387,11 @@ class QuizGenerationWorker:
             sources = prepared["sources"] if prepared else None
             note = prepared["note"] if prepared else None
             if sources is not None and len(sources) < free:
+                # 来源不同说法不同：一张 `source=past_exam` 的卡上写「课件里只提炼出 …」
+                # 是把两份资料搞混了（真链路上出现过，用户看到的是一句错位的话）
+                origin = "试卷" if snapshot.get("source") == "past_exam" else "课件"
                 last_error = (
-                    f"课件里只提炼出 {len(sources)} 个可出题的知识点"
+                    f"{origin}里只提炼出 {len(sources)} 个可出题的知识点"
                     f"（每个知识点最多 {MAX_QUIZZES_PER_POINT} 题），本次只出 "
                     f"{len(sources)} 道"
                 )
