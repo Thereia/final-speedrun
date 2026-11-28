@@ -9,7 +9,7 @@
 | [PRODUCT.md](PRODUCT.md) | 产品定位与边界 |
 | [interface-chunks-to-quiz.md](interface-chunks-to-quiz.md) | **唯一的跨线契约**：S 线产出什么字段、Q 线读什么。改字段先改它 |
 
-正在进行的施工单放顶层（`spec-*.md`）；当前**没有**进行中的施工单，Q3 还没写。
+正在进行的施工单放顶层（`spec-*.md`）：`spec-q4-short-answer.md`（Q4 简答题 + 同步判卷，2026-11-28 完成，待归档），它的 16 条验收红→绿证据在 [q4-red-evidence.md](q4-red-evidence.md)。Q3 已完成并归档。
 
 ---
 
@@ -36,6 +36,7 @@ docs/
 | Q 出题 | `spec-q1-quiz-redesign` / `spec-q2-file-knowledge-points` / `spec-p1-notebook-points` / `spec-p2-exam-bank` |
 | S5 试卷退出出题 | `spec-s5-exam-out-of-quiz`（v2）+ `s5-red-evidence`（15 条验收的红证据） |
 | Q3 按知识点选点 | `spec-q3-point-selection`（v5）。另见 `research/research-practice-selection.md`（FSRS / SM-2 / Birdbrain / CAT 的机制调研） |
+| Q4 简答 + 判卷 | `spec-q4-short-answer`（v2）尚未移进 archive；红→绿证据见顶层 `q4-red-evidence.md` |
 
 ## research/ —— 调研
 
