@@ -33,7 +33,8 @@ from services import file_points_service as module
 from services.file_points_service import (
     MAX_BATCHES,
     MAX_RETRIES,
-    POINTS_PER_BATCH,
+    POINTS_PER_BATCH_MAX,
+    POINTS_PER_FRAGMENT,
     POINTS_PER_FILE,
     BatchPlan,
     FilePointsService,
@@ -168,11 +169,14 @@ def _payload(*points: tuple[int, str], chapter: str | None = None) -> dict:
 
 @pytest.mark.unit
 def test_normalize_caps_per_batch_not_per_unit():
-    """14 个点、都在同一页 → 留 6 个，不是 2 个。
+    """7 个片段各 1 个点 → 7 个全留，不是 2 个，也不是被批级上限腰斩。
 
-    这就是不能直接调 `_normalize_points` 的那条：它的 `POINTS_PER_EXCERPT = 2`
-    按单元（节 / 页）封顶，而文件级的一批跨多页、甚至没有页码，套用它会把整批
-    压到 2 个点。
+    两件事一起钉：
+
+    1. 不能直接调 `_normalize_points`：它的 `POINTS_PER_EXCERPT = 2` 按单元（节 / 页）
+       封顶，而文件级的一批跨多页、甚至没有页码，套用会把整批压到 2 个点。
+    2. 批级上限按**片段数**算（`每片段 × 片段数`，再与 `POINTS_PER_BATCH_MAX` 取小）：
+       这里是 7 个片段 → 上限 14 > 7，一条都不砍。写死 6 的话会砍掉 1 条。
     """
     from services.quiz_generation_service import _normalize_points
 
@@ -181,8 +185,8 @@ def test_normalize_caps_per_batch_not_per_unit():
 
     points = module._normalize_file_points(payload, chunks)
 
-    assert len(points) == POINTS_PER_BATCH
-    assert [point["point"] for point in points] == [f"考点{index}" for index in range(6)]
+    assert len(points) == len(chunks)
+    assert [point["point"] for point in points] == [f"考点{index}" for index in range(7)]
     # 同样这 7 个点交给按单元封顶的老函数，只会留 2 个——差距正是这条规则的理由
     assert len(_normalize_points(payload, chunks)) == 2
 
@@ -1210,7 +1214,7 @@ def test_normalize_spreads_the_cap_across_fragments_not_the_tail():
 
     points = module._normalize_file_points(payload, chunks, limit=6)
 
-    assert len(points) == POINTS_PER_BATCH
+    assert len(points) == 6
     # 六个片段各留下第一条：页码就是 1..6，一条都不少
     assert [point["page"] for point in points] == [1, 2, 3, 4, 5, 6]
     assert [point["point"] for point in points] == [f"考点{index}-1" for index in range(6)]
@@ -1229,9 +1233,24 @@ def test_spread_gives_second_points_when_there_is_room():
 
 @pytest.mark.unit
 def test_points_per_file_cap_is_forty():
-    """每文件上限 40 是常量，且小于「10 批 × 6」的理论上限（多出来的只是行数）。"""
+    """每文件上限 40 是常量，且小于「10 批 × 每批上限」的理论上限（多出来的只是行数）。"""
     assert POINTS_PER_FILE == 40
-    assert POINTS_PER_FILE < MAX_BATCHES * POINTS_PER_BATCH
+    assert POINTS_PER_FILE < MAX_BATCHES * POINTS_PER_BATCH_MAX
+
+
+@pytest.mark.unit
+def test_batch_limit_scales_with_fragments():
+    """批级上限按片段数算：3 个片段 → 6；10 个片段 → 20（封顶），不是两种都写死 6。"""
+    # 3 个片段、每片段 4 条候选（模型超额）→ 上限 2×3=6
+    small = [_chunk(index, page=index + 1) for index in range(3)]
+    many = _payload(*[(index + 1, f"考点{index}-{slot}") for index in range(3) for slot in range(4)])
+    assert len(module._normalize_file_points(many, small)) == 6
+
+    # 10 个片段、每片段 4 条候选 → 上限 2×10=20（正是 POINTS_PER_BATCH_MAX）
+    big = [_chunk(index, page=index + 1) for index in range(10)]
+    huge = _payload(*[(index + 1, f"考点{index}-{slot}") for index in range(10) for slot in range(4)])
+    assert len(module._normalize_file_points(huge, big)) == POINTS_PER_BATCH_MAX
+    assert POINTS_PER_FRAGMENT * 10 == POINTS_PER_BATCH_MAX
 
 
 # ==========================================================================

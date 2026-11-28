@@ -25,7 +25,7 @@ page / chapter）在证据变化后可能过期。施工单 §2.4 明文接受�
 2. **上限按批算，不按单元算。** `_normalize_points` 里那条 `POINTS_PER_EXCERPT = 2`
    是**每个单元**（节 / 页）的封顶，它的 `_unit_key` 在无节路径上是 `(file_id, page)`。
    文件级的一批跨多页、甚至没有页码，套用它会**把一整批（甚至整份文件）压到 2 个
-   点**。所以这里新写 `_normalize_file_points`，上限是每批 `POINTS_PER_BATCH`、
+   点**。所以这里新写 `_normalize_file_points`，上限按每批的**片段数**算、
    每文件 `POINTS_PER_FILE`。
 3. **预算是绝对时刻，不是每层自己的超时。** `deadline_at` 从调用方一路传到这里，
    再到每一批（`min(整批 deadline, now + 120)`）。**不用 `asyncio.wait_for`**：它会
@@ -92,9 +92,19 @@ logger = structlog.get_logger()
 # （提炼是网络调用，瓶颈在网关并发与配额）。
 EXTRACT_CONCURRENCY = 3
 
-# 一批最多几个知识点。**不是** `POINTS_PER_EXCERPT = 2` 那个每单元封顶：一批约
-# 4000 字（≈3 个 1500 字的片段），6 ≈ 每片段 2 个，与提炼 prompt 的第 2 条约束同量级。
-POINTS_PER_BATCH = 6
+# 每片段最多留几个知识点，与提炼 prompt 第 2 条约束（每片段最多 2 个）对齐。
+POINTS_PER_FRAGMENT = 2
+
+# 一批最多几个知识点。**按本批实际片段数算**：`min(上限, 每片段 × 片段数)`。
+#
+# 这里曾经写死 6，注释的理由是「一批约 4000 字 ≈ 3 个 1500 字的片段」。那个前提是错的：
+# `CHUNK_SIZE = 400 字`（parsers/base.py），4000 字的一批其实有约 10 个片段。于是模型
+# 按 prompt 给出 ~16 个候选（10 × 2 以内，合规），却被砍到 6 个——丢 62%，一份只要一批
+# 的课件整份只剩 6 个知识点，Q3 的选点因此几乎没有余地。
+#
+# 20 是「一批塞太多」的上界：再多模型会开始凑数（同义改写充数），而 `POINTS_PER_FILE`
+# 本来也会兜住整份文件的总量。
+POINTS_PER_BATCH_MAX = 20
 
 # 整份文件最多几个知识点。10 批 × 6 = 60 是理论上限，压到 40：一张 5–10 题的套卡
 # 用不完 40 个点，多出来的只是库里的行与详情页的滚动条。
@@ -305,7 +315,7 @@ def _spread_across_fragments(rows: list[dict], limit: int) -> list[dict]:
     全部来自前 3 个片段。真实语料上量出来的后果是——6 块的 PDF 只覆盖第 1..3 页
     （全文 1..6 页），即「只有前几页」，正是施工单 §6-2 要修的那个毛病。
 
-    上限本身不变（`POINTS_PER_BATCH`），变的只是**留下哪几条**：同样是 6 条，铺在
+    上限本身不变（调用方给的 `limit`），变的只是**留下哪几条**：同样是 6 条，铺在
     6 个片段上比挤在前 3 个片段上更接近「覆盖全文」。片段顺序 = 文档序，所以这条
     规则也是确定的、可复现的。
     """
@@ -333,7 +343,7 @@ def _normalize_file_points(
     payload: dict,
     chunks: list[dict],
     *,
-    limit: int = POINTS_PER_BATCH,
+    limit: int | None = None,
 ) -> list[dict]:
     """模型一批的输出 → 可落库的行，上限按**批**算（`limit`）。
 
@@ -347,15 +357,22 @@ def _normalize_file_points(
     去重会把后者静默吃掉（同形不同义），这是这套数据里最难发现的一种丢失。
 
     超上限时由 `_spread_across_fragments` 决定留哪几条，不是简单地砍掉尾巴。
+
+    `limit` 省略时按**本批实际片段数**算：`min(POINTS_PER_BATCH_MAX, 每片段 × 片段数)`。
+    写死批级上限会让「片段多的一批」被腰斩（见 `POINTS_PER_BATCH_MAX` 上方的来历）。
     """
+    located = _locate(payload, chunks)
     kept: list[dict] = []
     seen: set[tuple[object, str]] = set()
-    for row in _locate(payload, chunks):
+    for row in located:
         key = (row["section_idx"], row["point_key"])
         if key in seen:
             continue
         seen.add(key)
         kept.append(row)
+    if limit is None:
+        fragments = len({row["fragment"] for row in located})
+        limit = min(POINTS_PER_BATCH_MAX, POINTS_PER_FRAGMENT * fragments)
     return _spread_across_fragments(kept, limit)
 
 
