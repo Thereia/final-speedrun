@@ -6,7 +6,7 @@ ADR-002 §二.3 把「落库时机」定成：回答先落一条「生成中」�
 路径（写入行为——失败写库、重试、中断扫描——留给下一个切片），所以这里不做
 任何数据回填，只加列与建表。
 
-一个迁移两件事（docs/agent-plan-v1.md §1.2 明确要求）：
+一个迁移两件事（当初的 agent 计划已随实现合并，指针不再保留）：
 
 1. ``messages.status`` ``varchar(16) NOT NULL DEFAULT 'ok'``
    ok / failed / interrupted —— 历史行都是「整轮一次写入」的完成态，靠 DEFAULT

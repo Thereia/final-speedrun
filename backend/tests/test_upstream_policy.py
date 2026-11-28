@@ -25,7 +25,7 @@ def _status_error(status: int, family: str = "zhipuai") -> Exception:
 
     两族各造一遍是刻意的：同一条链路从 SDK 换到 ChatClient（openai SDK）之后，
     异常族跟着换，而分类结果必须不变。只造一族的话「换了 SDK 但分类不变」
-    这句话没有任何证据（docs/spec-r15-unified-model-calls.md §2.6）。
+    这句话没有任何证据（docs/archive/spec-r15-unified-model-calls.md §2.6）。
     """
     request = httpx.Request("POST", URL)
     response = httpx.Response(status, request=request)

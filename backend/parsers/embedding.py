@@ -78,7 +78,7 @@ class EmbeddingService:
         的预算吃光；每批一次的 timeout 按剩余预算压下来，与 `embed_text` 同口径。
 
         整批的耗时另发一条 span 记录：policy 只看得到「一批」，「120s 够不够」
-        问的是整批（docs/spec-r15-unified-model-calls.md §4 末段）。
+        问的是整批（docs/archive/spec-r15-unified-model-calls.md §4 末段）。
         """
         all_embeddings: List[List[float]] = []
         batches = [

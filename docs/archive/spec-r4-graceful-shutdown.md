@@ -1,6 +1,6 @@
 # R4 施工单 v3：优雅关停（在既有 `shutdown()` 上做增量）
 
-> 2026-11-26。上游：`docs/plan-task-reliability.md` 横切段、`AGENTS.md` 契约第 7 条、审计 #10。
+> 2026-11-26。上游：`docs/archive/plan-task-reliability.md` 横切段、`AGENTS.md` 契约第 7 条、审计 #10。
 > v1 两处硬错已修；v2 经评审后再修三处：**uvicorn 的宽限期管不到我们的 drain**、**第二次取消会打断终态写入**、**一条伪验收**。
 
 ---

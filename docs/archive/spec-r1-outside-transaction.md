@@ -1,6 +1,6 @@
 # R1 施工单（v2，已并入评审）：外部调用出事务 + 统一调用边界
 
-> 状态：**待执行**。2026-11-26。上游方案 `docs/plan-task-reliability.md` §2（I2 + L1）；评审 `review` 已并入。
+> 状态：**待执行**。2026-11-26。上游方案 `docs/archive/plan-task-reliability.md` §2（I2 + L1）；评审 `review` 已并入。
 > 本单只做 R1，不碰 R2–R5（租约、收敛、slot、关停、维护脚本）。
 
 ---

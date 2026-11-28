@@ -1,6 +1,6 @@
 """S2 验收取证：六份真实 PDF 全量跑一遍页图抽取（只读，不写盘、不写库）。
 
-对应 `docs/spec-s2-page-images.md` §12.1 / §12.2。跑的是主仓 `backend/uploads/files`
+对应 `docs/archive/spec-s2-page-images.md` §12.1 / §12.2。跑的是主仓 `backend/uploads/files`
 下的真实上传件，只 `pymupdf.open()`，不落盘、不改库。
 
     cd backend

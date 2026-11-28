@@ -556,7 +556,7 @@ def test_json_endpoint_renders_upstream_failure_as_503_without_the_payload(
 ):
     """非流式端点的上游故障：**503**（不是 500），正文仍是统一失败说明。
 
-    契约变更（docs/spec-r15-unified-model-calls.md §7 风险 2）：改前这里把所有
+    契约变更（docs/archive/spec-r15-unified-model-calls.md §7 风险 2）：改前这里把所有
     非 HTTP 异常折成 500 + `failure_message`；改后 `UpstreamError` 自带 503，
     状态码更诚实。但正文不能因此变成客户端异常的 detail——policy 会把上游报文
     （`str(exc)[:200]`，经常是整段 JSON）拼进 detail，那是给日志看的。

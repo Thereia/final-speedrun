@@ -1,6 +1,6 @@
 # S3 施工单：PDF 按节（结构提取 + 每页挂节）
 
-> 2026-11-27。上游：`docs/research-structure-chunking.md`、`docs/research-pdf-industry-practice.md`、`docs/phase0-corpus-structure.md`、`docs/interface-chunks-to-quiz.md`、`docs/archive/spec-s1-structured-chunking.md`。
+> 2026-11-27。上游：`docs/research/research-structure-chunking.md`、`docs/research/research-pdf-industry-practice.md`、`docs/probe/phase0-corpus-structure.md`、`docs/interface-chunks-to-quiz.md`、`docs/archive/spec-s1-structured-chunking.md`。
 > 状态：待评审。本单所有数量级都是本机实测（`pymupdf 2.1`、`backend/uploads/files` 下 30 份 PDF），测量脚本是一次性只读探针，没有落盘。
 > 一句话：**给 PDF 的每一页贴上「它属于第几节 + 这节的 heading_path」，切块逻辑一行不改。** 做完之后 Q 线的 `list_sections`（`services/quiz_generation_service.py:1443`）对 PDF 才有行。
 

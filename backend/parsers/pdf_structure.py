@@ -10,7 +10,7 @@
 
 判据的边界是「这信号是不是 PDF 自带的明文元数据」：书签是明文，结构树角色是明文，
 两者都不需要模型理解。所以这个模块**不 import `llm/`**，也永远不猜标题——字号推断、
-OCR、版面模型都在调研阶段被否掉了（`docs/plan-structure-chunking.md` §4）。同理不用
+OCR、版面模型都在调研阶段被否掉了（`docs/archive/plan-structure-chunking.md` §4）。同理不用
 `Document.to_chunks()`：它按版面猜标题（57 页课件里 26 条标题是项目符号），而且慢 20–30
 倍（附录 B）。
 

@@ -14,12 +14,13 @@
 | C | 偏好学习验证 | ✅ 完成（口径有限） | `docs/experiment-report-preference-ab.md`：GLM-4 评分 3.0 → 9.33；**对照组是手写样本，不是端到端**，边界写在报告里 |
 | B | 题目集功能 | ✅ 完成（2026-11-25） | 已升级为**试题集模型**：`quiz_sets` 唯一产物实体 + 合并后的 `quizzes` + 集中状态机 + 7 个接口 + 常驻轮询/启动扫描/自动重试一次 + 产物区四态套卡 + `/quiz-sets/:id` 做题页。真链路 8.5s 出题并完成答题 |
 | 出题接资料 | ✅ 完成（2026-11-26） | `file_ids` 勾选 + 五重校验；页码分层抽样；知识点落表（片段编号定位）；一题一点；预算 32000；降级不崩。真链路 40.5s 出 2/2、9 个知识点 |
-| **R1–R5 长任务兜底** | 🟡 R1 ✅ / R1.5 ✅ / R2 ✅ / R3 ✅ / R4 ✅ | **R1** 外部调用出事务 + 调用边界（`UpstreamError` 503 / `DeadlineExceeded` 504）；**R2** 租约+认领+心跳+常驻收敛（`kill -9` 后 67 秒自动恢复）；**R1.5** 策略下沉进客户端（`deadline_at` 必填 + AST 白名单挡住绕过 SDK）；**R3** slot 唯一约束 + 计数改推导（已合并，迁移 020）；**R4** 优雅关停（取消按产物行数写终态 + `shield` 挡二次取消 + `shutdown()` 10 秒上限 + `dev.ps1` 15 秒进程级宽限）；**R5** 维护任务模板（并进 S3，不单独开）。方案 `docs/plan-task-reliability.md` |
-| **S 结构线（数据进来）** | 🟡 S1 ✅ / S2 ✅ / S3 ✅ / S4 排队 | **S1** DOCX/Markdown/TXT 结构化切分（迁移 021，块 400/120/0 + 句末对齐，已合并）；**S2** 抽图挂页码（迁移 023 `page_images`，三路线 + 两过滤，831 页 → 652 张 / 14.84MB，源文件 15.3%，接口 `GET …/page-images`）；**S3** PDF 结构提取（`docs/spec-s3-pdf-sections.md`）：结构树 → 书签 → 无 三档，节只给块贴标签、**切点一行不改**（30 份语料 1845 块逐块零差异），`structure_source` 落 `tree`（18 条）/ `toc`（1 条）/ `none`（11 条），PDF 的 `chunker_version` 写 3，老文件不回填；**S4** 老数据重切（原 R5 的维护模板并进来，选片条件 `pdf AND chunker_version<3 OR 非 pdf AND chunker_version<2`）。**PDF 结论**：业界也只做到「这是不是标题」，层级靠书签/编号/字号 |
-| **Q 出题线（题目出去）** | ✅ Q1 完成（c1–c8） | **Q1** 出题重设（施工单 `docs/spec-q1-quiz-redesign.md`）：c1 迁移 022 三列、c2 判分归一化、c3 **删掉难度**（不是降级）、c4 题型是「允许哪些」（按绝对 slot 轮转 + 不符降级）、c5 按节分题 + 试卷接资料（A6 真链路：8 节出 5 题落在 5 个不同节）；c6 重复题重问一次、c7 薄弱节（优先占配额 + 上限一半）、c8 产物质量（干扰项要求 / 解析作答后才给 / 选项可判性守卫）。施工单 `docs/spec-q1-quiz-redesign.md` 待合并后移进 `docs/archive/`。**与 S 线并行**，接口见 `docs/interface-chunks-to-quiz.md` |
+| **R1–R5 长任务兜底** | 🟡 R1 ✅ / R1.5 ✅ / R2 ✅ / R3 ✅ / R4 ✅ | **R1** 外部调用出事务 + 调用边界（`UpstreamError` 503 / `DeadlineExceeded` 504）；**R2** 租约+认领+心跳+常驻收敛（`kill -9` 后 67 秒自动恢复）；**R1.5** 策略下沉进客户端（`deadline_at` 必填 + AST 白名单挡住绕过 SDK）；**R3** slot 唯一约束 + 计数改推导（已合并，迁移 020）；**R4** 优雅关停（取消按产物行数写终态 + `shield` 挡二次取消 + `shutdown()` 10 秒上限 + `dev.ps1` 15 秒进程级宽限）；**R5** 维护任务模板（并进 S3，不单独开）。方案 `docs/archive/plan-task-reliability.md` |
+| **S 结构线（数据进来）** | 🟡 S1 ✅ / S2 ✅ / S3 ✅ / S4 排队 | **S1** DOCX/Markdown/TXT 结构化切分（迁移 021，块 400/120/0 + 句末对齐，已合并）；**S2** 抽图挂页码（迁移 023 `page_images`，三路线 + 两过滤，831 页 → 652 张 / 14.84MB，源文件 15.3%，接口 `GET …/page-images`）；**S3** PDF 结构提取（`docs/archive/spec-s3-pdf-sections.md`）：结构树 → 书签 → 无 三档，节只给块贴标签、**切点一行不改**（30 份语料 1845 块逐块零差异），`structure_source` 落 `tree`（18 条）/ `toc`（1 条）/ `none`（11 条），PDF 的 `chunker_version` 写 3，老文件不回填；**S4** 老数据重切（原 R5 的维护模板并进来，选片条件 `pdf AND chunker_version<3 OR 非 pdf AND chunker_version<2`）。**PDF 结论**：业界也只做到「这是不是标题」，层级靠书签/编号/字号 |
+| **Q 出题线（题目出去）** | ✅ Q1 完成（c1–c8） | **Q1** 出题重设（施工单 `docs/archive/spec-q1-quiz-redesign.md`）：c1 迁移 022 三列、c2 判分归一化、c3 **删掉难度**（不是降级）、c4 题型是「允许哪些」（按绝对 slot 轮转 + 不符降级）、c5 按节分题 + 试卷接资料（A6 真链路：8 节出 5 题落在 5 个不同节）；c6 重复题重问一次、c7 薄弱节（优先占配额 + 上限一半）、c8 产物质量（干扰项要求 / 解析作答后才给 / 选项可判性守卫）。施工单 `docs/archive/spec-q1-quiz-redesign.md` 待合并后移进 `docs/archive/`。**与 S 线并行**，接口见 `docs/interface-chunks-to-quiz.md` |
 | C² 自适应难度 | 🔁 已由 Q3 重新定向 | 难度选择已在 Q1 删除，C² 的旋钮不存在；目标（按用户表现调整出题）由 **Q3 错题驱动复习**承接 |
-| **Q 线剩余** | 🟡 Q0 ✅ / Q2 ✅ / **P1 ✅** / **P2 ✅** / Q3、Q4 排队 | **Q0** 判卷口径（`is_correct` 可空 + judge 三列 + 统计只算已判，迁移 024）；**Q2** 文件级知识点（懒提炼 + 缓存，迁移 025，57 页课件 5 段→24 条、441 页教材命中 9/9 有正文页）；**P1** 知识点升到笔记本级（迁移 026 建三张新表 + 搬数据，027 删两张旧表，`storage/models.py` 两个旧 ORM 类同批删除；**已完全收尾**：027 于 2026-11-27 在共享库连跑两次，第一次删 0 行的表、第二次 `dropped=[]`，新库 `create_all` 不再建旧表）；**P2** 试卷变题库（施工单 `docs/spec-p2-exam-bank.md` v8，迁移 028：多模态切题 → `exam_questions` / 逐页 `exam_page_extractions`（含 questions jsonb）/ 闭集分类 `exam_classifications`；出题按文件分「按题 / 按页」两条路；真卷 eval 见 `docs/p2-exam-split-eval.md`）。**已知局限**：答案卷与真卷结构同构、没有身份闸门，会被切成题；个别页视觉返回空正文时整卷不落结论（`exam_layout` 留 NULL，下次再试）；**Q3** 错题驱动复习（答错题 → 题干向量 → 同节相近块 → 出题；连对 2 次移出）；**Q4** 简答 + 异步判卷 + 草稿。计划 `docs/plan-q-side.md` v3.2 |
+| **Q 线剩余** | 🟡 Q0 ✅ / Q2 ✅ / **P1 ✅** / **P2 ✅** / Q3、Q4 排队 | **Q0** 判卷口径（`is_correct` 可空 + judge 三列 + 统计只算已判，迁移 024）；**Q2** 文件级知识点（懒提炼 + 缓存，迁移 025，57 页课件 5 段→24 条、441 页教材命中 9/9 有正文页）；**P1** 知识点升到笔记本级（迁移 026 建三张新表 + 搬数据，027 删两张旧表，`storage/models.py` 两个旧 ORM 类同批删除；**已完全收尾**：027 于 2026-11-27 在共享库连跑两次，第一次删 0 行的表、第二次 `dropped=[]`，新库 `create_all` 不再建旧表）；**P2** 试卷变题库（施工单 `docs/archive/spec-p2-exam-bank.md` v8，迁移 028：多模态切题 → `exam_questions` / 逐页 `exam_page_extractions`（含 questions jsonb）/ 闭集分类 `exam_classifications`；出题按文件分「按题 / 按页」两条路；真卷 eval 见 `docs/p2-exam-split-eval.md`）。**已知局限**：答案卷与真卷结构同构、没有身份闸门，会被切成题；个别页视觉返回空正文时整卷不落结论（`exam_layout` 留 NULL，下次再试）；**Q3** 错题驱动复习（答错题 → 题干向量 → 同节相近块 → 出题；连对 2 次移出）；**Q4** 简答 + 异步判卷 + 草稿。计划 `docs/plan-q-side.md` v3.2 |
 | **环境债：VM 时钟漂移** | ⏳ 需在 guest 里修 | 共享库所在 Ubuntu 的 `.vmx` 原为 `tools.syncTime = "FALSE"`，VM 关机期间钟不走（实测落后宿主 37882 秒）；guest 里 open-vm-tools 未运行（`vmrun checkToolsState` 返回 unknown），改 `TRUE` 后不生效。修法：guest 里装/起 open-vm-tools，或跑一次 `ntpdate`。已改 `TRUE` 并备份 `.vmx.bak-timesync`。影响：所有「DB 钟 ↔ 宿主钟」混比的断言都会假红（`test_notebook_archive` 曾因此长期红，已改成比宿主钟） |
+| **S5 试卷退出出题** | 🟡 正在做 | 施工单 `docs/spec-s5-exam-out-of-quiz.md`（v2）。出题只剩课件一条路；试卷切成题后只挂到知识点当**参考题**（只读）。删 `past_exam` 出题路径 + 删 `quizzes` 两列（迁移 029）+ 补分类触发点（知识点详情懒触发） |
 | **已知缺陷：选节是确定性的** | ⏳ 待修（约 1 小时） | `_plan_section_quotas` 全仓无 `random`，等距取节 → **同一份资料、同样题量、同样历史，两次出题选的节完全相同**（实测两套 chapter 分布一致）。薄弱节（Q1 c7）的门槛 `attempted>=2` 在 3 题/8 节的套卡上不可达，救不了。建议改「未测节优先」：优先选还没出过题的节，再按等距补 |
 
 ### 试题集实现后仍待用户拍板
@@ -36,10 +37,10 @@
 | 前缀 | 含义 | 现状 |
 |---|---|---|
 | `A / B / C` | 早期产品线：A 整理故事、B 题目集、C 偏好验证 | 都完成 |
-| `C²` | 自适应难度 | 最后一波 |
+| `C²` | 自适应难度 | 🔁 已由 Q3 重新定向（难度已删，旋钮不存在） |
 | `R1–R5` | 可靠性（reliability）：长任务兜底 | R1 / R1.5 / R2 / R3 / R4 完成，R5 并进 S3 |
 | `S1–S4` | 结构（structure）：数据怎么进来（切块、抽图、PDF 结构、重切） | S1 ✅、S2 ✅、S3 ✅ |
-| `Q1–Q2` | 出题（quiz）：题目怎么出来（按节分题、难度校准） | Q1 待开工 |
+| `Q1–Q4` | 出题（quiz）：题目怎么出来 | Q1 ✅ / Q2 ✅ / Q3 排队 / Q4 排队 |
 | `c1–c6` | **某份施工单内部的提交序号**，不是跨单编号 | 每份施工单各自从 c1 起 |
 
 **G 已退休**：早期把「结构切分 + 出题重设」当一个项目，代号 G（generation）；后来拆开，结构那一支改用 S，出题那一支并入 S4。旧文档若出现 G1–G4，按 S1–S4 理解。
@@ -52,7 +53,7 @@
 - 浏览器用例：`quiz-history-verify`（13）、`quiz-sets-verify`（29，契约 mock）、`quiz-gen-materials-verify`（17）、`quiz-sets-real`（**真后端 + 真 LLM**，12）、`s2-page-images-verify`（4，契约 mock，页头「第 N 页 · 2 张图」）。
 - 真链路：UI 点生成 → **8.5s** 灰卡变完成卡 → 进详情页答题 → 统计更新；API `easy × 2` 12.1s 出 2/2。
 - 数据：迁移 020 已在共享库执行（8 套卡 / 24 道题全部拿到 `slot`，不变量 SQL 0 行），旧表旧列一行没删。
-- 下一步：C² 自适应难度；出题口径与难度策略等用户拍板后再动。
+- 下一步：**S5**（试卷退出出题链路，只做知识点的参考题，正在做）→ Q3 错题复习 → Q4 简答判卷
 
 ---
 

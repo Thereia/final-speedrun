@@ -1,6 +1,6 @@
 # S2 施工单：把 PDF 每页里的图裁出来、存下来、挂到页上
 
-> 2026-11-26。上游：`docs/probe-pdf-images.md`（10 份 PDF / 1030 页的只读探针）、`docs/research-pdf-industry-practice.md`。
+> 2026-11-26。上游：`docs/probe/probe-pdf-images.md`（10 份 PDF / 1030 页的只读探针）、`docs/research/research-pdf-industry-practice.md`。
 > 本单**不喂模型**：视觉理解、多模态描述、打标都不在这里。
 
 ---

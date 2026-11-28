@@ -6,7 +6,7 @@
 ## 像素从哪来
 
 `tests/fixtures/exam-page-1.png` 是真卷 `9942df26` 第 1 页在 **100dpi** 下的渲图
-（`docs/spec-p2-exam-bank.md` §9 的 fixture 做法，与 `pdf-tagged-deck.pdf` 同一个先例）。
+（`docs/archive/spec-p2-exam-bank.md` §9 的 fixture 做法，与 `pdf-tagged-deck.pdf` 同一个先例）。
 CI 里不调真模型：像素是真的，模型用 `ScriptedVision` 返回 canned 输出。
 """
 

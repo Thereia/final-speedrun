@@ -1,6 +1,6 @@
 # S1 施工单：结构化切分（DOCX / Markdown / TXT）
 
-> 2026-11-26。上游：`docs/research-structure-chunking.md`、`docs/research-pdf-industry-practice.md`、`docs/phase0-corpus-structure.md`。
+> 2026-11-26。上游：`docs/research/research-structure-chunking.md`、`docs/research/research-pdf-industry-practice.md`、`docs/probe/phase0-corpus-structure.md`。
 > PDF 的结构提取是 S3，本单不碰 PDF 的切块逻辑（只统一参数）。
 
 ---

@@ -1,6 +1,6 @@
 # 对「长任务兜底统一方案」的对抗评审
 
-> 评审对象：`docs/plan-task-reliability.md`（主审）、`docs/audit-agent-fallbacks.md`、`docs/research-long-task-reliability.md`。
+> 评审对象：`docs/archive/plan-task-reliability.md`（主审）、`docs/audit-agent-fallbacks.md`、`docs/research/research-long-task-reliability.md`。
 > 只评审，不改代码、不改被评审文档。长文存档，正文要点已同步在回复里。
 > 已核对代码：`backend/workers/quiz_generation_worker.py`、`backend/services/quiz_set_service.py`、`backend/parsers/ingestion.py`、`backend/parsers/embedding.py`、`backend/main.py`、`backend/storage/models.py`、`backend/services/quiz_generation_service.py`、`backend/config.py`、`backend/llm/chat.py`。
 

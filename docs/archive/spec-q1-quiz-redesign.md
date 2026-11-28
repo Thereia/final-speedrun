@@ -1,7 +1,7 @@
 # Q1 施工单（v2）：出题链路重设
 
 > 2026-11-28。状态：**草案 v2，待评审**（评审点见 §14）。
-> 上游：`docs/interface-chunks-to-quiz.md`（S/Q 字段约定）、`docs/quiz-gen-from-materials.md`（现出题设计）、`docs/research-quiz-generation.md`（同类产品调研）、`docs/archive/spec-s1-structured-chunking.md`（已落地的结构列）。
+> 上游：`docs/interface-chunks-to-quiz.md`（S/Q 字段约定）、`docs/quiz-gen-from-materials.md`（现出题设计）、`docs/research/research-quiz-generation.md`（同类产品调研）、`docs/archive/spec-s1-structured-chunking.md`（已落地的结构列）。
 > 并行关系：与 S 线（S2 抽图 / S3 PDF 结构 / S4 老数据重切）**并行开发**。本单只读 `chunks.section_idx` / `heading_path` / `page_number`，不碰 `parsers/`、`ingestion.py`、`Chunk` / `DocumentFile`。
 > v2 相对 v1 的改动按用户 2026-11-28 拍板的五条决策写，逐条见 §0。行号按当前 HEAD（`STATUS.md` 里 385 / 164 两套全绿那一版）。
 

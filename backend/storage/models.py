@@ -341,7 +341,7 @@ class Message(Base):
 
 
 class GenerationRun(Base):
-    """一次生成的终态记录（ADR-002 §二.6 / docs/agent-plan-v1.md §1.2）。
+    """一次生成的终态记录（ADR-002 §二.6 / 原 agent 计划 §1.2（已并入实现））。
 
     **只写终态**（completed / failed），从不预写 running：没有 running 行就没有
     「重启后永远活着的假行」，因此不需要心跳、不需要 60s 扫描器、不需要启动恢复。

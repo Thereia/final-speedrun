@@ -1,7 +1,7 @@
 """009_generation_runs_step_count：给 generation_runs 加 step_count 列。
 
 ADR-002 §二.6 要求运行记录保存「状态、错误码、首字耗时、总耗时、**步数**、帧数」。
-migration 008 建表时按 docs/agent-plan-v1.md §1.2 的 DDL 走，漏了步数；工具循环落地
+migration 008 建表时按 原 agent 计划 §1.2（已并入实现） 的 DDL 走，漏了步数；工具循环落地
 后「一轮走了几步」是判断首字变慢原因的关键（生成 1 步 vs 生成 + 两次工具往返），
 所以单独补一列，而不是改 ADR 把这项删掉。
 

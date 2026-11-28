@@ -1,4 +1,4 @@
-"""P2 c0：视觉前置（`docs/spec-p2-exam-bank.md` §1）。
+"""P2 c0：视觉前置（`docs/archive/spec-p2-exam-bank.md` §1）。
 
 钉住三件事，一条用例一个面：
 

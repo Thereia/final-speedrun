@@ -40,7 +40,7 @@ _ingestion = FileIngestionService()
 # 210 要覆盖的是「正文 + 最多 MAX_TOOL_ROUNDS 轮工具往返 + 每轮工具内部的子调用」：
 # 单个流内最多 3 轮工具（MAX_TOOL_ROUNDS），每次加工工具本身是一次完整模型调用、
 # 上限 TOOL_TIMEOUT_S=60s，留给工具轮与收尾 30s——保守取值。真实 P99 靠
-# llm.policy 的观测记录回填（docs/spec-r15-unified-model-calls.md §4 末段）。
+# llm.policy 的观测记录回填（docs/archive/spec-r15-unified-model-calls.md §4 末段）。
 CHAT_STREAM_BUDGET_S = 210.0
 
 # LangChain 消息类型 → OpenAI 兼容协议的 role

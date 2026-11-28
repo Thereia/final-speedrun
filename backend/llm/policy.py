@@ -28,7 +28,7 @@ NTP 回拨会让「还剩 5 分钟」突然变成一个负数，或者反过来�
 
 `set_listener()` 装一个回调，每次尝试发一条 `{kind, stage, attempt, duration_ms,
 outcome, retried, deadline_remaining_ms}`。有了 `duration_ms`，「210s 够不够」
-才不是靠猜的（docs/spec-r15-unified-model-calls.md §4 末段的回填表）。
+才不是靠猜的（docs/archive/spec-r15-unified-model-calls.md §4 末段的回填表）。
 观测点不做任何业务判断，坏了也不许影响调用本身。
 """
 

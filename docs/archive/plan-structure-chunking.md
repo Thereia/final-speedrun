@@ -1,7 +1,7 @@
 # 结构感知切分 + 按节出题 · 实施方案
 
 > 状态：**待用户批准，未开工**。2026-11-26。
-> 依据：`docs/research-structure-chunking.md`（调研，含本机 27 份 PDF 实测）、`docs/audit-agent-fallbacks.md`（兜底审计）、三方评审（工程 / 检索质量 / 故障）。
+> 依据：`docs/research/research-structure-chunking.md`（调研，含本机 27 份 PDF 实测）、`docs/audit-agent-fallbacks.md`（兜底审计）、三方评审（工程 / 检索质量 / 故障）。
 > 本文只定方案与验收，不含实现细节。
 
 ---

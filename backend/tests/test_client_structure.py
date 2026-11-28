@@ -1,4 +1,4 @@
-"""结构测试：模型调用只有一个出口（docs/spec-r15-unified-model-calls.md §5）。
+"""结构测试：模型调用只有一个出口（docs/archive/spec-r15-unified-model-calls.md §5）。
 
 接缝 = 代码文本与 import 图本身。这一组断言不看行为，看**绕过的成本**：
 下一个人直接拿 SDK 调模型、或者「调了客户端但没包 policy」，这里必须红。

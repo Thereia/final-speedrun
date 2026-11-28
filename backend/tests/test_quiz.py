@@ -1,6 +1,6 @@
 """B 阶段题目集：表结构 + 提交/统计/权限的集成测试（真实 PostgreSQL）。
 
-验收对应（docs/B-quiz-module-spec.md）：
+验收对应（原 B 阶段题目集规格（已随 016 迁移废弃））：
 - 迁移后 4 张表、difficulty 列、索引、CHECK 约束都在；
 - 同一题提交 3 次，attempt_number 依次 1/2/3；
 - 统计用「每题最后一次尝试」：先错后对 → 该题算对，unique_quizzes 不重复计数；

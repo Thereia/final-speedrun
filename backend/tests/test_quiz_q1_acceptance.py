@@ -1,4 +1,4 @@
-"""Q1 施工单（`docs/spec-q1-quiz-redesign.md` §12）的验收用例。
+"""Q1 施工单（`docs/archive/spec-q1-quiz-redesign.md` §12）的验收用例。
 
 一条用例钉一条验收项，编号照抄施工单，便于对账：
 

@@ -1,6 +1,6 @@
 """R3：槽位 + 唯一约束 + 计数改推导 + 产物行条件写（真实 PostgreSQL）。
 
-施工单 `docs/spec-r3-slot-idempotency.md` §8.1 的用例。其中 4 条是「改前红」：
+施工单 `docs/archive/spec-r3-slot-idempotency.md` §8.1 的用例。其中 4 条是「改前红」：
 它们今天就能写在 R2 的代码上并今天就失败，钉住的正是 R3 要杀的四个缺陷（原始
 红色输出记在交付报告里）。
 

@@ -1,8 +1,8 @@
 # R1.5 施工单 v2：把调用策略下沉进客户端
 
 > 状态：**已并入评审，可交实现**（本文是施工单，一行代码未改）。
-> 上游：`docs/plan-task-reliability.md`；R1 `docs/spec-r1-outside-transaction.md`（已完成）；
-> R2 `docs/spec-r2-lease-reconcile.md` §12 第 3 条把 `step_deadline` 押后到本单。
+> 上游：`docs/archive/plan-task-reliability.md`；R1 `docs/archive/spec-r1-outside-transaction.md`（已完成）；
+> R2 `docs/archive/spec-r2-lease-reconcile.md` §12 第 3 条把 `step_deadline` 押后到本单。
 > v2 = v1 + 评审结论（方向正确、盘点准确、可交实现）+ 三处必改 + 五处裁决。
 
 ---

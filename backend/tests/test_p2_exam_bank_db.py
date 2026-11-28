@@ -1,4 +1,4 @@
-"""P2 迁移 028：三张新表 + 证据表扩列 + 两处加列（`docs/spec-p2-exam-bank.md` §3）。
+"""P2 迁移 028：三张新表 + 证据表扩列 + 两处加列（`docs/archive/spec-p2-exam-bank.md` §3）。
 
 一条用例钉一条验收项：
 

@@ -1,4 +1,4 @@
-"""试卷的视觉调用点：多模态 content parts + 能力探测（`docs/spec-p2-exam-bank.md` §1）。
+"""试卷的视觉调用点：多模态 content parts + 能力探测（`docs/archive/spec-p2-exam-bank.md` §1）。
 
 ## 为什么拼 content parts 在这里，而不是在 ChatClient 里
 

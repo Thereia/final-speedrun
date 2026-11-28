@@ -311,7 +311,7 @@ def test_graph_failure_writes_a_failed_turn_instead_of_nothing(api_client, deps,
 
     这条用例原来是「图失败一条都不写」，被 ADR-002 切片三 B1 的失败留痕取代：
     不写的话，用户点重试时库里最后一条 user 是**上一题**，会重跑上一题并删掉一条
-    正确回答（docs/agent-plan-v1.md §1.6）。取消仍然是零残留——见下面两条用例，
+    正确回答（原 agent 计划 §1.6（已并入实现））。取消仍然是零残留——见下面两条用例，
     它们的断言一个字都没动：取消走生成器 close，失败走异常分支，两条路天然分流。
     """
     import api.chat as chat_module
@@ -584,7 +584,7 @@ def test_failed_regenerate_keeps_the_old_answer_and_only_writes_run(
     """重新生成失败：消息一行不动，只多一条 failed 运行记录（ADR-002 切片三 B1）。
 
     旧回答原样保留是硬要求：前端失败时会 restore 回旧回答，后端若用 failed 行
-    覆盖，界面与库就互相打脸（docs/agent-plan-v1.md §1.3）。所以 regenerate 的
+    覆盖，界面与库就互相打脸（原 agent 计划 §1.3（已并入实现））。所以 regenerate 的
     fail 回调返回 None，执行器只写 run、一次 write_turn 都不调。
     """
     import api.chat as chat_module

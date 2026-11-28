@@ -29,7 +29,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 # 脚本与业务代码走同一个出口（config 的工厂造客户端，分类/退避/预算/形状校验都在
 # 客户端里）。「一次性脚本」在这个仓库里会变成永久文件，白名单里留一条裸 SDK 调用，
-# 封口方案就多一个挡不住的洞（docs/spec-r15-unified-model-calls.md §3 c4）。
+# 封口方案就多一个挡不住的洞（docs/archive/spec-r15-unified-model-calls.md §3 c4）。
 from config import ZHIPU_OPENAI_BASE_URL, create_chat_client, get_settings  # noqa: E402
 
 # 评分用哪个模型、一次调用给多久

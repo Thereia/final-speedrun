@@ -1,8 +1,8 @@
 # R2 施工单 v3：认领 + 租约 + 常驻收敛 + 心跳解耦
 
-> 状态：**待评审**（v3）。2026-11-26。上游方案 `docs/plan-task-reliability.md`（§2 L3、§7 三个细节）；缺陷来源 `docs/audit-agent-fallbacks.md`（#1 #2 #3 #10）；对抗评审 `docs/review-task-reliability.md`（§1-L3、§2-A、第四处、第五处、第六处）。
+> 状态：**待评审**（v3）。2026-11-26。上游方案 `docs/archive/plan-task-reliability.md`（§2 L3、§7 三个细节）；缺陷来源 `docs/audit-agent-fallbacks.md`（#1 #2 #3 #10）；对抗评审 `docs/archive/review-task-reliability.md`（§1-L3、§2-A、第四处、第五处、第六处）。
 > v2 并入第一轮评审的 16 条意见（5 条必须改 / 3 条可简化 / 3 个单进程泄漏点 / 3 个语义问题 / 3 条确认）。v3 追加第二轮增量评审的 3 条（F1–F3）。处置见 §0。
-> 前序：`docs/spec-r1-outside-transaction.md` 已完成（提交 `590501d`…`9ffd428`）。R1 的成果是**外部调用出事务 + 统一调用边界**，R2 直接接在它后面，不重做 R1 的任何一件。
+> 前序：`docs/archive/spec-r1-outside-transaction.md` 已完成（提交 `590501d`…`9ffd428`）。R1 的成果是**外部调用出事务 + 统一调用边界**，R2 直接接在它后面，不重做 R1 的任何一件。
 > 本单只做 R2。不碰 `quizzes.slot`（R3）、不碰完整优雅关停（R4）、不碰维护脚本（R5）。
 
 ---

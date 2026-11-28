@@ -57,7 +57,7 @@ SOURCE_TREE = "tree"
 SOURCE_TOC = "toc"
 SOURCE_NONE = "none"
 
-# 闸门参数。改任何一个都要同步 docs/spec-s1-structured-chunking.md §3。
+# 闸门参数。改任何一个都要同步 docs/archive/spec-s1-structured-chunking.md §3。
 MIN_HEADINGS = 3
 MAX_HEADING_CHARS = 80
 REPEAT_HEADING_RATIO = 0.6

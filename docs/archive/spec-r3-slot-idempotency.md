@@ -2,9 +2,9 @@
 
 > 状态：**待评审**（v2）。2026-11-26。
 > v2 相对 v1：并入评审的 5 条必改与 2 条简化，并落实 8 条裁决（处置见 §0）。**v2 可以交实现方**。
-> 上游：`docs/plan-task-reliability.md`（§2 I1、§2 L2、§4-B、§5 R3 行、§7 方案乙）。
-> 前置：`docs/spec-r2-lease-reconcile.md` **已完成**（提交 `dfe409e`…`135ccb6`）。R2 §6.5 把「产物行的条件写」推给本单，§5.2 把 `generated_count` 改推导推给本单。
-> 缺陷：`docs/audit-agent-fallbacks.md` #5。对抗评审：`docs/review-task-reliability.md` §L2 第 1 点、§A。
+> 上游：`docs/archive/plan-task-reliability.md`（§2 I1、§2 L2、§4-B、§5 R3 行、§7 方案乙）。
+> 前置：`docs/archive/spec-r2-lease-reconcile.md` **已完成**（提交 `dfe409e`…`135ccb6`）。R2 §6.5 把「产物行的条件写」推给本单，§5.2 把 `generated_count` 改推导推给本单。
+> 缺陷：`docs/audit-agent-fallbacks.md` #5。对抗评审：`docs/archive/review-task-reliability.md` §L2 第 1 点、§A。
 > 本单只做 R3。不碰 R4 关停、R5 维护脚本、C²、结构切分、出题质量。
 
 ---
