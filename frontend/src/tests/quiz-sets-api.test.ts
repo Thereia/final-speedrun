@@ -267,11 +267,63 @@ describe('GET /quiz-sets/{id}', () => {
       // Q4 的判卷字段：详情接口未必带它们，缺了就是 null（界面按 is_correct 推）
       judge_status: null,
       judge_reason: null,
+      // Q5b 的三档：缺了同样是 null（老后端只认两档）
+      judge_verdict: null,
       attempt_number: 2,
       created_at: '2026-11-25T14:05:00Z',
     })
     expect(detail.quizzes[1]?.latest_attempt).toBeNull()
     expect(detail.quizzes[2]?.latest_attempt).toBeNull()
+  })
+
+  it('latest_attempt 的参考答案保留 null 与三档（Q5b：判对不给答案）', async () => {
+    http.get.mockResolvedValue({
+      data: {
+        ...RAW_SET,
+        quizzes: [
+          {
+            id: 'q-1',
+            question: '题干一',
+            options: null,
+            latest_attempt: {
+              user_answer: '短作业优先',
+              // 判对的填空：后端摘掉了参考答案
+              correct_answer: null,
+              is_correct: true,
+              judge_status: 'done',
+              judge_verdict: 'correct',
+              judge_reason: '答到了',
+              attempt_number: 1,
+              created_at: '2026-11-28T10:05:00Z',
+            },
+          },
+          {
+            id: 'q-2',
+            question: '题干二',
+            options: null,
+            latest_attempt: {
+              user_answer: '只答了结论',
+              correct_answer: null,
+              is_correct: false,
+              judge_status: 'done',
+              judge_verdict: 'partial',
+              judge_reason: '部分正确：命中 1/3 条要点',
+              attempt_number: 1,
+              created_at: '2026-11-28T10:06:00Z',
+            },
+          },
+        ],
+        stats: { total: 2, attempted: 2, correct: 1, accuracy: 0.5 },
+      },
+    })
+
+    const detail = await getQuizSet('set-1')
+
+    // null 必须活着：兜成空串会在界面上渲染出一行空白的「标准答案」
+    expect(detail.quizzes[0]?.latest_attempt?.correct_answer).toBeNull()
+    expect(detail.quizzes[0]?.latest_attempt?.judge_verdict).toBe('correct')
+    expect(detail.quizzes[1]?.latest_attempt?.judge_verdict).toBe('partial')
+    expect(detail.quizzes[1]?.latest_attempt?.judge_reason).toContain('部分正确')
   })
 
   it('stats 缺字段或整个缺失 → 抛错（后端契约破了，不自己补算假数字）', async () => {

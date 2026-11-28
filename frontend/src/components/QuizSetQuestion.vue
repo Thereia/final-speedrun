@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import type { QuizKind, QuizSetQuestion } from '../api/quiz-sets'
 import { regradeQuizAnswer, submitQuizAnswer } from '../api/quizzes'
-import type { JudgeStatus, QuizType } from '../api/quizzes'
+import type { JudgeStatus, JudgeVerdict, QuizType } from '../api/quizzes'
 import { difficultyLabel, quizKindLabel } from '../lib/quiz-labels'
 import { questionSourceText } from '../lib/exam-import'
 
@@ -20,6 +20,16 @@ import { questionSourceText } from '../lib/exam-import'
  *
  * `quizType` 由父页面按套卡的 source 推出来：合表后题目没有类型列，
  * 老 submit 接口的 `quiz_type` 参数仍要传（§4：保留兼容）。
+ *
+ * ## 判完才给什么（Q5b §1.1）
+ *
+ * 结果面板三块内容各自按 verdict 分叉：
+ *
+ * - 结论行：答对了 / 部分正确（黄）/ 答错了 / 判卷失败（灰）
+ * - 评价（`judge_reason`）：三档都给，partial 里带「缺哪条要点」
+ * - 参考答案：**只有拿到值才渲染**——选择题永远有，填空 / 简答只有判错才有。
+ *   判对时那对 `<dt>标准答案</dt>` 整行不出现，不摆占位。
+ * - 解析：只有选择题有（填空的 explanation 是出题时的评分要点，后端也不给）。
  */
 const props = defineProps<{
   question: QuizSetQuestion
@@ -40,17 +50,19 @@ const emit = defineEmits<{ answered: [] }>()
 
 /**
  * 结果面板要的字段：提交响应、重判响应、详情里的 latest_attempt 是同一批值，
- * 在这里收敛成一种形状。模板只认 `judge_status`——「判卷失败」和「答错了」
- * 是两个状态，颜色和下一步都不一样。
+ * 在这里收敛成一种形状。模板只认 `judge_status` / `judge_verdict`——「判卷失败」、
+ * 「部分正确」与「答错了」是三个状态，颜色和下一步都不一样。
  */
 type AnswerView = {
   is_correct: boolean | null
   judge_status: JudgeStatus
+  judge_verdict: JudgeVerdict | null
   judge_reason: string | null
-  correct_answer: string
+  /** 参考答案：null = 后端不给（判对 / partial / 判卷失败） */
+  correct_answer: string | null
   user_answer: string
   attempt_number: number
-  /** 解析：提交响应直接带，刷新后从详情的 `question.explanation` 拿 */
+  /** 解析：提交响应直接带，刷新后从详情的 `question.explanation` 拿（只有选择题有） */
   explanation: string | null
 }
 
@@ -71,6 +83,23 @@ function judgeStatusOf(raw: {
   return typeof raw.is_correct === 'boolean' ? 'done' : 'failed'
 }
 
+/**
+ * 三档的兜底：老后端没有 `judge_verdict` 时按 `is_correct` 推两档。
+ * `partial` 推不出来（它落 `false`），所以它只有真拿到 verdict 才认得出来。
+ */
+function judgeVerdictOf(raw: {
+  is_correct?: boolean | null
+  judge_verdict?: JudgeVerdict | null
+}): JudgeVerdict | null {
+  if (raw.judge_verdict === 'correct' || raw.judge_verdict === 'partial') {
+    return raw.judge_verdict
+  }
+  if (raw.judge_verdict === 'incorrect') {
+    return 'incorrect'
+  }
+  return typeof raw.is_correct === 'boolean' ? (raw.is_correct ? 'correct' : 'incorrect') : null
+}
+
 const answer = ref('')
 const submitting = ref(false)
 /** 重判进行中：按钮置灰显示「判卷中…」，防连点（后端 409 会拦，但别主动撞上去） */
@@ -85,8 +114,9 @@ const result = ref<AnswerView | null>(
     ? {
         is_correct: props.question.latest_attempt.is_correct,
         judge_status: judgeStatusOf(props.question.latest_attempt),
+        judge_verdict: judgeVerdictOf(props.question.latest_attempt),
         judge_reason: props.question.latest_attempt.judge_reason ?? null,
-        correct_answer: props.question.latest_attempt.correct_answer,
+        correct_answer: props.question.latest_attempt.correct_answer ?? null,
         user_answer: props.question.latest_attempt.user_answer,
         attempt_number: props.question.latest_attempt.attempt_number,
         // 刷新后解析不在 latest_attempt 里（那是答题记录），在题目自己身上
@@ -118,16 +148,37 @@ const kind = computed<QuizKind>(() => {
   return options.value.length > 0 ? 'single_choice' : 'fill_blank'
 })
 
-/** 简答题提交即判卷（同步调模型，最长 10s）：按钮文案把这一步说清楚 */
+/**
+ * 选择题点的是第几项：后端按它取 `options[index]` 判（Q5b §4.1）。
+ *
+ * `answer` 里存的是选项原文（老后端拿它做文本比较仍然对），下标在提交时从它反推——
+ * 选项都是这个数组里的项，`indexOf` 拿得到。找不到（理论上不该发生）就不传下标，
+ * 让后端走文本比较的回退分支，而不是猜一个 0。
+ */
+const pickedIndex = computed(() => {
+  if (kind.value !== 'single_choice') {
+    return null
+  }
+  const index = options.value.indexOf(answer.value)
+  return index >= 0 ? index : null
+})
+
+/** 填空与简答都要调模型判卷（同步，最长 10s），按钮文案把这一步说清楚 */
 const submitText = computed(() => {
   if (submitting.value) {
     return '提交中…'
   }
-  return kind.value === 'short_answer' ? '提交并判卷' : '提交答案'
+  return kind.value === 'single_choice' ? '提交答案' : '提交并判卷'
 })
 
-/** 结果面板的结论行：三态。灰色「判卷失败」既不是对也不是错 */
-const verdict = computed<{ text: string; tone: 'right' | 'wrong' | 'pending' } | null>(() => {
+/**
+ * 结果面板的结论行：四态。灰色「判卷失败」既不是对也不是错；黄色「部分正确」是
+ * 三档里的 partial——它落 `is_correct = false`，但画成红色会让用户以为全错。
+ */
+const verdict = computed<{
+  text: string
+  tone: 'right' | 'wrong' | 'partial' | 'pending'
+} | null>(() => {
   const view = result.value
   if (!view) {
     return null
@@ -135,10 +186,22 @@ const verdict = computed<{ text: string; tone: 'right' | 'wrong' | 'pending' } |
   if (view.judge_status === 'failed') {
     return { text: '判卷失败', tone: 'pending' }
   }
+  if (view.judge_verdict === 'partial') {
+    return { text: '◐ 部分正确', tone: 'partial' }
+  }
   return view.is_correct
     ? { text: '✓ 答对了', tone: 'right' }
     : { text: '✗ 答错了', tone: 'wrong' }
 })
+
+/**
+ * 能不能重判：判卷失败当然能；**部分正确也能**（Q5b §3.1）——那是「没答全」，
+ * 用户想再答一次让模型重判，后端的准入条件已经放开到 `failed OR partial`。
+ * 判对 / 判错不给按钮：答案该给的已经给了，后端也会 409。
+ */
+const canRegrade = computed(
+  () => result.value?.judge_status === 'failed' || result.value?.judge_verdict === 'partial',
+)
 
 const canSubmit = computed(() => !submitting.value && answer.value.trim().length > 0)
 
@@ -157,12 +220,15 @@ async function submit(): Promise<void> {
       quizType: props.quizType,
       answer: answer.value.trim(),
       timeSpentSeconds: Math.max(1, Math.round((Date.now() - startedAt) / 1000)),
+      // 选择题带上下标（没有就是 undefined，整个字段不发）
+      optionIndex: pickedIndex.value ?? undefined,
     })
     result.value = {
       is_correct: submitted.is_correct,
       judge_status: judgeStatusOf(submitted),
+      judge_verdict: judgeVerdictOf(submitted),
       judge_reason: submitted.judge_reason ?? null,
-      correct_answer: submitted.correct_answer,
+      correct_answer: submitted.correct_answer ?? null,
       user_answer: submitted.user_answer,
       attempt_number: submitted.attempt_number,
       explanation: submitted.quiz?.explanation ?? null,
@@ -177,7 +243,9 @@ async function submit(): Promise<void> {
 }
 
 /**
- * 重判（spec-q4 §4.4）：判卷失败的那题再调一次模型，结果直接盖回面板。
+ * 重判（spec-q4 §4.4 / Q5b §3.1）：判卷失败或部分正确的那题再调一次模型，结果直接
+ * 盖回面板。响应里带 `correct_answer` 与 `judge_verdict`（Q5b）：重判成判错时
+ * 参考答案必须画出来，否则「failed → incorrect」这条路什么都看不到。
  *
  * 409 = 已判完或正在判卷：那句话必须原样给用户看，静默吞掉会让人以为按钮没反应。
  */
@@ -194,7 +262,9 @@ async function regrade(): Promise<void> {
         ...result.value,
         is_correct: updated.is_correct,
         judge_status: judgeStatusOf(updated),
+        judge_verdict: judgeVerdictOf(updated),
         judge_reason: updated.judge_reason ?? null,
+        correct_answer: updated.correct_answer ?? null,
       }
     }
     // 判出结论后「未判」的题数与正确率都变了：让页面重新拉一次详情
@@ -288,9 +358,10 @@ function retry(): void {
       <p v-if="result.judge_reason" class="quiz-set-question__reason">
         {{ result.judge_reason }}
       </p>
-      <!-- 没判出来才给重判：已判完的行后端会 409，摆个按钮只会让人白点一次 -->
+      <!-- 重判：判卷失败能重判；部分正确也能（后端准入已放开到 failed OR partial）。
+           判对 / 判错不给按钮——答案该给的已经给了，后端也会 409 -->
       <button
-        v-if="result.judge_status === 'failed'"
+        v-if="canRegrade"
         type="button"
         class="quiz-set-question__regrade"
         :disabled="regrading"
@@ -299,13 +370,17 @@ function retry(): void {
         {{ regrading ? '判卷中…' : '重判' }}
       </button>
       <dl class="quiz-set-question__facts">
-        <dt>标准答案</dt>
-        <dd class="quiz-set-question__correct">{{ result.correct_answer }}</dd>
+        <!-- 参考答案只在拿到值时才渲染（Q5b §1.1）：判对 / partial / 判卷失败时后端
+             给的是 null，这一对 dt/dd 整行不出现，不摆一个空白占位 -->
+        <template v-if="result.correct_answer">
+          <dt>标准答案</dt>
+          <dd class="quiz-set-question__correct">{{ result.correct_answer }}</dd>
+        </template>
         <dt>你的答案</dt>
         <dd>{{ result.user_answer }}</dd>
         <dt>作答次数</dt>
         <dd class="quiz-set-question__attempt">第 {{ result.attempt_number }} 次</dd>
-        <!-- 解析：老题没有，空就不渲染这一行（不摆一个「暂无」占位） -->
+        <!-- 解析：只有选择题有（填空的 explanation 是出题时的评分要点）；空就不渲染 -->
         <template v-if="result.explanation">
           <dt>解析</dt>
           <dd class="quiz-set-question__explanation">{{ result.explanation }}</dd>
@@ -451,6 +526,11 @@ function retry(): void {
 
 .quiz-set-question__verdict--wrong {
   color: var(--color-danger);
+}
+
+/* 部分正确（partial）：三档里的中间档，落 is_correct=false 但画成红色会让用户以为全错 */
+.quiz-set-question__verdict--partial {
+  color: var(--color-warning);
 }
 
 /* 判卷失败：不是对也不是错，用灰的。红色会让人以为「我答错了」 */

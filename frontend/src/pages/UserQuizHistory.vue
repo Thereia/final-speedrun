@@ -152,8 +152,14 @@ interface HistoryRecord {
   question: string
   difficulty: string | null
   is_correct: boolean
+  /** 判卷三档（Q5b）：`partial` 在表里显示成「小错」，不是「错」 */
+  judge_verdict?: 'correct' | 'partial' | 'incorrect' | null
   user_answer: string
-  correct_answer: string
+  /**
+   * 参考答案（Q5b）：后端按 verdict 分叉，判对的填空 / 简答是 `null`。
+   * 类型必须是 `string | null`，兜成空串会渲染出一行空白的标准答案。
+   */
+  correct_answer: string | null
   time_spent_seconds: number
   attempt_number: number
   created_at: string | null

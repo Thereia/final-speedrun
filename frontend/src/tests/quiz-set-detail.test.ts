@@ -718,8 +718,10 @@ describe('Q4：判卷结果', () => {
     quizzesApi.submitQuizAnswer.mockResolvedValue({
       is_correct: null,
       judge_status: 'failed',
+      judge_verdict: null,
       judge_reason: '判卷失败，可点重判',
-      correct_answer: '提取公共左因子；代入法消除间接左递归',
+      // 判卷失败没有结论，参考答案也不给（Q5b §1.1 最后一行）
+      correct_answer: null,
       user_answer: '提取公共左因子',
       attempt_number: 1,
       quiz: {
@@ -746,8 +748,9 @@ describe('Q4：判卷结果', () => {
     expect(question.get('.quiz-set-question__regrade').text()).toBe('重判')
     // 判卷理由照样给用户看（后端在那句话里说「可点重判」）
     expect(question.get('.quiz-set-question__reason').text()).toBe('判卷失败，可点重判')
-    // 标准答案仍然显示：已经答过，藏起来没有意义
-    expect(question.get('.quiz-set-question__facts').text()).toContain('代入法消除间接左递归')
+    // 判卷失败不显示标准答案（Q5b：没判出结论就不给答案）
+    expect(question.get('.quiz-set-question__facts').text()).not.toContain('标准答案')
+    expect(question.get('.quiz-set-question__facts').text()).not.toContain('代入法消除间接左递归')
   })
 
   it('刷新后（latest_attempt 没有结论）也是「判卷失败」，不是红色的「答错了」', async () => {
@@ -858,13 +861,15 @@ describe('Q4：判卷结果', () => {
     expect(question.find('.quiz-set-question__regrade').exists()).toBe(true)
   })
 
-  it('部分正确：判错的红色结论 + judge_reason 原文照排（命中 2/3 条要点）', async () => {
+  it('部分正确：黄色「部分正确」+ judge_reason 原文照排（命中 2/3 条要点）', async () => {
     const REASON = '部分正确：命中 2/3 条要点，缺：消除间接左递归'
     quizzesApi.submitQuizAnswer.mockResolvedValue({
       is_correct: false,
       judge_status: 'done',
+      judge_verdict: 'partial',
       judge_reason: REASON,
-      correct_answer: '提取公共左因子；代入法消除间接左递归；消除直接左递归',
+      // partial 不给参考答案（Q5b §1.1）：给了就等于把他没答到的那几条念出来
+      correct_answer: null,
       user_answer: '提取公共左因子；消除直接左递归',
       attempt_number: 1,
       quiz: {
@@ -884,12 +889,15 @@ describe('Q4：判卷结果', () => {
     await flushPromises()
 
     const verdict = question.get('.quiz-set-question__verdict')
-    expect(verdict.text()).toBe('✗ 答错了')
-    expect(verdict.classes()).toContain('quiz-set-question__verdict--wrong')
+    // partial 是「小错」：黄色，不能画成红色的「答错了」
+    expect(verdict.text()).toBe('◐ 部分正确')
+    expect(verdict.classes()).toContain('quiz-set-question__verdict--partial')
     // 一字不改：那句话里的「命中 2/3 条要点」是用户判断判卷质量的全部依据
     expect(question.get('.quiz-set-question__reason').text()).toBe(REASON)
-    // 部分正确不该给「重判」：已经判完了（后端会 409）
-    expect(question.find('.quiz-set-question__regrade').exists()).toBe(false)
+    // 不给参考答案：整对 dt/dd 不出现，不摆一个空白占位
+    expect(question.get('.quiz-set-question__facts').text()).not.toContain('标准答案')
+    // 部分正确可以重判（后端准入已放开到 failed OR partial）
+    expect(question.find('.quiz-set-question__regrade').exists()).toBe(true)
   })
 })
 
@@ -917,5 +925,269 @@ describe('Q4：套卡统计里的未判题数', () => {
 
     expect(wrapper.get('[data-stat="accuracy"]').text()).toBe('100.0%')
     expect(wrapper.find('[data-stat="unjudged"]').exists()).toBe(false)
+  })
+})
+
+describe('Q5b：判完才给什么', () => {
+  /** 一道填空题的套卡（可带已有的最新一次作答） */
+  function fillOnly(patch: Partial<QuizSetQuestionModel> = {}): QuizSetDetailData {
+    return detail({
+      requested_count: 1,
+      generated_count: 1,
+      quizzes: [
+        shortQuestion({
+          id: 'q-fill',
+          quiz_type: 'fill_blank',
+          question: '进程调度里让平均等待时间最小的算法是？',
+          options: null,
+          ...patch,
+        }),
+      ],
+      stats: { total: 1, attempted: patch.latest_attempt ? 1 : 0, correct: 0, accuracy: 0, unjudged: 0 },
+    })
+  }
+
+  /** 一道选择题的套卡（答过之后才回解析） */
+  function choiceOnly(patch: Partial<QuizSetQuestionModel> = {}): QuizSetDetailData {
+    return detail({
+      requested_count: 1,
+      generated_count: 1,
+      quizzes: [
+        {
+          id: 'q-choice',
+          quiz_type: 'single_choice',
+          question: '命中率是多少？',
+          difficulty: null,
+          options: ['A. 10%', 'B. 20%'],
+          latest_attempt: null,
+          knowledge_point_id: null,
+          ...patch,
+        },
+      ],
+      stats: { total: 1, attempted: patch.latest_attempt ? 1 : 0, correct: 1, accuracy: 1, unjudged: 0 },
+    })
+  }
+
+  it('填空判对：只给评价，不给标准答案、不给解析', async () => {
+    quizzesApi.submitQuizAnswer.mockResolvedValue({
+      is_correct: true,
+      judge_status: 'done',
+      judge_verdict: 'correct',
+      judge_reason: '答到了',
+      correct_answer: null,
+      user_answer: '短作业优先',
+      attempt_number: 1,
+      quiz: {
+        id: 'q-fill',
+        type: 'material_quiz',
+        question: '进程调度里让平均等待时间最小的算法是？',
+        difficulty: null,
+        options: null,
+        explanation: null,
+      },
+    })
+    quizSetsApi.getQuizSet.mockResolvedValue(fillOnly())
+    const wrapper = await mountPage()
+
+    const question = wrapper.findAll('.quiz-set-question')[0]!
+    await question.get('.quiz-set-question__input').setValue('短作业优先')
+    await question.get('.quiz-set-question__submit').trigger('click')
+    await flushPromises()
+
+    expect(question.get('.quiz-set-question__verdict').text()).toBe('✓ 答对了')
+    expect(question.get('.quiz-set-question__reason').text()).toBe('答到了')
+    const facts = question.get('.quiz-set-question__facts').text()
+    // 判对不给参考答案：那一对 dt/dd 整行不出现
+    expect(facts).not.toContain('标准答案')
+    // 解析只给选择题：填空的 explanation 是出题时的评分要点
+    expect(facts).not.toContain('解析')
+    // 你的答案与作答次数照旧
+    expect(facts).toContain('短作业优先')
+    expect(facts).toContain('第 1 次')
+  })
+
+  it('填空判错：给标准答案，仍然不给解析', async () => {
+    quizzesApi.submitQuizAnswer.mockResolvedValue({
+      is_correct: false,
+      judge_status: 'done',
+      judge_verdict: 'incorrect',
+      judge_reason: '答的是响应时间，那是另一个概念',
+      correct_answer: '周转时间',
+      user_answer: '响应时间',
+      attempt_number: 1,
+      quiz: {
+        id: 'q-fill',
+        type: 'material_quiz',
+        question: '从提交到完成所用的时间叫什么？',
+        difficulty: null,
+        options: null,
+        explanation: null,
+      },
+    })
+    quizSetsApi.getQuizSet.mockResolvedValue(fillOnly())
+    const wrapper = await mountPage()
+
+    const question = wrapper.findAll('.quiz-set-question')[0]!
+    await question.get('.quiz-set-question__input').setValue('响应时间')
+    await question.get('.quiz-set-question__submit').trigger('click')
+    await flushPromises()
+
+    expect(question.get('.quiz-set-question__verdict').text()).toBe('✗ 答错了')
+    const facts = question.get('.quiz-set-question__facts').text()
+    expect(facts).toContain('标准答案')
+    expect(facts).toContain('周转时间')
+    expect(facts).not.toContain('解析')
+    // 判错不给重判：答案该给的已经给了，后端也会 409
+    expect(question.find('.quiz-set-question__regrade').exists()).toBe(false)
+  })
+
+  it('选择题：标准答案与解析都给，且提交时带选项下标', async () => {
+    quizzesApi.submitQuizAnswer.mockResolvedValue({
+      is_correct: true,
+      judge_status: 'done',
+      judge_verdict: 'correct',
+      judge_reason: null,
+      correct_answer: '20%',
+      user_answer: 'B. 20%',
+      attempt_number: 1,
+      quiz: {
+        id: 'q-choice',
+        type: 'material_quiz',
+        question: '命中率是多少？',
+        difficulty: null,
+        options: ['A. 10%', 'B. 20%'],
+        explanation: '10/50 = 20%。',
+      },
+    })
+    quizSetsApi.getQuizSet.mockResolvedValue(choiceOnly())
+    const wrapper = await mountPage()
+
+    const question = wrapper.findAll('.quiz-set-question')[0]!
+    await question.findAll('.quiz-set-question__option')[1]!.trigger('click')
+    await question.get('.quiz-set-question__submit').trigger('click')
+    await flushPromises()
+
+    // 选择题按**下标**提交（后端取 options[index] 判），同时仍带选项原文
+    expect(quizzesApi.submitQuizAnswer).toHaveBeenCalledWith(
+      'nb-1',
+      'q-choice',
+      expect.objectContaining({ optionIndex: 1, answer: 'B. 20%' }),
+    )
+    const facts = question.get('.quiz-set-question__facts').text()
+    expect(facts).toContain('标准答案')
+    expect(facts).toContain('20%')
+    expect(facts).toContain('解析')
+    expect(facts).toContain('10/50 = 20%')
+  })
+
+  it('刷新后（latest_attempt 带判卷三档）：判对的填空仍然不给答案，但评价在', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      fillOnly({
+        latest_attempt: attempt({
+          user_answer: '短作业优先',
+          correct_answer: null,
+          is_correct: true,
+          judge_status: 'done',
+          judge_verdict: 'correct',
+          judge_reason: '答到了',
+          attempt_number: 1,
+        }),
+      }),
+    )
+    const wrapper = await mountPage()
+
+    const question = wrapper.findAll('.quiz-set-question')[0]!
+    expect(question.get('.quiz-set-question__verdict').text()).toBe('✓ 答对了')
+    // 刷新前有评价、刷新后也有（后端 SELECT 之前没取 judge_reason）
+    expect(question.get('.quiz-set-question__reason').text()).toBe('答到了')
+    expect(question.get('.quiz-set-question__facts').text()).not.toContain('标准答案')
+  })
+
+  it('刷新后 partial：黄色「部分正确」，不给答案', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      fillOnly({
+        latest_attempt: attempt({
+          user_answer: '只答了结论',
+          correct_answer: null,
+          is_correct: false,
+          judge_status: 'done',
+          judge_verdict: 'partial',
+          judge_reason: '部分正确：命中 1/3 条要点，缺：FIRST 集有交集',
+          attempt_number: 1,
+        }),
+      }),
+    )
+    const wrapper = await mountPage()
+
+    const question = wrapper.findAll('.quiz-set-question')[0]!
+    expect(question.get('.quiz-set-question__verdict').text()).toBe('◐ 部分正确')
+    expect(question.get('.quiz-set-question__reason').text()).toContain('缺：FIRST 集有交集')
+    expect(question.get('.quiz-set-question__facts').text()).not.toContain('标准答案')
+  })
+
+  it('重判成判错：响应里的标准答案要渲染出来', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      fillOnly({
+        latest_attempt: attempt({
+          user_answer: '响应时间',
+          correct_answer: null,
+          is_correct: null,
+          judge_status: 'failed',
+          judge_verdict: null,
+          judge_reason: '判卷失败，可点重判',
+          attempt_number: 1,
+        }),
+      }),
+    )
+    quizzesApi.regradeQuizAnswer.mockResolvedValue({
+      is_correct: false,
+      judge_status: 'done',
+      judge_verdict: 'incorrect',
+      judge_reason: '答的是响应时间',
+      correct_answer: '周转时间',
+    })
+    const wrapper = await mountPage()
+
+    const question = wrapper.findAll('.quiz-set-question')[0]!
+    expect(question.get('.quiz-set-question__facts').text()).not.toContain('标准答案')
+
+    await question.get('.quiz-set-question__regrade').trigger('click')
+    await flushPromises()
+
+    expect(question.get('.quiz-set-question__verdict').text()).toBe('✗ 答错了')
+    const facts = question.get('.quiz-set-question__facts').text()
+    expect(facts).toContain('标准答案')
+    expect(facts).toContain('周转时间')
+    expect(question.find('.quiz-set-question__regrade').exists()).toBe(false)
+  })
+
+  it('按钮文案：填空与简答都写「提交并判卷」，选择题写「提交答案」', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({
+        requested_count: 3,
+        generated_count: 3,
+        quizzes: [
+          {
+            id: 'q-choice',
+            quiz_type: 'single_choice',
+            question: '命中率是多少？',
+            difficulty: null,
+            options: ['A. 10%', 'B. 20%'],
+            latest_attempt: null,
+            knowledge_point_id: null,
+          },
+          shortQuestion({ id: 'q-fill', quiz_type: 'fill_blank', options: null }),
+          shortQuestion(),
+        ],
+        stats: { total: 3, attempted: 0, correct: 0, accuracy: 0, unjudged: 0 },
+      }),
+    )
+    const wrapper = await mountPage()
+
+    const [choice, fill, short] = wrapper.findAll('.quiz-set-question')
+    expect(choice!.get('.quiz-set-question__submit').text()).toBe('提交答案')
+    // 填空也过模型判卷了（Q4 的后补），文案不能再叫「提交答案」
+    expect(fill!.get('.quiz-set-question__submit').text()).toBe('提交并判卷')
+    expect(short!.get('.quiz-set-question__submit').text()).toBe('提交并判卷')
   })
 })

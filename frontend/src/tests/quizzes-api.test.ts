@@ -32,8 +32,10 @@ describe('POST 提交作答', () => {
       data: {
         is_correct: null,
         judge_status: 'failed',
+        judge_verdict: null,
         judge_reason: '判卷失败，可点重判',
-        correct_answer: '要点一\n要点二',
+        // 判卷失败没有结论，参考答案也不给（Q5b）
+        correct_answer: null,
         user_answer: '我的答案',
         attempt_number: 1,
         quiz: {
@@ -54,20 +56,66 @@ describe('POST 提交作答', () => {
 
     expect(http.post).toHaveBeenCalledWith(
       '/notebooks/nb-1/quizzes/q-1/submit',
+      // 没给下标时整个字段不出现：后端走文本比较的回退分支
       { user_answer: '我的答案', time_spent_seconds: 12 },
       { params: { quiz_type: 'material_quiz' } },
     )
     // null 必须活着回到调用方：收敛成 false 会让界面报一个不存在的「答错了」
     expect(result.is_correct).toBeNull()
     expect(result.judge_status).toBe('failed')
+    expect(result.judge_verdict).toBeNull()
+    expect(result.correct_answer).toBeNull()
     expect(result.judge_reason).toBe('判卷失败，可点重判')
+  })
+
+  it('选择题带 option_index（Q5b §4）：正文里同时给选项原文与下标', async () => {
+    http.post.mockResolvedValue({
+      data: {
+        is_correct: true,
+        judge_status: 'done',
+        judge_verdict: 'correct',
+        judge_reason: null,
+        correct_answer: '20%',
+        user_answer: 'B. 20%',
+        attempt_number: 1,
+        quiz: {
+          id: 'q-1',
+          type: 'material_quiz',
+          question: '命中率是多少？',
+          difficulty: null,
+          options: ['A. 10%', 'B. 20%'],
+          explanation: '10/50 = 20%。',
+        },
+      },
+    })
+
+    const result = await submitQuizAnswer('nb-1', 'q-1', {
+      quizType: 'material_quiz',
+      answer: 'B. 20%',
+      timeSpentSeconds: 4,
+      optionIndex: 1,
+    })
+
+    expect(http.post).toHaveBeenCalledWith(
+      '/notebooks/nb-1/quizzes/q-1/submit',
+      { user_answer: 'B. 20%', time_spent_seconds: 4, option_index: 1 },
+      { params: { quiz_type: 'material_quiz' } },
+    )
+    expect(result.judge_verdict).toBe('correct')
+    expect(result.quiz.explanation).toBe('10/50 = 20%。')
   })
 })
 
 describe('POST 重判', () => {
   it('走 /quiz-sets/{set}/quizzes/{qid}/regrade，读判卷三件套', async () => {
     http.post.mockResolvedValue({
-      data: { is_correct: true, judge_status: 'done', judge_reason: '命中全部要点' },
+      data: {
+        is_correct: true,
+        judge_status: 'done',
+        judge_verdict: 'correct',
+        judge_reason: '命中全部要点',
+        correct_answer: null,
+      },
     })
 
     const result = await regradeQuizAnswer('set-1', 'q-1')
@@ -76,8 +124,27 @@ describe('POST 重判', () => {
     expect(result).toEqual({
       is_correct: true,
       judge_status: 'done',
+      judge_verdict: 'correct',
       judge_reason: '命中全部要点',
+      correct_answer: null,
     })
+  })
+
+  it('重判成判错时带回参考答案（Q5b 第四个出口）', async () => {
+    http.post.mockResolvedValue({
+      data: {
+        is_correct: false,
+        judge_status: 'done',
+        judge_verdict: 'incorrect',
+        judge_reason: '答的是响应时间',
+        correct_answer: '周转时间',
+      },
+    })
+
+    const result = await regradeQuizAnswer('set-1', 'q-1')
+
+    expect(result.judge_verdict).toBe('incorrect')
+    expect(result.correct_answer).toBe('周转时间')
   })
 
   it('409 / 404 一律当错误抛出：调用方要能把那句话显示给用户', async () => {

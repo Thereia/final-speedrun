@@ -22,9 +22,20 @@ export type QuizType = 'material_quiz' | 'past_exam_quiz'
  */
 export type JudgeStatus = 'done' | 'failed'
 
+/**
+ * 判卷三档（Q5b，落库在 `user_quiz_history.judge_verdict`）：
+ * `correct` / `partial` / `incorrect`，判卷失败时是 `null`。
+ *
+ * 界面按它分叉而不是按 `is_correct`：`partial` 落 `false`，展示上却是「小错」——
+ * 既不该像判错那样念出参考答案，也不该像判对那样只有一句「答对了」。
+ */
+export type JudgeVerdict = 'correct' | 'partial' | 'incorrect'
+
 export interface SubmitAnswerRequest {
   user_answer: string
   time_spent_seconds: number
+  /** 选择题：点的第几项（0 起）。后端据此取 `options[index]` 当用户答案 */
+  option_index?: number
 }
 
 /** 前端侧的提交参数：后端字段名留在这里，调用方只说「哪题、什么类型、写了什么、花了多久」 */
@@ -32,6 +43,14 @@ export interface SubmitAnswerArgs {
   quizType: QuizType
   answer: string
   timeSpentSeconds: number
+  /**
+   * 选择题：用户点的是第几项（0 起）。
+   *
+   * 带上它，后端按 `options[index]` 判（而不是拿这串文字去比）；省略时后端回退成
+   * 文本比较。界面两样都给：`answer` 是选项原文（老后端仍能判），`optionIndex` 是
+   * 下标（新后端按它判）。
+   */
+  optionIndex?: number
 }
 
 /** POST submit 的响应：注意 quiz 里的类型字段叫 `type`，不叫 `quiz_type` */
@@ -40,12 +59,18 @@ export interface SubmitAnswerResult {
   is_correct: boolean | null
   /** `done` 有结论；`failed` 没判出来，可调 regrade 重判 */
   judge_status: JudgeStatus
+  /** 三档；判卷失败时是 `null`（没有三档里的任何一档） */
+  judge_verdict: JudgeVerdict | null
   /**
-   * 判卷理由（给学生看的一句话）。
+   * 判卷理由（给学生看的那句话）。
    * 部分正确的简答题里带「部分正确：命中 2/3 条要点，缺：…」，界面原样显示。
    */
   judge_reason: string | null
-  correct_answer: string
+  /**
+   * 参考答案：**按 verdict 分叉**（Q5b §1.1）。
+   * 选择题永远有；填空 / 简答只有判错才有——判对 / partial / 判卷失败都是 `null`。
+   */
+  correct_answer: string | null
   user_answer: string
   /** 这道题的第几次作答（同一题重复做会累加） */
   attempt_number: number
@@ -55,16 +80,22 @@ export interface SubmitAnswerResult {
     question: string
     difficulty: QuizDifficulty | null
     options: string[] | null
-    /** 解析：为什么这是正确答案（老题没有，Q1 起生成时存下来） */
+    /**
+     * 解析：只有**选择题**才有（填空题的 explanation 是出题时的评分要点，
+     * 贴回页面等于泄题），与提交响应同一口径。
+     */
     explanation?: string | null
   }
 }
 
-/** POST regrade 的响应：只有判卷那三个字段，与提交响应里的同名同义 */
+/** POST regrade 的响应：与提交响应里判卷那几项同名同义（Q5b 起也带答案） */
 export interface RegradeResult {
   is_correct: boolean | null
   judge_status: JudgeStatus
+  judge_verdict: JudgeVerdict | null
   judge_reason: string | null
+  /** 重判成判错时给参考答案（「failed → incorrect → 给答案」这条路径） */
+  correct_answer: string | null
 }
 
 /**
@@ -81,6 +112,10 @@ export async function submitQuizAnswer(
     user_answer: args.answer,
     time_spent_seconds: args.timeSpentSeconds,
   }
+  // 只有选择题会带下标；`undefined` 时整个字段不出现（后端走文本比较的回退分支）
+  if (typeof args.optionIndex === 'number') {
+    body.option_index = args.optionIndex
+  }
   const { data } = await http.post<SubmitAnswerResult>(
     `/notebooks/${encodeURIComponent(notebookId)}/quizzes/${encodeURIComponent(quizId)}/submit`,
     body,
@@ -90,7 +125,7 @@ export async function submitQuizAnswer(
 }
 
 /**
- * POST /quiz-sets/{set_id}/quizzes/{quiz_id}/regrade —— 重判一道判卷失败的简答题。
+ * POST /quiz-sets/{set_id}/quizzes/{quiz_id}/regrade —— 重判一道判卷失败或部分正确的题。
  *
  * 后端 claim-first：已判完或正在判卷时返回 **409**，题不属于这套 / 没有作答返回 404。
  * 两种都当错误抛给调用方：静默吞掉 409 会让用户以为按钮坏了（点了没反应）。

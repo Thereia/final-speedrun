@@ -42,8 +42,14 @@
               </span>
             </td>
             <td class="result-cell">
-              <span :class="{ correct: record.is_correct, incorrect: !record.is_correct }">
-                {{ record.is_correct ? '✓ 对' : '✗ 错' }}
+              <span
+                :class="{
+                  correct: record.is_correct,
+                  partial: !record.is_correct && record.judge_verdict === 'partial',
+                  incorrect: !record.is_correct && record.judge_verdict !== 'partial',
+                }"
+              >
+                {{ record.is_correct ? '✓ 对' : record.judge_verdict === 'partial' ? '◐ 小错' : '✗ 错' }}
               </span>
             </td>
             <td class="time-cell">
@@ -91,8 +97,14 @@
 
                     <div class="attempt-body">
                       <div class="attempt-result">
-                        <span :class="{ correct: attempt.is_correct, incorrect: !attempt.is_correct }">
-                          {{ attempt.is_correct ? '✓ 正确' : '✗ 错误' }}
+                        <span
+                          :class="{
+                            correct: attempt.is_correct,
+                            partial: !attempt.is_correct && attempt.judge_verdict === 'partial',
+                            incorrect: !attempt.is_correct && attempt.judge_verdict !== 'partial',
+                          }"
+                        >
+                          {{ attempt.is_correct ? '✓ 正确' : attempt.judge_verdict === 'partial' ? '◐ 部分正确' : '✗ 错误' }}
                         </span>
                         <span class="attempt-time-spent">用时：{{ formatTime(attempt.time_spent_seconds) }}</span>
                       </div>
@@ -103,7 +115,9 @@
                           <div class="answer-text">{{ attempt.user_answer }}</div>
                         </div>
 
-                        <div class="answer-section">
+                        <!-- 参考答案只在后端给了才渲染（Q5b）：判对的填空 / 简答
+                             是 null，这一块整块不出现，不摆一个空的标准答案 -->
+                        <div v-if="attempt.correct_answer" class="answer-section">
                           <label>标准答案：</label>
                           <div class="answer-text correct-answer">
                             {{ attempt.correct_answer }}
@@ -131,8 +145,16 @@ interface QuizRecord {
   question: string
   difficulty: string | null
   is_correct: boolean
+  /**
+   * 判卷三档（Q5b）。`partial` 要显示成「小错」——它落 `is_correct = false`，
+   * 画成「错」会把「答了一半」和「全错」说成同一件事。缺字段按两档处理。
+   */
+  judge_verdict?: 'correct' | 'partial' | 'incorrect' | null
   user_answer: string
-  correct_answer: string
+  /**
+   * 参考答案：判对的填空 / 简答是 `null`（后端摘掉了），这一块整块不渲染。
+   */
+  correct_answer: string | null
   time_spent_seconds: number
   attempt_number: number
   created_at: string | null
@@ -145,6 +167,7 @@ interface GroupedRecord {
   difficulty: string | null
   type: string
   is_correct: boolean
+  judge_verdict: 'correct' | 'partial' | 'incorrect' | null
   time_spent_seconds: number
   created_at: string | null
   maxAttempt: number
@@ -192,6 +215,7 @@ const groupedRecords = computed(() => {
       difficulty: latest.difficulty,
       type: latest.type,
       is_correct: latest.is_correct,
+      judge_verdict: latest.judge_verdict ?? null,
       time_spent_seconds: latest.time_spent_seconds,
       created_at: latest.created_at,
       maxAttempt: latest.attempt_number,
@@ -380,6 +404,11 @@ function retryQuiz(quizId: string): void {
           color: #2e7d32;
         }
 
+        /* 部分正确（Q5b）：黄色「小错」——它不是「答错了」 */
+        .partial {
+          color: #9a6b1f;
+        }
+
         .incorrect {
           color: #c62828;
         }
@@ -471,6 +500,12 @@ function retryQuiz(quizId: string): void {
 
               .correct {
                 color: #2e7d32;
+                font-weight: 600;
+              }
+
+              /* 部分正确（Q5b）：与列表里的「小错」同一个颜色 */
+              .partial {
+                color: #9a6b1f;
                 font-weight: 600;
               }
 

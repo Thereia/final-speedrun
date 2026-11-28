@@ -1,6 +1,6 @@
 import http from './index'
 import type { ReferenceQuestion } from './files'
-import type { JudgeStatus, QuizDifficulty, QuizType } from './quizzes'
+import type { JudgeStatus, JudgeVerdict, QuizDifficulty, QuizType } from './quizzes'
 
 /**
  * 这套**允许哪些**题型。与 `QuizType`（老 submit 的 `material_quiz` 兼容参数）是
@@ -71,8 +71,13 @@ export interface QuizSet {
 export interface QuizSetAttempt {
   /** 我当时写的答案 */
   user_answer: string
-  /** 标准答案：提交接口答完就返回它，所以已作答的题不再藏 */
-  correct_answer: string
+  /**
+   * 参考答案：**按 verdict 分叉**（Q5b）。
+   *
+   * 选择题与「填空 / 简答判错」才有值；判对 / partial / 判卷失败都是 `null`。
+   * 后端在详情里就摘掉了，界面不该自己猜——它拿不到那个值。
+   */
+  correct_answer: string | null
   /** 判定结果：`null` = 这份作答还没有结论（判卷失败，见 judge_status） */
   is_correct: boolean | null
   /**
@@ -85,6 +90,8 @@ export interface QuizSetAttempt {
   judge_status?: JudgeStatus | null
   /** 判卷理由（部分正确时带「部分正确：命中 2/3 条要点，缺：…」） */
   judge_reason?: string | null
+  /** 三档（Q5b）：`partial` 要显示成黄色「小错」，不能画成红色的「答错了」 */
+  judge_verdict?: JudgeVerdict | null
   /** 第几次答这题（同题重做会累加） */
   attempt_number: number
   created_at: string
@@ -205,6 +212,7 @@ export interface CreateQuizSetOptions {
 
 const SOURCES: readonly QuizSetSource[] = ['material', 'past_exam']
 const KINDS: readonly QuizKind[] = ['single_choice', 'fill_blank', 'short_answer']
+const VERDICTS: readonly JudgeVerdict[] = ['correct', 'partial', 'incorrect']
 const STATUSES: readonly QuizSetStatus[] = [
   'pending',
   'running',
@@ -264,6 +272,9 @@ function toQuizSet(raw: Partial<QuizSet> & { id: string }): QuizSet {
  *
  * `is_correct` 保留 `null`：简答题判卷失败时库里就是 NULL，把它收敛成 false 会让
  * 界面画一个红色的「答错了」，而真相是「还没判出来」。
+ *
+ * `correct_answer` 也保留 `null`（Q5b）：那是后端按 verdict 摘掉的结果，兜成空串
+ * 会让界面渲染出一行「标准答案：（空白）」——那比不给更糟。
  */
 function toAttempt(raw: unknown): QuizSetAttempt | null {
   if (!raw || typeof raw !== 'object') {
@@ -272,10 +283,13 @@ function toAttempt(raw: unknown): QuizSetAttempt | null {
   const value = raw as Partial<QuizSetAttempt>
   return {
     user_answer: typeof value.user_answer === 'string' ? value.user_answer : '',
-    correct_answer: typeof value.correct_answer === 'string' ? value.correct_answer : '',
+    correct_answer: typeof value.correct_answer === 'string' ? value.correct_answer : null,
     is_correct: typeof value.is_correct === 'boolean' ? value.is_correct : null,
     judge_status:
       value.judge_status === 'done' || value.judge_status === 'failed' ? value.judge_status : null,
+    judge_verdict: VERDICTS.includes(value.judge_verdict as JudgeVerdict)
+      ? (value.judge_verdict as JudgeVerdict)
+      : null,
     judge_reason:
       typeof value.judge_reason === 'string' && value.judge_reason.trim()
         ? value.judge_reason
