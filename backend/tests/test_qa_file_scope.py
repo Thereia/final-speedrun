@@ -171,13 +171,15 @@ def test_two_file_ids_scope_the_retrieval_and_hide_the_third(client, redis, deps
 
 
 def test_empty_file_ids_behaves_like_omitted(client, redis, deps):
-    """验收 3：空数组等同省略（同义词只留一层语义，不出现「空选 = 空范围」）。"""
+    """验收 3：空数组与 null 都等同省略（同义只留一层语义，不会读成「空范围」）。"""
     notebook_id = deps.notebook()
     _seed_materials(deps, notebook_id)
 
-    frames = parse_sse(_ask(client, notebook_id, file_ids=[]).text)
+    empty = parse_sse(_ask(client, notebook_id, file_ids=[]).text)
+    null = parse_sse(_ask(client, notebook_id, file_ids=None).text)
 
-    assert _titles(frames) == {"讲义 A", "讲义 B", "讲义 C"}
+    assert _titles(empty) == {"讲义 A", "讲义 B", "讲义 C"}
+    assert _titles(null) == {"讲义 A", "讲义 B", "讲义 C"}
 
 
 # --------------------------------------------------------------------------
