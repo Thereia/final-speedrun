@@ -1,6 +1,6 @@
 # 当前状态（唯一事实源）
 
-> 最后更新：2026-11-28（Q4 收尾：题型落列（迁移 030，已在共享库执行）+ 简答同步判卷 + 重判；基线 500 / 318 / 前端 411）。
+> 最后更新：2026-11-28（Q4 收尾 + 问答接资料范围：题型落列（迁移 030，已在共享库执行）+ 简答同步判卷 + 重判 + 问答 `file_ids`；基线 511 / 321 / 前端 421）。
 > 本文只写「现在是什么样」；历史过程见 git 提交。
 
 ## 一句话
@@ -17,6 +17,7 @@
 | 资料入库 | 课件：PDF/DOCX → 切块（400/120/0 + 句末对齐）→ embedding-3 → pgvector；试卷/作业：PDF 按页、DOCX 整份，**不向量化** |
 | PDF 结构 | 三档来源：结构树（`tree`）→ 书签（`toc`）→ 无（`none`），闸门沿用 S1（标题 <3 条 / 单条 >80 字 / 同名 ≥60% / 覆盖率 <50%）+ PDF 侧「标题去空白后 ≥2 字」。**节只给块贴标签**：边界是页，块仍逐页切、不跨节、不跨页，30 份真实语料 **1845 块逐块零差异**（块数 / content / page_number 全等）。`files.structure_source` 实测 tree 18 条 / toc 1 条 / none 11 条；PDF 的 `chunker_version` 写 3（DOCX/MD/TXT 仍是 2），老 PDF 不回填，读侧 `section_idx IS NULL` 退回按页 |
 | 检索 | 只查当前笔记本、已勾选、有向量的片段；预检索 5 段，带编号 `[n]` 与页码 |
+| 检索范围（`file_ids`） | 问答可只在这些资料里检索：`ChatRequest.file_ids` → `AgentState.file_ids` → **预检索、补搜、试卷名单**三处同一个范围（模型多搜一次也越不过去）。省略 / null / 空数组三者在服务层统一折成 `None`（= 全部已启用资料），与出题那边同一份契约。非空时每个 id 必须属于本笔记本、属于当前用户、且已启用，否则**开流前 404**（不回显是哪个 id，也不分 403/404）；全选与一份都不勾都不传 `file_ids`，所以「空选 = 全部」只有一种写法。前端把输入框旁那行静态「范围：…」换成了可点开的选择器（只列课件，试卷不参与向量检索），全选 / 全不选 / 部分选都能提交 |
 | 链路 | 检索结果带编号直接进生成；工具在生成中按需调用（每轮最多 2 次补搜）；首字 2.9–7.7s，Phase 0 6/6 |
 | 回答 | 只读编号原文；资料不足说「资料里没有找到相关内容」；问候直接简短回应 |
 | 补搜 | 模型可在生成中调 `search_evidence`，每轮最多 2 次；新片段续编号，来源快照重发 |
@@ -53,10 +54,10 @@
 
 ## 数字
 
-- 后端：默认 `pytest` **500 passed / ~16s**；`-m integration` **318 passed / ~89s**（全绿，无已知 flake）
+- 后端：默认 `pytest` **511 passed / ~18s**；`-m integration` **321 passed / ~103s**（全绿，无已知 flake）
 - 共享库（`192.168.153.129/final_speedrun`）：027 已执行（2026-11-27），`file_knowledge_points` / `file_knowledge_extractions` 已不存在，删前各 0 行，导出在 `backend/.backups/027/`。三张新表与 `quiz_set_knowledge_points.point_id` 都在，重启时的 `create_all` 不会再建出旧表（`models.py` 里已经没有那两个类）
 - 共享库：**030 已执行（2026-11-28）**，`quizzes.quiz_type` 现在 `varchar(20) NOT NULL`、无默认值。回填 24 行（15 `single_choice` / 9 `fill_blank`，与「有没有 options」逐行一致），第二次跑 `backfilled=0`。**同一份数据按 `slot % len(quiz_types)` 回填会写错 12 行**（`docs/q4-red-evidence.md` §迁移）。任何直接 `INSERT INTO quizzes` 的代码都必须显式写这一列，否则撞 NOT NULL。回退方法：`ALTER TABLE quizzes ALTER COLUMN quiz_type DROP NOT NULL`（再 `DROP COLUMN`）；否则旧代码（不含这一列的 INSERT）插不进题
-- 前端：46 文件 / **411 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
+- 前端：47 文件 / **421 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
 - 浏览器用例：
   - `frontend/e2e/quiz-history-verify.mjs` 13 项（做题历史页）
   - `frontend/e2e/quiz-sets-verify.mjs` 29 项（试题集，契约 mock 验全部卡片分支 + 刷新后仍是已答）
@@ -79,6 +80,7 @@
 - **结构线已落地 S1–S3**：DOCX/Markdown/TXT 按大纲级别 / `#` 切节（迁移 021），PDF 按结构树 / 书签给页贴节（S3）。PDF 的节**精度只到页**：文本型教材里「一页两个小节」认不出（语料里唯一密集分节的那份是扫描件），要做得按 bbox 把页内切开，等真有文本型教材再开单
 - **难度这条链路已删（Q1 c3）**：请求字段、prompt 里的档位段、`_DIFFICULTY_DESCRIPTIONS`、GLM-4 二次校验（含它的独立端点与 60s 预算）全部移除；`quiz_sets.difficulty` / `quizzes.difficulty` 两列留着（新行写 NULL，装着历史值）。老客户端多传 `difficulty` 不 422，只是被忽略
 - **017 未执行**：旧表 `material_quiz` / `past_exam_quiz` / `quiz_generation_job` 与两个旧 FK 列都还在（016 只做加法）。旧生成端点保留并内部转发到试题集，标注 deprecated
+- **问答范围的两条边界**（2026-11-28）：① 重新生成的范围只在**同一次会话**里准确——范围记在前端那条提问上，刷新页面后历史消息带不回 `file_ids`（`messages` 表没有这一列），于是重生成退回「全部」。要跨刷新准确得加迁移，先不开；② 选择器只列课件，所以「部分选」时试卷名单也会一起收窄（`list_exam_files` 跟着 `file_ids` 走），这是设计如此：用户说「只在这些资料里问」，就别把别的卷子塞进 prompt
 - 讲解视频（产物区视频条目仍是占位）；Docker/CI；评测固化（P50/P90、失败率）
 - 自适应难度（C²）：按套统计已可用（`stats` 里有 accuracy），选题策略未写
 - 本地化形态（SQLite/去 Redis）；多租户
