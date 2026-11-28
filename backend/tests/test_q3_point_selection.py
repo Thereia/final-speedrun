@@ -1,4 +1,4 @@
-"""Q3 施工单 §6.1 的十八条纯函数验收（`docs/spec-q3-point-selection.md`）。
+"""Q3 施工单 §6.1 的十八条纯函数验收（`docs/archive/spec-q3-point-selection.md`）。
 
 一条用例钉一条验收项，编号照抄施工单。这批不碰数据库、不碰模型：选点的全部
 状态都由调用方算好塞进候选行（`services/point_selection.py` 只吃 dict）。

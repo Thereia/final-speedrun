@@ -1,4 +1,4 @@
-"""按知识点选点：补弱 + 覆盖 + 随机（施工单 `docs/spec-q3-point-selection.md` §1）。
+"""按知识点选点：补弱 + 覆盖 + 随机（施工单 `docs/archive/spec-q3-point-selection.md` §1）。
 
 这个模块**只做算术**：一行候选进来，一个分数出去；`select_points` 迭代 `M` 次，
 每次取最高分的 `TOP_K` 个再随机挑 1 个。没有任何 SQL、没有任何模型调用，也没有
