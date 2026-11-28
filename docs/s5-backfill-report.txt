@@ -1,0 +1,226 @@
+S5 存量试卷回填报告（共享真库 final_speedrun）
+================================================
+执行时间    2026-11-28 13:10 ~ 13:15（回填本体 13:10:52 → 13:13:56，约 3 分 04 秒）
+仓库        E:\code\final-speedrun @ 5276dd8（回填前后 git status 均干净）
+数据库      192.168.153.129:5432/final_speedrun（PostgreSQL 18.7）
+脚本        backend/scripts/backfill_exam_bank.py（未改一行）
+模型调用    25 次（1 次独立预探 + 1 次进程内探测 + 23 次逐页切题，0 次重试）
+              幂等复跑 0 次模型调用
+
+结论
+----
+1. 回填成功。exam_questions 0 → 51 行，6 份卷全部拿到终态布局：5 份 by_question、
+   1 份 by_page（那份是独立的「期中答案」PDF，本身没有题）。
+2. 23 页逐页结果 14 ok / 9 empty / 0 failed。没有任何一页最终失败，也没有任何重试。
+3. 幂等成立：连跑第二次 6 份全是 already_split，行数 51 → 51，0 次模型调用。
+4. 参考题接口现在返回空，而且不是「查了库发现没数据」，是压根没发 SQL：知识点行数为 0，
+   `reference_questions` 在 `not ids` 处就早退了。要让参考题真正有用，还差「一次出题把
+   知识点提炼出来」——课件已经在库里，缺的只是提炼这一步。
+5. .env 已还原，SHA256 与改前逐字节一致。
+6. 发现 3 个值得记的问题（1 个脚本标签 bug、1 个 CLI 脚枪、1 个设计边界），见文末。
+
+一、跑前留底
+------------
+表行数
+    exam_questions                       0
+    exam_classifications                 0
+    exam_page_extractions                0
+    notebook_knowledge_points            0
+    knowledge_point_evidence（全部）      0
+      └ exam_question_id 非空            0
+      └ chunk_id 非空                    0
+    notebook_files                      30（分布在 23 本笔记本）
+    files WHERE category='exam'          6
+
+6 份 exam 文件的 exam_layout（全部为 NULL，即一份都没切过）
+    NULL  9fe61c8f-1da1-4e92-8ab2-d7b323f98346  2019-2020 第一学期 编译原理与技术 期中答案.pdf       3 页
+    NULL  9bdc5e8b-7e26-4571-962e-60f43951afb8  2020-2021 第一学期 编译原理与技术 期中试卷 (1).pdf   6 页
+    NULL  a392aaa5-fc1e-4634-8e7c-76688da6407e  2020-2021 第一学期 编译原理与技术 期中试卷.pdf       1 页
+    NULL  9942df26-3302-430d-b920-6e409d2f4ca3  2022-2023 第一学期 编译原理与技术 期中试卷 (1).pdf   5 页
+    NULL  6c4b6fb6-4118-4464-8bd1-4b9c4aba23e8  2022-2023 第一学期 编译原理与技术 期中试卷.pdf       4 页
+    NULL  ca4a3926-27a1-43bf-bdd2-9787b57c667b  2024 编译原理与技术 期中试卷.pdf                   4 页
+    合计 23 页（与脚本 docstring 里「6 份存量卷共 23 页」一致；不是每份 5 页）
+
+二、端点与 .env 改动（已还原）
+------------------------------
+原 .env 的对话端点 opencode-go 周额度用尽（429）。本次临时指向可用的识图端点：
+
+    CHAT_BASE_URL        https://tokenflux.com/v1
+    CHAT_API_KEY         sk-6c6d...52b11
+    CHAT_MODEL           deepseek-flash
+    CHAT_VISION_MODEL    deepseek-flash      ← 新加的一行（原文件没有这一项）
+
+CHAT_SESSION_HEADER=x-opencode-session 保持不变。视觉客户端会继承它，实测 tokenflux
+对该头无异议（不加也不影响，这里按「改动最小」保留）。端点与模型名的组合与
+`.env.example` 里给出的 tokenflux 用法一致。
+
+三、回填执行
+------------
+命令    cd backend && .venv\Scripts\python.exe -m scripts.backfill_exam_bank
+        （scripts/ 没有 __init__.py，`-m` 走命名空间包，可用）
+参数    无。脚本 main() 不解析 argv，`backfill()` 的 notebook_id 只在测试里传；
+        CLI 恒为全库（notebook_id=None）。见文末 bug #2（`--help` 会真的开跑）。
+退出码  0
+进程内逐页日志：全部 attempt=1、finish_reason=stop，无 exam_split_page_failed。
+
+四、跑后核查
+------------
+表行数（跑前 → 跑后）
+    exam_questions                       0 → 51
+    exam_page_extractions                0 → 23
+    exam_classifications                 0 → 0
+    notebook_knowledge_points            0 → 0
+    knowledge_point_evidence（全部）      0 → 0
+      └ exam_question_id 非空            0 → 0
+
+逐份卷（题数 / layout / 逐页 ok-empty-failed）
+ 1) 2019-2020 ... 期中答案.pdf            3 页   NULL → by_page       0 题   ok=0 empty=3 failed=0
+      p1 empty(answers) p2 empty(answers) p3 empty(answers)
+ 2) 2020-2021 ... 期中试卷 (1).pdf        6 页   NULL → by_question  10 题   ok=3 empty=3 failed=0
+      p1 ok(2) p2 ok(4) p3 empty(other) p4 ok(4) p5 empty(other) p6 empty(other)
+ 3) 2020-2021 ... 期中试卷.pdf            1 页   NULL → by_question   6 题   ok=1 empty=0 failed=0
+      p1 ok(6)
+ 4) 2022-2023 ... 期中试卷 (1).pdf        5 页   NULL → by_question  12 题   ok=3 empty=2 failed=0
+      p1 ok(3,mixed) p2 ok(4,mixed) p3 ok(5,mixed) p4 empty(answers) p5 empty(other)
+ 5) 2022-2023 ... 期中试卷.pdf            4 页   NULL → by_question  11 题   ok=3 empty=1 failed=0
+      p1 ok(2,mixed) p2 ok(4,mixed) p3 ok(5,mixed) p4 empty(answers)
+ 6) 2024 编译原理与技术 期中试卷.pdf      4 页   NULL → by_question  12 题   ok=4 empty=0 failed=0
+      p1 ok(2,mixed) p2 ok(4,mixed) p3 ok(6,mixed) p4 ok(3,mixed)
+    合计  23 页  ok=14 empty=9 failed=0；题数 51
+    （status × page_role：ok/mixed 10、ok/questions 4、empty/answers 5、empty/other 4）
+
+每份卷的题号清单（查重复 / 漏号）
+    2020-2021 (1)   n=10 ans=0    1(1) 1(2) 2(1) 2(2) 2(3) 2(4) 3(1) 3(2) 3(3) 3(4)
+    2020-2021       n=6  ans=0    1(1) 1(2) 2(1) 2(2) 2(3) 2(4)
+    2022-2023 (1)   n=12 ans=9    1(1) 1(2) 1(3) 2(1) 2(2) 2(3) 2(4) 3(1) 3(2) 3(3) 3(4) 3(5)
+    2022-2023       n=11 ans=9    1(1) 1(2) 2(1) 2(2) 2(3) 2(4) 3(1) 3(2) 3(3) 3(4) 3(5)
+    2024            n=12 ans=12   1(1) 1(2) 2(1) 2(2) 2(3) 2(4) 3(1) 3(2) 3(3) 3(4) 3(5) 3(6)
+
+抽样 3 道题（file, number, sub_number, page_from, page_to, substr(stem,1,60)）
+    2020-2021 第一学期 编译原理与技术 期中试卷 (1).pdf | 1 | 1 | 1 | 1 | 构造识别该语言的 DFA(10分)
+    2020-2021 第一学期 编译原理与技术 期中试卷 (1).pdf | 1 | 2 | 1 | 1 | 根据(1)中的 DFA，构造产生该语言的右线性文法。(5分)
+    2020-2021 第一学期 编译原理与技术 期中试卷 (1).pdf | 2 | 1 | 2 | 2 | G[S]: S→aSb|P P→bPc|bQc Q→Qa|a 判断该文法是否为 LL(1)文法，说明理由，若不是，继续做
+
+五、幂等验证
+------------
+第二次执行同一条命令（无模型调用，立即返回）：
+    files=6 split=0 question_rows=51
+    6 份全部 status=already_split，layout_before == layout_after（5 by_question / 1 by_page）
+    exam_questions 51 → 51
+    exam_page_extractions 仍 23（没有重切，没有调模型）
+与脚本 docstring 的承诺一致。
+
+六、参考题接口现在返回什么，以及为什么
+--------------------------------------
+真实调用（只读，未起服务）：
+    notebook cd938afb-0a29-497d-8a1a-cdfc538bb53f（title='test'，user=admin）
+      挂 6 份试卷 + 5 份课件
+    notebook d044519b-3922-4082-8146-cf3e34ee67f5（title='我的笔记本'，user=admin）
+      挂 6 份试卷 + 9 份课件
+    （其余 21 本笔记本只有课件或空，没有试卷）
+
+    ExamClassifyService.exam_files('cd938afb…')  => 5 个 id
+        9bdc5e8b… a392aaa5… 9942df26… 6c4b6fb6… ca4a3926…
+        ← 回填在业务层的可见证据：回填前这里是 0 个（只认 exam_layout='by_question'）
+
+    reference_questions(notebook=cd938afb…, point_ids=[])          => {}
+    reference_questions(notebook=cd938afb…, point_ids=<1 个随机 uuid>) => {}
+    REFERENCE_QUESTIONS_SQL 裸执行（notebook_id + 1 个随机 uuid）    => 0 行，不报错
+
+推断成立，而且比「返回空」更进一步：
+    两条路径返回的都是空 dict，但成因不同——
+    · 真实的 point_ids 来自 notebook_knowledge_points，而这张表 0 行
+      → point_ids 是空列表 → `if nid is None or not ids: return {}` 直接早退，
+        **SQL 一次都没发**。
+    · 就算硬塞一个 uuid 让 SQL 真跑，结果也是 0 行：`knowledge_point_evidence`
+      连 `exam_questions` 的可连接行数为 0。
+
+所以「回填之后参考题就有用」不成立。回填只解决了链路的一端（题），另一端（点）是空的，
+而 witness 表 `knowledge_point_evidence(point_id, exam_question_id)` 两列都是 NOT NULL，
+两点缺一不可。
+
+还差什么（按真实代码路径，共 3 步）
+    ① 课件已在库里 —— 已满足。两本挂试卷的笔记本各有 5 / 9 份 material 文件。
+    ② 提炼知识点：notebook_knowledge_points 需要有一行。全库唯一会写这张表的是
+       FilePointsService.ensure_file_points，而它唯一的非测试调用方是
+       quiz_generation_service._seed_file_points —— 也就是**必须在那个笔记本里真出一次题**。
+       这不是回填脚本能做的事（脚本 docstring 已写明「只切题，不分类」，但没说清
+       「分类之前还得先有人出一次题」这一步）。
+    ③ 分类：知识点有了以后，打开任意一份资料的「知识点清单」
+       （GET /api/notebooks/{id}/files/{file_id}/knowledge-points）才会
+       schedule_classify → has_points() 现在返回 False，所以今天点开这个接口
+       只会看到日志 exam_classify_skipped_no_points 并立刻返回。有 5 份 by_question
+       试卷时它会给每份卷各调一次对话模型做闭集分类，写 exam_classifications 令牌 +
+       knowledge_point_evidence(exam_question_id) 映射。
+       注意：分类是 GET 之后的**后台任务**，所以第一次打开仍显示空，再打开才有参考题。
+
+    今天 notebook_knowledge_points=0，②没走过，所以 ③ 的入口恒被早退。这就是全部原因。
+
+七、.env 还原证据
+-----------------
+跑前（备份 $env:TEMP\.env.s5backup）
+    SHA256  9FA21C3A8A5F4BC668565316A19F7F60B244FD8740CE6C5FCD9405736686889E   800 B / 22 行 / LF
+改后（指向 tokenflux + 加 CHAT_VISION_MODEL）
+    SHA256  1EF3A12BB1D78F01B9EEAB74DD2471A442759493D32C6A2262F6C4783AE9D923
+还原后
+    SHA256  9FA21C3A8A5F4BC668565316A19F7F60B244FD8740CE6C5FCD9405736686889E
+    与备份哈希一致、与跑前记录一致 → 逐字节还原
+    backend/.env 现在指向 opencode.ai/zen/go/v1 + deepseek-v4.1-flash，无 CHAT_VISION_MODEL
+    git status 干净（.env 未被跟踪）
+
+八、发现的异常
+--------------
+1) 脚本报告里的状态标签会误报成「没文字」（bug，本次未触发但会误导排障）
+   backfill() 里 ensure_split 返回 None 时，只要视觉已配置就写
+   status="skipped_no_text"。但 None 的真实含义是「还没到终态」——最典型的是某页
+   第一次失败（retry_count=1 < RETRY_LIMIT=2），此时 layout 保持 NULL、什么都没写，
+   下次重跑会继续补这页。这种卷会被报告成「这份卷没有文字层」，与事实相反
+   （真因是「这页没读出来，需要再跑一次」）。而且 main() 只为 skipped_no_vision
+   打印提示，skipped_no_text 一声不响，一份卡住的卷在输出里只剩「本次切了 N 份」。
+   建议（未改代码）：把这个分支拆成 incomplete_no_text 之类，并在 main() 里也提示
+   「N 份没到终态，重跑即可续跑」。
+
+2) CLI 没有参数解析，`--help` 会真的开跑（脚枪）
+   main() 不看 argv。`python -m scripts.backfill_exam_bank --help` 不会打印用法，
+   而是直接对全库开始回填（新库上就是白花几十次模型调用）。本次按任务要求先看代码
+   再决定怎么跑，没有用 --help 试探。建议（未改代码）：加 argparse，--help 之外
+   允许 --notebook-id。
+
+3) 独立的「期中答案」PDF 永远拿不到它的答案（设计边界，不是 bug）
+   9fe61c8f（2019-2020 期中答案，3 页）三页全部判成 page_role=answers、questions=[]，
+   最终 layout=by_page、0 题。跨页合并只在**同一份文件内**按 (number, sub) 拼 answer，
+   所以一份单独上传的答案卷没有任何题号可以挂，全部内容被丢弃。
+   连带后果：2020-2021 那两份卷 ans=0（答案在别的文件里），而 2022-2023 / 2024 的卷
+   自带答案页（page_role=mixed），所以 ans=9/9/12。
+   如果希望答案卷有贡献，需要「同号题跨文件合并」这个能力——那是新需求，不在 S5 内。
+
+4) 2024 卷 p3/p4 内容重叠，合并丢弃了 p4 的 3 条（行为正确，记录在案）
+   日志出现 3 条 exam_duplicate_question：number=3 sub=4/5/6 kept_page=3 dropped_page=[4]。
+   原因：p4 的模型输出里 `number` 缺失（只有 sub=4/5/6），normalize_questions 按
+   「接着上一页」补成 number=3，于是和 p3 自己的 3(4)~3(6) 撞号。
+   核对了两页的原始 questions：p4 那 3 条 stem 与 p3 的 3(4)~3(6) 逐字相同
+   （'构造该文法的 LR(1)分析表。' / '判断该文法是否为 SLR(1)文法，简述理由。' /
+   '判断该文法是否为 LALR(1)文法，简述理由。'），是这份 PDF 的第 4 页重复了第 3 页
+   尾巴。merge_pages 保留页序靠前的一条是对的，**没有丢内容**。
+
+5) 空页都是「本来就没题」或「没有文字层」，没有一页是读失败
+   9 个 empty 页的构成：5 页 page_role=answers（9fe61c8f 的 p1/p2/p3、9942df26 的 p4、
+   6c4b6fb6 的 p4 —— 都是答案区，本来就没有题），4 页 page_role=other（9bdc5e8b 的
+   p3/p5/p6 与 9942df26 的 p5）。其中 9bdc5e8b 的 p3/p5/p6 在 chunks 里每页只有 1 个
+   字符，是整页图（状态图/扫描页，没有文字层）。retry_count 全为 0，failed 全为 0。
+   → 本次没有任何一页需要 PAGE_MAX_TOKENS 兜底，P2 记录的 `9942df26` p2/p3 在
+     8000 token 下空正文的问题，在 16000（D5 已改）下**复现不出来**：
+     p2 出 4 题、p3 出 5 题，各 2~6 秒，finish_reason=stop。
+
+6) 计时参考（本次端点比 P2 记录的快得多）
+   整卷耗时：9fe61c8f 11.0s / 9bdc5e8b 17.6s / a392aaa5 13.0s / 9942df26 34.6s /
+   6c4b6fb6 27.9s / ca4a3926 76.6s（其中 p4 独占 56s）。单页多数 2~10s，
+   与 P2 在 opencode-zen 上实测的 31s/页不是一个量级——换端点换模型，旧数字不要沿用。
+   预算侧仍有余量：PER_FILE_BUDGET_S=300 对最慢的 76.6s 够用。
+
+九、未做的事（按边界）
+----------------------
+· 没改生产代码、没改测试、没改脚本逻辑、没 commit。
+· 只动了 backend/.env（已逐字节还原）和新增本文件。
+· 没建新库、没清数据；没跑真实分类（那会需要知识点，也会多花 5 次/笔记本的模型调用）。
+· 因此 exam_classifications 与 knowledge_point_evidence 仍是 0 行——这是预期，不是失败。

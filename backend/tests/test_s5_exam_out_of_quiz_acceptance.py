@@ -848,6 +848,75 @@ async def test_13_backfill_script_is_idempotent(monkeypatch):
 
 
 # ==========================================================================
+# #16 脚本的两个 bug（回填时发现的）
+# ==========================================================================
+
+
+@requires_db
+@pytest.mark.asyncio
+async def test_16_backfill_reports_incomplete_not_no_text(monkeypatch):
+    """#16a：某页还能重试时，脚本不能把它报成「没有文字层」。
+
+    `ensure_split` 返回 None 有三种含义，脚本原先一律写成 `skipped_no_text`：
+    视觉没配（部署级）、**某页失败但还能重试**、文件缺失/读不了。第二种最常见，
+    而它被报成「没有文字层」之后，日志里没有任何提示，看报告的人会以为这份卷
+    是空的、永远切不出来。
+    """
+    from scripts import backfill_exam_bank as script
+
+    user = unique_user("t_s5_c16")
+    async with make_db() as db:
+        try:
+            vision_settings(monkeypatch)
+            # 第 2 页每次都 429：retry_count 到不了 RETRY_LIMIT，判「还没到终态」
+            install_vision(
+                monkeypatch,
+                ScriptedVision(
+                    {1: questions_only(1), 2: RuntimeError("429 upstream")}
+                ),
+            )
+            notebook_id = await _notebook(db, user, "S5 #16")
+            await seed_exam_file(
+                db, user_id=user, notebook_id=notebook_id, pages=2
+            )
+
+            class _SplitWithStub(script.ExamSplitService):  # type: ignore[misc]
+                def __init__(self, session_factory=None):
+                    super().__init__(
+                        session_factory=session_factory, renderer=StubRenderer(2)
+                    )
+
+            monkeypatch.setattr(script, "ExamSplitService", _SplitWithStub)
+
+            report = await script.backfill(db, notebook_id=notebook_id)
+            statuses = [item.status for item in report.files]
+            assert statuses == ["incomplete"], statuses
+            assert report.split == 0
+            # 什么都没写：重跑才会继续试那一页
+            assert report.files[0].layout_after is None
+        finally:
+            await cleanup_user(db, user)
+
+
+def test_16_backfill_main_parses_argv(monkeypatch):
+    """#16b：`--help` 不能真的开跑。
+
+    `main()` 原先不解析 argv，`python -m scripts.backfill_exam_bank --help` 会对全库
+    开始回填。这里把 `backfill` 换成「被调用就炸」，再传 `--help`。
+    """
+    from scripts import backfill_exam_bank as script
+
+    def _explode(*args, **kwargs):
+        raise AssertionError("--help 不该触发回填")
+
+    monkeypatch.setattr(script, "backfill", _explode)
+
+    with pytest.raises(SystemExit) as exc:
+        script.main(["--help"])
+    assert exc.value.code == 0
+
+
+# ==========================================================================
 # #14 迁移 029 幂等
 # ==========================================================================
 

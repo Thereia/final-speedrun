@@ -22,10 +22,17 @@ S5 把「出题时兜底切题」那条路删了（出题只剩课件一条路�
 
 连跑两次：第二次 6 份全是 `already_split`，`exam_questions` 行数不变。
 
-## 视觉没配时
+## `ensure_split` 返回 None 时（三种含义，别混成一种）
 
-`ensure_split` 在视觉不可用时什么都不写、返回 None（部署级状态，不是这份卷的属性）。
-脚本不把它当失败，只在报告里写 `skipped_no_vision` 并提示配好视觉后再跑。
+| 含义 | 报告里的 `status` | 处置 |
+|---|---|---|
+| 视觉没配 | `skipped_no_vision` | 部署级状态，配好视觉再跑 |
+| **某页失败但还能重试**（`retry_count` 未达上限，或预算用完） | **`incomplete`** | 再跑一次本脚本，已读完的页不会重切 |
+| 文件缺失 / 读不了 / 切题抛异常 | **`incomplete`** | 查日志里的 `exam_split_no_file` / `exam_split_failed` |
+
+后两种都**什么都没写**（`exam_layout` 仍是 NULL），所以要跑第二次；
+早期版本把这两类一律写成 `skipped_no_text`，等于报告说「这份卷没有文字层」——
+而实际原因可能是「第 2 页 429 了」，看报告的人会被误导成这份卷永远切不出来。
 
 用法（在 backend/ 下）：
 
@@ -34,6 +41,7 @@ S5 把「出题时兜底切题」那条路删了（出题只剩课件一条路�
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import sys
@@ -101,7 +109,8 @@ class FileReport:
     layout_after: str | None
     pages: int
     questions: int
-    # already_split / split / skipped_no_vision / skipped_no_text
+    # already_split / split / skipped_no_vision / incomplete
+    # incomplete = 视觉可用但还没到终态（某页可重试失败 / 预算用完 / 文件读不了）
     status: str
 
 
@@ -195,7 +204,7 @@ async def backfill(
                     "split"
                     if layout is not None
                     else (
-                        "skipped_no_vision" if not vision_ready else "skipped_no_text"
+                        "skipped_no_vision" if not vision_ready else "incomplete"
                     )
                 ),
             )
@@ -216,17 +225,46 @@ async def backfill(
     return report
 
 
-def main() -> None:
-    report = asyncio.run(backfill())
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    """解析命令行。
+
+    没有它的时候 `--help` 不会打用法，而是**直接对全库开始回填**——命令看起来只查了
+    帮助，实际在写库。
+    """
+    parser = argparse.ArgumentParser(
+        prog="backfill_exam_bank",
+        description="把还没切过的存量试卷切成题（S5 的一次性脚本，可重复执行）。",
+    )
+    parser.add_argument(
+        "--notebook-id",
+        default=None,
+        help="只回填这一本笔记本里的卷；省略 = 全库。",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
+    report = asyncio.run(backfill(notebook_id=args.notebook_id))
     print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
-    pending = [
-        item for item in report.files if item.status == "skipped_no_vision"
-    ]
-    if pending:
+
+    no_vision = [item for item in report.files if item.status == "skipped_no_vision"]
+    incomplete = [item for item in report.files if item.status == "incomplete"]
+
+    if no_vision:
         print(
-            f"\n有 {len(pending)} 份卷没切：视觉模型没配（部署级状态，不是这些卷的"
+            f"\n有 {len(no_vision)} 份卷没切：视觉模型没配（部署级状态，不是这些卷的"
             "问题）。配好视觉之后重跑本脚本即可，已切过的会跳过。"
         )
+    if incomplete:
+        names = "、".join(item.filename for item in incomplete)
+        print(
+            f"\n有 {len(incomplete)} 份卷还没到终态，什么都没写：{names}"
+            "\n常见原因是某页第一次失败（还能重试）或整卷预算用完——"
+            "直接再跑一次本脚本，已读完的页不会重切。"
+            "若是文件缺失，日志里会有 exam_split_no_file / exam_split_failed。"
+        )
+    if no_vision or incomplete:
         return
     print(
         f"\n本次切了 {report.split} 份；exam_questions 行数 "
