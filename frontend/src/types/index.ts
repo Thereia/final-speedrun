@@ -49,6 +49,11 @@ export interface Message {
   timestamp: string
   /** 本轮校验出的越界引用编号（只标记，不改正文） */
   invalidCitations?: number[]
+  /**
+   * 这条**提问**提交时的检索范围（`file_ids`）。undefined = 没有限定。
+   * 存下来只为一件事：重新生成要沿用当时那份范围，不能悄悄退回「全部」。
+   */
+  fileIds?: string[]
 }
 
 /** 学习路径：A 深度理解 / B 考试专注 / C 日常理解 */
@@ -79,6 +84,12 @@ export interface ChatRequest {
    * 末尾那条 assistant 被新回答原地替换、不新增用户消息。
    */
   regenerate?: boolean
+  /**
+   * 「只在这些资料里检索」：本笔记本里勾选的课件 id。
+   * 省略 / 空数组同义（= 全部已启用资料），与出题那边同一份契约。
+   * 后端会逐个校验归属，越权或不存在一律 404——这里只是体验，不是安全边界。
+   */
+  file_ids?: string[]
 }
 
 /** 发送对话时可选的控制项（不参与 JSON 序列化） */

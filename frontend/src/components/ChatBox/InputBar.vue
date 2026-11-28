@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useNotebooksStore } from '../../stores/notebooks'
+import FileScopePicker from './FileScopePicker.vue'
 import ModePicker from './ModePicker.vue'
 
 const notebooksStore = useNotebooksStore()
@@ -52,14 +53,6 @@ const modeHint = computed<string>(() => {
   }
 })
 
-const scopeText = computed<string>(() => {
-  const title = notebooksStore.currentNotebook?.title ?? '当前笔记本'
-  // 与顶部统计同口径：按类别数，不把课件和试卷混成一个总数
-  const materials = notebooksStore.files.filter((file) => file.category !== 'exam').length
-  const exams = notebooksStore.files.filter((file) => file.category === 'exam').length
-  return `范围：${title} · ${materials} 份课件 · ${exams} 份试卷`
-})
-
 async function submit(): Promise<void> {
   if (!canSend.value) {
     return
@@ -98,10 +91,7 @@ function onKeydown(event: KeyboardEvent): void {
       />
 
       <div class="input-bar__bar">
-        <span class="input-bar__scope">
-          <span class="input-bar__lock" aria-hidden="true" />
-          {{ scopeText }}
-        </span>
+        <FileScopePicker />
 
         <div class="input-bar__actions">
           <ModePicker />
@@ -186,36 +176,6 @@ function onKeydown(event: KeyboardEvent): void {
   align-items: center;
   gap: 8px;
   padding-top: 3px;
-}
-
-.input-bar__scope {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  overflow: hidden;
-  color: var(--color-text-muted);
-  font-size: 11.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.input-bar__lock {
-  position: relative;
-  display: inline-block;
-  width: 12px;
-  height: 12px;
-  border: 1px solid var(--color-text-muted);
-  border-radius: 2px;
-}
-
-.input-bar__lock::after {
-  position: absolute;
-  top: 4px;
-  right: 2px;
-  left: 2px;
-  height: 1px;
-  background-color: var(--color-text-muted);
-  content: '';
 }
 
 .input-bar__actions {

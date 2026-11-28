@@ -7,7 +7,7 @@ import {
   listNotebooks,
   updateNotebook as updateNotebookApi,
 } from '../api/notebooks'
-import type { NotebookDetail, NotebookSummary, NotebookUpdate } from '../api/notebooks'
+import type { NotebookDetail, NotebookFile, NotebookSummary, NotebookUpdate } from '../api/notebooks'
 import { loadNotebookMessages, streamNotebookChat } from '../api/chat'
 import type {
   ChatHistoryMessage,
@@ -74,7 +74,9 @@ function messageOf(error: unknown, fallback: string): string {
 function createMessage(
   role: MessageRole,
   content: string,
-  extra?: Partial<Pick<Message, 'knowledge_points' | 'selected_tools' | 'streaming'>>,
+  extra?: Partial<
+    Pick<Message, 'knowledge_points' | 'selected_tools' | 'streaming' | 'fileIds'>
+  >,
 ): Message {
   messageSeq += 1
   return {
@@ -173,6 +175,53 @@ export const useNotebooksStore = defineStore('notebooks', () => {
   const files = computed(() => currentNotebook.value?.files ?? [])
   const hasMessages = computed<boolean>(() => messages.value.length > 0)
   const stageLabel = computed<string | null>(() => currentStage.value?.label ?? null)
+
+  /**
+   * 问答的检索范围：只记**没勾的**那几份，空集合就是全选。
+   *
+   * 与出题弹层同一个取法（`QuizGenerateDialog.vue` 的 `deselectedIds`）：默认全选
+   * 于是不需要初始化动作，晚到的文件也自动算上；反过来存「已选」，每次拉完详情都
+   * 得把当时的文件重抄一遍，容易抄漏。
+   */
+  const deselectedFileIds = ref<string[]>([])
+  /** 能进向量检索的资料只有课件（试卷不切块），选择器只列它们 */
+  const scopeCandidates = computed<NotebookFile[]>(() =>
+    files.value.filter((file) => file.category !== 'exam'),
+  )
+  /** 已勾选的课件 id（按笔记本里的原始顺序，勾选顺序不影响请求体） */
+  const scopedFileIds = computed<string[]>(() =>
+    scopeCandidates.value
+      .filter((file) => !deselectedFileIds.value.includes(file.file_id))
+      .map((file) => file.file_id),
+  )
+
+  function toggleScopedFile(fileId: string, selected: boolean): void {
+    const rest = deselectedFileIds.value.filter((id) => id !== fileId)
+    deselectedFileIds.value = selected ? rest : [...rest, fileId]
+  }
+
+  function selectAllScopedFiles(): void {
+    deselectedFileIds.value = []
+  }
+
+  function selectNoScopedFiles(): void {
+    deselectedFileIds.value = scopeCandidates.value.map((file) => file.file_id)
+  }
+
+  /**
+   * 要提交的 `file_ids`：全选与一份都不勾都返回 undefined（= 不限定）。
+   *
+   * 后端契约把「省略 / 空数组」定为「全部已启用资料」，所以同义就只留一种写法：
+   * 全选不传（走默认路径），一份都不勾按契约也是全部，同样不传——绝不发一个会被
+   * 读成「什么都不查」的空数组。部分选择才传，那才是真正的收窄。
+   */
+  function requestFileIds(): string[] | undefined {
+    const selected = scopedFileIds.value
+    if (selected.length === 0 || selected.length === scopeCandidates.value.length) {
+      return undefined
+    }
+    return selected
+  }
 
   let controller: AbortController | null = null
   let timer: ReturnType<typeof setInterval> | null = null
@@ -375,6 +424,8 @@ export const useNotebooksStore = defineStore('notebooks', () => {
       isLoading.value = false
       messages.value = []
       errorMessage.value = null
+      // 勾选是这本笔记本的事：换一本就回到全选，别把上一本的 id 带过去
+      deselectedFileIds.value = []
     }
     currentNotebookId.value = notebookId
     persistActiveNotebook(notebookId)
@@ -476,6 +527,7 @@ export const useNotebooksStore = defineStore('notebooks', () => {
     currentNotebookId.value = null
     currentNotebook.value = null
     messages.value = []
+    deselectedFileIds.value = []
     persistActiveNotebook(null)
     resetStreamFlags()
     errorMessage.value = null
@@ -499,6 +551,11 @@ export const useNotebooksStore = defineStore('notebooks', () => {
     assistantId: string
     question: string
     regenerate?: boolean
+    /**
+     * 这一轮提交的检索范围（undefined = 全部）。普通发送取选择器当前状态，
+     * 重新生成取**上一条提问当时**记下的那份。
+     */
+    fileIds?: string[]
     /** 取消 / 失败时还原这条消息（重新生成用）；不传则按「发送」处理 */
     restore?: () => void
   }): Promise<void> {
@@ -541,6 +598,8 @@ export const useNotebooksStore = defineStore('notebooks', () => {
         learning_path: learningPath.value,
         // 只有重新生成才带这个字段，普通发送的请求体保持原样
         ...(run.regenerate ? { regenerate: true } : {}),
+        // 空数组与省略同义，所以没有范围时干脆不写这个键
+        ...(run.fileIds && run.fileIds.length > 0 ? { file_ids: run.fileIds } : {}),
         signal: controller.signal,
       }
 
@@ -668,10 +727,16 @@ export const useNotebooksStore = defineStore('notebooks', () => {
       return
     }
 
+    // 范围在这一刻定格并记在提问上：重新生成要沿用它，不能事后按选择器重算
+    const fileIds = requestFileIds()
     const assistantMessage = createMessage('assistant', '', { streaming: true })
-    messages.value = [...messages.value, createMessage('user', text), assistantMessage]
+    messages.value = [
+      ...messages.value,
+      createMessage('user', text, { fileIds }),
+      assistantMessage,
+    ]
 
-    await runStream({ assistantId: assistantMessage.id, question: text })
+    await runStream({ assistantId: assistantMessage.id, question: text, fileIds })
   }
 
   /**
@@ -680,6 +745,9 @@ export const useNotebooksStore = defineStore('notebooks', () => {
    * 不新增用户气泡：提问取最后一条用户消息，后端忽略请求里的 message、
    * 从库里重跑并原地替换末尾回答。取消 / 失败时把旧回答（正文、知识点、
    * 工具、来源、阶段）完整还原成调用前的样子。
+   *
+   * 检索范围沿用**那条提问当时**的范围（记在消息上），不读选择器的当前状态：
+   * 用户改完勾选再点「重新生成」，问的还是同一句话，凭什么换一批资料。
    */
   async function regenerate(): Promise<void> {
     if (!currentNotebookId.value || isLoading.value) {
@@ -689,11 +757,8 @@ export const useNotebooksStore = defineStore('notebooks', () => {
     if (!last || last.role !== 'assistant') {
       return
     }
-    const question = messages.value
-      .slice()
-      .reverse()
-      .find((message) => message.role === 'user')
-      ?.content.trim()
+    const lastUser = messages.value.slice().reverse().find((message) => message.role === 'user')
+    const question = lastUser?.content.trim()
     if (!question) {
       // 后端 message 仍是必填（min_length=1），没有提问就没法重跑
       return
@@ -724,6 +789,7 @@ export const useNotebooksStore = defineStore('notebooks', () => {
       assistantId: last.id,
       question,
       regenerate: true,
+      fileIds: lastUser?.fileIds,
       restore,
     })
   }
@@ -766,6 +832,13 @@ export const useNotebooksStore = defineStore('notebooks', () => {
     files,
     hasMessages,
     canRegenerate,
+    // 检索范围选择器（「只在这些资料里检索」）
+    scopeCandidates,
+    scopedFileIds,
+    toggleScopedFile,
+    selectAllScopedFiles,
+    selectNoScopedFiles,
+    requestFileIds,
     fetchNotebooks,
     createNotebook,
     fetchNotebook,
