@@ -635,8 +635,10 @@ class QuizSubmissionService:
                          ELSE 'material_quiz' END as quiz_type,
                     q.question,
                     q.difficulty,
-                    -- 这一列决定「给不给参考答案」：选择题永远给，其余只有判错才给
-                    q.quiz_type,
+                    -- 这一列决定「给不给参考答案」：选择题永远给，其余只有判错才给。
+                    -- 别名不能叫 quiz_type：上面那个 CASE 已经占了同一个名字（旧接口的
+                    -- 题型名），同名会让 mappings 取到后一个，把 `type` 变成 fill_blank。
+                    q.quiz_type AS quiz_kind,
                     h.is_correct,
                     h.judge_verdict,
                     h.user_answer,
@@ -769,7 +771,7 @@ class QuizSubmissionService:
                     # 判错时才回；判卷失败的行 `judge_verdict` 是 NULL，同样不回。
                     "correct_answer": (
                         row["correct_answer"]
-                        if reveals_answer(row["quiz_type"], row["judge_verdict"])
+                        if reveals_answer(row["quiz_kind"], row["judge_verdict"])
                         else None
                     ),
                     "time_spent_seconds": row["time_spent_seconds"],
