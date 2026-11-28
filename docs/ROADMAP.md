@@ -19,8 +19,10 @@
 | **Q 出题线（题目出去）** | ✅ Q1 完成（c1–c8） | **Q1** 出题重设（施工单 `docs/archive/spec-q1-quiz-redesign.md`）：c1 迁移 022 三列、c2 判分归一化、c3 **删掉难度**（不是降级）、c4 题型是「允许哪些」（按绝对 slot 轮转 + 不符降级）、c5 按节分题 + 试卷接资料（A6 真链路：8 节出 5 题落在 5 个不同节）；c6 重复题重问一次、c7 薄弱节（优先占配额 + 上限一半）、c8 产物质量（干扰项要求 / 解析作答后才给 / 选项可判性守卫）。施工单 `docs/archive/spec-q1-quiz-redesign.md` 待合并后移进 `docs/archive/`。**与 S 线并行**，接口见 `docs/interface-chunks-to-quiz.md` |
 | C² 自适应难度 | 🔁 已由 Q3 重新定向 | 难度选择已在 Q1 删除，C² 的旋钮不存在；目标（按用户表现调整出题）由 **Q3 错题驱动复习**承接 |
 | **Q 线剩余** | 🟡 Q0 ✅ / Q2 ✅ / **P1 ✅** / **P2 ✅** / Q3、Q4 排队 | **Q0** 判卷口径（`is_correct` 可空 + judge 三列 + 统计只算已判，迁移 024）；**Q2** 文件级知识点（懒提炼 + 缓存，迁移 025，57 页课件 5 段→24 条、441 页教材命中 9/9 有正文页）；**P1** 知识点升到笔记本级（迁移 026 建三张新表 + 搬数据，027 删两张旧表，`storage/models.py` 两个旧 ORM 类同批删除；**已完全收尾**：027 于 2026-11-27 在共享库连跑两次，第一次删 0 行的表、第二次 `dropped=[]`，新库 `create_all` 不再建旧表）；**P2** 试卷变题库（施工单 `docs/archive/spec-p2-exam-bank.md` v8，迁移 028：多模态切题 → `exam_questions` / 逐页 `exam_page_extractions`（含 questions jsonb）/ 闭集分类 `exam_classifications`；出题按文件分「按题 / 按页」两条路；真卷 eval 见 `docs/p2-exam-split-eval.md`）。**已知局限**：答案卷与真卷结构同构、没有身份闸门，会被切成题；个别页视觉返回空正文时整卷不落结论（`exam_layout` 留 NULL，下次再试）；**Q3** 错题驱动复习（答错题 → 题干向量 → 同节相近块 → 出题；连对 2 次移出）；**Q4** 简答 + 异步判卷 + 草稿。计划 `docs/plan-q-side.md` v3.2 |
+| **债务：028 的迁移测试会把 029 删的列加回来** | ⏳ 已知 | 全量跑一次 integration，共享库就回到「028 与 029 之间」的中间态；已在 028 用例末尾 `DROP COLUMN IF EXISTS` 还原，但根因是「迁移测试会重放历史迁移」，下次加迁移要留意 |
+| **债务：知识点清单每次打开都排一次分类任务** | ⏳ 待判断 | 早退是两条查询、很快，但面板被反复打开会一直 `create_task`；要不要加「本进程刚排过」的节流留给下一单 |
 | **环境债：VM 时钟漂移** | ⏳ 需在 guest 里修 | 共享库所在 Ubuntu 的 `.vmx` 原为 `tools.syncTime = "FALSE"`，VM 关机期间钟不走（实测落后宿主 37882 秒）；guest 里 open-vm-tools 未运行（`vmrun checkToolsState` 返回 unknown），改 `TRUE` 后不生效。修法：guest 里装/起 open-vm-tools，或跑一次 `ntpdate`。已改 `TRUE` 并备份 `.vmx.bak-timesync`。影响：所有「DB 钟 ↔ 宿主钟」混比的断言都会假红（`test_notebook_archive` 曾因此长期红，已改成比宿主钟） |
-| **S5 试卷退出出题** | 🟡 正在做 | 施工单 `docs/spec-s5-exam-out-of-quiz.md`（v2）。出题只剩课件一条路；试卷切成题后只挂到知识点当**参考题**（只读）。删 `past_exam` 出题路径 + 删 `quizzes` 两列（迁移 029）+ 补分类触发点（知识点详情懒触发） |
+| **S5 试卷退出出题** | ✅ 完成 | 施工单 `docs/archive/spec-s5-exam-out-of-quiz.md`（v2）。出题只剩课件一条路；试卷切成题后只挂到知识点当**参考题**（只读）。删 `past_exam` 出题路径 + 迁移 029 删两列 + 分类改「打开知识点清单懒触发」+ 存量脚本 `scripts/backfill_exam_bank.py` |
 | **已知缺陷：选节是确定性的** | ⏳ 待修（约 1 小时） | `_plan_section_quotas` 全仓无 `random`，等距取节 → **同一份资料、同样题量、同样历史，两次出题选的节完全相同**（实测两套 chapter 分布一致）。薄弱节（Q1 c7）的门槛 `attempted>=2` 在 3 题/8 节的套卡上不可达，救不了。建议改「未测节优先」：优先选还没出过题的节，再按等距补 |
 
 ### 试题集实现后仍待用户拍板
@@ -53,7 +55,7 @@
 - 浏览器用例：`quiz-history-verify`（13）、`quiz-sets-verify`（29，契约 mock）、`quiz-gen-materials-verify`（17）、`quiz-sets-real`（**真后端 + 真 LLM**，12）、`s2-page-images-verify`（4，契约 mock，页头「第 N 页 · 2 张图」）。
 - 真链路：UI 点生成 → **8.5s** 灰卡变完成卡 → 进详情页答题 → 统计更新；API `easy × 2` 12.1s 出 2/2。
 - 数据：迁移 020 已在共享库执行（8 套卡 / 24 道题全部拿到 `slot`，不变量 SQL 0 行），旧表旧列一行没删。
-- 下一步：**S5**（试卷退出出题链路，只做知识点的参考题，正在做）→ Q3 错题复习 → Q4 简答判卷
+- 下一步：**Q3 错题驱动复习**（含分配改造：按知识点分配 + 分层随机 + 未测优先）→ Q4 简答判卷
 
 ---
 

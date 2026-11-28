@@ -1,4 +1,4 @@
-"""S5 验收：试卷退出出题链路，只做知识点的参考题（`docs/spec-s5-exam-out-of-quiz.md` §10）。
+"""S5 验收：试卷退出出题链路，只做知识点的参考题（`docs/archive/spec-s5-exam-out-of-quiz.md` §10）。
 
 一条用例钉一条验收项，编号照抄施工单：
 

@@ -9,7 +9,7 @@
 | [PRODUCT.md](PRODUCT.md) | 产品定位与边界 |
 | [interface-chunks-to-quiz.md](interface-chunks-to-quiz.md) | **唯一的跨线契约**：S 线产出什么字段、Q 线读什么。改字段先改它 |
 
-正在进行的施工单也在顶层：`spec-*.md`（当前只有一份）。
+正在进行的施工单放顶层（`spec-*.md`）；当前**没有**进行中的施工单，Q3 还没写。
 
 ---
 
@@ -34,6 +34,7 @@ docs/
 | R 长任务兜底 | `spec-r1-outside-transaction` / `spec-r15-unified-model-calls` / `spec-r2-lease-reconcile` / `spec-r3-slot-idempotency` / `spec-r4-graceful-shutdown` / `plan-task-reliability` / `review-task-reliability` |
 | S 数据结构 | `spec-s1-structured-chunking` / `spec-s2-page-images` / `spec-s3-pdf-sections` / `plan-structure-chunking` |
 | Q 出题 | `spec-q1-quiz-redesign` / `spec-q2-file-knowledge-points` / `spec-p1-notebook-points` / `spec-p2-exam-bank` |
+| S5 试卷退出出题 | `spec-s5-exam-out-of-quiz`（v2）+ `s5-red-evidence`（15 条验收的红证据） |
 
 ## research/ —— 调研
 

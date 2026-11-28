@@ -1,6 +1,6 @@
 # S5 证据：15 条验收的红证据 + 两套测试的原始输出
 
-> 2026-11-28。分支 `s5-exam-out`。施工单：`docs/spec-s5-exam-out-of-quiz.md`。
+> 2026-11-28。分支 `s5-exam-out`。施工单：`docs/archive/spec-s5-exam-out-of-quiz.md`。
 > 库：共享 PostgreSQL（VM 已起）。模型、视觉、分类一律打桩，全程一条网络请求都不发。
 
 ## 1. 「每条先跑红」怎么验的
