@@ -157,8 +157,12 @@ def test_verdict_values_are_written_into_the_reason():
     assert "数值核对" in reason
 
 
-def test_equivalent_numeric_writing_keeps_both_values_readable():
-    """12.5 判对时也要留下两个值：这条正是「12.5 被写成十二点五」的事后证据。"""
+def test_equivalent_numeric_writing_keeps_the_values_out_of_the_reason():
+    """12.5 判对时两个值**不进**理由：那等于把参考答案念给学生（Q5b §2.3）。
+
+    判对只给评价，两个数值只进 `quiz_judge_done` 日志——事后排查靠日志，
+    展示靠理由，两件不同的事。
+    """
     is_correct, reason = judge_verdict_to_result(
         JudgeVerdict(
             verdict="correct",
@@ -170,7 +174,9 @@ def test_equivalent_numeric_writing_keeps_both_values_readable():
         )
     )
     assert is_correct is True
-    assert "十二点五" in reason and "12.5" in reason
+    assert reason == "同一个值的另一种写法"
+    assert "数值核对" not in reason
+    assert "十二点五" not in reason and "12.5" not in reason
 
 
 def test_reason_without_values_has_no_numeric_line():
@@ -450,7 +456,8 @@ async def test_equivalent_numeric_writing_is_correct(db, monkeypatch, answer):
     """验收 #5：参考 `12.5`，答「十二点五」/「25/2」/`12.5` 都算对。
 
     模型是打桩的；这条钉的是「同一个数值的不同写法进判卷后，链路按 correct 落库」
-    以及两个中间值留在理由里。真正的判据在 prompt（见上面那几条纯函数用例）。
+    以及**判对时不给数值行**（Q5b §2.3：给了就等于念出参考答案）。真正的判据在
+    prompt（见上面那几条纯函数用例）。
     """
     seed = await _seed(db)
     quiz_id = await _add_quiz(
@@ -471,8 +478,8 @@ async def test_equivalent_numeric_writing_is_correct(db, monkeypatch, answer):
 
         assert result["is_correct"] is True
         reason = result["judge_reason"] or ""
-        assert answer in reason and _REFERENCE_NUMERIC in reason
-        assert "数值核对" in reason
+        assert "数值核对" not in reason
+        assert f"作答 {answer}" not in reason
     finally:
         await cleanup_user(db, seed["user"])
 
@@ -529,7 +536,8 @@ async def test_long_decimal_rounding_is_accepted_but_not_loose(db, monkeypatch):
         )
         rounded = await _submit(db, seed, quiz_id, "19.8")
         assert rounded["is_correct"] is True
-        assert "19.8" in (rounded["judge_reason"] or "")
+        # 判对时那个数不进理由（它就是参考答案的近似值）
+        assert "19.8" not in (rounded["judge_reason"] or "")
 
         _use(
             monkeypatch,

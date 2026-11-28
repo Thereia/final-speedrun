@@ -20,9 +20,10 @@
 这些**全部是 `_JUDGE_PROMPT_TEMPLATE` 里的文字**。代码里没有一行判数值：一旦写成
 代码，就要为每种题型各写一套规则，而模型本来就能处理「意思对了但写法不同」。
 
-排查用的旁证反过来要落库：模型给的 `user_value` / `reference_value` 会被
-`judge_verdict_to_result` 拼进 `judge_reason`（`数值核对：作答 13 / 参考答案 12.5`），
-这样「12.5 被判成对」这类事事后查得到。
+排查用的旁证反过来要落库：模型给的 `user_value` / `reference_value` 进
+`quiz_judge_done` 日志；判错时还会被 `judge_verdict_to_result` 拼进 `judge_reason`
+（`数值核对：作答 13 / 参考答案 12.5`），这样「12.5 被判成错」这类事事后查得到。
+判对 / partial 时**不拼**：那两档不给参考答案，一行「数值核对」等于把它念出来。
 
 ## 这个模块**不碰数据库**
 
@@ -102,6 +103,11 @@ _JUDGE_PROMPT_TEMPLATE = """你是阅卷老师。下面是一道{quiz_type_label
 6. 只说「对的」「不会」「同上」「上面说过了」这类空话、没有实质内容 → incorrect
 7. 三档怎么用：方向对、说到点子上 → correct；只覆盖了一部分实质要点 → partial；方向错、概念错、数值不对、空话 → incorrect
 
+reason 怎么写（按 verdict 分三档，学生在界面上只看得到这段文字）：
+- correct：评价式。肯定他答对了哪一点，一句即可；不复述题干，不给出参考答案原文
+- partial：评价式。先说答对了什么，再具体说缺哪条要点（把 missing 里的要点写进去）；不给出参考答案原文
+- incorrect：答案式。先给正确结论（把【参考答案】里的答案写出来），再说他错在哪
+
 【几个例子】
 - 学生答案：「产生式右部两个候选中，FIRST 集有交集」→ correct（覆盖「公共左因子」要点）
 - 学生答案：「不会」/「对的」/「上面说过了」→ incorrect（无实质内容）
@@ -114,7 +120,7 @@ _JUDGE_PROMPT_TEMPLATE = """你是阅卷老师。下面是一道{quiz_type_label
  "reference_value":"参考答案里的那个数值，原样抄；这道题不涉及数值时给 null",
  "covered":["命中的要点"],
  "missing":["没命中的要点"],
- "reason":"一句话说明判定理由（给学生看的）"}}
+ "reason":"按上面三档的写法，给学生看的那段话"}}
 """
 
 # 数值旁证在理由里的前缀：排查时按这个词 grep 得到「判的是哪两个数」。
@@ -251,26 +257,27 @@ def judge_verdict_to_result(verdict: JudgeVerdict) -> tuple[bool, str]:
     - `incorrect` → `(False, 理由)`
 
     理由是给学生看的，所以 `partial` 那条必须带上**缺了哪几条**：只写「部分正确」
-    他不知道自己少答了什么。涉及数值时再缀一句「数值核对：作答 13 / 参考答案 12.5」
-    ——学生看得懂，排查「明明等价却被判错」时也只有这一行能对上。
+    他不知道自己少答了什么。
+
+    **「数值核对」那一行只在 `incorrect` 时拼**（施工单 §2.3）：判对 / partial 时
+    这句等于把参考答案念了一遍，与「判对不给答案」正面冲突。两个数值本身照旧进
+    `quiz_judge_done` 日志（`judge_answer`），排查「12.5 被判成错」不用翻库。
     """
     reason = verdict.reason.strip()
-    numeric = _numeric_line(verdict)
-
-    def _compose(main: str) -> str:
-        if numeric and main:
-            return f"{main}。{numeric}"
-        return numeric or main
 
     if verdict.verdict == VERDICT_CORRECT:
-        return True, _compose(reason or "要点全部命中")
+        return True, reason or "要点全部命中"
     if verdict.verdict == VERDICT_PARTIAL:
         hit = len(verdict.covered)
         total = hit + len(verdict.missing)
         missing = "、".join(verdict.missing) or "（模型没列出缺哪几条）"
         line = f"部分正确：命中 {hit}/{total} 条要点，缺：{missing}"
-        return False, _compose(f"{line}。{reason}" if reason else line)
-    return False, _compose(reason or "答得不对：参考答案里的要点没有命中")
+        return False, f"{line}。{reason}" if reason else line
+
+    # incorrect：答案式说明本来就该给正确结论，数值核对是它的一部分
+    main = reason or "答得不对：参考答案里的要点没有命中"
+    numeric = _numeric_line(verdict)
+    return False, f"{main}。{numeric}" if numeric else main
 
 
 async def judge_answer(
