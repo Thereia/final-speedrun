@@ -2,7 +2,7 @@
 
 > 这份文件是本项目的**唯一待办台账**。新会话接手前先读这里，不要凭记忆推断进度。
 > 当前能力与数字以 [STATUS.md](STATUS.md) 为准；本文只放“接下来做什么”和“为什么不做”。
-> 最后更新：2026-11-28（问答接资料范围：`file_ids` 贯通到检索与试卷名单）
+> 最后更新：2026-11-28（问答范围落库：迁移 031 加 `messages.file_ids`、删 `user_quiz_history.judge_confidence`）
 
 ---
 
@@ -15,7 +15,8 @@
 | B | 题目集功能 | ✅ 完成（2026-11-25） | 已升级为**试题集模型**：`quiz_sets` 唯一产物实体 + 合并后的 `quizzes` + 集中状态机 + 7 个接口 + 常驻轮询/启动扫描/自动重试一次 + 产物区四态套卡 + `/quiz-sets/:id` 做题页。真链路 8.5s 出题并完成答题 |
 | 出题接资料 | ✅ 完成（2026-11-26） | `file_ids` 勾选 + 五重校验；页码分层抽样；知识点落表（片段编号定位）；一题一点；预算 32000；降级不崩。真链路 40.5s 出 2/2、9 个知识点 |
 | **问答接资料** | ✅ 完成（2026-11-28） | `ChatRequest.file_ids` → `AgentState.file_ids` → 预检索 + 补搜 + `list_exam_files` 三处同一范围；省略/空数组折成 `None`（= 全部）；越权/停用/不存在**开流前 404**（不回显 id）；前端静态范围标签换成资料选择器（只列课件，全选/全不选/部分选）。验收 8 条见 `backend/tests/test_qa_file_scope.py`（13 条纯内存 + 3 条真库）与 `frontend/src/tests/chat-file-scope.test.ts`（10 条） |
-| **债务：重生成的范围跨刷新会丢** | ⏳ 已知（要迁移） | 范围记在前端那条提问上，`messages` 表没有 `file_ids` 列，所以刷新后「重新生成」退回「全部」。同一会话内是准确的。要跨刷新准确得给 `messages` 加 jsonb 列 + 迁移 + 历史接口回带，先不开 |
+| **问答范围落库** | ✅ 完成（2026-11-28，迁移 031） | 范围跟着那条提问进库：`messages.file_ids`（jsonb，可空，`NULL` = 全部，**老行不回填**）。写侧 `write_turn` 落提问行；重新生成不新增提问但把范围改成这一轮的。读侧 `GET …/messages` 回带，前端 `Message.fileIds` 从它来，**刷新后「重新生成」用库里那份**，不再退回「全部」。越权闸门没挪位置：历史回来的 `file_ids` 同样开流前校验，文件被移除后重跑 404。验收 8 条见 `backend/tests/test_message_file_scope.py`（8 条纯内存 + 4 条真库）与 `frontend/src/tests/chat-file-scope.test.ts`（13 条）；红→绿 `docs/msg-scope-red-evidence.md` |
+| **死字段 `judge_confidence`** | ✅ 删掉（2026-11-28，迁移 031） | 024 建的 `user_quiz_history.judge_confidence` 从没被读写过（用户口径：不做分数，只看对错）。031 `DROP COLUMN IF EXISTS` + `storage/models.py` 同一行删掉（否则 ORM 的 INSERT 会带上不存在的列）；`migrations/024_judge_status.py` 冻结不动。`judge_status` / `judge_reason` 一行没改 |
 | **R1–R5 长任务兜底** | 🟡 R1 ✅ / R1.5 ✅ / R2 ✅ / R3 ✅ / R4 ✅ | **R1** 外部调用出事务 + 调用边界（`UpstreamError` 503 / `DeadlineExceeded` 504）；**R2** 租约+认领+心跳+常驻收敛（`kill -9` 后 67 秒自动恢复）；**R1.5** 策略下沉进客户端（`deadline_at` 必填 + AST 白名单挡住绕过 SDK）；**R3** slot 唯一约束 + 计数改推导（已合并，迁移 020）；**R4** 优雅关停（取消按产物行数写终态 + `shield` 挡二次取消 + `shutdown()` 10 秒上限 + `dev.ps1` 15 秒进程级宽限）；**R5** 维护任务模板（并进 S3，不单独开）。方案 `docs/archive/plan-task-reliability.md` |
 | **S 结构线（数据进来）** | 🟡 S1 ✅ / S2 ✅ / S3 ✅ / S4 排队 | **S1** DOCX/Markdown/TXT 结构化切分（迁移 021，块 400/120/0 + 句末对齐，已合并）；**S2** 抽图挂页码（迁移 023 `page_images`，三路线 + 两过滤，831 页 → 652 张 / 14.84MB，源文件 15.3%，接口 `GET …/page-images`）；**S3** PDF 结构提取（`docs/archive/spec-s3-pdf-sections.md`）：结构树 → 书签 → 无 三档，节只给块贴标签、**切点一行不改**（30 份语料 1845 块逐块零差异），`structure_source` 落 `tree`（18 条）/ `toc`（1 条）/ `none`（11 条），PDF 的 `chunker_version` 写 3，老文件不回填；**S4** 老数据重切（原 R5 的维护模板并进来，选片条件 `pdf AND chunker_version<3 OR 非 pdf AND chunker_version<2`）。**PDF 结论**：业界也只做到「这是不是标题」，层级靠书签/编号/字号 |
 | **Q 出题线（题目出去）** | ✅ Q1 完成（c1–c8） | **Q1** 出题重设（施工单 `docs/archive/spec-q1-quiz-redesign.md`）：c1 迁移 022 三列、c2 判分归一化、c3 **删掉难度**（不是降级）、c4 题型是「允许哪些」（按绝对 slot 轮转 + 不符降级）、c5 按节分题 + 试卷接资料（A6 真链路：8 节出 5 题落在 5 个不同节）；c6 重复题重问一次、c7 薄弱节（优先占配额 + 上限一半）、c8 产物质量（干扰项要求 / 解析作答后才给 / 选项可判性守卫）。施工单 `docs/archive/spec-q1-quiz-redesign.md` 待合并后移进 `docs/archive/`。**与 S 线并行**，接口见 `docs/interface-chunks-to-quiz.md` |
@@ -29,7 +30,7 @@
 | **债务：028 的迁移测试会把 029 删的列加回来** | ⏳ 已知 | 全量跑一次 integration，共享库就回到「028 与 029 之间」的中间态；已在 028 用例末尾 `DROP COLUMN IF EXISTS` 还原，但根因是「迁移测试会重放历史迁移」，下次加迁移要留意 |
 | **债务：知识点清单每次打开都排一次分类任务** | ⏳ 待判断 | 早退是两条查询、很快，但面板被反复打开会一直 `create_task`；要不要加「本进程刚排过」的节流留给下一单 |
 | **环境债：VM 时钟漂移** | ⏳ 需在 guest 里修 | 共享库所在 Ubuntu 的 `.vmx` 原为 `tools.syncTime = "FALSE"`，VM 关机期间钟不走（实测落后宿主 37882 秒）；guest 里 open-vm-tools 未运行（`vmrun checkToolsState` 返回 unknown），改 `TRUE` 后不生效。修法：guest 里装/起 open-vm-tools，或跑一次 `ntpdate`。已改 `TRUE` 并备份 `.vmx.bak-timesync`。影响：所有「DB 钟 ↔ 宿主钟」混比的断言都会假红（`test_notebook_archive` 曾因此长期红，已改成比宿主钟） |
-| **问答按资料限定** | ✅ 完成 | `ChatRequest.file_ids` 贯通到 `AgentState`，预检索 / 补搜 / `list_exam_files` 三处同一范围；越权在 `prepare` 开流前 404；前端 `FileScopePicker` 替掉静态标签。**缺口**：刷新后历史消息带不回范围，重新生成会退回「全部」（要迁移） |
+| **问答按资料限定** | ✅ 完成 | `ChatRequest.file_ids` 贯通到 `AgentState`，预检索 / 补搜 / `list_exam_files` 三处同一范围；越权在 `prepare` 开流前 404；前端 `FileScopePicker` 替掉静态标签。**范围落库见上一节「问答范围落库」**（迁移 031，刷新后不再退回「全部」） |
 | **Q4 简答 + 判卷** | ✅ 完成 | 施工单 `docs/archive/spec-q4-short-answer.md`（v2）。放行 `short_answer`、迁移 030 落 `quiz_type`、提交后**同步判卷**（两个短事务，模型调用在事务外）、`failed` 可 claim-first 重判、聚合处标「N 题未判」 |
 | **Q3 按知识点选点** | ✅ 完成 | 施工单 `docs/archive/spec-q3-point-selection.md`（v5）。选点单位从「节」换成「知识点」，**所有约束都是乘性因子、没有硬拦**：`weak × decay(套龄) × exposure(曝光) × topic × 0.25^点内 × 0.5^文件 × 0.5^节超2题`。删掉 9 个旧函数与 4 个常量，净减 257 行 |
 | **S5 试卷退出出题** | ✅ 完成 | 施工单 `docs/archive/spec-s5-exam-out-of-quiz.md`（v2）。出题只剩课件一条路；试卷切成题后只挂到知识点当**参考题**（只读）。删 `past_exam` 出题路径 + 迁移 029 删两列 + 分类改「打开知识点清单懒触发」+ 存量脚本 `scripts/backfill_exam_bank.py` |
