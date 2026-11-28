@@ -904,13 +904,14 @@ class QuizSetService:
 
             # 一次捞全这套的最后一次作答，再按 quiz_id 映射：逐题查就是 N+1
             latest = await _latest_attempts(session, row.id, user_id)
+            unjudged = await _unjudged_quizzes(session, row.id, user_id)
             points = await _knowledge_points(session, row.id, row.notebook_id)
 
         # 题数就是这份题目列表的长度：零额外查询，也就没有第二个口径
         data = _summary(row, len(quizzes))
         data["quizzes"] = [_quiz_item(quiz, latest.get(str(quiz.id))) for quiz in quizzes]
         # 统计是同一份题目列表的投影，不另发 SQL：两套口径迟早会互相打脸
-        data["stats"] = _set_stats(data["quizzes"])
+        data["stats"] = _set_stats(data["quizzes"], unjudged=unjudged)
         data["knowledge_points"] = points
         return data
 
@@ -1306,8 +1307,40 @@ async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:
     }
 
 
-def _set_stats(quizzes: list[dict]) -> dict:
-    """按套统计（前端详情页要的四个数），是 `_latest_attempts` 结果的投影。
+async def _unjudged_quizzes(session, set_id, user_id: str) -> int:
+    """这套有几题**最后一作答还没判出来**（`pending` / `failed`）。
+
+    与 `_latest_attempts` 刻意用两个不同的题目集合：那个只取已判的那条（统计口径），
+    这个取「按时间最新的那一条，不管判没判」（告警口径）。两件事不能合并——
+    把未判的行塞进 `latest_attempt` 会让「已做」凭空多一条、正确率变低；而不数它们
+    又会让界面在「5 答 3 失败」时只写「正确率 2/2」。
+
+    一条 DISTINCT ON 拿全套（一次最多 50 题），不按题循环。
+    """
+    return int(
+        (
+            await session.execute(
+                text(
+                    """
+                    SELECT count(*)
+                      FROM (
+                        SELECT DISTINCT ON (h.quiz_id) h.judge_status
+                          FROM user_quiz_history h
+                         WHERE h.set_id = :set_id AND h.user_id = :user_id
+                         ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
+                      ) latest
+                     WHERE latest.judge_status <> 'done'
+                    """
+                ),
+                {"set_id": set_id, "user_id": user_id},
+            )
+        ).scalar()
+        or 0
+    )
+
+
+def _set_stats(quizzes: list[dict], *, unjudged: int = 0) -> dict:
+    """按套统计（前端详情页要的几个数），是 `_latest_attempts` 结果的投影。
 
     「每题最后一次作答」的口径只有一处，就是 `_latest_attempts`；这里只是按题
     数一遍它的结果，自己不发 SQL。以前这里另写了一条同源的 DISTINCT ON，改一处
@@ -1317,9 +1350,13 @@ def _set_stats(quizzes: list[dict]) -> dict:
     - attempted：有 latest_attempt 的题数（按题去重，不是记录条数）
     - correct：latest_attempt 里 is_correct 为真的题数
     - accuracy：correct / attempted，一道没答时是 0.0
+    - unjudged：最后一次作答**判卷失败或还在判**的题数（Q4）
 
     `pending` / `failed` 的行在 `_latest_attempts` 里就被过滤掉了，所以这里看不到
     「已做但未判」的题，`latest["is_correct"]` 拿到的一定是真布尔，不用按 NULL 兜。
+
+    `unjudged` 是**给界面用的一根刺**：它不进分母（口径不变），但必须显示，否则
+    「答了 5 题、3 题判卷失败」会被读成「正确率 2/2 = 我全对」（施工单 §5）。
     """
     latests = [item["latest_attempt"] for item in quizzes]
     attempted = sum(1 for latest in latests if latest is not None)
@@ -1329,6 +1366,7 @@ def _set_stats(quizzes: list[dict]) -> dict:
         "attempted": attempted,
         "correct": correct,
         "accuracy": round(correct / attempted, 3) if attempted else 0.0,
+        "unjudged": unjudged,
     }
 
 

@@ -54,8 +54,16 @@ class SubmitAnswerRequest(BaseModel):
 
 
 class SubmitAnswerResponse(BaseModel):
-    """提交答案的响应。"""
-    is_correct: bool
+    """提交答案的响应。
+
+    `is_correct` **可空**（Q4）：简答题的判卷失败时它是 NULL——那是「还没判出对错」，
+    不是「答错了」。`judge_status` 说不清这一行现在是哪一种：`done`（有结论，选择/
+    填空与判成的简答）或 `failed`（判卷失败，可以点重判）。
+    """
+
+    is_correct: bool | None
+    judge_status: str
+    judge_reason: str | None = None
     correct_answer: str
     user_answer: str
     attempt_number: int
@@ -78,11 +86,18 @@ class QuizHistoryItem(BaseModel):
 
 
 class QuizHistorySummary(BaseModel):
-    """做题统计摘要。"""
+    """做题统计摘要。
+
+    `unjudged_quizzes`（Q4）：有几道题的最后一作答还没判出来。它们不在
+    `unique_quizzes` 里（统计只认 `judge_status='done'`），所以界面必须单独显示，
+    否则「正确率 100%」与实际答过的题数对不上，用户会以为自己在全对。
+    """
+
     total_attempts: int
     unique_quizzes: int
     total_correct: int
     overall_accuracy: float
+    unjudged_quizzes: int = 0
     by_difficulty: dict  # { easy, medium, hard }
 
 

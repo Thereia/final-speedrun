@@ -42,6 +42,7 @@ from pydantic import BaseModel
 from auth.dependencies import get_current_user
 from services.quiz_generation_service import quiz_generation_service
 from services.quiz_set_service import ensure_source_allowed, quiz_set_service
+from services.quiz_submission_service import quiz_submission_service
 from workers.quiz_generation_worker import schedule_generation
 
 logger = structlog.get_logger()
@@ -54,6 +55,7 @@ _ERROR_RESPONSES = {
     400: {"description": "参数越界、当前状态不允许、资料不合法或没有可出题的资料"},
     403: {"description": "笔记本不属于当前用户"},
     404: {"description": "笔记本或试题集不存在（含他人的试题集）"},
+    409: {"description": "当前状态不允许这个动作（例如重判一个已判完的作答）"},
 }
 
 
@@ -212,6 +214,18 @@ class QuizSetStats(BaseModel):
     attempted: int
     correct: int
     accuracy: float
+    # 有几题的最后一次作答**还没判出来**（判卷失败或还在判）。它们不进 attempted /
+    # correct 的分母（024 的口径），所以界面必须同时显示这个数：5 题里 3 题判卷
+    # 失败时，只写「正确率 2/2」会被读成「我答了 5 题全对」（施工单 §5）。
+    unjudged: int = 0
+
+
+class RegradeResponse(BaseModel):
+    """重判一道简答题的响应（与提交响应里判卷那几项同一个形状）。"""
+
+    is_correct: bool | None
+    judge_status: str
+    judge_reason: str | None = None
 
 
 class QuizSetDetail(QuizSetItem):
@@ -353,6 +367,33 @@ async def duplicate_quiz_set(
     做题历史各自独立。
     """
     return QuizSetItem(**await quiz_set_service.duplicate(set_id, current_user))
+
+
+@router.post(
+    "/{set_id}/quizzes/{quiz_id}/regrade",
+    response_model=RegradeResponse,
+    responses=_ERROR_RESPONSES,
+)
+async def regrade_quiz(
+    set_id: str,
+    quiz_id: str,
+    current_user: str = Depends(get_current_user),
+):
+    """重判一道简答题（施工单 §4.4）。
+
+    三个失败面各有各的状态码：
+
+    - 404：题目不在这一套里、或这题还没作答（没有可重判的记录）
+    - 409：已经判完了，或者**正有一个请求在判**（claim 没抢到）。这条路径**不调
+      模型**、立即返回，所以用户点两下不会买两次单
+    - 200：判出了结论；判不出来也是 200，响应里 `judge_status='failed'`，此时
+      `is_correct` 是 null（「没判出对错」不是「答错了」）
+
+    只有简答题走这个端点：选择/填空是当场文本比较判的，没有可重判的东西。
+    """
+    return RegradeResponse(
+        **await quiz_submission_service.regrade(set_id, quiz_id, current_user)
+    )
 
 
 @router.delete("/{set_id}", status_code=204, responses=_ERROR_RESPONSES)

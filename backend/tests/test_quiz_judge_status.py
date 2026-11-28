@@ -179,6 +179,9 @@ async def test_set_stats_count_only_judged_answers(db):
             "attempted": 2,
             "correct": 1,
             "accuracy": 0.5,
+            # Q4 加的一格：3 题里「等判卷的题」与「判过一次又来一次的题」的最后一次
+            # 作答都没判出来。它**不进分母**（attempted 仍是 2），只是必须显示出来。
+            "unjudged": 2,
         }
         assert by_question["等判卷的题"]["latest_attempt"] is None
         latest = by_question["判过一次又来一次的题"]["latest_attempt"]

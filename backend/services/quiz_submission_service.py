@@ -5,6 +5,15 @@
 题目只有一张表 `quizzes`，归属套卡 `quiz_sets`；做题历史写 `quiz_id` 与冗余的
 `set_id`（按套统计不用 JOIN）。旧的两个 FK 列还在库里（017 才删），新行不写它们。
 
+## 判卷（Q4）
+
+选择题 / 填空题不变：当场 `normalize_answer` 文本比较，`judge_status='done'`。
+简答题调模型（`services/quiz_judge_service.py`），判不出来就落 `failed`、可以重判。
+
+**模型调用必须在事务外**（施工单 §4.1b）：写成两个短事务 + 中间一段无事务的模型
+调用。10s 全程占一条连接 + 一个事务，并发一上来就吃光连接池。这个结构也让「以后改
+异步」变成一行改动：`await self._judge_and_store(...)` 换成 `create_task(...)`。
+
 ## 关键设计
 
 1. attempt_number 由后端自动计算（不由前端传入）
@@ -24,8 +33,18 @@ from datetime import datetime, timezone
 import structlog
 from sqlalchemy import text
 
-from exceptions import NotFoundException, ValidationError, PermissionException
+from exceptions import (
+    ConflictError,
+    NotFoundException,
+    ValidationError,
+    PermissionException,
+)
 from services.answer_text import normalize_answer
+from services.quiz_judge_service import (
+    JudgeUnavailable,
+    judge_short_answer,
+    judge_verdict_to_result,
+)
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet, UserQuizHistory
 
@@ -36,6 +55,20 @@ _LEGACY_TYPE_BY_SOURCE = {
     "material": "material_quiz",
     "past_exam": "past_exam_quiz",
 }
+
+# 需要模型判卷的题型。取值来自 `quizzes.quiz_type`（迁移 030），**不再猜 options**：
+# 填空与简答的 options 都是 NULL，猜不出来。
+SHORT_ANSWER = "short_answer"
+
+# 判卷失败时给学生看的那句话。落 `failed` 的行 `is_correct` 是 NULL，界面不能只说
+# 「答错了」——那会把「没判出来」记成「答错」，而正确率又不统计它。
+JUDGE_FAILED_REASON = "判卷失败，可点重判"
+
+# 判卷状态机（024）：提交时写 pending（简答）或 done（选择/填空），判完回填 done，
+# 判不出来落 failed。统计只认 done（`_latest_attempts` 与历史查询都这么过滤）。
+JUDGE_DONE = "done"
+JUDGE_PENDING = "pending"
+JUDGE_FAILED = "failed"
 
 
 class QuizSubmissionService:
@@ -65,7 +98,9 @@ class QuizSubmissionService:
 
         Returns:
             {
-                "is_correct": bool,
+                "is_correct": bool | None,   # None = 判卷失败（简答），可重判
+                "judge_status": "done" | "failed",
+                "judge_reason": str | None,  # 部分正确时带「命中 2/3 条要点，缺：…」
                 "correct_answer": str,
                 "user_answer": str,
                 "attempt_number": int,
@@ -87,6 +122,7 @@ class QuizSubmissionService:
         if quiz_type not in _LEGACY_TYPE_BY_SOURCE.values():
             raise ValidationError(f"无效的题目类型：{quiz_type}")
 
+        # ---- 事务 1：落一行作答、让客户端能立刻读到（简答是 pending）-----------
         async with self._session() as session:
             quiz = await session.get(Quiz, self._parse_uuid(quiz_id, "题目不存在"))
             if quiz is None:
@@ -116,61 +152,265 @@ class QuizSubmissionService:
                 )
             ).scalar() + 1
 
-            # 判断答案对错：两侧走同一个归一化（剥选项前缀 / 全角转半角 / 去空白标点 /
-            # casefold）。改成文本全等时，prompt 示例教的 `options: ["A) …"]` +
-            # 裸 correct_answer 会让「选中正确选项」被判错——那是现在就能踩到的 bug。
-            # correct_answer 024 起可空（简答题可能没有标准答案串）：读侧兜空串，
-            # 不让 None.strip() 把整条提交打成 500。
+            # 判卷依据是**这一题实际出的题型**（`quizzes.quiz_type`，迁移 030），
+            # 不再猜 options：填空与简答的 options 都是 NULL。
+            needs_judge = quiz.quiz_type == SHORT_ANSWER
+
+            # correct_answer 024 起可空：读侧兜空串，不让 None.strip() 打成 500。
+            # 简答题的正解那一列装的是**要点式参考答案**，是判卷的输入，不做文本比较。
             correct_answer = (quiz.correct_answer or "").strip()
             user_answer_stripped = user_answer.strip()
-            is_correct = normalize_answer(user_answer_stripped) == normalize_answer(
-                correct_answer
+            # 选择/填空当场判：两侧走同一个归一化（剥选项前缀 / 全角转半角 / 去空白
+            # 标点 / casefold）。改成文本全等时，prompt 示例教的 `options: ["A) …"]` +
+            # 裸 correct_answer 会让「选中正确选项」被判错。
+            is_correct = (
+                None
+                if needs_judge
+                else normalize_answer(user_answer_stripped)
+                == normalize_answer(correct_answer)
+            )
+            judge_status = JUDGE_PENDING if needs_judge else JUDGE_DONE
+
+            row = UserQuizHistory(
+                quiz_id=quiz.id,
+                set_id=quiz_set.id,
+                user_id=user_id,
+                notebook_id=quiz_set.notebook_id,
+                user_answer=user_answer,
+                correct_answer=correct_answer,
+                is_correct=is_correct,
+                # 选择/填空当场就是 done；简答先 pending，判完在事务 2 回填
+                judge_status=judge_status,
+                time_spent_seconds=time_spent_seconds,
+                attempt_number=attempt_number,
+                created_at=datetime.now(timezone.utc),
+            )
+            session.add(row)
+            await session.commit()
+
+            history_id = row.id
+            judge_reason: str | None = None
+            quiz_payload = {
+                "id": str(quiz.id),
+                "type": _LEGACY_TYPE_BY_SOURCE.get(quiz_set.source, "material_quiz"),
+                "question": quiz.question,
+                "difficulty": quiz.difficulty,
+                "options": quiz.options,
+                # 提交响应直接带解析：答完才给不泄题，而错题讲解是学习产品最直接的
+                # 那点价值
+                "explanation": quiz.explanation,
+            }
+            question_text = quiz.question
+
+        logger.info(
+            "quiz_answer_submitted",
+            user_id=user_id,
+            quiz_id=quiz_payload["id"],
+            attempt_number=attempt_number,
+            is_correct=is_correct,
+            judge_status=judge_status,
+        )
+
+        # ---- 事务外：简答调模型（最长 10s，全程不持有连接/事务）----------------
+        if needs_judge:
+            judged = await self._judge_and_store(
+                history_id=history_id,
+                quiz_id=quiz_payload["id"],
+                question=question_text,
+                reference_answer=correct_answer,
+                user_answer=user_answer_stripped,
+            )
+            is_correct = judged["is_correct"]
+            judge_status = judged["judge_status"]
+            judge_reason = judged["judge_reason"]
+
+        return {
+            "is_correct": is_correct,
+            "judge_status": judge_status,
+            "judge_reason": judge_reason,
+            "correct_answer": correct_answer,
+            "user_answer": user_answer,
+            "attempt_number": attempt_number,
+            "quiz": quiz_payload,
+        }
+
+    async def _judge_and_store(
+        self,
+        *,
+        history_id: uuid.UUID,
+        quiz_id: str,
+        question: str,
+        reference_answer: str,
+        user_answer: str,
+    ) -> dict:
+        """判一道简答并把结论落库：模型调用在事务外，回写走**第二个短事务**。
+
+        两个失败面分开处理，别混：
+
+        - 判不出来（`JudgeUnavailable`）→ `judge_status='failed'`、`is_correct` 留
+          NULL。提交本身成功（200），用户看到「判卷失败，可点重判」。
+        - 回写失败（库挂了）→ 异常照抛。此时那一行还是 `pending`，读侧按「没答过」
+          处理（`_latest_attempts` 只认 done），不会显示一个假的「答错了」。
+
+        施工单 §4.1b 的契约 3：结果与完成标记在**同一个事务**里写，不存在
+        「is_correct 写了、状态还是 pending」的中间态。
+        """
+        try:
+            verdict = await judge_short_answer(
+                question=question,
+                reference_answer=reference_answer,
+                user_answer=user_answer,
+            )
+            is_correct, reason = judge_verdict_to_result(verdict)
+            status = JUDGE_DONE
+        except JudgeUnavailable as exc:
+            is_correct, reason, status = None, JUDGE_FAILED_REASON, JUDGE_FAILED
+            logger.warning(
+                "quiz_judge_failed",
+                quiz_id=quiz_id,
+                history_id=str(history_id),
+                error=str(exc),
             )
 
-            session.add(
-                UserQuizHistory(
-                    quiz_id=quiz.id,
-                    set_id=quiz_set.id,
-                    user_id=user_id,
-                    notebook_id=quiz_set.notebook_id,
-                    user_answer=user_answer,
-                    correct_answer=correct_answer,
-                    is_correct=is_correct,
-                    # 选择/填空是当场判的：这一行从来不会停留在未判态。Q4 的简答提交
-                    # 会显式写 'pending'，判完再回填 is_correct / judge_reason。
-                    judge_status="done",
-                    time_spent_seconds=time_spent_seconds,
-                    attempt_number=attempt_number,
-                    created_at=datetime.now(timezone.utc),
-                )
+        async with self._session() as session:
+            await session.execute(
+                text(
+                    """
+                    UPDATE user_quiz_history
+                       SET is_correct = :is_correct,
+                           judge_reason = :reason,
+                           judge_status = :status
+                     WHERE id = :id
+                       AND judge_status = 'pending'
+                    """
+                ),
+                {
+                    "id": history_id,
+                    "is_correct": is_correct,
+                    "reason": reason,
+                    "status": status,
+                },
             )
             await session.commit()
 
-            logger.info(
-                "quiz_answer_submitted",
-                user_id=user_id,
-                quiz_id=str(quiz.id),
-                set_id=str(quiz_set.id),
-                attempt_number=attempt_number,
-                is_correct=is_correct,
-            )
+        logger.info(
+            "quiz_judged",
+            quiz_id=quiz_id,
+            history_id=str(history_id),
+            judge_status=status,
+            is_correct=is_correct,
+        )
+        return {
+            "is_correct": is_correct,
+            "judge_status": status,
+            "judge_reason": reason,
+        }
 
-            return {
-                "is_correct": is_correct,
-                "correct_answer": correct_answer,
-                "user_answer": user_answer,
-                "attempt_number": attempt_number,
-                "quiz": {
-                    "id": str(quiz.id),
-                    "type": _LEGACY_TYPE_BY_SOURCE.get(quiz_set.source, "material_quiz"),
-                    "question": quiz.question,
-                    "difficulty": quiz.difficulty,
-                    "options": quiz.options,
-                    # 提交响应直接带解析：答完才给不泄题，而错题讲解是学习产品最直接的
-                    # 那点价值
-                    "explanation": quiz.explanation,
-                },
-            }
+    async def regrade(self, set_id: str, quiz_id: str, user_id: str) -> dict:
+        """重判一道简答题：**先 claim 再调模型**（施工单 §4.4）。
+
+        ```
+        ① UPDATE … SET judge_status='pending' WHERE id=:id AND judge_status='failed'
+           rowcount = 0 → 409「已判完或正在判」，**不调模型**
+        ② 拿到 claim 才调模型（10s）
+        ③ 第二事务回写结果
+        ```
+
+        反例（先调模型再改状态）的两个代价：两个并发重判**各调一次模型**（双倍钱，
+        而且两次结论可能不同、后写的赢）；409 也要等 10s 才回。
+
+        **claim 只认 `failed`，不认 `pending`**：`pending` 的含义是「已经有人认领、
+        正在判」。把 `pending` 也放进 claim 条件，两个并发请求会先后都拿到 claim
+        （第二个在行锁释放后重判条件仍成立），一人一次模型调用——那正是这条要防的。
+        代价：进程被 kill 在 ①③ 之间的行会停在 `pending`。读侧把它当「没答过」
+        （只认 done），用户重答一次就是一条新记录，不需要额外的解封入口。
+        """
+        parsed_quiz_id = self._parse_uuid(quiz_id, "题目不存在")
+
+        # ---- 读 + 归属校验（短事务，不加锁）-----------------------------------
+        async with self._session() as session:
+            quiz = await session.get(Quiz, parsed_quiz_id)
+            if quiz is None or str(quiz.set_id) != str(set_id):
+                raise NotFoundException(f"题目不存在：{quiz_id}")
+            quiz_set = await session.get(QuizSet, quiz.set_id)
+            if quiz_set is None or str(quiz_set.id) != str(set_id):
+                raise NotFoundException(f"题目不存在：{quiz_id}")
+            if quiz_set.user_id != user_id:
+                raise PermissionException(f"无权访问试题集 {set_id}")
+            if quiz.quiz_type != SHORT_ANSWER:
+                raise ConflictError("只有简答题需要重判：选择题与填空题是当场判的")
+
+            latest = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT id, judge_status
+                          FROM user_quiz_history
+                         WHERE user_id = :user_id AND quiz_id = :quiz_id
+                         ORDER BY created_at DESC, attempt_number DESC
+                         LIMIT 1
+                        """
+                    ),
+                    {"user_id": user_id, "quiz_id": quiz.id},
+                )
+            ).mappings().first()
+            if latest is None:
+                raise NotFoundException("这道题还没有作答记录，没有可重判的判卷")
+            if latest["judge_status"] == JUDGE_DONE:
+                raise ConflictError("这道题已经判完了，不能重判")
+            if latest["judge_status"] == JUDGE_PENDING:
+                # 先读一遍只是让这条路径**不写库**：真正防并发的是下面的 claim
+                raise ConflictError("正在判卷，稍后再试")
+
+            history_id = latest["id"]
+            question_text = quiz.question
+            reference_answer = (quiz.correct_answer or "").strip()
+
+            # 学生答案以**那条记录**为准（用户可能已经改过题目？题不可改，但仍以
+            # 记录为准：判卷的对象是那一次作答，不是当前题目）
+            user_answer = (
+                await session.execute(
+                    text("SELECT user_answer FROM user_quiz_history WHERE id = :id"),
+                    {"id": history_id},
+                )
+            ).scalar() or ""
+
+        # ---- claim：单语句原子 CAS（第二条短事务）-----------------------------
+        claimed = await self._claim_for_regrade(history_id)
+        if not claimed:
+            raise ConflictError("已判完或正在判卷，不能重判")
+
+        # ---- 事务外判卷 + 第三段短事务回写（与提交同一条路径）-----------------
+        return await self._judge_and_store(
+            history_id=history_id,
+            quiz_id=str(quiz.id),
+            question=question_text,
+            reference_answer=reference_answer,
+            user_answer=user_answer,
+        )
+
+    async def _claim_for_regrade(self, history_id: uuid.UUID) -> bool:
+        """把一行 `failed` 抢成本次重判的 `pending`；抢不到返回 False。
+
+        拿到 True 的调用方独占这次判卷。并发下第二个请求会等在行锁上，锁一放开
+        `judge_status` 已经是 `pending`，`AND judge_status = 'failed'` 不再成立 →
+        0 行 → 调用方立即 409，不调模型。
+        """
+        async with self._session() as session:
+            result = await session.execute(
+                text(
+                    """
+                    UPDATE user_quiz_history
+                       SET judge_status = 'pending',
+                           judge_reason = NULL
+                     WHERE id = :id
+                       AND judge_status = 'failed'
+                    """
+                ),
+                {"id": history_id},
+            )
+            await session.commit()
+            return (result.rowcount or 0) > 0
 
     async def get_user_quiz_history(
         self,
@@ -237,15 +477,21 @@ class QuizSubmissionService:
             # 「已判」口径（024）拼进同一片段：`pending` / `failed` 的行既不是正确率的
             # 分子也不是分母——一次作答在判出结果之前没有「做对没做对」这件事。列表与
             # 分页 total 也走这一份，否则 total_attempts 会比列表长，前端按它翻页会翻空。
-            filter_sql = " AND h.judge_status = 'done'"
+            #
+            # 但「未判几题」是另一个问题，用**不带已判过滤**的 scope_sql 单独数（Q4）：
+            # 不数它，界面会在「答了 5 题、3 题判卷失败」时只写「正确率 2/2」，用户读成
+            # 「我全对」。两段筛选刻意分开写：往 filter_sql 里拼一个反条件会把它写坏。
+            scope_sql = ""
             params = {"user_id": user_id}
             if notebook_id:
-                filter_sql += " AND h.notebook_id = :notebook_id"
+                scope_sql += " AND h.notebook_id = :notebook_id"
                 params["notebook_id"] = uuid.UUID(notebook_id)
 
             if difficulty:
-                filter_sql += " AND q.difficulty = :difficulty"
+                scope_sql += " AND q.difficulty = :difficulty"
                 params["difficulty"] = difficulty
+
+            filter_sql = " AND h.judge_status = 'done'" + scope_sql
 
             # 所有查询都从 history 起手 JOIN quizzes / quiz_sets：
             # 题型与题目内容在合表之后只有这一个来源
@@ -337,6 +583,35 @@ class QuizSubmissionService:
                     "accuracy": round(correct / unique, 3) if unique > 0 else 0.0,
                 }
 
+            # 3b. 未判的题数（Q4）：只看**最后一作答**判没判出来，与分子分母无关。
+            #     它回答的是「还有几题没有结论」，界面必须显示，否则正确率会读成
+            #     「我全对」（施工单 §5）。
+            unjudged_quizzes = int(
+                (
+                    await session.execute(
+                        text(
+                            """
+                            SELECT count(*)
+                              FROM (
+                                SELECT DISTINCT ON (h.quiz_id) h.judge_status
+                                  FROM user_quiz_history h
+                                  JOIN quizzes q ON h.quiz_id = q.id
+                                  JOIN quiz_sets s ON q.set_id = s.id
+                                 WHERE h.user_id = :user_id
+                                """
+                            + scope_sql
+                            + """
+                                 ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
+                              ) latest
+                             WHERE latest.judge_status <> 'done'
+                            """
+                        ),
+                        params,
+                    )
+                ).scalar()
+                or 0
+            )
+
             # 4. 获取完整历史列表（所有尝试，按时间 DESC）
             base_query += " ORDER BY h.created_at DESC LIMIT :limit OFFSET :offset"
             params["limit"] = limit
@@ -370,6 +645,8 @@ class QuizSubmissionService:
                     "unique_quizzes": unique_quizzes,
                     "total_correct": total_correct,
                     "overall_accuracy": overall_accuracy,
+                    # 未判的题数：不在分子分母里，但要显示（见 3b 的注释）
+                    "unjudged_quizzes": unjudged_quizzes,
                     "by_difficulty": by_difficulty,
                 },
                 "history": history,

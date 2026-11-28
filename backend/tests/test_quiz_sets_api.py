@@ -245,12 +245,20 @@ async def test_detail_returns_quizzes_and_stats(no_worker, monkeypatch, tmp_path
                 }
                 # 作答前不给答案
                 assert all("correct_answer" not in quiz for quiz in body["quizzes"])
-                assert set(body["stats"]) == {"total", "attempted", "correct", "accuracy"}
+                assert set(body["stats"]) == {
+                    "total",
+                    "attempted",
+                    "correct",
+                    "accuracy",
+                    "unjudged",
+                }
                 assert body["stats"] == {
                     "total": 2,
                     "attempted": 0,
                     "correct": 0,
                     "accuracy": 0.0,
+                    # 一道没答，也就没有「未判」的题（Q4）
+                    "unjudged": 0,
                 }
                 # 没有按资料出题的卡没有知识点：返回空数组而不是缺字段
                 assert body["knowledge_points"] == []
@@ -376,6 +384,8 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
                     "attempted": 1,
                     "correct": 1,
                     "accuracy": 1.0,
+                    # 这一次作答判完了，没有未判的题（Q4 的那一格）
+                    "unjudged": 0,
                 }
         finally:
             await cleanup_user(db, user)
@@ -565,6 +575,8 @@ async def test_stats_is_projection_of_latest_attempts(no_worker, monkeypatch, tm
                     "attempted": 2,
                     "correct": 2,
                     "accuracy": 1.0,
+                    # 三条作答都判完了；未判那一格是 0，且不进分母
+                    "unjudged": 0,
                 }
 
                 # 同一响应里的题目：第 1 题认第三次，第 3 题没有作答

@@ -49,6 +49,18 @@ class BadRequestError(AppException):
         super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
 
+class ConflictError(AppException):
+    """409：请求本身合法，但**当前状态**不允许这个动作（例如重判一个已判完的行）。
+
+    与 400 的分界：400 是「这么传就不对」，409 是「传得对，但现在不行」。用户看到
+    的是「已判完或正在判卷」，刷新一下就能知道该不该点——把这种状态冲突报成 400 会让
+    前端把它当成参数错误，连重试入口都藏起来。
+    """
+
+    def __init__(self, detail: str = "当前状态不允许这个操作"):
+        super().__init__(status_code=status.HTTP_409_CONFLICT, detail=detail)
+
+
 class UpstreamError(AppException):
     """上游（LLM / embedding / 任何外部接口）调用失败：对用户就是 503。
 
