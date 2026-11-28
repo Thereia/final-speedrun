@@ -666,23 +666,30 @@ def _coerce_quiz_type(generated: dict, wanted: str) -> dict:
 
 
 def _options_fit_answer(options: list[str] | None, correct_answer: str) -> bool:
-    """选项里有没有「就是答案」的那一项（归一化后相等或互为子串）。
+    """选项里有没有「就是答案」的那一项：`normalize_answer` 之后**完全相等**。
 
-    判分归一化（§8）已经让前缀差异不影响判分，但「正确答案根本不在选项里」是另一种失败：
-    那时用户选哪个都错，只能靠这一层兜住。**最宽的判定**是互含：`原子的` 与
-    `属性值必须是原子的` 算匹配——判分归一化之后这两者确实会被判成不同答案，但作为
-    「这道选择题还能不能做」的判据，互含已经足够，收紧只会把可判的题降级掉。
+    这是「这道选择题还能不能做」的唯一判据。对不上就降级成填空题（调用点在
+    `generate_one` 的重试循环里：先定型、再判选项、最后落库）。
+
+    ## 为什么判据是「归一化后全等」，不是「互为子串」（Q5b §4.2）
+
+    互子串会放行这种题：`correct_answer = "原子的"`、选项里有 `"属性值必须是原子的"`。
+    看起来「选项里确实有答案」，但用户点中它时，判分拿 `normalize_answer` 比的是两个
+    不同的字符串，**点对了也判错**——一道必然判错的题比一道填空题糟得多。
+
+    收紧的代价只是这张卡少一道选择题（降级成填空，记 `quiz_options_mismatch`），
+    收益是每道留下的选择题都真的可判。
+
+    ## 为什么用判分那套归一化
+
+    判分对两侧用同一个 `normalize_answer`（剥行首选项前缀 / 全角转半角 / 去空白标点
+    / casefold）：`options: ["B. 20%"]` + 裸 `correct_answer: "20%"` 在判分眼里相等，
+    在这条判据里也必须相等，否则出题 prompt 教的正常写法会被自己降级掉。
     """
     answer = normalize_answer(correct_answer)
     if not answer:
         return False
-    for option in options or []:
-        normalized = normalize_answer(option)
-        if not normalized:
-            continue
-        if normalized == answer or normalized in answer or answer in normalized:
-            return True
-    return False
+    return any(normalize_answer(option) == answer for option in options or [])
 
 
 def _page_from_raw(value: object) -> int | None:
