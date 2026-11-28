@@ -587,20 +587,23 @@ def test_quiz_types_empty_is_400():
 
 
 @pytest.mark.unit
-def test_short_answer_is_400():
-    """C2：`short_answer` 枚举留位但用就 400（Q4 才做）。"""
-    from exceptions import BadRequestError
+def test_short_answer_is_allowed_since_q4():
+    """C2：`short_answer` 在 Q4 放行了（Q1 当时是 400「暂不支持简答题」）。
+
+    放行的代价是判卷要改模型判卷——那件事在 Q4 做完，所以这条判定删掉。
+    """
     from services.quiz_set_service import normalize_quiz_types
 
-    with pytest.raises(BadRequestError) as error:
-        normalize_quiz_types(["single_choice", "short_answer"])
-    assert "暂不支持简答题" in str(error.value)
+    assert normalize_quiz_types(["single_choice", "short_answer"]) == [
+        "single_choice",
+        "short_answer",
+    ]
 
 
 @requires_db
 @pytest.mark.asyncio
-async def test_quiz_types_400s_go_through_the_api(no_worker, monkeypatch, tmp_path):
-    """C2（接口这一层）：空列表与 `short_answer` 都是 400，并带明确文案。
+async def test_quiz_types_400_goes_through_the_api(no_worker, monkeypatch, tmp_path):
+    """C2（接口这一层）：空列表仍是 400 且带明确文案；简答不再 400。
 
     纯函数那条用例只能证明规则写对了；「400 而不是 422」靠的是**不在 Pydantic 里做业务
     判定**这一条结构决定，所以必须走一遍真接口。
@@ -633,13 +636,17 @@ async def test_quiz_types_400s_go_through_the_api(no_worker, monkeypatch, tmp_pa
                 assert empty.status_code == 400, empty.text
                 assert "至少选一种题型" in empty.text
 
-                reserved = await client.post(
+                short = await client.post(
                     "/api/quiz-sets",
                     json=_body(["single_choice", "short_answer"]),
                     headers=headers,
                 )
-                assert reserved.status_code == 400, reserved.text
-                assert "暂不支持简答题" in reserved.text
+                assert short.status_code == 201, short.text
+                assert await fetch_scalar(
+                    db,
+                    "SELECT quiz_types FROM quiz_sets WHERE id = :id",
+                    {"id": uuid.UUID(short.json()["id"])},
+                ) == ["single_choice", "short_answer"]
         finally:
             await cleanup_user(db, user)
 

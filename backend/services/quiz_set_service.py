@@ -99,23 +99,21 @@ _FILLABLE_STATUSES = (QUIZ_SET_PARTIAL, QUIZ_SET_FAILED, QUIZ_SET_INTERRUPTED)
 
 # 真正能生成的题型。**顺序就是轮转顺序**（`allowed[slot % len(allowed)]`）：同一张
 # 套卡重跑、补缺额时题型必须可复现，所以归一化时按这个顺序排，不按用户勾选顺序。
-QUIZ_TYPES = ("single_choice", "fill_blank")
+# 简答排最后：它每出一道就多一次判卷调用，只有用户勾了才该出现。
+QUIZ_TYPES = ("single_choice", "fill_blank", "short_answer")
 
-# 枚举留位、本单不启用（Q4 才做简答 + AI 判卷）。用就 400。
-QUIZ_TYPES_RESERVED = ("short_answer",)
-
-# 省略 `quiz_types` 时两种都允许：与改造前「模型自己挑」的产物类型集合一致，区别只
-# 在改造后是**可预期**的轮转（§6.6）。
-DEFAULT_QUIZ_TYPES = list(QUIZ_TYPES)
+# 省略 `quiz_types` 时默认允许的两种：与改造前「模型自己挑」的产物类型集合一致。
+# **刻意不等于 `list(QUIZ_TYPES)`**：Q4 放行简答，但不把它塞进默认——默认多一种
+# 题型就是「我没勾简答，卡里却有简答」，而且每道都要调一次模型判卷。
+DEFAULT_QUIZ_TYPES = ["single_choice", "fill_blank"]
 
 
 def normalize_quiz_types(values: Sequence[str] | None) -> list[str]:
     """请求里的题型 → 可落库的顺序（去重 + 按 `QUIZ_TYPES` 固定顺序）。
 
-    三条判定，缺一条就会让「勾了什么」与实际产物脱钩：
-    - 省略 / None → 两种都要（等于现状）
+    两条判定，缺一条就会让「勾了什么」与实际产物脱钩：
+    - 省略 / None → 选择 + 填空（Q4 之前只有这两种，默认不变）
     - 空列表 → 400「至少选一种题型」（一个都不勾就没有题型可出）
-    - 含 `short_answer` → 400「暂不支持简答题」
 
     未知值由 Pydantic 的枚举兜住（422），这里再判一次只是防御：本函数也被内部调用方用。
     """
@@ -124,8 +122,6 @@ def normalize_quiz_types(values: Sequence[str] | None) -> list[str]:
     picked = set(values)
     if not picked:
         raise BadRequestError("至少选一种题型")
-    if picked & set(QUIZ_TYPES_RESERVED):
-        raise BadRequestError("暂不支持简答题（判分链路要先改成模型判卷）")
     ordered = [quiz_type for quiz_type in QUIZ_TYPES if quiz_type in picked]
     if not ordered:
         raise BadRequestError("至少选一种题型")
@@ -807,8 +803,8 @@ class QuizSetService:
                 f"requested_count 需在 1–{MAX_REQUESTED_COUNT} 之间"
             )
         ensure_source_allowed(source)
-        # 题型校验在落库前（与原来的难度校验同一位置，§6.3）：空列表 / short_answer 是
-        # 业务判定，不该塞进 Pydantic 让它变成 422
+        # 题型校验在落库前（与原来的难度校验同一位置，§6.3）：空列表是业务判定，
+        # 不该塞进 Pydantic 让它变成 422。三个题型现在都放行，简答只是排在最后。
         allowed_types = normalize_quiz_types(quiz_types)
         cleaned_topic = (topic or "").strip()
         if len(cleaned_topic) > 200:

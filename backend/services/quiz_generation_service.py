@@ -173,7 +173,7 @@ _QUIZ_EXAMPLES = {
 
 # 允许生成的题型。顺序与 `services/quiz_set_service.QUIZ_TYPES` 一致（同一份语义只写
 # 一份名字）；这里再列一次是因为 prompt 渲染属于本文件，不该为一个常量反向依赖。
-QUIZ_TYPES = ("single_choice", "fill_blank")
+QUIZ_TYPES = ("single_choice", "fill_blank", "short_answer")
 
 # 知识点提炼 prompt（§3.2 的草稿 + 两条可选引导：出题方向、学生最近在学什么）。
 # 「必须出自片段、不许造词」是硬约束：纯关键词枚举会漏掉「讲了但没写进标题」的概念，

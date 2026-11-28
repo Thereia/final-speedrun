@@ -62,11 +62,8 @@ _ERROR_RESPONSES = {
 # =========================================================================
 
 # 真正能生成的题型。顺序决定轮转序列（`allowed[slot % len(allowed)]`），所以要固定、
-# 可复现——乱序等于同一张卡重跑时题型分布会变。
-QUIZ_TYPES = ("single_choice", "fill_blank")
-
-# 枚举留位、本单不启用：判分链路还是文本全等，简答要模型判卷（Q2，见 §16）。
-QUIZ_TYPES_RESERVED = ("short_answer",)
+# 可复现——乱序等于同一张卡重跑时题型分布会变。简答排在最后：只有用户勾了它才出现。
+QUIZ_TYPES = ("single_choice", "fill_blank", "short_answer")
 
 
 class CreateQuizSetRequest(BaseModel):
@@ -91,9 +88,9 @@ class CreateQuizSetRequest(BaseModel):
     # 可选方向（如「第 3 章 LR 分析」）：只影响「优先覆盖哪个知识点」
     topic: str | None = None
     # 这套**允许**哪些题型（多选题列的语义：勾了什么就会出现什么）。
-    # 省略/null = 两种都要（等于现状的可预期版）；空列表 → 400；含 short_answer → 400。
-    # `short_answer` 放进枚举而不是让 Pydantic 直接 422：OpenAPI 里就能看到「有这一项
-    # 但没启用」，错误信息也能是「Q2」而不是「字段非法」。业务判定在服务层（§6.3）。
+    # 省略/null = 选择 + 填空（Q4 只**放行**简答，不改默认：多一种题型就是每次判卷
+    # 一次模型调用，那该由用户勾出来）；空列表 → 400。
+    # 枚举里的三个值现在都能用：业务判定在服务层（§6.3），不在 Pydantic。
     quiz_types: list[Literal["single_choice", "fill_blank", "short_answer"]] | None = None
 
 
