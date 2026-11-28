@@ -24,7 +24,7 @@
 | **Q 线剩余** | 🟡 Q0 ✅ / Q2 ✅ / **P1 ✅** / **P2 ✅** / Q3 ✅ / Q4 ✅ | **Q0** 判卷口径（`is_correct` 可空 + judge 三列 + 统计只算已判，迁移 024）；**Q2** 文件级知识点（懒提炼 + 缓存，迁移 025，57 页课件 5 段→24 条、441 页教材命中 9/9 有正文页）；**P1** 知识点升到笔记本级（迁移 026 建三张新表 + 搬数据，027 删两张旧表，`storage/models.py` 两个旧 ORM 类同批删除；**已完全收尾**：027 于 2026-11-27 在共享库连跑两次，第一次删 0 行的表、第二次 `dropped=[]`，新库 `create_all` 不再建旧表）；**P2** 试卷变题库（施工单 `docs/archive/spec-p2-exam-bank.md` v8，迁移 028：多模态切题 → `exam_questions` / 逐页 `exam_page_extractions`（含 questions jsonb）/ 闭集分类 `exam_classifications`；出题按文件分「按题 / 按页」两条路；真卷 eval 见 `docs/p2-exam-split-eval.md`）。**已知局限**：答案卷与真卷结构同构、没有身份闸门，会被切成题；个别页视觉返回空正文时整卷不落结论（`exam_layout` 留 NULL，下次再试）；**Q3** 错题驱动复习（答错题 → 题干向量 → 同节相近块 → 出题；连对 2 次移出）；**Q4** 简答 + 判卷（同步，迁移 030），草稿与异步队列按施工单 §9 不做。计划 `docs/plan-q-side.md` v3.2 |
 | **债务：迁移测试会重放历史迁移** | ⏳ 已知（Q4 又踩一次） | `016` 在 `030` 之后不再可重复执行（它搬题时不带 `quiz_type`，撞 NOT NULL）。Q4 已让它先问列在不在、用同一「有没有 options」判据补值。下次加列还会踩，根因是「迁移测试把历史迁移当常规测试跑」 |
 | **已修：历史表「最后一次」徽标挂在最早一次上** | ✅ 2026-11-28 | `QuizHistoryTable.vue` 用 `idx === allAttempts.length - 1` 判断，而数组是新→旧排序，所以徽标一直挂在最早那次。改成 `idx === 0` |
-| **债务：判卷失败那一屏刷新后不可达** | ⏳ 已知 | 详情只回已判作答（024 口径），刷新后重回答题表单，「重判」按钮消失；用户重答一次即可。要常驻重判入口得改 `_latest_attempts` 的过滤 |
+| **债务：判卷失败那一屏刷新后不可达** | ✅ 已修（2026-11-28，Q5c） | 详情原来只回已判作答（024 口径），刷新后重回答题表单、「重判」按钮消失。Q5c 把 `_latest_attempts` 改成**两个投影**（卡片读「最后一次作答」任意状态、统计只读「最后一次已判」），`pending` / `failed` 现在都在 `latest_attempt` 里，还带后端算的 `stale`（滞留 60s 后可重判） |
 | **债务：降级路径变差一档** | ⏳ 已知 | 文件级提炼全失败时（扫描件/gave_up），DOCX 的所有片段同属一个 unit → 只提炼 2 个点 → 最多 4 题、卡片 partial。真链路要「选中的文件全部提炼失败」才踩到 |
 | **债务：同名点跨文件会合并** | ⏳ 设计如此 | 同一概念在两份资料里名字不同 → 变成两个点；名字相同 → 合成一个点，于是「每份文件都有题」可能被打翻（主证据块落在哪份文件由 uuid 排序决定） |
 | **债务：`_support_evidence` / `_plan_quiz_sources` 只服务降级路径** | ⏳ 保留 | 删掉就得连「按套抽样提炼」整段一起删（约 400 行 + 20 条用例），而那是 gave_up/扫描件唯一兜底 |
@@ -33,6 +33,7 @@
 | **环境债：VM 时钟漂移** | ⏳ 需在 guest 里修 | 共享库所在 Ubuntu 的 `.vmx` 原为 `tools.syncTime = "FALSE"`，VM 关机期间钟不走（实测落后宿主 37882 秒）；guest 里 open-vm-tools 未运行（`vmrun checkToolsState` 返回 unknown），改 `TRUE` 后不生效。修法：guest 里装/起 open-vm-tools，或跑一次 `ntpdate`。已改 `TRUE` 并备份 `.vmx.bak-timesync`。影响：所有「DB 钟 ↔ 宿主钟」混比的断言都会假红（`test_notebook_archive` 曾因此长期红，已改成比宿主钟） |
 | **问答按资料限定** | ✅ 完成 | `ChatRequest.file_ids` 贯通到 `AgentState`，预检索 / 补搜 / `list_exam_files` 三处同一范围；越权在 `prepare` 开流前 404；前端 `FileScopePicker` 替掉静态标签。**范围落库见上一节「问答范围落库」**（迁移 031，刷新后不再退回「全部」） |
 | **Q4 简答 + 判卷** | ✅ 完成 | 施工单 `docs/archive/spec-q4-short-answer.md`（v2）。放行 `short_answer`、迁移 030 落 `quiz_type`、提交后**同步判卷**（两个短事务，模型调用在事务外）、`failed` 可 claim-first 重判、聚合处标「N 题未判」 |
+| **Q5c 判卷异步化** | ✅ 完成（2026-11-28） | 施工单 `docs/spec-q5c-async-judge.md`（v2）。提交落 `pending` 就返回（几十毫秒），模型调用排进后台任务（`services/judge_scheduler.py`）；详情一次查询出**两个投影**（卡片 = 最后一次作答任意状态，统计 = 最后一次已判），统计口径不因「正在判」波动；`judging` / `unjudged` 两个计数分开；互斥物是进程内在途集合（CAS 对滞留 pending 是 no-op）；关停 `drain_judge_tasks()` 排在 `close_db()` 之前；前端三态面板 + 复用 `QUIZ_SET_POLL_INTERVAL_MS` 的轮询（停止条件含 `stale`）。验收 24 条：`backend/tests/test_q5c_async_judge.py`（18 条，含 #1–#17、#22）+ `frontend/src/tests/quiz-set-judge-pending.test.ts`（8 条 = #18–#21）+ 两套全量 + 浏览器用例 `e2e/quiz-set-judge-pending-verify.mjs` |
 | **Q3 按知识点选点** | ✅ 完成 | 施工单 `docs/archive/spec-q3-point-selection.md`（v5）。选点单位从「节」换成「知识点」，**所有约束都是乘性因子、没有硬拦**：`weak × decay(套龄) × exposure(曝光) × topic × 0.25^点内 × 0.5^文件 × 0.5^节超2题`。删掉 9 个旧函数与 4 个常量，净减 257 行 |
 | **S5 试卷退出出题** | ✅ 完成 | 施工单 `docs/archive/spec-s5-exam-out-of-quiz.md`（v2）。出题只剩课件一条路；试卷切成题后只挂到知识点当**参考题**（只读）。删 `past_exam` 出题路径 + 迁移 029 删两列 + 分类改「打开知识点清单懒触发」+ 存量脚本 `scripts/backfill_exam_bank.py` |
 | **已知缺陷：选节是确定性的** | ⏳ 待修（约 1 小时） | `_plan_section_quotas` 全仓无 `random`，等距取节 → **同一份资料、同样题量、同样历史，两次出题选的节完全相同**（实测两套 chapter 分布一致）。薄弱节（Q1 c7）的门槛 `attempted>=2` 在 3 题/8 节的套卡上不可达，救不了。建议改「未测节优先」：优先选还没出过题的节，再按等距补 |
@@ -73,7 +74,7 @@
 
 1. ~~填空与简答都交模型判~~ ✅ **已落地**（`needs_judge = quiz_type != single_choice`；选择题仍走文本比较）。参考要点只做参考，**方向对即可**（不要求逐条对齐），**小细节错只纠正不判错**
 2. ~~数值规则**交给模型**写进 prompt，不写代码校验~~ ✅ **已落地**；判卷输出带 `user_value` / `reference_value`，落进 `judge_reason`（「数值核对：作答 13 / 参考答案 12.5」）并进日志，便于排查「12.5 判成对」
-3. 填空/简答改**异步**判卷（提交显示「判卷中」，判完再显示；正确/小错给评价，错误给答案，同一份输出换称呼、不要两次调用）：**未开工**，现在是同步两短事务 + 事务外 10s
+3. ~~填空/简答改**异步**判卷（提交显示「判卷中」，判完再显示；正确/小错给评价，错误给答案，同一份输出换称呼、不要两次调用）~~ ✅ **已落地**（Q5c，施工单 `docs/spec-q5c-async-judge.md`）：提交几十毫秒返回 `pending`，后台任务判完写库，详情带 `pending` / `failed` / `stale`，前端三态面板 + 轮询换面板
 4. 选择题比**选项下标**（`option_index`）；生成时校验 `correct_answer ∈ options`，找不到就丢弃那道题，**不许 `options[0]` 兜底**：**未开工**，现在仍比归一化后的文本
 5. 参考要点内部生成但不提前展示给用户：**未开工**（现在是生成时就落 `correct_answer`，作答前不回给前端）
 
