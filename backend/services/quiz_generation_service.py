@@ -2,9 +2,10 @@
 
 ## 一次「按资料出题」的完整链（docs/quiz-gen-from-materials.md）
 
-1. **校验**：`validate_file_ids()` 在接口落库前跑，把越权/未启用/没向量/类别不符的
+1. **校验**：`validate_file_ids()` 在接口落库前跑，把越权/未启用/没向量/类型不符的
    文件挡在 400（§2.2）。它返回「这次真正要用的文件 id」，接口把它写进
-   `quiz_sets.source_file_ids`
+   `quiz_sets.source_file_ids`。**试卷不是出题来源**（S5）：它切成题之后挂到知识点上
+   当参考题，不参与生成
 2. **抽样**：`sample_chunks()` 一条 SQL 按页码分层取样（§3.1），PDF 覆盖 min..max
    页，DOCX 退回按 chunk_index 等距
 3. **提炼**：`prepare_quiz_sources()` 把样本交给模型提炼知识点（§3.2），落进
@@ -46,10 +47,9 @@ from datetime import datetime, timedelta, timezone
 
 import structlog
 from sqlalchemy import select, text
-from sqlalchemy.exc import IntegrityError
 
 from config import get_chat_client
-from domain import FILE_CATEGORY_EXAM, FILE_CATEGORY_MATERIAL
+from domain import FILE_CATEGORY_MATERIAL
 from exceptions import (
     BadRequestError,
     DeadlineExceeded,
@@ -59,7 +59,6 @@ from exceptions import (
     ValidationError,
 )
 from services.answer_text import normalize_answer, normalize_question
-from services.exam_split_service import EXAM_LAYOUT_BY_QUESTION, ExamSplitService
 from services.quiz_set_service import LeaseLost
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet, QuizSetKnowledgePoint
@@ -210,23 +209,6 @@ _SECTION_EXTRACTION_PROMPT_TEMPLATE = """你在帮老师根据课件出题。下
 3. fragment 是上面 [片段 N] 的编号，只能取 1 到 {fragment_count}，不要自己编
 4. 只返回 JSON，不要解释"""
 
-# 试卷的提炼模板：角色换成阅卷老师，问的是「这一页考的是什么」。chapter 固定「未标注」
-# （试卷没有章节），页码由服务端从片段行取，所以也不问 page。
-_EXAM_EXTRACTION_PROMPT_TEMPLATE = """你在帮学生根据往年试卷复习。下面是一份试卷的几页。
-{topic_hint}{session_hint}
-{excerpts}
-
-请以阅卷老师的视角，概括**每一页考的是什么**，返回 JSON：
-{{"knowledge_points": [
-  {{"fragment": 1, "point": "进程调度算法的比较"}}
-]}}
-
-约束：
-1. point 是一个考点短语（不超过 15 字），必须是这一页真的在考的内容
-2. 每个片段最多提炼 2 个考点；读不出考点就跳过它
-3. fragment 是上面 [片段 N] 的编号，只能取 1 到 {fragment_count}，不要自己编
-4. 只返回 JSON，不要解释"""
-
 # 一次出题调用的预算（秒）：真链路 40.5s 出 2 题（ROADMAP.md:16）⇒ 单题 ~20s，
 # 而 max_tokens=32000 是「思考 + 正文」共享，慢网关上的推理模型单次可能 90s+。
 # 不取 60：那会把慢网关上的正常调用判死。
@@ -326,11 +308,6 @@ _GREETINGS = frozenset(
     }
 )
 
-_SOURCE_CATEGORIES = {
-    "material": FILE_CATEGORY_MATERIAL,
-    "past_exam": FILE_CATEGORY_EXAM,
-}
-
 
 # ----------------------------------------------------------------------
 # 纯函数：证据形状 / prompt 渲染 / JSON 解析 / 知识点归一 / 轮流出题计划
@@ -343,10 +320,6 @@ def _evidence_items(evidence: list[dict] | None) -> list[dict]:
     契约是 ingestion.search() 的行：text / doc_title / page_number / file_id，
     抽样行还多一个 chunk_id。真实检索行里正文列叫 content，所以两个键都接；
     其余字段按原样取，缺就是 None。
-
-    `question_label` 是试卷按题出题时那一题的标签（「第 3 题（第 2 问）」）：它有两个
-    用处——prompt 的题材提示（`_render_topic_hint`）与 `quizzes.source_question_label`
-    的抄写。其它来源的片段没有这个键，取到 None 就是「不是按题出的」。
     """
     items: list[dict] = []
     for row in evidence or []:
@@ -357,7 +330,6 @@ def _evidence_items(evidence: list[dict] | None) -> list[dict]:
                 "page_number": row.get("page_number"),
                 "file_id": row.get("file_id"),
                 "chunk_id": row.get("chunk_id"),
-                "question_label": row.get("question_label"),
             }
         )
     return items
@@ -480,30 +452,15 @@ def _render_topic_hint(
     topic: str | None,
     knowledge_point: dict | None,
     items: list[dict],
-    source: str = "material",
 ) -> str:
     """开头那句「生成一道 … 的 ?? 题目」里的 ??。
 
-    优先级：按题出的试卷 → 按页出的试卷 → 知识点所在章节 → 调用方给的方向 →
-    「课件片段」（有片段没知识点，即降级路径）→ 兜底的「数据库系统」（凭常识出题）。
+    优先级：知识点所在章节 → 调用方给的方向 →「课件片段」（有片段没知识点，即降级
+    路径）→ 兜底的「数据库系统」（凭常识出题）。
 
     有片段时绝不能落回「数据库系统」：真实链路上就是这样给编译原理的课件出了一道
     「关系数据库中主键约束」的题。
     """
-    # 试卷先判，且**按路径分支**（P2 §6.3）：按题出题时引用是「第 3 题（第 2 问）」，
-    # 按页出题还是「第 N 页」。两条路都落不到下面那支（试卷没有 chapter）。
-    if source == "past_exam":
-        label = next(
-            (item["question_label"] for item in items if item.get("question_label")),
-            None,
-        )
-        if label:
-            return f"试卷{label}"
-        page = next(
-            (item["page_number"] for item in items if item["page_number"] is not None),
-            None,
-        )
-        return f"试卷第 {page} 页" if page is not None else "这套试卷"
     if knowledge_point:
         chapter = (knowledge_point.get("chapter") or "").strip()
         return chapter if chapter and chapter != "未标注" else "课件"
@@ -521,18 +478,16 @@ def _render_quiz_prompt(
     knowledge_point: dict | None = None,
     avoid_questions: list[str] | None = None,
     quiz_type: str = "single_choice",
-    source: str = "material",
     blocked_question: str | None = None,
 ) -> str:
     """渲染出题 prompt。纯函数：同样的入参永远得到同一段文字。
 
-    `quiz_type` 决定要求段与示例块（§6.7）；`source` 只影响开头那句题材提示
-    （试卷写成「这套试卷 / 试卷第 N 页」，不落回「数据库系统」）。
+    `quiz_type` 决定要求段与示例块（§6.7）。
     """
     items = _evidence_items(evidence)
     requirement = _QUIZ_REQUIREMENTS.get(quiz_type, _QUIZ_CHOICE_REQUIREMENTS)
     return _QUIZ_PROMPT_TEMPLATE.format(
-        topic_hint=_render_topic_hint(topic, knowledge_point, items, source),
+        topic_hint=_render_topic_hint(topic, knowledge_point, items),
         knowledge_point_block=_render_knowledge_point_block(knowledge_point),
         evidence_block=_render_evidence_block(items),
         blocked_block=_render_blocked_block(blocked_question),
@@ -557,12 +512,11 @@ def _render_extraction_prompt(
     session_context: str | None = None,
     mode: str = "material",
 ) -> str:
-    """渲染知识点提炼 prompt（§3.2 的草稿 + 方向/上下文引导 + 三种模式）。
+    """渲染知识点提炼 prompt（§3.2 的草稿 + 方向/上下文引导 + 两种模式）。
 
     `mode` 只换模板与片段抬头，不改流程：
     - `material`：按页码分层的退回路径，chapter 由模型给（今天它给得像样）
     - `section`：按节分题路径，节路径由服务端填（模型不用猜 chapter）
-    - `exam`：试卷，角色是阅卷老师，问「这一页考的是什么」
     """
     excerpts = []
     for number, chunk in enumerate(chunks, start=1):
@@ -589,8 +543,6 @@ def _render_extraction_prompt(
     template = _EXTRACTION_PROMPT_TEMPLATE
     if mode == "section":
         template = _SECTION_EXTRACTION_PROMPT_TEMPLATE
-    elif mode == "exam":
-        template = _EXAM_EXTRACTION_PROMPT_TEMPLATE
     return template.format(
         topic_hint=topic_hint,
         session_hint=session_hint,
@@ -703,20 +655,6 @@ def _page_from_raw(value: object) -> int | None:
         return None
 
 
-def question_label(number: int, sub_number: int) -> str:
-    """试卷的题 → 引用文案「第 3 题（第 2 问）」（P2 §3.6）。
-
-    这不是展示层的小事：`quizzes.exam_question_id` 是 `ON DELETE SET NULL`，重切删旧题
-    之后那个指针就没了。标签在写题行时**抄下来**，所以「引用第 3 题」不会变成「（未知）」
-    ——与 `source_pages` / `source_chunk_ids` 拷贝而不是 join 是同一个理由。
-
-    长度上限 20（列宽）：`第 12 题（第 12 问）` 是 15 个字。
-    """
-    if sub_number:
-        return f"第 {number} 题（第 {sub_number} 问）"
-    return f"第 {number} 题"
-
-
 def _normalize_points(
     payload: dict,
     chunks: list[dict],
@@ -735,8 +673,7 @@ def _normalize_points(
     - `point` / `chapter` 按列宽截断，空 point 丢掉
     - 同**一个单元**（节 / 页）最多 2 个（§3.2 的硬约束），同 (文件, 短语) 去重
     - `mode` 决定 `chapter` 与 `section_idx` 从哪来：`section` 用片段的
-      `heading_path`（不信模型给的章节名），`exam` 固定「未标注」且 `section_idx`
-      留 NULL（页级薄弱点留给 Q3，不拿 page 冒充节）
+      `heading_path`（不信模型给的章节名）
     """
     by_fragment = {
         number: chunk for number, chunk in enumerate(chunks, start=1)
@@ -780,9 +717,6 @@ def _normalize_points(
             chapter = (chunk.get("heading_path") or "").strip() or "未标注"
             page = chunk.get("page_number")
             section_idx = section_idx if section_idx is not None else None
-        elif mode == "exam":
-            chapter = "未标注"
-            section_idx = None
         else:
             chapter = str(raw.get("chapter") or "").strip() or "未标注"
             section_idx = None
@@ -868,18 +802,18 @@ def _plan_quiz_sources(
 
 
 def _unit_key(unit: dict) -> tuple[str, int | None]:
-    """单元（节 / 试卷页）的身份：`(文件 id, 节号或页号)`。
+    """单元（节 / 页）的身份：`(文件 id, 节号或页号)`。
 
     这一对就是全部聚合的键：`_section_usage`（这张卡已经在哪些节出过题）、
     `_weak_sections`（答题历史按节聚合）、以及知识点落库时的 `section_idx`。
 
     两种单元的字段名不同（`section_idx` / `page_number`），这里收口一次：往上层传的
-    永远是这一对，不再各处判断「这是件课件还是试卷」。
+    永远是这一对。
     """
     if unit.get("section_idx") is not None:
         return (str(unit["file_id"]), int(unit["section_idx"]))
     # 两种形状都要认：chunk 行叫 `page_number`，知识点行（`_load_points`）叫 `page`。
-    # 只认前者的话，试卷的知识点会全落到「第 0 页」这个键上，配额永远找不到自己的点
+    # 只认前者的话，没有节的知识点会全落到「第 0 页」这个键上，配额永远找不到自己的点
     page = unit.get("page_number")
     if page is None:
         page = unit.get("page")
@@ -887,7 +821,7 @@ def _unit_key(unit: dict) -> tuple[str, int | None]:
 
 
 def _point_band(point: dict) -> tuple[str, int | None]:
-    """知识点属于哪个单元：有 `section_idx` 按节，否则按页（试卷就是这么归的）。
+    """知识点属于哪个单元：有 `section_idx` 按节，否则按页。
 
     与 `_unit_key` 必须给出同一对值，否则「按节分题」会静默漏掉整节（知识点算到了
     另一个键上，配额找不到自己的点，只能少出题）。
@@ -932,7 +866,7 @@ def _plan_section_quotas(
     used_sections: dict[tuple[str, int | None], int] | None = None,
     weak_sections: dict[tuple[str, int | None], dict] | None = None,
 ) -> list[dict]:
-    """把「要出几题」摊到节（或试卷页）上；返回 `[{unit…, quota}]`，`sum(quota) <= count`。
+    """把「要出几题」摊到节（或页）上；返回 `[{unit…, quota}]`，`sum(quota) <= count`。
 
     三条规则按优先级串起来（§2.2 + §7.4）：
 
@@ -1208,12 +1142,6 @@ class QuizGenerationService:
         from services.file_points_service import STATUS_OK as FILE_POINTS_OK
 
         self._file_points = FilePointsService(session_factory=session_factory)
-        # 试卷切题：只用来「出题兜底时补切」与读布局（懒切限量在服务自己里）
-        self._exam_split = ExamSplitService(session_factory=session_factory)
-        # 闭集分类：按题出题前把「这卷的题」对齐「这本笔记本的点」（P2 §5）
-        from services.exam_classify_service import ExamClassifyService
-
-        self._exam_classify = ExamClassifyService(session_factory=session_factory)
         # `ensure_file_points` 的「可用」只有一个读法（`status == "ok"`）。存成实例
         # 属性而不是每次拿字符串比：这个字符串在服务层是常量，在这条链路上出现两次
         # 以上，抄错一次就是「永远拿不到清单」的静默降级。
@@ -1293,19 +1221,18 @@ class QuizGenerationService:
         *,
         notebook_id: str,
         user_id: str,
-        source: str,
         file_ids: list[str] | None,
     ) -> list[str] | None:
         """校验并解析「这次出题用哪几份文件」（§2.2）。
 
         每个 file_id 必须同时满足：属于该笔记本、笔记本是当前用户的、`is_enabled`、
-        `category` 与来源相符；课件还要求 `chunks.embedding` 至少有一行非空（没向量化
-        的课件出不了题）。任何一个不满足 → 400，只报个数不回显 id（否则接口就成了
-        「这个 id 存不存在」的探测面）。
+        `category='material'`、`chunks.embedding` 至少有一行非空（没向量化的课件出不了
+        题）。任何一个不满足 → 400，只报个数不回显 id（否则接口就成了「这个 id 存不
+        存在」的探测面）。
 
-        **向量那一条只对课件生效**：试卷/作业按页存原文、不切块也不向量化
-        （`chunk_count` 恒为 0 是既有设计），拿 embedding 去卡试卷等于让试卷出题
-        永远 400。前端也按这条分支决定「哪些文件置灰」。
+        **试卷不是出题来源**（S5）：它切成题之后挂到知识点上当参考题，不参与生成。
+        所以这里固定按 `category='material'` 筛，勾进来的试卷天然落进 `invalid`——
+        界面只列课件，这一条是防老前端与直调接口的兜底。
 
         Returns:
             这次真正要用的文件 id 列表；None 表示不按资料出题
@@ -1315,14 +1242,6 @@ class QuizGenerationService:
             PermissionException: 笔记本不是当前用户的
             BadRequestError: 文件不合法，或没有可出题的课件
         """
-        if source not in _SOURCE_CATEGORIES:
-            raise BadRequestError(f"无效的来源：{source}")
-
-        category = _SOURCE_CATEGORIES[source]
-        # 向量是课件特有的前置条件：试卷按页存原文、不向量化（§2.1 两条完全不同的
-        # 流程），拿 embedding 去卡试卷等于让试卷出题永远 400。
-        need_embedding = source == "material"
-
         async with self._session() as session:
             nid = self._parse_uuid(notebook_id, "笔记本不存在")
             notebook = await session.get(Notebook, nid)
@@ -1335,27 +1254,25 @@ class QuizGenerationService:
                 session,
                 notebook_id=nid,
                 user_id=user_id,
-                category=category,
-                need_embedding=need_embedding,
+                category=FILE_CATEGORY_MATERIAL,
+                need_embedding=True,
             )
 
         # 去重但保持用户给的顺序：抽样与落库都按这个顺序，行为可复现
         wanted = list(dict.fromkeys(str(file_id) for file_id in (file_ids or [])))
 
         if not wanted:
-            if source == "material" and not allowed:
+            if not allowed:
                 raise BadRequestError("这个笔记本没有可出题的课件")
-            # 缺省 = 该笔记本、该来源下全部可用文件。试卷没有可用的就是 None：
-            # 试卷流程还没接知识点（§7 读卷→仿写留到以后），不因为「没试卷」把
-            # 已经有 201 行为的调用方变成 400。
-            return allowed or None
+            return allowed
 
         allowed_set = set(allowed)
         invalid = [file_id for file_id in wanted if file_id not in allowed_set]
         if invalid:
             # 只报个数、不回显 id：回显等于给了一个「这个 id 存不存在」的探测面
             raise BadRequestError(
-                f"有 {len(invalid)} 份资料不能用来出题（未启用、没有向量或类型不符）"
+                f"有 {len(invalid)} 份资料不能用来出题"
+                "（未启用、没有向量，或试卷不能作为出题来源）"
             )
 
         return wanted
@@ -1591,67 +1508,14 @@ class QuizGenerationService:
             ).mappings().all()
         return [dict(row) for row in rows]
 
-    async def sample_exam_pages(
-        self, *, notebook_id: str, user_id: str, file_ids: list[str]
-    ) -> list[dict]:
-        """试卷的「单元」是**页**（§4.2）：一页一行，取原文当证据。
-
-        `f.category = 'exam'` 写死在 SQL 里、不从参数来：漏了它就会把课件块当试卷页，
-        而参数是调用方传的，写死是唯一不靠自觉的写法。
-
-        不向量化、不检索：出题**没有 query**，要的是「每一页都覆盖到」，而检索会把
-        相似页挤在一起，与配额的「分散」正好相反。
-        """
-        if not file_ids:
-            return []
-        sql = """
-            SELECT DISTINCT ON (c.file_id, c.page_number)
-                   c.id                    AS chunk_id,
-                   c.file_id               AS file_id,
-                   c.page_number           AS page_number,
-                   c.chunk_index           AS chunk_index,
-                   c.content               AS content,
-                   COALESCE(nf.display_name, f.original_filename) AS doc_title
-              FROM chunks c
-              JOIN files f ON f.id = c.file_id
-              JOIN notebook_files nf
-                ON nf.file_id = c.file_id AND nf.notebook_id = :notebook_id
-              JOIN notebooks n ON n.id = nf.notebook_id AND n.user_id = :user_id
-             WHERE nf.is_enabled
-               AND f.user_id = :user_id
-               AND f.category = 'exam'
-               AND c.file_id = ANY(CAST(:file_ids AS uuid[]))
-             ORDER BY c.file_id, c.page_number NULLS FIRST, c.chunk_index
-        """
-        async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(sql),
-                    {
-                        "notebook_id": uuid.UUID(str(notebook_id)),
-                        "user_id": user_id,
-                        "file_ids": list(file_ids),
-                    },
-                )
-            ).mappings().all()
-        order = {str(file_id): index for index, file_id in enumerate(file_ids)}
-        chunks = [dict(row) for row in rows]
-        chunks.sort(
-            key=lambda chunk: (
-                order.get(str(chunk["file_id"]), 0),
-                (chunk["page_number"] is None, chunk["page_number"] or 0),
-            )
-        )
-        return chunks
-
     async def _section_usage(self, set_id: str) -> dict[tuple[str, int | None], int]:
         """这张套卡在每个单元（节 / 页）上**已经**出了几题（§2.2 的 `_section_usage`）。
 
         补缺额时要接着上次排：到达 `MAX_QUIZZES_PER_SECTION` 的节不再入选，只出过 1 题
         的节仍有资格。没有这一步，第二次跑又把前 N 节填满，后面的节永远没题。
 
-        试卷的知识点 `section_idx` 是 NULL，这里**顺手按页**也数一份：否则试卷补缺额
-        时一张纸都算「没用过」，同一页会反复出题。
+        按 `(file_id, section_idx, page)` 三列分组而不是只按节：DOCX 与无结构的 PDF
+        的 `section_idx` 是 NULL，只按节分组会让整份资料挤成一行。
         """
         try:
             sid = uuid.UUID(str(set_id))
@@ -1770,7 +1634,6 @@ class QuizGenerationService:
         file_ids: list[str],
         count: int,
         topic: str | None = None,
-        source: str = "material",
         deadline_at: float | None = None,
     ) -> dict:
         """一套卡开跑前的资料上下文：选题单位 → 知识点 → 出题计划。
@@ -1793,7 +1656,6 @@ class QuizGenerationService:
           不会爆。
         - 没有节：退回改造前的「抽样 → 提炼 → 轮流分配」，一条语句都不改（终态路径，
           不是临时兼容：PDF 在 S3 之前全是 NULL）。
-        - `source=past_exam`：单元是**页**（§4.2），配额与结构路径共用同一个函数。
 
         知识点提炼失败（模型把预算全花在思考上、回不了 JSON、或一个概念都没提炼
         出来）**不抛异常**：降级成「按片段直接出题」，题目没有知识点指向，用户至少
@@ -1818,34 +1680,20 @@ class QuizGenerationService:
             notebook_id=notebook_id,
             file_ids=file_ids,
             deadline_at=budget,
-            source=source,
         )
 
-        if source == "past_exam":
-            return await self._prepare_from_exams(
+        sections = await self.list_sections(file_ids=file_ids)
+        if sections:
+            return await self._prepare_from_units(
                 set_id=set_id,
                 notebook_id=notebook_id,
                 user_id=user_id,
                 file_ids=file_ids,
+                units=sections,
                 count=count,
                 topic=topic,
-                source=source,
-                deadline_at=budget,
+                mode="section",
             )
-        else:
-            sections = await self.list_sections(file_ids=file_ids)
-            if sections:
-                return await self._prepare_from_units(
-                    set_id=set_id,
-                    notebook_id=notebook_id,
-                    user_id=user_id,
-                    file_ids=file_ids,
-                    units=sections,
-                    count=count,
-                    topic=topic,
-                    mode="section",
-                    source=source,
-                )
         return await self._prepare_from_samples(
             set_id=set_id,
             notebook_id=notebook_id,
@@ -1856,162 +1704,6 @@ class QuizGenerationService:
             mode="material",
         )
 
-    # ------------------------------------------------------------------
-    # 试卷：按题 / 按页两条路径，各出 sources 再拼（P2 §6.1）
-    # ------------------------------------------------------------------
-
-    async def _prepare_from_exams(
-        self,
-        *,
-        set_id: str,
-        notebook_id: str,
-        user_id: str,
-        file_ids: list[str],
-        count: int,
-        topic: str | None,
-        source: str,
-        deadline_at: float,
-    ) -> dict:
-        """试卷出题：先补切未切的卷，再**按文件**分派到题目路径 / 页路径。
-
-        为什么要分派而不是全走一条路：切得出题的卷应该按题出（引用是「第 3 题」），
-        切不动的卷只能按页（引用退到页码）。同一套题里两份卷可能各走一条路，所以两边
-        各出一份 sources，按可用单元数的比例分配名额，拼起来截到 `count`。
-
-        名额的算法有一处有意的不对称：题目路径没填满的名额**回流**给页路径。比例只是
-        起点，最终要的是「凑够 count 道」，而回流不会让任何一边超配。
-        """
-        # ① 懒切：每次最多 2 份未切的卷，用剩余预算的一半（§4.1）
-        await self._exam_split.ensure_split_for_quiz(
-            file_ids=file_ids, deadline_at=deadline_at
-        )
-        layouts = await self._exam_layouts(file_ids)
-        by_question = [
-            file_id
-            for file_id in file_ids
-            if layouts.get(str(file_id)) == EXAM_LAYOUT_BY_QUESTION
-        ]
-        by_page = [file_id for file_id in file_ids if file_id not in by_question]
-
-        sources: list[dict] = []
-        notes: list[str] = []
-
-        page_units: list[dict] = []
-        if by_page:
-            page_units = await self._exam_units(
-                notebook_id=notebook_id, user_id=user_id, file_ids=by_page
-            )
-
-        if by_question:
-            # ② 闭集分类（P2 §5）：这道题考的是这本笔记本里的哪个**已有点**。放在这里
-            # 是唯一知道「哪些卷按题出」的地方；两个指纹都一致时它零调用返回
-            await self._exam_classify.ensure_classified(
-                notebook_id=notebook_id,
-                file_ids=by_question,
-                deadline_at=deadline_at,
-            )
-            count_q = await self._question_share(
-                by_question, page_units=len(page_units), count=count
-            )
-            prepared = await self._prepare_from_questions(
-                set_id=set_id,
-                notebook_id=notebook_id,
-                file_ids=by_question,
-                count=count_q,
-            )
-            sources.extend(prepared["sources"])
-            if prepared.get("note"):
-                notes.append(prepared["note"])
-
-        if by_question and not sources:
-            # 按题路径一道也出不来（笔记本里没有可对上的点、或对上的题都出过了）：
-            # 把这批卷**当页用**，再走一遍页路径（施工单 §6.5 的兜底）。这是
-            # 「按题产不出东西」的兜底，不是 `by_page` 文件的处理——那条路在上面
-            # 已经算好了自己的 `page_units`；这里把全部文件重算一遍，页路径拿到的
-            # 就是「所有勾选的卷」，两份卷混选时也不会漏掉任何一份的页。
-            by_page = list(file_ids)
-            page_units = await self._exam_units(
-                notebook_id=notebook_id, user_id=user_id, file_ids=by_page
-            )
-
-        if page_units:
-            # 题目路径没填满的名额回流给页路径（每边至少 1 由上面的分配保证）
-            count_p = max(count - len(sources), 0)
-            if count_p:
-                prepared = await self._prepare_from_units(
-                    set_id=set_id,
-                    notebook_id=notebook_id,
-                    user_id=user_id,
-                    file_ids=by_page,
-                    units=page_units,
-                    count=count_p,
-                    topic=topic,
-                    mode="exam",
-                    source=source,
-                )
-                sources.extend(prepared["sources"])
-                if prepared.get("note"):
-                    notes.append(prepared["note"])
-
-        if not sources:
-            # 两边都没出到东西：说不出「为什么」就是一句最差的结果
-            notes.append("这份试卷既切不出题、也没有可出题的页")
-
-        return {
-            "sources": sources[:count],
-            "note": "；".join(dict.fromkeys(notes)) or None,
-        }
-
-    async def _question_share(
-        self, file_ids: list[str], *, page_units: int, count: int
-    ) -> int:
-        """题目路径分几道：按两边可用单元数比例，每边至少 1（§6.1）。
-
-        可用单元数在题目侧是「这卷有多少道题」——比「有多少个有证据的点」更稳：
-        分类还没跑的时候那个数是 0，会让「按题出题」永远拿不到名额。
-        """
-        if count <= 1 or page_units <= 0:
-            return count
-        questions = await self._question_count(file_ids)
-        if questions <= 0:
-            return 1
-        share = round(count * questions / (questions + page_units))
-        # 每边至少 1，且不能把另一边的名额吃光
-        return min(max(share, 1), count - 1)
-
-    async def _question_count(self, file_ids: list[str]) -> int:
-        if not file_ids:
-            return 0
-        async with self._session() as session:
-            return int(
-                (
-                    await session.execute(
-                        text(
-                            "SELECT count(*) FROM exam_questions "
-                            "WHERE file_id = ANY(CAST(:file_ids AS uuid[]))"
-                        ),
-                        {"file_ids": list(file_ids)},
-                    )
-                ).scalar()
-                or 0
-            )
-
-    async def _exam_layouts(self, file_ids: list[str]) -> dict[str, str | None]:
-        """这批文件的切题布局（不在库里的文件不会出现在结果里）。"""
-        if not file_ids:
-            return {}
-        async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT id::text AS file_id, exam_layout FROM files "
-                        "WHERE id = ANY(CAST(:file_ids AS uuid[]))"
-                    ),
-                    {"file_ids": list(file_ids)},
-                )
-            ).mappings().all()
-        return {row["file_id"]: row["exam_layout"] for row in rows}
-
     async def _seed_file_points(
         self,
         *,
@@ -2019,7 +1711,6 @@ class QuizGenerationService:
         notebook_id: str,
         file_ids: list[str],
         deadline_at: float,
-        source: str,
     ) -> None:
         """把选中文件的**笔记本级清单**复制进这张套卡的知识点表（P1 §3.3）。
 
@@ -2039,15 +1730,11 @@ class QuizGenerationService:
         另一份文件的节会被下游 `_prepare_from_units` 的 `missing` 判成「没提炼过」，
         于是重复提炼或退回抽样——而它明明已经提炼过了。
 
-        为什么只对 `source="material"` 做：试卷的单元是**页**，它的知识点语义是
-        「这一页考的是什么」（`mode="exam"` 那条 prompt），而文件级清单按批提炼、会把
-        页语义压平；Q1 的 E1/E2 钉的就是页级考点。试卷照旧走按页抽样提炼。
-
         「拿不到」的四种情况都只记一条 `file_points_unavailable` 并原样放过——
         下游自然退回按套抽样，本套题照出。**不在这里降级出题**：那会把「哪几个单元
         缺知识点」这份判断复制到这里，与 `_prepare_from_units` 的 `missing` 打架。
         """
-        if source != "material" or not file_ids:
+        if not file_ids:
             return
 
         results = await asyncio.gather(
@@ -2128,12 +1815,10 @@ class QuizGenerationService:
         count: int,
         topic: str | None,
         mode: str,
-        source: str,
     ) -> dict:
-        """按节（或按页）出题：配额 → 只取入选单元的证据 → 只补缺的知识点 → 排题。
+        """按节出题：配额 → 只取入选单元的证据 → 只补缺的知识点 → 排题。
 
-        薄弱节只在**节**这条路上参与（`mode == "section"`）：试卷的页级薄弱点留给 Q3，
-        而拿 `page` 偷偷当 `section_idx` 是两个语义（§7.5）。
+        薄弱节只在**节**这条路上参与（`mode == "section"`）。
         """
         used_sections = await self._section_usage(set_id)
         weak_sections: dict[tuple[str, int], dict] = {}
@@ -2157,12 +1842,7 @@ class QuizGenerationService:
         )
 
         # 证据只取入选单元的：整份资料的片段全塞进来，prompt 会爆，也与「这几节」无关
-        if mode == "exam":
-            chunks = [
-                dict(unit) for unit in units if _unit_key(unit) in {_unit_key(u) for u in quotas}
-            ]
-        else:
-            chunks = await self.sample_section_chunks(quotas)
+        chunks = await self.sample_section_chunks(quotas)
         if not chunks:
             raise ValidationError("勾选的资料里没有可用的片段（可能还没切块）")
 
@@ -2229,326 +1909,6 @@ class QuizGenerationService:
             ],
             "note": None,
         }
-
-    # ------------------------------------------------------------------
-    # 2.6 按题出题（P2 §6.2）：卷子切得出题时走这条，不再按页提炼考点
-    # ------------------------------------------------------------------
-
-    async def _prepare_from_questions(
-        self,
-        *,
-        set_id: str,
-        notebook_id: str,
-        file_ids: list[str],
-        count: int,
-    ) -> dict:
-        """按题出题：把笔记本里的点搬进套卡，筛「有试卷证据」的点，一点一题。
-
-        与按页那条路的区别不只是粒度：**这条路不提炼任何知识点、不调模型**（除了后面
-        真正的出题调用）。试卷不再自己造点——它对齐的是课件提炼出来的那一套（§0）。
-
-        Returns:
-            `{"sources": [...], "note": ...}`，每个 source 除知识点与证据外还带
-            `exam_question_id` / `source_question_label`（要一路传到 quizzes 行上）。
-        """
-        await self._seed_points_from_material(
-            set_id=set_id, notebook_id=notebook_id
-        )
-        points = await self._load_points(set_id)
-        by_point = await self._questions_by_point(
-            notebook_id=notebook_id, file_ids=file_ids
-        )
-        # ④ 规划内去重**必须用内存集合**：整个计划在 prepare 里一次算完，`quizzes` 行是
-        # 之后一道一道插的，规划期内 `NOT EXISTS (SELECT 1 FROM quizzes …)` 永远为真，
-        # 同一道题会被出两次（§6.2）
-        seen = await self._used_exam_questions(set_id)
-
-        matched = [
-            point
-            for point in points
-            if str(point.get("point_id") or "") in by_point
-        ]
-        # 「这个点有题」不够，还要「这个点还有**没用过**的题」。共用题（一道题挂几个
-        # 点，真链路里 FIRST/FOLLOW 就共享第 2 题）会让某个点的题全被出过、`used`
-        # 却仍是 0，于是 `_plan_quiz_sources` 把名额给它，循环里 `if not candidates:
-        # continue` 跳过又**不回填** —— 名额就这么空转（真链路：`{"planned": 0,
-        # "requested": 1, "points": 7}`，而库里还有 3 道没用过的题）。
-        eligible = [
-            point
-            for point in matched
-            if any(
-                question["id"] not in seen
-                for question in by_point[str(point["point_id"])]
-            )
-        ]
-        # 「对上了几道题」：证据行是这件事的唯一来源（`exam_classifications` 的
-        # `classified_count` 数的是同一批行），④ 的文案要用它，不能用本轮出了几道
-        matched_ids = {
-            question["id"]
-            for point in matched
-            for question in by_point[str(point["point_id"])]
-        }
-        if not eligible:
-            if matched:
-                # 对上了、但每一道都已经被这套出过：名额给谁都是空转
-                logger.warning(
-                    "quiz_exam_questions_exhausted",
-                    set_id=str(set_id),
-                    files=len(file_ids),
-                    points=len(matched),
-                    questions=len(matched_ids),
-                )
-                return {
-                    "sources": [],
-                    "note": f"试卷里对上的 {len(matched_ids)} 道题都已经出过了",
-                }
-            logger.warning(
-                "quiz_exam_questions_unclassified",
-                set_id=str(set_id),
-                files=len(file_ids),
-                points=len(points),
-            )
-            return {"sources": [], "note": "试卷的题还没对上笔记本里的知识点"}
-
-        used = await self._point_usage(set_id)
-        plan = _plan_quiz_sources(eligible, used, count)
-
-        sources: list[dict] = []
-        for point in plan:
-            candidates = [
-                question
-                for question in by_point.get(str(point.get("point_id") or ""), [])
-                if question["id"] not in seen
-            ]
-            if not candidates:
-                continue
-            question = candidates[0]
-            seen.add(question["id"])
-            sources.append(
-                {
-                    "knowledge_point": point,
-                    "evidence": [
-                        {
-                            "content": question["stem"],
-                            "page_number": question["page_from"],
-                            "file_id": question["file_id"],
-                            "doc_title": question["doc_title"],
-                            "chunk_id": None,
-                            "question_label": question["label"],
-                        }
-                    ],
-                    "exam_question_id": question["id"],
-                    "source_question_label": question["label"],
-                }
-            )
-
-        note = None
-        if len(sources) < count:
-            # 数字必须是**真实的分类结果**，不是本轮出了几道：拿后者冒充「对上了几道」
-            # 会写出一句与库相反的话（真链路：文案说「只有 0 道题对上」，而同一时刻
-            # `exam_classifications.classified_count=5`、套卡里已有 2 道带引用的题）。
-            total = await self._question_count(file_ids)
-            note = (
-                f"试卷 {total} 道题里 {len(matched_ids)} 道对上了知识点"
-                f"（每个知识点最多 {MAX_QUIZZES_PER_POINT} 题），本次只出 "
-                f"{len(sources)} 道"
-            )
-            logger.warning(
-                "quiz_exam_questions_shortfall",
-                set_id=str(set_id),
-                planned=len(sources),
-                requested=count,
-                points=len(eligible),
-                classified=len(matched_ids),
-                questions=total,
-            )
-        return {"sources": sources, "note": note}
-
-    async def _seed_points_from_material(
-        self, *, set_id: str, notebook_id: str
-    ) -> int:
-        """把笔记本级知识点**只读**搬进这张套卡的知识点表（P2 §6.4）。
-
-        为什么是「搬运」而不是放开 `_seed_file_points` 的 `source != "material"` 早退：
-        `ensure_file_points` 不看 category，放开后每份试卷会被按批提炼、写进**同一个**
-        笔记本池子——「试卷不造点」当场破，而且用卷子自己提炼的点给卷子的题分类，是
-        自己解释自己。
-
-        三条 SQL 细节都不能省：
-
-        - `ORDER BY p.id, c.chunk_index, c.id`：不然「取哪一行证据」是实现相关的，
-          每次跑可能挑到不同证据行，`page` / `section_idx` 就漂
-        - `chapter` 兜底 `未标注`：`quiz_set_knowledge_points.chapter` 是 NOT NULL，
-          无结构 PDF 的 `heading_path` 是 NULL，不兜底写套卡直接 500
-        - `f.category <> 'exam'` + `JOIN chunks`（INNER）：题目证据行的 `chunk_id` 是空，
-          两个条件各挡一层，同时把「卷子自己的证据」排除在外
-
-        Returns:
-            这次新搬进来几行（已经有的一行不动）。
-        """
-        existing = {
-            str(point["point_id"])
-            for point in await self._load_points(set_id)
-            if point.get("point_id")
-        }
-        async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT DISTINCT ON (p.id)
-                               p.id   AS point_id,
-                               p.name AS point,
-                               c.file_id,
-                               c.page_number,
-                               c.section_idx,
-                               COALESCE(NULLIF(btrim(c.heading_path), ''), '未标注')
-                                      AS heading_path
-                          FROM notebook_knowledge_points p
-                          JOIN knowledge_point_evidence e ON e.point_id = p.id
-                          JOIN chunks c ON c.id = e.chunk_id
-                          JOIN files f ON f.id = c.file_id AND f.category <> 'exam'
-                         WHERE p.notebook_id = :notebook_id
-                         ORDER BY p.id, c.chunk_index, c.id
-                        """
-                    ),
-                    {"notebook_id": uuid.UUID(str(notebook_id))},
-                )
-            ).mappings().all()
-
-        fresh = [
-            {
-                "file_id": str(row["file_id"]),
-                "page": row["page_number"],
-                "chapter": row["heading_path"],
-                "point": row["point"],
-                "section_idx": row["section_idx"],
-                "point_id": str(row["point_id"]),
-            }
-            for row in rows
-            if str(row["point_id"]) not in existing
-        ]
-        if not fresh:
-            return 0
-        await self._save_points(set_id, fresh)
-        logger.info(
-            "quiz_exam_points_copied", set_id=str(set_id), points=len(fresh)
-        )
-        return len(fresh)
-
-    async def _questions_by_point(
-        self, *, notebook_id: str, file_ids: list[str]
-    ) -> dict[str, list[dict]]:
-        """这批卷的题按「笔记本级知识点」分组（分类的结果就是这个映射）。
-
-        一道题可以挂多个点（§5.2 的 points 是数组），所以这里按 (题, 点) 展开再分组：
-        同一个点下面每道题只出现一次，题与点的对应关系由 `knowledge_point_evidence`
-        唯一决定。
-        """
-        if not file_ids:
-            return {}
-        async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT q.id::text          AS id,
-                               q.file_id::text     AS file_id,
-                               q.number            AS number,
-                               q.sub_number        AS sub_number,
-                               q.stem              AS stem,
-                               q.page_from         AS page_from,
-                               e.point_id::text    AS point_id,
-                               COALESCE(nf.display_name, f.original_filename)
-                                                   AS doc_title
-                          FROM exam_questions q
-                          JOIN files f ON f.id = q.file_id
-                          LEFT JOIN notebook_files nf
-                            ON nf.file_id = q.file_id
-                           AND nf.notebook_id = :notebook_id
-                          JOIN knowledge_point_evidence e ON e.exam_question_id = q.id
-                         WHERE q.file_id = ANY(CAST(:file_ids AS uuid[]))
-                         ORDER BY q.file_id, q.number, q.sub_number
-                        """
-                    ),
-                    {
-                        "notebook_id": uuid.UUID(str(notebook_id)),
-                        "file_ids": list(file_ids),
-                    },
-                )
-            ).mappings().all()
-
-        grouped: dict[str, list[dict]] = {}
-        seen: set[tuple[str, str]] = set()
-        for row in rows:
-            key = (row["point_id"], row["id"])
-            if key in seen:
-                continue
-            seen.add(key)
-            grouped.setdefault(row["point_id"], []).append(
-                {
-                    "id": row["id"],
-                    "file_id": row["file_id"],
-                    "number": row["number"],
-                    "sub_number": row["sub_number"],
-                    "stem": row["stem"],
-                    "page_from": row["page_from"],
-                    "doc_title": row["doc_title"],
-                    "label": question_label(row["number"], row["sub_number"]),
-                }
-            )
-        return grouped
-
-    async def _used_exam_questions(self, set_id: str) -> set[str]:
-        """这套卡已经用过哪些题（补缺额时不能再出同一道）。
-
-        只在**进入规划之前**读一次：规划是内存里的计划，`quizzes` 行是之后才插的，
-        所以循环里再查库拿不到规划内刚选过的题（§6.2 ④）。
-        """
-        try:
-            sid = uuid.UUID(str(set_id))
-        except (ValueError, AttributeError, TypeError):
-            return set()
-        async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT exam_question_id::text AS question_id FROM quizzes "
-                        "WHERE set_id = :set_id AND exam_question_id IS NOT NULL"
-                    ),
-                    {"set_id": sid},
-                )
-            ).scalars().all()
-        return {row for row in rows if row}
-
-    async def _exam_units(
-        self, *, notebook_id: str, user_id: str, file_ids: list[str]
-    ) -> list[dict]:
-        """试卷页 → 单元（`page_number` 为 NULL 时整份当一页，记 0）。"""
-        chunks = await self.sample_exam_pages(
-            notebook_id=notebook_id, user_id=user_id, file_ids=file_ids
-        )
-        units: list[dict] = []
-        seen: set[tuple[str, int | None]] = set()
-        for chunk in chunks:
-            key = _unit_key(chunk)
-            if key in seen:
-                continue
-            seen.add(key)
-            units.append(
-                {
-                    "file_id": str(chunk["file_id"]),
-                    "page_number": chunk["page_number"],
-                    "heading_path": None,
-                    "chunk_count": 1,
-                    "char_total": len(chunk.get("content") or ""),
-                    "first_index": chunk.get("chunk_index"),
-                    "chunk_id": chunk["chunk_id"],
-                    "content": chunk.get("content"),
-                    "doc_title": chunk.get("doc_title"),
-                }
-            )
-        return units
 
     async def _prepare_from_samples(
         self,
@@ -2720,8 +2080,8 @@ class QuizGenerationService:
                 "chapter": row["chapter"],
                 "point": row["point"],
                 "section_idx": row["section_idx"],
-                # 笔记本级那一行（P1 双写的另一半）。按题出题要靠它去查「这道题考的是
-                # 哪个点」，老行这里是 None（P2 之前没有这道桥）
+                # 笔记本级那一行（P1 双写的另一半）。S5 之后只有参考题查询用它，
+                # 老行这里是 None（P2 之前没有这道桥）
                 "point_id": str(row["point_id"]) if row["point_id"] else None,
             }
             for row in rows
@@ -2740,8 +2100,8 @@ class QuizGenerationService:
         按它分组、详情页直接显示它。新行只填 `point_id` 的话，`WHERE section_idx
         IS NOT NULL` 会把所有新行滤掉，薄弱节统计**静默归零**。
 
-        `point_id` 可空：按套抽样提炼出来的点（`source="past_exam"` 与降级路径）
-        没有笔记本级那一行，它们只有老列。
+        `point_id` 可空：按套抽样提炼出来的点（降级路径）没有笔记本级那一行，
+        它们只有老列。
         """
         sid = uuid.UUID(str(set_id))
         now = datetime.now(timezone.utc)
@@ -2806,7 +2166,6 @@ class QuizGenerationService:
         knowledge_point: dict | None = None,
         avoid_questions: list[str] | None = None,
         quiz_type: str = "single_choice",
-        source: str = "material",
         blocked_question: str | None = None,
         duplicate_retries: int = 1,
         exam_question_id: str | None = None,
@@ -2893,7 +2252,6 @@ class QuizGenerationService:
                     knowledge_point=knowledge_point,
                     avoid_questions=avoid_questions,
                     quiz_type=quiz_type,
-                    source=source,
                     blocked_question=blocked_question,
                     step_deadline_at=step_deadline_at,
                 )
@@ -3003,7 +2361,6 @@ class QuizGenerationService:
         knowledge_point: dict | None = None,
         avoid_questions: list[str] | None = None,
         quiz_type: str = "single_choice",
-        source: str = "material",
         blocked_question: str | None = None,
         step_deadline_at: float | None = None,
     ) -> dict:
@@ -3029,7 +2386,6 @@ class QuizGenerationService:
             knowledge_point=knowledge_point,
             avoid_questions=avoid_questions,
             quiz_type=quiz_type,
-            source=source,
             blocked_question=blocked_question,
         )
 

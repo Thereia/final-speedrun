@@ -1,13 +1,9 @@
-"""P2 c5 验收：界面的三个数据面（`spec-p2-exam-bank.md` §7）。
+"""P2 界面数据面（`spec-p2-exam-bank.md` §7）里与**套卡**有关的那半。
 
-前端那三条（文件详情一行 / 卡片进度 / 引用）在 `frontend/src/tests/exam-import*.test.ts`；
-这里钉**后端给不给那几个数**——界面拿不到数就必然编一个。
-
-======  ==========================================================================
-§7      笔记本详情：文件带上 `exam_layout` / 题数 / 页数 / 分类计数
-§7      出题卡片：`exam_split = {done, total}`（还在切题时才有）
-§7      题目：`source_question_label` / `source_pages`（三级回退的前两级）
-======  ==========================================================================
+文件详情那一行（`examImportText` / `examUnclassifiedText`）在
+`frontend/src/tests/exam-import*.test.ts` 与 `test_notebook_detail_reports_exam_import_state`
+里；这里钉「老试卷卡的详情仍然打得开」——卡片进度（`exam_split`）在 S5 删掉了
+（新卡不是 `past_exam`，老卡冻结，那个数永远无意义），所以它现在断言**没有**这个字段。
 """
 
 from __future__ import annotations
@@ -95,8 +91,11 @@ async def test_notebook_detail_reports_exam_import_state():
 
 @requires_db
 @pytest.mark.asyncio
-async def test_quiz_set_reports_split_progress_while_pending():
-    """卡片上的「正在整理试卷（2/4）」：还没切完的卷才有这个数。"""
+async def test_past_exam_card_detail_is_readable_without_split_progress():
+    """老试卷卡（`source='past_exam'`，实测 2 张）的详情：200、题目齐、没有 exam_split。
+
+    卡不经过服务层建（那条路已经 400），直接插行——它就是库里那两张卡的样子。
+    """
     from services.quiz_set_service import QuizSetService
 
     user = unique_user("t_p2_ui2")
@@ -107,45 +106,50 @@ async def test_quiz_set_reports_split_progress_while_pending():
                 db, user_id=user, notebook_id=notebook_id, pages=4
             )
             await seed_exam_page_chunks(db, file_id=exam_file, pages=4)
-            # 已读完两页（ok / empty 都算读完）
-            async with db() as session:
-                for page, status in ((1, "ok"), (2, "empty")):
-                    await session.execute(
-                        text(
-                            """
-                            INSERT INTO exam_page_extractions
-                                (file_id, page_number, status, page_role, questions,
-                                 retry_count, extracted_at)
-                            VALUES (:f, :page, :status, NULL, '[]'::jsonb, 0,
-                                    now() AT TIME ZONE 'UTC')
-                            """
-                        ),
-                        {"f": uuid.UUID(exam_file), "page": page, "status": status},
-                    )
-                await session.commit()
-
-            created = await QuizSetService(session_factory=db).create(
-                notebook_id=notebook_id,
-                user_id=user,
-                requested_count=2,
-                source="past_exam",
-                file_ids=[exam_file],
-            )
-            detail = await QuizSetService(session_factory=db).detail(
-                created["id"], user
-            )
-            assert detail["exam_split"] == {"done": 2, "total": 4}
-
-            # 切完了（layout 写了）就不再显示进度
+            set_id = uuid.uuid4()
             async with db() as session:
                 await session.execute(
-                    text("UPDATE files SET exam_layout = 'by_page' WHERE id = :f"),
-                    {"f": uuid.UUID(exam_file)},
+                    text(
+                        """
+                        INSERT INTO quiz_sets
+                            (id, notebook_id, user_id, title, source, difficulty,
+                             requested_count, generated_count, failed_count, status,
+                             origin, auto_retries_used, created_at, completed_at,
+                             source_file_ids)
+                        VALUES (:id, :n, :u, '试卷自测 · 11-20 10:00', 'past_exam',
+                                NULL, 1, 1, 0, 'completed', 'generated', 0,
+                                now() AT TIME ZONE 'UTC',
+                                now() AT TIME ZONE 'UTC',
+                                CAST(:files AS jsonb))
+                        """
+                    ),
+                    {
+                        "id": set_id,
+                        "n": uuid.UUID(notebook_id),
+                        "u": user,
+                        "files": f'["{exam_file}"]',
+                    },
+                )
+                await session.execute(
+                    text(
+                        """
+                        INSERT INTO quizzes
+                            (id, set_id, slot, question, correct_answer, options,
+                             created_at, updated_at, source_pages)
+                        VALUES (:id, :set_id, 0, '老卡上的一道题', '答案', NULL,
+                                now() AT TIME ZONE 'UTC',
+                                now() AT TIME ZONE 'UTC',
+                                CAST('[1]' AS jsonb))
+                        """
+                    ),
+                    {"id": uuid.uuid4(), "set_id": set_id},
                 )
                 await session.commit()
-            detail = await QuizSetService(session_factory=db).detail(
-                created["id"], user
-            )
-            assert detail["exam_split"] is None
+
+            detail = await QuizSetService(session_factory=db).detail(str(set_id), user)
+            assert detail["source"] == "past_exam"
+            assert len(detail["quizzes"]) == 1
+            assert detail["knowledge_points"] == []
+            assert "exam_split" not in detail, "exam_split 已下线，老卡也不该再给"
         finally:
             await cleanup_user(db, user)

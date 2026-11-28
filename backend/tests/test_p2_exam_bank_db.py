@@ -194,16 +194,14 @@ async def test_migration_028_is_idempotent(monkeypatch):
                 """
                 SELECT table_name, column_name FROM information_schema.columns
                  WHERE (table_name = 'files' AND column_name = 'exam_layout')
-                    OR (table_name = 'quizzes' AND column_name IN
-                        ('exam_question_id', 'source_question_label'))
                     OR (table_name = 'knowledge_point_evidence'
                         AND column_name = 'exam_question_id')
                 """,
             )
+            # `quizzes.exam_question_id` / `source_question_label` 是 028 加的、
+            # 029（S5）删掉的：这里只钉还活着的那三项。
             assert {(row["table_name"], row["column_name"]) for row in columns} == {
                 ("files", "exam_layout"),
-                ("quizzes", "exam_question_id"),
-                ("quizzes", "source_question_label"),
                 ("knowledge_point_evidence", "exam_question_id"),
             }
         finally:

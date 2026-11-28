@@ -682,51 +682,6 @@ async def test_same_concept_from_two_files_merges_with_evidence_from_both(monkey
 
 
 # ==========================================================================
-# 试卷不参与（刻意的收窄，理由见 `_seed_file_points` docstring）
-# ==========================================================================
-
-
-@requires_db
-@pytest.mark.asyncio
-async def test_exam_source_does_not_seed_file_points(chat):
-    """试卷的单元是「页」，文件级清单会把页语义压平：试卷不参与这一层。"""
-    user = unique_user("t_q2_exam")
-    async with make_db() as db:
-        try:
-            notebook_id = await _notebook(db, user, "Q2 试卷")
-            file_id = await _seed_file(
-                db,
-                user_id=user,
-                notebook_id=notebook_id,
-                filename="期末试卷.pdf",
-                category="exam",
-                chunks=[
-                    {"content": "第一大题：词法分析", "page": 1, "embedded": False},
-                    {"content": "第二大题：语法分析", "page": 2, "embedded": False},
-                ],
-            )
-            created = await _create_set(
-                db,
-                notebook_id=notebook_id,
-                user=user,
-                file_ids=[file_id],
-                count=2,
-                source="past_exam",
-            )
-            await _run_worker(db, created["id"])
-
-            assert chat.stages().count("file_knowledge_points") == 0
-            assert await _file_state(db, file_id) is None, "试卷不该被写进文件级缓存"
-            assert await fetch_scalar(
-                db,
-                "SELECT COUNT(*) FROM quizzes WHERE set_id = :id",
-                {"id": uuid.UUID(created["id"])},
-            ) == 2
-        finally:
-            await cleanup_user(db, user)
-
-
-# ==========================================================================
 # §3.5 预算：不传 deadline 也有一份等长上界
 # ==========================================================================
 

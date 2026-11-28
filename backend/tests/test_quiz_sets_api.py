@@ -106,20 +106,18 @@ async def test_create_returns_pending_entity_and_list_uses_notebook(
                 headers = headers_for(user)
                 notebook_id = await _create_notebook(client, headers)
 
-                resp = await _create_set(
-                    client, headers, notebook_id, requested_count=3, source="past_exam"
-                )
+                resp = await _create_set(client, headers, notebook_id, requested_count=3)
                 assert resp.status_code == 201, resp.text
                 body = resp.json()
                 assert body["status"] == "pending"
                 assert body["notebook_id"] == notebook_id
-                assert body["source"] == "past_exam"
+                assert body["source"] == "material"
                 assert body["requested_count"] == 3
                 assert body["generated_count"] == 0
                 assert body["failed_count"] == 0
                 assert body["origin"] == "generated"
                 assert body["auto_retries_used"] == 0
-                assert body["title"].startswith("试卷自测 · ")
+                assert body["title"].startswith("课件自测 · ")
                 assert body["created_at"]
                 assert body["started_at"] is None
                 assert body["completed_at"] is None
@@ -130,7 +128,7 @@ async def test_create_returns_pending_entity_and_list_uses_notebook(
                     """
                     SELECT COUNT(*) FROM quiz_sets
                     WHERE id = :id AND status = 'pending'
-                      AND source = 'past_exam' AND difficulty IS NULL
+                      AND source = 'material' AND difficulty IS NULL
                       AND requested_count = 3 AND generated_count = 0
                     """,
                     {"id": uuid.UUID(body["id"])},

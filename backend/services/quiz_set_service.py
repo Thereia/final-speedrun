@@ -130,7 +130,8 @@ def normalize_quiz_types(values: Sequence[str] | None) -> list[str]:
         raise BadRequestError("至少选一种题型")
     return ordered
 
-# source → 卡片标题的前缀。「按 2023 期末卷仿写」这类语义由 title 表达（规格 §2.2）
+# source → 卡片标题的前缀。老卡的标题是「试卷自测 · …」，改这一格会让历史页的标题
+# 与库里已有的那两张卡对不上。
 SOURCE_LABELS = {"material": "课件自测", "past_exam": "试卷自测"}
 
 # 允许通过 update_fields 写的列：白名单而不是过滤黑名单，避免调用方拼出任意列名。
@@ -781,6 +782,9 @@ class QuizSetService:
         `services/quiz_generation_service.validate_file_ids`），这里只负责落库：
         达 worker 的路上没有别的载体，`source_file_ids` 就是出题范围本身。
         `topic` 同理——生成在另一个进程里跑，方向只有落库才能传过去。
+
+        `source` 只认 `material`（S5）：试卷不再是出题来源，它切成题之后挂到知识点上
+        当参考题。字段留着判 400 而不是删掉，理由见 `api/quiz_sets.py` 的注释。
         """
         if not isinstance(requested_count, int) or not (
             1 <= requested_count <= MAX_REQUESTED_COUNT
@@ -790,6 +794,10 @@ class QuizSetService:
             )
         if source not in SOURCE_LABELS:
             raise BadRequestError(f"无效的来源：{source}")
+        if source != "material":
+            raise BadRequestError(
+                "试卷已并入题库，不再单独出题；试卷的题可在知识点里作为参考题查看"
+            )
         # 题型校验在落库前（与原来的难度校验同一位置，§6.3）：空列表 / short_answer 是
         # 业务判定，不该塞进 Pydantic 让它变成 422
         allowed_types = normalize_quiz_types(quiz_types)
@@ -863,13 +871,9 @@ class QuizSetService:
 
             # 一条 GROUP BY 拿到全部套卡的题数：逐套 count(*) 就是 N+1
             counts = await _counts(session, [row.id for row in rows])
-            progress = await _exam_split_progress(session, [row.id for row in rows])
 
         return [
-            {
-                **_summary(row, counts.get(row.id, 0)),
-                "exam_split": progress.get(str(row.id)),
-            }
+            {**_summary(row, counts.get(row.id, 0))}
             for row in rows
         ]
 
@@ -896,12 +900,9 @@ class QuizSetService:
             # 一次捞全这套的最后一次作答，再按 quiz_id 映射：逐题查就是 N+1
             latest = await _latest_attempts(session, row.id, user_id)
             points = await _knowledge_points(session, row.id)
-            progress = await _exam_split_progress(session, [row.id])
 
         # 题数就是这份题目列表的长度：零额外查询，也就没有第二个口径
         data = _summary(row, len(quizzes))
-        # 试卷还在切题时卡片要显示「正在整理试卷（2/4）」（P2 §7），而不是「已生成 0/5」
-        data["exam_split"] = progress.get(str(row.id))
         data["quizzes"] = [_quiz_item(quiz, latest.get(str(quiz.id))) for quiz in quizzes]
         # 统计是同一份题目列表的投影，不另发 SQL：两套口径迟早会互相打脸
         data["stats"] = _set_stats(data["quizzes"])
@@ -1160,74 +1161,6 @@ async def _counts(session, set_ids: Sequence) -> dict:
         .group_by(Quiz.set_id)
     )
     return {row[0]: int(row[1]) for row in rows}
-
-
-async def _exam_split_progress(session, set_ids: Sequence) -> dict[str, dict]:
-    """这套卡勾的试卷里，还在切题的那几份「切到第几页了」（P2 §7）。
-
-    卡片上的「正在整理试卷（2/4）」就是它。为什么要一条查询而不是逐套问：列表页是
-    唯一的批量读路径（与 `_counts` 同一个理由）。
-
-    只给**还没切完**的套卡：`total > 0` 且至少有一份卷的 `exam_layout` 是 NULL。
-    切完了（全部有 layout）就不该再显示进度——那时卡片该说「已生成 x/y」。
-
-    Returns:
-        `{set_id: {"done": n, "total": m}}`，不在结果里的套卡没有在途切题。
-    """
-    ids = [set_id for set_id in set_ids if set_id is not None]
-    if not ids:
-        return {}
-    rows = (
-        await session.execute(
-            text(
-                """
-                WITH target AS (
-                    SELECT s.id AS set_id,
-                           (elem)::uuid AS file_id
-                      FROM quiz_sets s
-                      CROSS JOIN LATERAL jsonb_array_elements_text(
-                          -- 防御：历史行里 `source_file_ids` 是双编码的 JSON 字符串
-                          -- （`"[\"id\"]"` 而不是 `["id"]`），直接当数组取元素会报
-                          -- 「不能从标量中提取元素」，把列表接口一起带挂
-                          CASE WHEN jsonb_typeof(s.source_file_ids) = 'array'
-                               THEN s.source_file_ids
-                               ELSE '[]'::jsonb END
-                      ) AS elem
-                     WHERE s.id = ANY(:set_ids)
-                       AND s.source = 'past_exam'
-                ),
-                pages AS (
-                    SELECT t.set_id,
-                           f.exam_layout,
-                           (SELECT count(DISTINCT c.page_number)
-                              FROM chunks c
-                             WHERE c.file_id = t.file_id
-                               AND c.page_number IS NOT NULL) AS total,
-                           (SELECT count(*) FROM exam_page_extractions e
-                             WHERE e.file_id = t.file_id
-                               AND e.status IN ('ok', 'empty')) AS done
-                      FROM target t
-                      JOIN files f ON f.id = t.file_id
-                )
-                SELECT set_id::text AS set_id,
-                       SUM(total)::int AS total,
-                       SUM(done)::int  AS done,
-                       bool_or(exam_layout IS NULL) AS pending
-                  FROM pages
-                 GROUP BY set_id
-                """
-            ),
-            {"set_ids": list(ids)},
-        )
-    ).mappings().all()
-
-    return {
-        row["set_id"]: {"done": int(row["done"] or 0), "total": int(row["total"] or 0)}
-        for row in rows
-        if row["pending"] and int(row["total"] or 0) > 0
-    }
-
-
 def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
     """题目对外形状：不带 correct_answer（作答前不给答案）。
 

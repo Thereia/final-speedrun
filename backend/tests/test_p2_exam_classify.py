@@ -3,13 +3,15 @@
 一条用例钉一条验收项：
 
 ======  ==========================================================================
-#8      分类：分类后该卷的题能通过公开路径（按点出题）出到；未归类 ≤ 2/12
 #12     未归类告警：3/12 未归类 → `exam_unclassified_high`
 #14     二次分类不重发：两个指纹都没变 → 第二次不产生新的分类调用
 #15     点集变化重标：新增点后指纹变化 → 重标；旧映射被清，同一题不挂两份点
 #16     题集变化重标：重切后 `questions_fingerprint` 变化 → 重标（不是「已标过」）
 #17     两本笔记本：同一卷在两本各标各的，A 不影响 B
 ======  ==========================================================================
+
+原 #8（「分类后该卷的题能通过按点出题出到」）随试卷出题路径一起删掉了（S5）：出题
+只剩课件一条路，分类结果只用来喂知识点的参考题。分类服务本身一条没改。
 
 模型一律打桩（`ScriptedClassifier`），一条网络请求都不发。
 """
@@ -146,110 +148,6 @@ async def _token(db, notebook_id: str, file_id: str):
         {"n": uuid.UUID(notebook_id), "f": uuid.UUID(file_id)},
     )
     return rows[0] if rows else None
-
-
-# ==========================================================================
-# #8 分类后能按点出题
-# ==========================================================================
-
-
-@requires_db
-@pytest.mark.asyncio
-async def test_classified_questions_become_quiz_sources(classifier, monkeypatch):
-    """#8：分类后该卷的题能通过**公开路径**（按点出题）出到；未归类 ≤ 2/12。"""
-    from services import quiz_generation_service as quiz_module
-    from services.quiz_generation_service import QuizGenerationService
-    from services.quiz_set_service import QuizSetService
-    from workers.quiz_generation_worker import QuizGenerationWorker
-
-    class _QuizChat:
-        def text_with_finish_reason(self, messages, *, stage=None, **_kwargs):
-            if stage == "knowledge_points":  # pragma: no cover - 按题路径不提炼
-                return json.dumps({"knowledge_points": []}), "stop"
-            return json.dumps(
-                {
-                    "question": f"这道题考什么（{uuid.uuid4().hex[:6]}）？",
-                    "correct_answer": "子集构造法",
-                    "options": ["子集构造法", "递归下降", "LR 分析", "词法分析"],
-                    "explanation": "因为课件这么写",
-                },
-                ensure_ascii=False,
-            ), "stop"
-
-    user = unique_user("t_p2_c8")
-    async with make_db() as db:
-        try:
-            notebook_id = await _notebook(db, user)
-            for index in range(2):
-                await seed_material_point(
-                    db,
-                    user_id=user,
-                    notebook_id=notebook_id,
-                    point_name=f"知识点{index}",
-                    heading=f"第{index}章",
-                    section=index,
-                )
-            exam_file = await seed_exam_file(
-                db, user_id=user, notebook_id=notebook_id, pages=3
-            )
-            # 12 道题，其中 2 道不给知识点（未归类 = 2/12）
-            pairs = [(number, sub) for number in (1, 2, 3) for sub in (1, 2, 3, 4)]
-            question_ids = await seed_exam_questions(
-                db, file_id=exam_file, questions=pairs
-            )
-            unclassified = {(3, 3), (3, 4)}
-            client = classifier(ScriptedClassifier(unclassified=unclassified))
-
-            outcome = await _service(db).ensure_classified(
-                notebook_id=notebook_id,
-                file_ids=[exam_file],
-                deadline_at=time.monotonic() + 300,
-            )
-
-            assert client.calls == 1
-            assert outcome[exam_file] == {"classified": 10, "unclassified": 2}
-            assert len(await _evidence(db, exam_file)) == 10
-            token = await _token(db, notebook_id, exam_file)
-            assert token["classified_count"] == 10
-            assert token["unclassified_count"] == 2
-            assert token["points_fingerprint"] and token["questions_fingerprint"]
-
-            # 公开路径：建卡 → 跑 worker（出题模型打桩，分类此时两个指纹都没变）
-            monkeypatch.setattr(quiz_module, "get_chat_client", lambda: _QuizChat())
-            created = await QuizSetService(session_factory=db).create(
-                notebook_id=notebook_id,
-                user_id=user,
-                requested_count=3,
-                source="past_exam",
-                file_ids=[exam_file],
-            )
-            worker = QuizGenerationWorker(
-                session_factory=db,
-                sets=QuizSetService(session_factory=db),
-                generation=QuizGenerationService(session_factory=db),
-            )
-            await worker.process_quiz_set(created["id"])
-
-            rows = await fetch_all(
-                db,
-                "SELECT exam_question_id::text AS question_id, "
-                "source_question_label FROM quizzes WHERE set_id = :set_id",
-                {"set_id": uuid.UUID(created["id"])},
-            )
-            assert len(rows) == 3, [dict(row) for row in rows]
-            assert all(row["question_id"] for row in rows), "分类结果没被用上"
-            assert all(row["source_question_label"] for row in rows)
-            unclassified_ids = {
-                question_ids[index]
-                for index, pair in enumerate(pairs)
-                if pair in unclassified
-            }
-            assert not (unclassified_ids & {row["question_id"] for row in rows}), (
-                "未归类的题不该被出成题"
-            )
-            assert client.calls == 1, "出题路径又重标了一次（指纹本该没变）"
-        finally:
-            await cleanup_user(db, user)
 
 
 # ==========================================================================

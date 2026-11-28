@@ -35,6 +35,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+import structlog
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
@@ -42,6 +43,8 @@ from auth.dependencies import get_current_user
 from services.quiz_generation_service import quiz_generation_service
 from services.quiz_set_service import quiz_set_service
 from workers.quiz_generation_worker import schedule_generation
+
+logger = structlog.get_logger()
 
 router = APIRouter(prefix="/quiz-sets", tags=["quiz-sets"])
 
@@ -75,7 +78,11 @@ class CreateQuizSetRequest(BaseModel):
     # 自评难度不可靠）。多传的字段刻意忽略（`extra="ignore"` 是 Pydantic 默认）：
     # 老客户端还带着它时不该 422，而响应侧仍保留这个字段（老卡有值、新卡 null），
     # 两侧不对称是有意的——请求侧留着它会让人当它是功能。
-    # material = 按课件出题，past_exam = 按试卷出题（原来两张题库的差异）
+    #
+    # `source` **不再接受**（S5）：出题只有课件一条路。字段留在枚举里、由服务层判
+    # 400，是照 `quiz_types` 的先例——真删字段会让 Pydantic 先回 422，而规格要的是
+    # 400 加上一句「试卷已并入题库」；删了字段则老客户端传 `source` 会被静默忽略，
+    # 用户拿到一套课件题却以为在出试卷题。
     source: Literal["material", "past_exam"] = "material"
     # 这次出题用哪几份资料。省略/空 = 这本笔记本里全部可用的课件。
     # 它和右栏的 notebook_files.is_enabled 是两套开关：那个管问答检索范围
@@ -96,19 +103,14 @@ class RenameQuizSetRequest(BaseModel):
     title: str
 
 
-class QuizSetExamSplit(BaseModel):
-    """「正在整理试卷（done/total）」的两个数：已读完的页 / 这份卷的总页数。"""
-
-    done: int
-    total: int
-
-
 class QuizSetItem(BaseModel):
     """套卡实体（规格 §2.1 的字段，卡片渲染用）。"""
 
     id: str
     notebook_id: str
     title: str
+    # 老卡有 `past_exam`（实测 2 张），新卡一律 `material`。这一列**不删**：做题时
+    # 的 `quiz_type`、历史页的「试卷题」标签、卡片的默认标题都读它。
     source: str
     difficulty: str | None = None
     requested_count: int
@@ -124,9 +126,6 @@ class QuizSetItem(BaseModel):
     # 出题用的资料 id（Q2 §5）：卡片按它查「这份资料的清单是不是正在现场提炼」，
     # 有进度就把「已生成 0/5」换成「正在整理这份资料的知识点（1/3）」
     source_file_ids: list[str] = []
-    # 试卷还在切题时的进度（P2 §7）：`{"done": 2, "total": 4}` → 卡片显示
-    # 「正在整理试卷（2/4）」。没在切题时是 null（那时卡片该说「已生成 x/y」）
-    exam_split: QuizSetExamSplit | None = None
 
 
 class QuizSetListResponse(BaseModel):
@@ -236,14 +235,23 @@ async def create_quiz_set(
 
     返回后实体已在库里且 `status=pending`，前端可以直接渲染灰卡再轮询列表。
 
-    `file_ids` 的合法性（越权/未启用/没向量/类别不符 → 400）在**落库之前**校验，
+    `file_ids` 的合法性（越权/未启用/没向量/试卷 → 400）在**落库之前**校验，
     校验通过后解析出的「这次真正要用的文件」才写进套卡：出题范围是这张卡的属性，
     worker 只认库里的那一份，不认请求。
+
+    `source` 只认 `material`（S5）：老客户端还在传它时先记一条
+    `quiz_set_source_ignored`，再交给服务层判 400。留着这条日志是因为「还有人在传
+    已下线的东西」只能从日志里看见——响应体里的 400 说明不了是谁。
     """
+    if "source" in req.model_fields_set:
+        logger.info(
+            "quiz_set_source_ignored",
+            notebook_id=req.notebook_id,
+            source=req.source,
+        )
     resolved_file_ids = await quiz_generation_service.validate_file_ids(
         notebook_id=req.notebook_id,
         user_id=current_user,
-        source=req.source,
         file_ids=req.file_ids,
     )
     created = await quiz_set_service.create(
