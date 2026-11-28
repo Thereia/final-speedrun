@@ -1923,6 +1923,17 @@ class QuizGenerationService:
             if prepared.get("note"):
                 notes.append(prepared["note"])
 
+        if by_question and not sources:
+            # 按题路径一道也出不来（笔记本里没有可对上的点、或对上的题都出过了）：
+            # 把这批卷**当页用**，再走一遍页路径（施工单 §6.5 的兜底）。这是
+            # 「按题产不出东西」的兜底，不是 `by_page` 文件的处理——那条路在上面
+            # 已经算好了自己的 `page_units`；这里把全部文件重算一遍，页路径拿到的
+            # 就是「所有勾选的卷」，两份卷混选时也不会漏掉任何一份的页。
+            by_page = list(file_ids)
+            page_units = await self._exam_units(
+                notebook_id=notebook_id, user_id=user_id, file_ids=by_page
+            )
+
         if page_units:
             # 题目路径没填满的名额回流给页路径（每边至少 1 由上面的分配保证）
             count_p = max(count - len(sources), 0)
