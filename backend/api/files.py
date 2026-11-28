@@ -48,6 +48,20 @@ class PageImagesResponse(BaseModel):
     pages: list[PageImagePage]
 
 
+class ReferenceQuestion(BaseModel):
+    """这个知识点以前考过的一道真题（S5，只读参考）。
+
+    刻意**不带** `stem` / `answer`：40 个点 × 3 道 = 120 条，两者都是 text（答案还会
+    是跨页拼接的整段），列表带上就是几十 KB。列表只要「第几题、第几问、哪一页、哪份
+    卷」——界面上那句「真题 2024 第 3 题(2)」正好只要这些。
+    """
+
+    number: int
+    sub_number: int
+    page_from: int | None = None
+    file_name: str | None = None
+
+
 class KnowledgePointItem(BaseModel):
     """清单里的一条。`page` 只在 PDF 有意义（DOCX 恒 null）。
 
@@ -55,12 +69,19 @@ class KnowledgePointItem(BaseModel):
     可能需要另一份资料。它不改变「这一行属于谁」——本文件这一行的章节与页码永远是
     本文件那一块的。老行（`point_id IS NULL`）照旧读自己的冗余列，`shared` 恒 false：
     那时候没有跨文件的证据表，也不知道别的文件是否讲过同一个概念。
+
+    `point_id` 是**笔记本级**知识点那一行的 id（`notebook_knowledge_points.id`）。
+    参考题就是按它查的，所以它必须在响应里：套卡里的知识点行是另一个 id，拿错了恒
+    0 行且不报错。老行是 null。
     """
 
     point: str
     chapter: str
     page: int | None
     shared: bool = False
+    point_id: str | None = None
+    # 参考题：试卷切成题并标过知识点之后才有值。不参与出题
+    reference_questions: list[ReferenceQuestion] = []
 
 
 class FileKnowledgePointsResponse(BaseModel):
@@ -164,6 +185,10 @@ async def get_file_knowledge_points(
     Q2 之后知识点是**按文件**提炼并缓存的，所以它既是「这份资料讲了什么」的展示，
     也是「下一套题要不要再花几十秒提炼」的依据。归属校验与 `GET …/raw` 同一条：
     非本人 / 不在本笔记本里一律 404。
+
+    每条点还带 `reference_questions`（这个点以前考过的真题，S5）。**打开这个接口是
+    分类的唯一触发点**：后台会排一次该笔记本的试卷分类，双指纹保证已标过的不再调
+    模型。本次响应仍返回「已有的映射」，不等待分类结果。
     """
     return await file_service.knowledge_points(
         notebook_id=notebook_id, user_id=current_user, file_id=file_id

@@ -174,6 +174,18 @@ class QuizSetQuizItem(BaseModel):
     source_pages: list[int | None] = []
 
 
+class QuizSetReferenceQuestion(BaseModel):
+    """这个知识点以前考过的一道真题（S5，只读参考，不参与出题）。
+
+    与 `api/files.py` 的同名模型同一个口径：不带 `stem` / `answer`。
+    """
+
+    number: int
+    sub_number: int
+    page_from: int | None = None
+    file_name: str | None = None
+
+
 class QuizSetKnowledgePointItem(BaseModel):
     """这套覆盖的一个知识点（章节 + 短语，不给页码角标）。"""
 
@@ -185,6 +197,10 @@ class QuizSetKnowledgePointItem(BaseModel):
     # 这个知识点出自文件的第几节（0 起）。老知识点是 null（提炼时还没有节）；
     # 前端 Q1 不展示「第 N 节」，只给字段（§14 待评审第 7 条）
     section_idx: int | None = None
+    # 笔记本级知识点那一行（`notebook_knowledge_points.id`）：参考题按它查。老行是 null
+    point_id: str | None = None
+    # 「这个点以前考过什么」：试卷切成题并标过之后才有值，永远不为它出题
+    reference_questions: list[QuizSetReferenceQuestion] = []
 
 
 class QuizSetStats(BaseModel):

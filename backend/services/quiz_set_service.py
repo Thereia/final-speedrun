@@ -67,6 +67,7 @@ from domain import (
     quiz_set_terminal_status,
 )
 from exceptions import BadRequestError, NotFoundException, PermissionException
+from services.exam_reference_service import reference_questions
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet
 
@@ -899,7 +900,7 @@ class QuizSetService:
 
             # 一次捞全这套的最后一次作答，再按 quiz_id 映射：逐题查就是 N+1
             latest = await _latest_attempts(session, row.id, user_id)
-            points = await _knowledge_points(session, row.id)
+            points = await _knowledge_points(session, row.id, row.notebook_id)
 
         # 题数就是这份题目列表的长度：零额外查询，也就没有第二个口径
         data = _summary(row, len(quizzes))
@@ -1188,14 +1189,21 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
     }
 
 
-async def _knowledge_points(session, set_id) -> list[dict]:
-    """这套覆盖的知识点（提炼顺序）。派生值（出题数、正确率）不在这里算：
-    前端要的话按 `knowledge_point_id` 从题目列表数就是了，口径只留一处。"""
+async def _knowledge_points(session, set_id, notebook_id) -> list[dict]:
+    """这套覆盖的知识点（提炼顺序）与各自的**参考题**（S5）。
+
+    派生值（出题数、正确率）不在这里算：前端要的话按 `knowledge_point_id` 从题目列表
+    数就是了，口径只留一处。
+
+    `point_id` 是笔记本级知识点那一行（`notebook_knowledge_points.id`），参考题按它
+    查——套卡这一行的 `id` 是另一个 id，传错了恒 0 行且不报错。老行的 `point_id` 是
+    NULL（P1 之前），它们永远没有参考题。
+    """
     rows = (
         await session.execute(
             text(
                 """
-                SELECT id, file_id, page, chapter, point, section_idx
+                SELECT id, file_id, page, chapter, point, section_idx, point_id
                 FROM quiz_set_knowledge_points
                 WHERE set_id = :set_id
                 ORDER BY created_at, id
@@ -1204,6 +1212,13 @@ async def _knowledge_points(session, set_id) -> list[dict]:
             {"set_id": set_id},
         )
     ).mappings().all()
+
+    references = await reference_questions(
+        session,
+        notebook_id=notebook_id,
+        point_ids=[row["point_id"] for row in rows if row["point_id"]],
+    )
+
     return [
         {
             "id": str(row["id"]),
@@ -1212,6 +1227,10 @@ async def _knowledge_points(session, set_id) -> list[dict]:
             "chapter": row["chapter"],
             "point": row["point"],
             "section_idx": row["section_idx"],
+            "point_id": str(row["point_id"]) if row["point_id"] else None,
+            "reference_questions": (
+                references.get(str(row["point_id"]), []) if row["point_id"] else []
+            ),
         }
         for row in rows
     ]

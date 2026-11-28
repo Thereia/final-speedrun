@@ -241,7 +241,16 @@ async def test_returns_points_with_chapter_and_page(monkeypatch, tmp_path):
             body = response.json()
             assert body["status"] == "ok"
             assert body["truncated"] is False
-            assert body["points"] == [
+            # 清单这一层的位置：`point_id` 是笔记本级那一行（参考题按它查），
+            # `reference_questions` 只读参考（这套数据里一份试卷都没切过 → 空）
+            points = body["points"]
+            assert [
+                {
+                    key: point[key]
+                    for key in ("point", "chapter", "page", "shared")
+                }
+                for point in points
+            ] == [
                 {
                     "point": "正则表达式",
                     "chapter": "第1章 词法分析",
@@ -255,6 +264,8 @@ async def test_returns_points_with_chapter_and_page(monkeypatch, tmp_path):
                     "shared": False,
                 },
             ]
+            assert all(point["point_id"] for point in points), points
+            assert all(point["reference_questions"] == [] for point in points), points
             assert body["batch_total"] == 1
             assert body["batch_done"] == 1
         finally:
@@ -503,7 +514,16 @@ async def test_shared_point_is_marked_on_both_files(monkeypatch, tmp_path):
                     )
 
             # 两边各看到一条「死锁」，都标 shared=true，但各自的页码/章节是自己的
-            assert [body["points"] for body in bodies] == [
+            assert [
+                [
+                    {
+                        key: point[key]
+                        for key in ("point", "chapter", "page", "shared")
+                    }
+                    for point in body["points"]
+                ]
+                for body in bodies
+            ] == [
                 [{"point": "死锁", "chapter": "第1章", "page": 1, "shared": True}],
                 [{"point": "死锁", "chapter": "第2章", "page": 2, "shared": True}],
             ]

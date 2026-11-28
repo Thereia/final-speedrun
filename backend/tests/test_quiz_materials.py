@@ -757,6 +757,9 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
                     "point",
                     # Q1 c8：知识点多了一列「出自第几节」（老知识点是 null）
                     "section_idx",
+                    # S5：参考题按笔记本级那一行的 id 查，所以它要在响应里
+                    "point_id",
+                    "reference_questions",
                 }
                 assert {quiz["knowledge_point_id"] for quiz in body["quizzes"]} == set(
                     point_ids
