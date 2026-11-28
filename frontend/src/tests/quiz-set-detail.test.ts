@@ -68,7 +68,7 @@ function detail(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
       },
     ],
     // 已做 1 道、那道答对：正确率就是 1.0（1/1）；没有未判的题
-    stats: { total: 2, attempted: 1, correct: 1, accuracy: 1, unjudged: 0 },
+    stats: { total: 2, attempted: 1, correct: 1, accuracy: 1, unjudged: 0, judging: 0 },
     // 知识点是增强字段：默认这份详情没有它（老套卡），要它的用例自己传
     knowledge_points: [],
     // Q2：卡片按它查「这份资料的知识点有没有在整理」，夹具给空数组
@@ -630,7 +630,7 @@ function shortOnly(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
     requested_count: 1,
     generated_count: 1,
     quizzes: [shortQuestion()],
-    stats: { total: 1, attempted: 0, correct: 0, accuracy: 0, unjudged: 0 },
+    stats: { total: 1, attempted: 0, correct: 0, accuracy: 0, unjudged: 0, judging: 0 },
     ...patch,
   })
 }
@@ -659,7 +659,7 @@ describe('Q4：quiz_type 决定作答控件', () => {
           }),
           shortQuestion(),
         ],
-        stats: { total: 3, attempted: 0, correct: 0, accuracy: 0, unjudged: 0 },
+        stats: { total: 3, attempted: 0, correct: 0, accuracy: 0, unjudged: 0, judging: 0 },
       }),
     )
     const wrapper = await mountPage()
@@ -701,7 +701,7 @@ describe('Q4：quiz_type 决定作答控件', () => {
           },
           shortQuestion({ id: 'q-fill', quiz_type: null }),
         ],
-        stats: { total: 2, attempted: 0, correct: 0, accuracy: 0, unjudged: 0 },
+        stats: { total: 2, attempted: 0, correct: 0, accuracy: 0, unjudged: 0, judging: 0 },
       }),
     )
     const wrapper = await mountPage()
@@ -766,7 +766,7 @@ describe('Q4：判卷结果', () => {
             }),
           }),
         ],
-        stats: { total: 1, attempted: 1, correct: 0, accuracy: 0, unjudged: 1 },
+        stats: { total: 1, attempted: 1, correct: 0, accuracy: 0, unjudged: 1, judging: 0 },
       }),
     )
     const wrapper = await mountPage()
@@ -789,7 +789,7 @@ describe('Q4：判卷结果', () => {
             }),
           }),
         ],
-        stats: { total: 1, attempted: 1, correct: 0, accuracy: 0, unjudged: 1 },
+        stats: { total: 1, attempted: 1, correct: 0, accuracy: 0, unjudged: 1, judging: 0 },
       }),
     )
     quizzesApi.regradeQuizAnswer.mockResolvedValue({
@@ -908,7 +908,7 @@ describe('Q4：套卡统计里的未判题数', () => {
         requested_count: 5,
         generated_count: 5,
         // 答了 5 题、3 题判卷失败：正确率只按已判出的 2 题算（spec-q4 §5）
-        stats: { total: 5, attempted: 5, correct: 2, accuracy: 1, unjudged: 3 },
+        stats: { total: 5, attempted: 5, correct: 2, accuracy: 1, unjudged: 3, judging: 0 },
       }),
     )
     const wrapper = await mountPage()
@@ -943,7 +943,7 @@ describe('Q5b：判完才给什么', () => {
           ...patch,
         }),
       ],
-      stats: { total: 1, attempted: patch.latest_attempt ? 1 : 0, correct: 0, accuracy: 0, unjudged: 0 },
+      stats: { total: 1, attempted: patch.latest_attempt ? 1 : 0, correct: 0, accuracy: 0, unjudged: 0, judging: 0 },
     })
   }
 
@@ -964,7 +964,7 @@ describe('Q5b：判完才给什么', () => {
           ...patch,
         },
       ],
-      stats: { total: 1, attempted: patch.latest_attempt ? 1 : 0, correct: 1, accuracy: 1, unjudged: 0 },
+      stats: { total: 1, attempted: patch.latest_attempt ? 1 : 0, correct: 1, accuracy: 1, unjudged: 0, judging: 0 },
     })
   }
 
@@ -1179,7 +1179,7 @@ describe('Q5b：判完才给什么', () => {
           shortQuestion({ id: 'q-fill', quiz_type: 'fill_blank', options: null }),
           shortQuestion(),
         ],
-        stats: { total: 3, attempted: 0, correct: 0, accuracy: 0, unjudged: 0 },
+        stats: { total: 3, attempted: 0, correct: 0, accuracy: 0, unjudged: 0, judging: 0 },
       }),
     )
     const wrapper = await mountPage()

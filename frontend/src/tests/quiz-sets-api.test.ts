@@ -172,14 +172,43 @@ describe('GET /quiz-sets/{id}', () => {
     expect(detail.quizzes).toHaveLength(2)
     expect(detail.quizzes[0]?.options).toEqual(['a', 'b'])
     expect(detail.quizzes[1]?.options).toBeNull()
-    // unjudged 是 Q4 加的第五项：后端没给时按 0（老后端照样能打开这套卡）
+    // unjudged / judging（Q4 / Q5c）都在「缺字段按 0」这条规则里：
+    // 老后端照样能打开这套卡
     expect(detail.stats).toEqual({
       total: 2,
       attempted: 2,
       correct: 1,
       accuracy: 0.4,
+      judging: 0,
       unjudged: 0,
     })
+  })
+
+  it('stats.judging 读得出来，且与 unjudged 各算一格', async () => {
+    http.get.mockResolvedValueOnce({
+      data: {
+        ...RAW_SET,
+        quizzes: [],
+        // 两个都在判、一个已经判不出来：正判完之前界面既要说「2 题判卷中」
+        // 也要说「1 题未判」，两个数各自独立
+        stats: { total: 5, attempted: 2, correct: 1, accuracy: 1, judging: 2, unjudged: 1 },
+      },
+    })
+    const detail = await getQuizSet('set-1')
+    expect(detail.stats.judging).toBe(2)
+    expect(detail.stats.unjudged).toBe(1)
+
+    // 脏数据（负数 / 字符串 / 缺失）：按 0，不是 NaN
+    for (const judging of [-1, 'oops', null, undefined]) {
+      http.get.mockResolvedValueOnce({
+        data: {
+          ...RAW_SET,
+          quizzes: [],
+          stats: { total: 1, attempted: 0, correct: 0, accuracy: 0, judging },
+        },
+      })
+      expect((await getQuizSet('set-1')).stats.judging).toBe(0)
+    }
   })
 
   it('stats.unjudged 读得出来；脏数据一律按 0，不让一行提示把整页打红', async () => {
@@ -269,6 +298,8 @@ describe('GET /quiz-sets/{id}', () => {
       judge_reason: null,
       // Q5b 的三档：缺了同样是 null（老后端只认两档）
       judge_verdict: null,
+      // Q5c：滞留是后端算的，老后端没有这一项就按 false（=「还在判」），不猜 true
+      stale: false,
       attempt_number: 2,
       created_at: '2026-11-25T14:05:00Z',
     })

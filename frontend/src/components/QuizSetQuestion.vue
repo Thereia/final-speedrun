@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import type { QuizKind, QuizSetQuestion } from '../api/quiz-sets'
 import { regradeQuizAnswer, submitQuizAnswer } from '../api/quizzes'
 import type { JudgeStatus, JudgeVerdict, QuizType } from '../api/quizzes'
@@ -25,11 +25,18 @@ import { questionSourceText } from '../lib/exam-import'
  *
  * 结果面板三块内容各自按 verdict 分叉：
  *
- * - 结论行：答对了 / 部分正确（黄）/ 答错了 / 判卷失败（灰）
- * - 评价（`judge_reason`）：三档都给，partial 里带「缺哪条要点」
+ * - 结论行：答对了 / 部分正确（黄）/ 答错了 / 判卷中（灰）/ 判卷失败（灰）
+ * - 评价（`judge_reason`）：有结论时都给，partial 里带「缺哪条要点」
  * - 参考答案：**只有拿到值才渲染**——选择题永远有，填空 / 简答只有判错才有。
  *   判对时那对 `<dt>标准答案</dt>` 整行不出现，不摆占位。
  * - 解析：只有选择题有（填空的 explanation 是出题时的评分要点，后端也不给）。
+ *
+ * ## 判卷是异步的（Q5c）
+ *
+ * 提交立刻返回 `judge_status='pending'`（要过模型的题），面板先画「正在判卷…」；
+ * 结论由后台任务落库，父页面轮询详情把它带回来，**下面那个 watch** 负责把面板换掉。
+ * `pending` 超过后端给的滞留门槛（`latest_attempt.stale`）就画「判卷可能卡住了」
+ * 并给「重判」——那是被 kill 的那一轮唯一的恢复入口。
  */
 const props = defineProps<{
   question: QuizSetQuestion
@@ -50,33 +57,53 @@ const emit = defineEmits<{ answered: [] }>()
 
 /**
  * 结果面板要的字段：提交响应、重判响应、详情里的 latest_attempt 是同一批值，
- * 在这里收敛成一种形状。模板只认 `judge_status` / `judge_verdict`——「判卷失败」、
- * 「部分正确」与「答错了」是三个状态，颜色和下一步都不一样。
+ * 在这里收敛成一种形状。模板只认 `judge_status` / `judge_verdict`——「判卷中」、
+ * 「判卷失败」、「部分正确」与「答错了」是四个状态，颜色和下一步都不一样。
  */
 type AnswerView = {
   is_correct: boolean | null
   judge_status: JudgeStatus
   judge_verdict: JudgeVerdict | null
   judge_reason: string | null
-  /** 参考答案：null = 后端不给（判对 / partial / 判卷失败） */
+  /** 参考答案：null = 后端不给（判对 / partial / 判卷失败 / 还没判完） */
   correct_answer: string | null
   user_answer: string
   attempt_number: number
+  /** 判卷卡住了吗（后端算的，Q5c）：只有 `pending` 时才有意义 */
+  stale: boolean
   /** 解析：提交响应直接带，刷新后从详情的 `question.explanation` 拿（只有选择题有） */
   explanation: string | null
 }
 
+/** 三条来路（提交响应 / 重判响应 / 详情 latest_attempt）共有的那几个判卷字段 */
+type AnswerSource = {
+  is_correct: boolean | null
+  judge_status?: JudgeStatus | null
+  judge_verdict?: JudgeVerdict | null
+  judge_reason?: string | null
+  correct_answer?: string | null
+  user_answer: string
+  attempt_number: number
+  stale?: boolean
+}
+
 /**
- * 「这次判卷有没有结论」的唯一定义。
+ * 「这次判卷走到哪一步了」的唯一定义。
  *
  * 老后端没有 `judge_status`：只有明确的对/错才算判完，`is_correct` 是 NULL 一律当
  * 没判出来。把 NULL 画成红色「答错了」等于替后端报一个不存在的错误——统计那边
  * （`stats.unjudged`）也是把这种题既不算对也不算错。
+ *
+ * `pending` 必须有自己的一支（Q5c §4.1）：它以前落到最后的 `failed`，界面在
+ * 「正在判卷」时画「判卷失败」+「重判」，用户点下去吃一个 409。
  */
 function judgeStatusOf(raw: {
   is_correct?: boolean | null
   judge_status?: JudgeStatus | null
 }): JudgeStatus {
+  if (raw.judge_status === 'pending') {
+    return 'pending'
+  }
   if (raw.judge_status === 'done' || raw.judge_status === 'failed') {
     return raw.judge_status
   }
@@ -100,6 +127,24 @@ function judgeVerdictOf(raw: {
   return typeof raw.is_correct === 'boolean' ? (raw.is_correct ? 'correct' : 'incorrect') : null
 }
 
+/**
+ * 一次作答的判卷信息 → 面板形状。四个出口（初始快照 / 提交 / 重判 / 轮询同步）
+ * 都走它：同一份映射写四遍，迟早有一处忘了带 `stale`。
+ */
+function viewOf(raw: AnswerSource, explanation: string | null): AnswerView {
+  return {
+    is_correct: raw.is_correct,
+    judge_status: judgeStatusOf(raw),
+    judge_verdict: judgeVerdictOf(raw),
+    judge_reason: raw.judge_reason ?? null,
+    correct_answer: raw.correct_answer ?? null,
+    user_answer: raw.user_answer,
+    attempt_number: raw.attempt_number,
+    stale: raw.stale === true,
+    explanation,
+  }
+}
+
 const answer = ref('')
 const submitting = ref(false)
 /** 重判进行中：按钮置灰显示「判卷中…」，防连点（后端 409 会拦，但别主动撞上去） */
@@ -108,21 +153,40 @@ const error = ref<string | null>(null)
 /**
  * 只在挂载时读一次 latest_attempt：题目对象在父页面静默刷新时会换新实例，
  * 若跟着 prop 变化走，「再答一次」刚回到表单就会被上一次的结果顶掉。
+ * 允许同步的那一种情况见下面那个 watch。
  */
 const result = ref<AnswerView | null>(
   props.question.latest_attempt
-    ? {
-        is_correct: props.question.latest_attempt.is_correct,
-        judge_status: judgeStatusOf(props.question.latest_attempt),
-        judge_verdict: judgeVerdictOf(props.question.latest_attempt),
-        judge_reason: props.question.latest_attempt.judge_reason ?? null,
-        correct_answer: props.question.latest_attempt.correct_answer ?? null,
-        user_answer: props.question.latest_attempt.user_answer,
-        attempt_number: props.question.latest_attempt.attempt_number,
-        // 刷新后解析不在 latest_attempt 里（那是答题记录），在题目自己身上
-        explanation: props.question.explanation ?? null,
-      }
+    ? viewOf(props.question.latest_attempt, props.question.explanation ?? null)
     : null,
+)
+
+/**
+ * 「本地是判卷中快照，进来的这条已经有结论」→ 同步这一次（Q5c §4.2）。
+ *
+ * 为什么不是无条件跟随 prop：父页面答完一题会静默刷新整份详情（`load({silent:true})`），
+ * 题目对象换新实例；无条件跟随会让「再答一次」刚回到表单就被上一次的结果顶掉——
+ * 那是这段代码原来就写明不能做的事。
+ *
+ * 为什么必须有它：父页 `:key="question.id"` 在作答前后不变，attempt 变了组件**不会
+ * 重建**，只在 setup 读一次就永远停在「正在判卷…」。轮询把 done 的 attempt 带回来
+ * 之后，面板只能靠这里换掉。
+ *
+ * 两个守卫缺一不可：本地不是 pending（用户刚点了「再答一次」/ 已经看到结论）时一概
+ * 不动；进来的还是 pending（轮询还没拿到结论）时也不动，不然每次刷新都白写一遍。
+ */
+watch(
+  () => props.question.latest_attempt,
+  (incoming) => {
+    const local = result.value
+    if (!local || local.judge_status !== 'pending') {
+      return
+    }
+    if (!incoming || judgeStatusOf(incoming) === 'pending') {
+      return
+    }
+    result.value = viewOf(incoming, props.question.explanation ?? null)
+  },
 )
 
 /** 开始作答时刻：后端要 time_spent_seconds，只能在前端按时间差算 */
@@ -163,7 +227,7 @@ const pickedIndex = computed(() => {
   return index >= 0 ? index : null
 })
 
-/** 填空与简答都要调模型判卷（同步，最长 10s），按钮文案把这一步说清楚 */
+/** 填空与简答都要调模型判卷（最长 10s），按钮文案把这一步说清楚 */
 const submitText = computed(() => {
   if (submitting.value) {
     return '提交中…'
@@ -172,8 +236,11 @@ const submitText = computed(() => {
 })
 
 /**
- * 结果面板的结论行：四态。灰色「判卷失败」既不是对也不是错；黄色「部分正确」是
+ * 结果面板的结论行：五态。灰色「判卷失败」既不是对也不是错；黄色「部分正确」是
  * 三档里的 partial——它落 `is_correct = false`，但画成红色会让用户以为全错。
+ *
+ * 「正在判卷」与「判卷可能卡住了」都是灰的：它们说的是**没有结论**，不是答错。
+ * 两者的区别只在下一步（等 vs 重判），所以文案不同、按钮不同。
  */
 const verdict = computed<{
   text: string
@@ -182,6 +249,9 @@ const verdict = computed<{
   const view = result.value
   if (!view) {
     return null
+  }
+  if (view.judge_status === 'pending') {
+    return { text: view.stale ? '判卷可能卡住了' : '正在判卷…', tone: 'pending' }
   }
   if (view.judge_status === 'failed') {
     return { text: '判卷失败', tone: 'pending' }
@@ -195,12 +265,20 @@ const verdict = computed<{
 })
 
 /**
- * 能不能重判：判卷失败当然能；**部分正确也能**（Q5b §3.1）——那是「没答全」，
- * 用户想再答一次让模型重判，后端的准入条件已经放开到 `failed OR partial`。
+ * 能不能重判：
+ * - 判卷失败当然能；
+ * - **部分正确也能**（Q5b §3.1）——那是「没答全」，判完就锁死等于用户既看不到参考
+ *   答案、也没有第二次机会，而后端的准入条件已经放开到 `failed OR partial`；
+ * - **判卷中卡住了也能**（Q5c §4.1）——`pending` 且 `stale`：那一轮已经死了，重判是
+ *   这一行唯一的恢复入口。新鲜 pending 不给：后端会 409，而且它本来就会自己判完。
+ *
  * 判对 / 判错不给按钮：答案该给的已经给了，后端也会 409。
  */
 const canRegrade = computed(
-  () => result.value?.judge_status === 'failed' || result.value?.judge_verdict === 'partial',
+  () =>
+    result.value?.judge_status === 'failed' ||
+    result.value?.judge_verdict === 'partial' ||
+    (result.value?.judge_status === 'pending' && result.value.stale),
 )
 
 const canSubmit = computed(() => !submitting.value && answer.value.trim().length > 0)
@@ -223,16 +301,7 @@ async function submit(): Promise<void> {
       // 选择题带上下标（没有就是 undefined，整个字段不发）
       optionIndex: pickedIndex.value ?? undefined,
     })
-    result.value = {
-      is_correct: submitted.is_correct,
-      judge_status: judgeStatusOf(submitted),
-      judge_verdict: judgeVerdictOf(submitted),
-      judge_reason: submitted.judge_reason ?? null,
-      correct_answer: submitted.correct_answer ?? null,
-      user_answer: submitted.user_answer,
-      attempt_number: submitted.attempt_number,
-      explanation: submitted.quiz?.explanation ?? null,
-    }
+    result.value = viewOf(submitted, submitted.quiz?.explanation ?? null)
     // 答过一次，这套的「已做 / 正确率」就变了：让页面重新拉一次详情
     emit('answered')
   } catch (err) {
@@ -243,9 +312,9 @@ async function submit(): Promise<void> {
 }
 
 /**
- * 重判（spec-q4 §4.4 / Q5b §3.1）：判卷失败或部分正确的那题再调一次模型，结果直接
- * 盖回面板。响应里带 `correct_answer` 与 `judge_verdict`（Q5b）：重判成判错时
- * 参考答案必须画出来，否则「failed → incorrect」这条路什么都看不到。
+ * 重判（spec-q4 §4.4 / Q5b §3.1 / Q5c §4.1）：判卷失败、部分正确、滞留 pending 的那题
+ * 再调一次模型，结果直接盖回面板。响应里带 `correct_answer` 与 `judge_verdict`（Q5b）：
+ * 重判成判错时参考答案必须画出来，否则「failed → incorrect」这条路什么都看不到。
  *
  * 409 = 已判完或正在判卷：那句话必须原样给用户看，静默吞掉会让人以为按钮没反应。
  */
@@ -265,6 +334,8 @@ async function regrade(): Promise<void> {
         judge_verdict: judgeVerdictOf(updated),
         judge_reason: updated.judge_reason ?? null,
         correct_answer: updated.correct_answer ?? null,
+        // 重判是同步的：拿到响应就有结论了，不再是 pending
+        stale: false,
       }
     }
     // 判出结论后「未判」的题数与正确率都变了：让页面重新拉一次详情
@@ -347,7 +418,12 @@ function retry(): void {
       </button>
     </div>
 
-    <div v-else class="quiz-set-question__result">
+    <div
+      v-else
+      class="quiz-set-question__result"
+      :data-judge-status="result.judge_status"
+      :data-stale="result.stale ? 'true' : 'false'"
+    >
       <p
         class="quiz-set-question__verdict"
         :class="`quiz-set-question__verdict--${verdict?.tone}`"
@@ -358,7 +434,7 @@ function retry(): void {
       <p v-if="result.judge_reason" class="quiz-set-question__reason">
         {{ result.judge_reason }}
       </p>
-      <!-- 重判：判卷失败能重判；部分正确也能（后端准入已放开到 failed OR partial）。
+      <!-- 重判：判卷失败 / 部分正确 / 判卷卡住了能重判（后端准入与这三条对应）。
            判对 / 判错不给按钮——答案该给的已经给了，后端也会 409 -->
       <button
         v-if="canRegrade"
@@ -386,7 +462,16 @@ function retry(): void {
           <dd class="quiz-set-question__explanation">{{ result.explanation }}</dd>
         </template>
       </dl>
-      <button type="button" class="quiz-set-question__again" @click="retry">再答一次</button>
+      <!-- 判卷还在飞就不给「再答一次」：连点会连开两轮判卷，而这一轮马上就会出结论。
+           卡住了（stale）也不给——那时唯一的出路是上面的「重判」，那才是给同一行补结论 -->
+      <button
+        v-if="result.judge_status !== 'pending'"
+        type="button"
+        class="quiz-set-question__again"
+        @click="retry"
+      >
+        再答一次
+      </button>
     </div>
 
     <!-- 报错挂在表单与结果面板之外：提交失败与重判失败共用这一行 -->

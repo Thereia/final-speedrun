@@ -81,17 +81,27 @@ export interface QuizSetAttempt {
   /** 判定结果：`null` = 这份作答还没有结论（判卷失败，见 judge_status） */
   is_correct: boolean | null
   /**
-   * 判卷状态（Q4）。
+   * 判卷状态（Q4；Q5c 起三态）。
    *
    * 详情接口没承诺带它，所以这里可选：缺了按「有没有明确的对错」推导（见组件里
-   * 的 judgeStatusOf）。带上它才能区分「答错」与「没判出来」——两者的 `is_correct`
-   * 都是假值，界面颜色却相反（红 vs 灰）。
+   * 的 judgeStatusOf）。带上它才能区分「答错」「正在判」与「没判出来」——三者的
+   * `is_correct` 都不是真值，界面颜色与下一步却完全不同（红 / 灰 / 灰+重判）。
    */
   judge_status?: JudgeStatus | null
   /** 判卷理由（部分正确时带「部分正确：命中 2/3 条要点，缺：…」） */
   judge_reason?: string | null
   /** 三档（Q5b）：`partial` 要显示成黄色「小错」，不能画成红色的「答错了」 */
   judge_verdict?: JudgeVerdict | null
+  /**
+   * 这一行的判卷是不是「卡住了」（Q5c）。
+   *
+   * **由后端算**（`JUDGE_STALE_SECONDS` 只有后端一份）：`pending` 老过 60 秒就是
+   * 那一轮已经死了，界面据此把「正在判卷…」换成「判卷可能卡住了」+「重判」，轮询
+   * 也据此停下。前端不自己算——两处各一份阈值，改一处另一处不会跟着改。
+   *
+   * 可选：老后端没有这一项，缺了当 `false`（=「还在判」）。
+   */
+  stale?: boolean
   /** 第几次答这题（同题重做会累加） */
   attempt_number: number
   created_at: string
@@ -141,18 +151,25 @@ export interface QuizSetQuestion {
   source_pages?: (number | null)[]
 }
 
-/** 按套统计：详情页顶部三格数字（题数 / 已做 / 正确率）+ 一行未判提示 */
+/** 按套统计：详情页顶部三格数字（题数 / 已做 / 正确率）+ 判卷提示 */
 export interface QuizSetStats {
   /** 这套一共几道题 */
   total: number
-  /** 已经做过（至少答过一次）的题数 */
+  /** 已经做过（**至少判出过一次结论**）的题数 */
   attempted: number
-  /** 其中答对过（以最后一次作答为准）的题数 */
+  /** 其中答对过（以最后一次已判的作答为准）的题数 */
   correct: number
   /** 0–1；没做过时是 0，不返回 NaN */
   accuracy: number
   /**
-   * 最后一条作答还没判出结论的题数（提交判卷失败或仍在判）。
+   * 最后一作答**正在判**的题数（Q5c §1.4）。
+   *
+   * 与 `unjudged` 分开：合成一个数的话，每次提交都会把正常在飞的那 2–10 秒闪成
+   * 一次「未判」警报。它们都不进正确率的分子分母。
+   */
+  judging: number
+  /**
+   * 最后一作答**没有结论、也没有人在判它**的题数（判卷失败或滞留 pending）。
    *
    * 这些题**不进**正确率的分子分母（spec-q4 §5）：不把它们说出来，
    * 「答了 5 题、3 题判卷失败」会显示成「正确率 2/2 = 100%」，用户读成「全对」。
@@ -213,6 +230,8 @@ export interface CreateQuizSetOptions {
 const SOURCES: readonly QuizSetSource[] = ['material', 'past_exam']
 const KINDS: readonly QuizKind[] = ['single_choice', 'fill_blank', 'short_answer']
 const VERDICTS: readonly JudgeVerdict[] = ['correct', 'partial', 'incorrect']
+/** 判卷三态（Q5c）：`pending` 是「正在判」，不是失败 */
+const JUDGE_STATUSES: readonly JudgeStatus[] = ['pending', 'done', 'failed']
 const STATUSES: readonly QuizSetStatus[] = [
   'pending',
   'running',
@@ -285,8 +304,9 @@ function toAttempt(raw: unknown): QuizSetAttempt | null {
     user_answer: typeof value.user_answer === 'string' ? value.user_answer : '',
     correct_answer: typeof value.correct_answer === 'string' ? value.correct_answer : null,
     is_correct: typeof value.is_correct === 'boolean' ? value.is_correct : null,
-    judge_status:
-      value.judge_status === 'done' || value.judge_status === 'failed' ? value.judge_status : null,
+    judge_status: JUDGE_STATUSES.includes(value.judge_status as JudgeStatus)
+      ? (value.judge_status as JudgeStatus)
+      : null,
     judge_verdict: VERDICTS.includes(value.judge_verdict as JudgeVerdict)
       ? (value.judge_verdict as JudgeVerdict)
       : null,
@@ -294,6 +314,8 @@ function toAttempt(raw: unknown): QuizSetAttempt | null {
       typeof value.judge_reason === 'string' && value.judge_reason.trim()
         ? value.judge_reason
         : null,
+    // 滞留是后端算的布尔：形状不对（老后端没有）一律当「还在判」，不猜一个 true
+    stale: value.stale === true,
     attempt_number: toCount(value.attempt_number),
     created_at: typeof value.created_at === 'string' ? value.created_at : '',
   }
@@ -408,9 +430,9 @@ export function toReferenceQuestions(raw: unknown): ReferenceQuestion[] {
  * 缺任何一项都说明契约破了，直接抛错——详情页的加载失败分支会显示原因与重试入口，
  * 不会静默显示「0 题 / 0.0%」这种假数字。
  *
- * `unjudged` 是 Q4 新加的第五项，**在这条规则之外**：老后端没有它，缺了就按 0
- * （=「没有未判的题」，与老口径一致）。为它抛错会让整套卡在老后端上打不开，
- * 而它只影响一行提示的显示。
+ * `unjudged` 与 `judging`（Q4 / Q5c）**在这条规则之外**：老后端没有它们，缺了就按 0
+ * （=「没有判卷中 / 未判的题」，与老口径一致）。为它们抛错会让整套卡在老后端上打
+ * 不开，而它们只影响一行提示的显示。
  */
 function toStats(raw: Record<string, unknown> | undefined): QuizSetStats {
   const total = Number(raw?.total)
@@ -426,6 +448,7 @@ function toStats(raw: Record<string, unknown> | undefined): QuizSetStats {
     attempted,
     correct,
     accuracy: Math.min(1, Math.max(0, accuracy)),
+    judging: toCount(raw?.judging),
     unjudged: toCount(raw?.unjudged),
   }
 }

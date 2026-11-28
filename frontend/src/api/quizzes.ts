@@ -15,12 +15,17 @@ export type QuizDifficulty = 'easy' | 'medium' | 'hard'
 export type QuizType = 'material_quiz' | 'past_exam_quiz'
 
 /**
- * 判卷状态（Q4）：`done` 有结论（对或错），`failed` 没判出来（模型超时 / 坏 JSON / 429）。
+ * 判卷状态（Q4，Q5c 起三态）：`pending` 还在判，`done` 有结论（对或错），
+ * `failed` 没判出来（模型超时 / 坏 JSON / 429）。
  *
- * 简答题才是真两态；选择题与填空题是文本比较，恒 `done`。
- * `failed` 的行不计入正确率（后端口径），界面必须说「未判」而不是「答错了」。
+ * Q5c 起提交是异步的（落一行 pending 就返回），所以填空 / 简答**一开始就是
+ * `pending`**：界面必须能画「正在判卷…」，而不是把 pending 当成 `failed`
+ * 显示成「判卷失败」再给一个后端会 409 的「重判」按钮。
+ *
+ * 选择题仍当场判完（恒 `done`）。`failed` 的行不计入正确率（后端口径），界面必须说
+ * 「判卷失败」而不是「答错了」。
  */
-export type JudgeStatus = 'done' | 'failed'
+export type JudgeStatus = 'pending' | 'done' | 'failed'
 
 /**
  * 判卷三档（Q5b，落库在 `user_quiz_history.judge_verdict`）：
@@ -55,11 +60,11 @@ export interface SubmitAnswerArgs {
 
 /** POST submit 的响应：注意 quiz 里的类型字段叫 `type`，不叫 `quiz_type` */
 export interface SubmitAnswerResult {
-  /** 判卷结论：简答题判卷失败时是 `null`（此时 `judge_status === 'failed'`） */
+  /** 判卷结论：还没判完（`pending`）或判卷失败时为 `null` */
   is_correct: boolean | null
-  /** `done` 有结论；`failed` 没判出来，可调 regrade 重判 */
+  /** `pending` 正在判（Q5c：填空 / 简答提交就返回这一档）；`done` 有结论；`failed` 没判出来，可调 regrade 重判 */
   judge_status: JudgeStatus
-  /** 三档；判卷失败时是 `null`（没有三档里的任何一档） */
+  /** 三档；还没判完或判卷失败时是 `null`（没有三档里的任何一档） */
   judge_verdict: JudgeVerdict | null
   /**
    * 判卷理由（给学生看的那句话）。
