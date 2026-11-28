@@ -2258,12 +2258,50 @@ class QuizGenerationService:
         by_point = await self._questions_by_point(
             notebook_id=notebook_id, file_ids=file_ids
         )
-        eligible = [
+        # ④ 规划内去重**必须用内存集合**：整个计划在 prepare 里一次算完，`quizzes` 行是
+        # 之后一道一道插的，规划期内 `NOT EXISTS (SELECT 1 FROM quizzes …)` 永远为真，
+        # 同一道题会被出两次（§6.2）
+        seen = await self._used_exam_questions(set_id)
+
+        matched = [
             point
             for point in points
             if str(point.get("point_id") or "") in by_point
         ]
+        # 「这个点有题」不够，还要「这个点还有**没用过**的题」。共用题（一道题挂几个
+        # 点，真链路里 FIRST/FOLLOW 就共享第 2 题）会让某个点的题全被出过、`used`
+        # 却仍是 0，于是 `_plan_quiz_sources` 把名额给它，循环里 `if not candidates:
+        # continue` 跳过又**不回填** —— 名额就这么空转（真链路：`{"planned": 0,
+        # "requested": 1, "points": 7}`，而库里还有 3 道没用过的题）。
+        eligible = [
+            point
+            for point in matched
+            if any(
+                question["id"] not in seen
+                for question in by_point[str(point["point_id"])]
+            )
+        ]
+        # 「对上了几道题」：证据行是这件事的唯一来源（`exam_classifications` 的
+        # `classified_count` 数的是同一批行），④ 的文案要用它，不能用本轮出了几道
+        matched_ids = {
+            question["id"]
+            for point in matched
+            for question in by_point[str(point["point_id"])]
+        }
         if not eligible:
+            if matched:
+                # 对上了、但每一道都已经被这套出过：名额给谁都是空转
+                logger.warning(
+                    "quiz_exam_questions_exhausted",
+                    set_id=str(set_id),
+                    files=len(file_ids),
+                    points=len(matched),
+                    questions=len(matched_ids),
+                )
+                return {
+                    "sources": [],
+                    "note": f"试卷里对上的 {len(matched_ids)} 道题都已经出过了",
+                }
             logger.warning(
                 "quiz_exam_questions_unclassified",
                 set_id=str(set_id),
@@ -2274,11 +2312,6 @@ class QuizGenerationService:
 
         used = await self._point_usage(set_id)
         plan = _plan_quiz_sources(eligible, used, count)
-
-        # ④ 规划内去重**必须用内存集合**：整个计划在 prepare 里一次算完，`quizzes` 行是
-        # 之后一道一道插的，规划期内 `NOT EXISTS (SELECT 1 FROM quizzes …)` 永远为真，
-        # 同一道题会被出两次（§6.2）
-        seen = await self._used_exam_questions(set_id)
 
         sources: list[dict] = []
         for point in plan:
