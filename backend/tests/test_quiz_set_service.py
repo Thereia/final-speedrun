@@ -387,7 +387,8 @@ async def test_duplicate_copies_quizzes_without_touching_llm(monkeypatch):
                 "attempted": 0,
                 "correct": 0,
                 "accuracy": 0.0,
-                # 源卡一道没答，未判那一格也是 0（Q4 加的）
+                # 源卡一道没答，「判卷中」与「未判」两格都是 0（Q4 / Q5c 加的）
+                "judging": 0,
                 "unjudged": 0,
             }
             assert clone_detail["stats"]["attempted"] == 1

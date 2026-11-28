@@ -37,6 +37,8 @@ from notebook_test_utils import (
     db_available,
     fetch_all,
     fetch_scalar,
+    settle_judge,
+    settle_latest_row,
     unique_user,
 )
 from services import quiz_judge_service as judge_module
@@ -320,7 +322,14 @@ async def _add_quiz(
 
 
 async def _submit(db, seed: dict, quiz_id: str, answer: str) -> dict:
-    return await QuizSubmissionService(session_factory=db).submit_answer(
+    """提交 → 等后台判卷落地 → 把库里的结论并进返回的 dict。
+
+    Q5c 起提交是异步的：响应本身只有 `judge_status='pending'`，结论由后台任务写库。
+    所以这里用 `settle_judge()`（= `drain_judge_tasks()`）等它写完——**不轮询**，因此
+    不 flaky——再把那一行的判卷结论读回来拼进返回值。用例体继续按「提交之后的结论」
+    断言，而那份结论仍然就是用户在详情里看到的同一个东西。
+    """
+    result = await QuizSubmissionService(session_factory=db).submit_answer(
         notebook_id=seed["notebook_id"],
         quiz_id=quiz_id,
         quiz_type="material_quiz",
@@ -328,6 +337,8 @@ async def _submit(db, seed: dict, quiz_id: str, answer: str) -> dict:
         user_answer=answer,
         time_spent_seconds=3,
     )
+    await settle_judge()
+    return {**result, **await settle_latest_row(db, seed["user"], quiz_id)}
 
 
 async def _history(db, user: str) -> list[dict]:
@@ -702,6 +713,10 @@ async def test_fill_blank_judging_happens_outside_the_transaction(db, monkeypatc
 
     填空以前是同步文本比较（不耗时、不占连接）；改成模型判卷之后，那 10s 必须
     和简答一样待在事务外，否则并发一上来就吃光连接池。
+
+    Q5c 之后这一幕更直接：提交先返回（pending），模型调用在后台任务里。判卷挂起
+    期间池里一条连接都不该被占，后台任务也不能泄漏出这个用例（`settle_judge()`
+    在池 dispose 之前等它落地）。
     """
     seed = await _seed(db)
     quiz_id = await _add_quiz(
@@ -712,7 +727,7 @@ async def test_fill_blank_judging_happens_outside_the_transaction(db, monkeypatc
 
     async with _bounded_pool(pool_size=1) as (engine, factory):
         _use(monkeypatch, chat)
-        task = asyncio.ensure_future(
+        result = await asyncio.wait_for(
             QuizSubmissionService(session_factory=factory).submit_answer(
                 notebook_id=seed["notebook_id"],
                 quiz_id=quiz_id,
@@ -720,9 +735,11 @@ async def test_fill_blank_judging_happens_outside_the_transaction(db, monkeypatc
                 user_id=seed["user"],
                 user_answer="短作业优先",
                 time_spent_seconds=1,
-            )
+            ),
+            timeout=10,
         )
-        assert await asyncio.to_thread(chat.entered.wait, 10), "提交没有走到判卷"
+        assert result["judge_status"] == "pending", "提交不该等判卷"
+        assert await asyncio.to_thread(chat.entered.wait, 10), "后台任务没有走到判卷"
         try:
             assert engine.pool.checkedout() == 0
             rows = await asyncio.wait_for(
@@ -739,8 +756,7 @@ async def test_fill_blank_judging_happens_outside_the_transaction(db, monkeypatc
         finally:
             chat.release.set()
 
-        result = await asyncio.wait_for(task, timeout=30)
-        assert result["judge_status"] == "done"
+        await settle_judge()
         assert engine.pool.checkedout() == 0
 
     await cleanup_user(db, seed["user"])

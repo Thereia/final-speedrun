@@ -192,8 +192,12 @@ async def test_migration_is_idempotent(db):
             db, "SELECT count(*) FROM quizzes WHERE quiz_type IS NULL"
         )
         assert missing == 0
+        # 「回填只写迁移年代的两个词」**只在本用例造的那一行上验**：全表 GROUP BY 会
+        # 把别的用例（以及跑挂的用例留下的残行）一起数进来，那些行本来就可能是
+        # `short_answer`（迁移 030 之后才有的题型）。要断的是「回填写了什么」，
+        # 不是「库里还有没有别的题型」。
         rows = await fetch_all(
-            db, "SELECT quiz_type, count(*) AS n FROM quizzes GROUP BY 1 ORDER BY 1"
+            db, "SELECT quiz_type FROM quizzes WHERE id = :id", {"id": uuid.UUID(quiz_id)}
         )
         assert {row["quiz_type"] for row in rows} <= {"single_choice", "fill_blank"}
     finally:

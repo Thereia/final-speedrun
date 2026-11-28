@@ -56,6 +56,8 @@ cd frontend && BASE_URL=http://localhost:5173 node e2e/quiz-history-verify.mjs
    *违反会怎样*：Task 的异常既不打印也不传播，任务悄悄消失，日志里一个字都没有。
 7. **关停时在途任务被取消并写终态**：`except asyncio.CancelledError` 单独写（它继承 `BaseException`，`except Exception` 抓不到），终态按产物行数落 `partial` / `failed`（`interrupted` 只属于「超租约回收到顶」那条来路）。那次写入必须包在 `asyncio.shield` 里：第二次取消会打断「读一次 + 写一次」，事务回滚后卡留在 `running`，而外层 `suppress` 把异常也吞了。等在途有上限（`SHUTDOWN_DRAIN_SECONDS`），到点只记 `quiz_worker_shutdown_forced`，不二次取消。
    *违反会怎样*：取消被漏掉，这批任务既不写终态也不回池，重启后只能干等租约过期。
+
+   **例外（2026-11-28，Q5 异步判卷）**：一次性短任务（判一道题的模型调用，10s 预算）不写终态。取消后行停在 `judge_status='pending'`——那是「我们不知道结论」的合法中间态，且有恢复路径（滞留 `JUDGE_STALE_SECONDS` 后用户可重判）。前提是必须 `await` 到任务退出（`services/judge_scheduler.drain_judge_tasks`，`close_db()` 之前），否则会带着未提交事务活到 `close_db()` 之后。同一条豁免的另一半：判卷的互斥物是进程内在途集合，不是租约列（第 5 条同样不适用），多进程部署时要给 `user_quiz_history` 加 `judge_claim_at` 做 CAS。
 8. **批量改已有数据要幂等**：版本号或唯一约束定幂等键，先 dry-run 数一遍影响行数，再落地。
    *违反会怎样*：重跑一次就多一批重复行，回滚还得手工删。
 

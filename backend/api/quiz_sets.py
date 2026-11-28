@@ -142,16 +142,25 @@ class QuizSetLatestAttempt(BaseModel):
 
     `judge_status` / `judge_verdict` / `judge_reason` 是 Q5b 补上的三项：前端
     `api/quiz-sets.ts` 早就在读它们，后端不返回，刷新后判对的题就只剩一个绿勾。
+
+    `is_correct` 可空（Q5c）：`judge_status='pending'`（正在判）与 `'failed'`
+    （没判出来）都没有对错，前端靠状态区分三态，不能靠它。
+
+    `stale`（Q5c §1.5）**由后端算**（判据在 `services/judge_scheduler.py`，常数
+    `JUDGE_STALE_SECONDS` 只有那一份）：`pending` 老过 60 秒就是「那一轮已经死了」，
+    界面据此把「正在判卷…」换成「判卷可能卡住了」+「重判」，轮询也据此停下
+    （不判断滞的话，被 kill 的行会让前端每 2 秒打一次接口直到关页面）。
     """
 
     user_answer: str
     correct_answer: str | None = None
-    is_correct: bool
+    is_correct: bool | None
     judge_status: str | None = None
     judge_verdict: str | None = None
     judge_reason: str | None = None
     attempt_number: int
     created_at: str
+    stale: bool = False
 
 
 class QuizSetQuizItem(BaseModel):
@@ -215,15 +224,28 @@ class QuizSetKnowledgePointItem(BaseModel):
 
 
 class QuizSetStats(BaseModel):
-    """按套统计。"""
+    """按套统计。
+
+    `attempted` / `correct` / `accuracy` 只按**最后一次已判的作答**算（Q5c §1.2）：
+    正在判的那一题不进分母，否则每次提交都会看到正确率当场掉一截再弹回来。
+
+    `judging` 与 `unjudged`（Q5c §1.4）**必须分开**：合成一个数的话，每次提交都会
+    把正常在飞的那 2–10 秒闪成一次「未判」警报。
+
+    - `judging`：最后一作答正在判（`pending` 且未滞留）的题数
+    - `unjudged`：最后一作答是 `failed` 或滞留 `pending` 的题数
+
+    两者都不进正确率的分子分母（024 的口径），但界面必须显示：5 题里 3 题判卷失败
+    时，只写「正确率 2/2」会被读成「我答了 5 题全对」（施工单 §5）。
+    """
 
     total: int
     attempted: int
     correct: int
     accuracy: float
-    # 有几题的最后一次作答**还没判出来**（判卷失败或还在判）。它们不进 attempted /
-    # correct 的分母（024 的口径），所以界面必须同时显示这个数：5 题里 3 题判卷
-    # 失败时，只写「正确率 2/2」会被读成「我答了 5 题全对」（施工单 §5）。
+    # 正在判的题数（pending 且未滞留）
+    judging: int = 0
+    # 最后一作答没有结论、也没有人在判它的题数（failed 或滞留 pending）
     unjudged: int = 0
 
 

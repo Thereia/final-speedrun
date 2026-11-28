@@ -5,20 +5,22 @@
 题目只有一张表 `quizzes`，归属套卡 `quiz_sets`；做题历史写 `quiz_id` 与冗余的
 `set_id`（按套统计不用 JOIN）。旧的两个 FK 列还在库里（017 才删），新行不写它们。
 
-## 判卷（Q4 起步，填空这一半后补）
+## 判卷（Q4 起步，Q5c 起异步）
 
 选择题不过模型：它有真正的标准答案，当场 `normalize_answer` 文本比较，
 `judge_status='done'`。填空题与简答题都调模型（`services/quiz_judge_service.py`），
 判不出来就落 `failed`、可以重判。
 
-填空题从「当场文本比较」改成「调模型」这件事有两个直接后果，都在这份文件里：
+**Q5c 起提交不再等判卷**：事务 1 落一行 `judge_status='pending'` 就返回，模型调用
+排进后台任务（`services/judge_scheduler.py`），判完在第二个短事务里回填。这样响应
+永远是几十毫秒，不用把一次 10s 的模型调用挂在 HTTP 请求上。用户先看到「判卷中」，
+轮询详情看到结论（前端 `QuizSetDetail.vue` 的轮询器）。
 
-1. 提交路径会等最多 10 秒，所以那次调用必须待在两个短事务**之间**（见下面那条约束）；
-2. 它现在也会失败（429 / 超时 / 坏 JSON），于是 `failed` + 重判对它同样成立。
+两个后果写在这里，因为它们是这份文件的结构约束：
 
-**模型调用必须在事务外**（施工单 §4.1b）：写成两个短事务 + 中间一段无事务的模型
-调用。10s 全程占一条连接 + 一个事务，并发一上来就吃光连接池。这个结构也让「以后改
-异步」变成一行改动：`await self._judge_and_store(...)` 换成 `create_task(...)`。
+1. **模型调用在事务外**：事务 1 落行、事务 2 回填，中间那段没有连接也没有事务；
+2. **后台任务必须接住所有异常**：只接 `JudgeUnavailable` 的话，一个代码 bug 会让
+   那行永远停在 `pending`（只有滞留 60s 后用户手点重判才能捞回来）。
 
 ## 判完才给什么（Q5b）
 
@@ -42,9 +44,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from functools import partial
 
 import structlog
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from exceptions import (
     ConflictError,
@@ -52,6 +56,7 @@ from exceptions import (
     ValidationError,
     PermissionException,
 )
+from services import judge_scheduler
 from services.answer_text import normalize_answer
 from services.answer_visibility import (
     SINGLE_CHOICE,
@@ -87,10 +92,11 @@ _LEGACY_TYPE_BY_SOURCE = {
 JUDGE_FAILED_REASON = "判卷失败，可点重判"
 
 # 判卷状态机（024）：提交时写 pending（要模型判的题）或 done（选择当场判完），判完回填
-# done，判不出来落 failed。统计只认 done（`_latest_attempts` 与历史查询都这么过滤）。
-JUDGE_DONE = "done"
-JUDGE_PENDING = "pending"
-JUDGE_FAILED = "failed"
+# done，判不出来落 failed。**判卷状态字面量只有一份**，在 `services/judge_scheduler.py`；
+# 这里沿用本地名字是为了让下面的 f-string / 比较读起来不用带前缀。
+JUDGE_DONE = judge_scheduler.JUDGE_DONE
+JUDGE_PENDING = judge_scheduler.JUDGE_PENDING
+JUDGE_FAILED = judge_scheduler.JUDGE_FAILED
 
 
 def _regradable(judge_status: str, judge_verdict: str | None) -> bool:
@@ -136,10 +142,11 @@ class QuizSubmissionService:
 
         Returns:
             {
-                "is_correct": bool | None,   # None = 判卷失败（填空/简答），可重判
-                "judge_status": "done" | "failed",
+                "is_correct": bool | None,   # None = 还没结论（pending）或判卷失败
+                "judge_status": "pending" | "done" | "failed",
                 "judge_verdict": "correct" | "partial" | "incorrect" | None,
-                                             # None = 判卷失败（没有三档里的任何一档）
+                                             # None = 还没结论（pending）
+                                             # 或判卷失败（没有三档里的任何一档）
                 "judge_reason": str | None,  # 部分正确时带「命中 2/3 条要点，缺：…」；
                                              # 判错且涉及数值时带「数值核对：…」
                 "correct_answer": str | None,  # 按 §1.1 分叉：选择题永远给，
@@ -156,6 +163,10 @@ class QuizSubmissionService:
                                                  # 是出题时的评分要点，贴回页面等于泄题）
                 }
             }
+
+        **要模型判的题（填空 / 简答）在这里只有「已提交」这一件事**：`judge_status`
+        是 `pending`，判卷那几项全是 None。结论在后台任务里落库，用户从详情
+        （`latest_attempt`）看到它，界面据此显示「判卷中」再换成结果。
 
         Raises:
             PermissionException: 套卡不属于当前用户
@@ -264,7 +275,21 @@ class QuizSubmissionService:
                 created_at=datetime.now(timezone.utc),
             )
             session.add(row)
-            await session.commit()
+            try:
+                await session.commit()
+            except IntegrityError as exc:
+                # 已知债务（Q5c §7）：`attempt_number` 是「MAX+1」，两个请求同时算会
+                # 算出同一个数，撞 `uq_user_quiz_history_quiz_attempt`。异步判卷让
+                # 「手快点两下」更容易踩到，但改它要动事务结构，不在本单范围。
+                # 这里只记一条能查的日志：以前这个 500 在日志里连一行都没有。
+                logger.error(
+                    "quiz_attempt_conflict",
+                    user_id=user_id,
+                    quiz_id=str(quiz.id),
+                    attempt_number=attempt_number,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                raise
 
             history_id = row.id
             judge_reason: str | None = None
@@ -297,28 +322,33 @@ class QuizSubmissionService:
             judge_verdict=judge_verdict,
         )
 
-        # ---- 事务外：填空 / 简答调模型（最长 10s，全程不持有连接/事务）---------
+        # ---- 事务外：填空 / 简答排后台判卷，**不等它** ------------------------
+        # 排期失败（这一行已经在判）也照常返回 pending：读侧本来就要处理「没有结论」
+        # 的那一档，多一条路径不会让它更差。`run` 传的是工厂，没排上时协程不会被创建。
         if needs_judge:
-            judged = await self._judge_and_store(
+            judge_scheduler.schedule_judge(
                 history_id=history_id,
-                quiz_id=quiz_payload["id"],
-                question=question_text,
-                reference_answer=correct_answer,
-                user_answer=user_answer_stripped,
-                quiz_type=actual_quiz_type,
+                run=partial(
+                    self._judge_and_store,
+                    history_id=history_id,
+                    quiz_id=quiz_payload["id"],
+                    question=question_text,
+                    reference_answer=correct_answer,
+                    user_answer=user_answer_stripped,
+                    quiz_type=actual_quiz_type,
+                ),
             )
-            is_correct = judged["is_correct"]
-            judge_status = judged["judge_status"]
-            judge_reason = judged["judge_reason"]
-            judge_verdict = judged["judge_verdict"]
 
         return {
+            # pending：结论还没有，对错未知。上一轮判过什么与这一次无关，不在这条
+            # 路径上回填（详情接口按自己的两投影读最新一行）
             "is_correct": is_correct,
             "judge_status": judge_status,
             "judge_verdict": judge_verdict,
             "judge_reason": judge_reason,
             # 给不给参考答案按 §1.1 那张表分叉：选择题永远给；填空 / 简答只有判错才给。
             # 这一列在库里存着判卷用的参考答案，读侧不分叉就等于「判对也念答案」。
+            # pending 的 `judge_verdict` 是 None，这里自然什么都不给。
             "correct_answer": (
                 correct_answer
                 if reveals_answer(actual_quiz_type, judge_verdict)
@@ -341,15 +371,19 @@ class QuizSubmissionService:
     ) -> dict:
         """判一道填空 / 简答并把结论落库：模型调用在事务外，回写走**第二个短事务**。
 
-        两个失败面分开处理，别混：
+        三个失败面分开处理，别混：
 
         - 判不出来（`JudgeUnavailable`）→ `judge_status='failed'`、`is_correct` 留
-          NULL。提交本身成功（200），用户看到「判卷失败，可点重判」。
-        - 回写失败（库挂了）→ 异常照抛。此时那一行还是 `pending`，读侧按「没答过」
-          处理（`_latest_attempts` 只认 done），不会显示一个假的「答错了」。
+          NULL。提交本身成功，用户看到「判卷失败，可点重判」。
+        - **代码 bug / 别的异常**（`Exception`）→ 同样落 `failed`，并记
+          `judge_task_crashed`。这条**必须**有：这个函数现在是后台任务，漏出去的异常
+          只会让那一行永远停在 `pending`，等 60 秒后用户手点重判才有人发现。
+        - 回写失败（库挂了）→ 异常照抛（关掉之后由 `judge_scheduler` 的完成回调记一条
+          `judge_task_crashed`）。此时那一行还是 `pending`，读侧按「没有结论」处理。
 
-        施工单 §4.1b 的契约 3：结果与完成标记在**同一个事务**里写，不存在
-        「is_correct 写了、状态还是 pending」的中间态。
+        施工单 §2.4 的契约 3/4：结果与完成标记在**同一个事务**里写，且 `WHERE id=:id
+        AND judge_status='pending'` 是持有条件——`rowcount=0` 说明这一行已经被别人
+        改成终态（或已被重判接手），那就停手，不覆盖别人的结论。
         """
         try:
             verdict = await judge_answer(
@@ -373,9 +407,20 @@ class QuizSubmissionService:
                 quiz_type=quiz_type,
                 error=str(exc),
             )
+        except Exception as exc:  # noqa: BLE001 —— 代码 bug 不该变成幽灵 pending
+            is_correct, reason, status = None, JUDGE_FAILED_REASON, JUDGE_FAILED
+            judge_verdict = None
+            logger.error(
+                "judge_task_crashed",
+                stage="judge",
+                quiz_id=quiz_id,
+                history_id=str(history_id),
+                quiz_type=quiz_type,
+                error=f"{type(exc).__name__}: {exc}",
+            )
 
         async with self._session() as session:
-            await session.execute(
+            result = await session.execute(
                 text(
                     """
                     UPDATE user_quiz_history
@@ -396,6 +441,24 @@ class QuizSubmissionService:
                 },
             )
             await session.commit()
+            stored = (result.rowcount or 0) > 0
+
+        if not stored:
+            # 持有条件没成立：这一行已经不是 pending（别人先写了终态、或用户重答了
+            # 一次让新行接手）。不覆盖、不重试，只留一条能查的日志。
+            logger.warning(
+                "quiz_judge_write_skipped",
+                quiz_id=quiz_id,
+                history_id=str(history_id),
+                quiz_type=quiz_type,
+                judge_status=status,
+            )
+            return {
+                "is_correct": is_correct,
+                "judge_status": status,
+                "judge_verdict": judge_verdict,
+                "judge_reason": reason,
+            }
 
         logger.info(
             "quiz_judged",
@@ -414,29 +477,30 @@ class QuizSubmissionService:
         }
 
     async def regrade(self, set_id: str, quiz_id: str, user_id: str) -> dict:
-        """重判一道要过模型的题（填空 / 简答）：**先 claim 再调模型**（施工单 §4.4）。
+        """重判一道要过模型的题（填空 / 简答）：**先占在途位，再改状态，再调模型**。
 
         ```
-        ① UPDATE … SET judge_status='pending'
-             WHERE id=:id AND (judge_status='failed' OR judge_verdict='partial')
-           rowcount = 0 → 409「已判完或正在判」，**不调模型**
-        ② 拿到 claim 才调模型（10s）
-        ③ 第二事务回写结果
+        ① 读最新一行；`pending` 且不老 → 409「正在判卷」，**不调模型**
+        ② 占住 judge_scheduler 的在途位；占不到 → 409「正在判卷」，**不调模型**
+        ③ UPDATE 把行抢成本次重判的 pending（滞留 pending 也放行），抢不到 → 409
+        ④ 拿到 claim 才调模型（10s）；回写是第三段短事务
         ```
 
         反例（先调模型再改状态）的两个代价：两个并发重判**各调一次模型**（双倍钱，
         而且两次结论可能不同、后写的赢）；409 也要等 10s 才回。
 
-        **claim 只认 `failed` 或 `partial`，不认 `pending`**：`pending` 的含义是
-        「已经有人认领、正在判」。把 `pending` 也放进 claim 条件，两个并发请求会先后
-        都拿到 claim（第二个在行锁释放后重判条件仍成立），一人一次模型调用——那正是
-        这条要防的。
-        代价：进程被 kill 在 ①③ 之间的行会停在 `pending`。读侧把它当「没答过」
-        （只认 done），用户重答一次就是一条新记录，不需要额外的解封入口。
+        **互斥物是在途集合，不是 CAS（Q5c §2.2）**：`_claim_for_regrade` 那条 UPDATE
+        对**滞留 pending** 是彻底 no-op——行本来就是 pending，`judge_reason` /
+        `judge_verdict` 也已经是 NULL，两个并发请求的条件都成立、都拿到 claim、各调
+        一次模型。所以真正的锁是 `judge_scheduler.try_claim`，CAS 只剩「别覆盖别人刚
+        写好的终态」这一层作用。
+
+        **`pending` 分新鲜与滞留**：新鲜的是「后台任务正在判」，409；老过
+        `JUDGE_STALE_SECONDS` 的是「那一轮已经死了」（进程被 kill / 任务被取消），
+        它是这一行**唯一**的恢复入口，必须放行。
 
         **`partial` 也放行**（Q5b §3.1）：它是「没答全」，判完就锁死等于用户既看不到
-        参考答案、也没有第二次机会——而「再答一次让模型重判」正是这个档位能补救的
-        那份缺。`incorrect` 不放行：那时答案已经给过了，重判只会再买一次同样的结论。
+        参考答案、也没有第二次机会。`incorrect` 不放行：那时答案已经给过了。
         """
         parsed_quiz_id = self._parse_uuid(quiz_id, "题目不存在")
 
@@ -459,23 +523,34 @@ class QuizSubmissionService:
             latest = (
                 await session.execute(
                     text(
-                        """
-                        SELECT id, judge_status, judge_verdict
+                        f"""
+                        SELECT id, judge_status, judge_verdict,
+                               (judge_status = 'failed'
+                                OR (judge_status = 'pending'
+                                    AND created_at <= {judge_scheduler.STALE_BEFORE_SQL})) AS stale
                           FROM user_quiz_history
                          WHERE user_id = :user_id AND quiz_id = :quiz_id
                          ORDER BY created_at DESC, attempt_number DESC
                          LIMIT 1
                         """
                     ),
-                    {"user_id": user_id, "quiz_id": quiz.id},
+                    {
+                        "user_id": user_id,
+                        "quiz_id": quiz.id,
+                        **judge_scheduler.JUDGE_STALE_PARAMS,
+                    },
                 )
             ).mappings().first()
             if latest is None:
                 raise NotFoundException("这道题还没有作答记录，没有可重判的判卷")
-            if latest["judge_status"] == JUDGE_PENDING:
-                # 先读一遍只是让这条路径**不写库**：真正防并发的是下面的 claim
-                raise ConflictError("正在判卷，稍后再试")
-            if not _regradable(latest["judge_status"], latest["judge_verdict"]):
+
+            # 「还在判」与「已经判完」是两件不同的事，409 的文案分开（用户据此决定
+            # 是等一下再点，还是根本没有可重判的东西）
+            if latest["judge_status"] == JUDGE_PENDING and not latest["stale"]:
+                raise ConflictError("这道题正在判卷，稍等一下再试")
+            if latest["judge_status"] == JUDGE_DONE and not _regradable(
+                latest["judge_status"], latest["judge_verdict"]
+            ):
                 raise ConflictError("这道题已经判完了，不能重判")
 
             history_id = latest["id"]
@@ -492,20 +567,30 @@ class QuizSubmissionService:
                 )
             ).scalar() or ""
 
-        # ---- claim：单语句原子 CAS（第二条短事务）-----------------------------
-        claimed = await self._claim_for_regrade(history_id)
-        if not claimed:
-            raise ConflictError("已判完或正在判卷，不能重判")
+        # ---- 占在途位：**这一步才是并发互斥**（见 docstring）-----------------
+        if not judge_scheduler.try_claim(history_id):
+            raise ConflictError("这道题正在判卷，稍等一下再试")
+        try:
+            # ---- claim：单语句 CAS，把行抢成本次重判的 pending ---------------
+            if not await self._claim_for_regrade(history_id):
+                # 走到这里说明读完之后这一行被改过（后台任务刚判完写成了终态，
+                # 或者另一个请求抢到了）：两种都是 409，但都不能算「正在判」，
+                # 所以文案不冒充某一种
+                raise ConflictError("这道题的状态刚变了（已判完或正在判卷），不能重判")
 
-        # ---- 事务外判卷 + 第三段短事务回写（与提交同一条路径）-----------------
-        judged = await self._judge_and_store(
-            history_id=history_id,
-            quiz_id=str(quiz.id),
-            question=question_text,
-            reference_answer=reference_answer,
-            user_answer=user_answer,
-            quiz_type=actual_quiz_type,
-        )
+            # ---- 事务外判卷 + 第三段短事务回写（与后台任务同一条路径）--------
+            judged = await self._judge_and_store(
+                history_id=history_id,
+                quiz_id=str(quiz.id),
+                question=question_text,
+                reference_answer=reference_answer,
+                user_answer=user_answer,
+                quiz_type=actual_quiz_type,
+            )
+        finally:
+            # 任何退出路径都要放掉在途位：异常路径漏放 = 这一行再也重判不了
+            judge_scheduler.release(history_id)
+
         return {
             **judged,
             # 第四个出口也要按同一张表分叉（§1.2）：「failed → 重判成 incorrect →
@@ -518,11 +603,17 @@ class QuizSubmissionService:
         }
 
     async def _claim_for_regrade(self, history_id: uuid.UUID) -> bool:
-        """把一行 `failed` / `partial` 抢成本次重判的 `pending`；抢不到返回 False。
+        """把一行 `failed` / `partial` / **滞留 pending** 抢成本次重判的 `pending`。
 
-        拿到 True 的调用方独占这次判卷。并发下第二个请求会等在行锁上，锁一放开
-        `judge_status` 已经是 `pending`，条件里的 `failed OR partial` 不再成立 →
-        0 行 → 调用方立即 409，不调模型。
+        抢不到返回 False，调用方立即 409、不调模型。并发下第二个请求会等在行锁上，
+        锁一放开 `judge_status` 已经是 pending 且是新写入的（`judge_reason` /
+        `judge_verdict` 被清空、`created_at` 没变但滞留谓词不再成立），条件不成立 →
+        0 行。
+
+        **这条 CAS 不是互斥物**：对滞留 pending 它本来是 no-op（行已是 pending、
+        两个 NULL 本来也是 NULL——改动前后一模一样，`rowcount` 只因为条件成立才非
+        0）。真正的锁是 `judge_scheduler` 的在途集合。这里写全条件是为了让「谁有资格
+        写这一行」仍然能在一条语句里读出来，而不是靠调用方记得先判一遍。
 
         `judge_verdict` 同时清空：这次重判还没出结论，旧档位留着会让读侧在
         `pending` 期间依据一个已经作废的判断决定「给不给答案」。
@@ -530,16 +621,24 @@ class QuizSubmissionService:
         async with self._session() as session:
             result = await session.execute(
                 text(
-                    """
+                    f"""
                     UPDATE user_quiz_history
                        SET judge_status = 'pending',
                            judge_reason = NULL,
                            judge_verdict = NULL
                      WHERE id = :id
-                       AND (judge_status = 'failed' OR judge_verdict = 'partial')
+                       AND (judge_status = 'failed'
+                            OR judge_verdict = 'partial'
+                            OR (judge_status = 'pending'
+                                AND created_at <= {judge_scheduler.STALE_BEFORE_SQL}))
                     """
                 ),
-                {"id": history_id},
+                {
+                    "id": history_id,
+                    # 滞留门槛与详情 / 重判准入是同一个常量、同一个 DB 时钟
+                    # （`judge_stale_seconds`），不在 SQL 里另写一个「60 秒」
+                    **judge_scheduler.JUDGE_STALE_PARAMS,
+                },
             )
             await session.commit()
             return (result.rowcount or 0) > 0

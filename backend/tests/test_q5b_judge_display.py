@@ -32,6 +32,7 @@ from notebook_test_utils import (
     db_available,
     fetch_all,
     headers_for,
+    settle_judge,
     unique_user,
 )
 from services import quiz_judge_service as judge_module
@@ -172,15 +173,56 @@ async def _submit(
     option_index: int | None = None,
     quiz_type: str = "material_quiz",
 ):
+    """提交一次作答，并**等后台判卷落地**（Q5c：提交不再等判卷）。
+
+    `settle_judge()` 是 `drain_judge_tasks()`：确定性等待，不轮询。选择题当场判完，
+    等与不等结果一样；填空 / 简答的结论由后台任务写库，之后的详情 / 历史读到的
+    就是它。响应体本身仍是提交那一刻的快照（要判卷的题在那里是 `pending`）。
+    """
     body: dict = {"user_answer": answer, "time_spent_seconds": 3}
     if option_index is not None:
         body["option_index"] = option_index
-    return await client.post(
+    resp = await client.post(
         f"/api/notebooks/{seed['notebook_id']}/quizzes/{quiz_id}/submit",
         json=body,
         params={"quiz_type": quiz_type},
         headers=headers_for(seed["user"]),
     )
+    await settle_judge()
+    return resp
+
+
+async def _submit_and_settle(
+    client,
+    seed: dict,
+    quiz_id: str,
+    answer: str,
+    *,
+    option_index: int | None = None,
+    quiz_type: str = "material_quiz",
+) -> dict:
+    """提交 → 等判卷落地 → 用**详情**（刷新后用户看到的那个出口）拼回一份结论。
+
+    Q5c 之后提交响应里只有 `judge_status='pending'`，判卷结论的出口是详情的
+    `latest_attempt`（外加题目自己的 `explanation`）。这里把它拼成与老提交响应同形
+    的 dict，所以下面那些断言**内容一字没改**，只是换了取证的那个出口——而且这个
+    出口才是用户刷新后真正读到的东西。
+    """
+    resp = await _submit(
+        client,
+        seed,
+        quiz_id,
+        answer,
+        option_index=option_index,
+        quiz_type=quiz_type,
+    )
+    assert resp.status_code == 200, resp.text
+    detail = await client.get(
+        f"/api/quiz-sets/{seed['set_id']}", headers=headers_for(seed["user"])
+    )
+    assert detail.status_code == 200, detail.text
+    item = next(q for q in detail.json()["quizzes"] if q["id"] == quiz_id)
+    return {**(item["latest_attempt"] or {}), "quiz": {"explanation": item["explanation"]}}
 
 
 async def _history_rows(db, user: str) -> list[dict]:
@@ -269,10 +311,8 @@ async def test_fill_correct_hides_the_reference(db, monkeypatch, tmp_path):
     _use(monkeypatch, _StubJudge(_verdict_json("correct", ["短作业优先"], [], "答到了")))
     try:
         async with _client(monkeypatch, db, tmp_path) as client:
-            resp = await _submit(client, seed, quiz_id, "短进程优先")
+            body = await _submit_and_settle(client, seed, quiz_id, "短进程优先")
 
-        assert resp.status_code == 200, resp.text
-        body = resp.json()
         assert body["judge_verdict"] == "correct"
         assert body["is_correct"] is True
         assert body["correct_answer"] is None
@@ -298,9 +338,8 @@ async def test_fill_incorrect_shows_the_reference(db, monkeypatch, tmp_path):
     )
     try:
         async with _client(monkeypatch, db, tmp_path) as client:
-            resp = await _submit(client, seed, quiz_id, "响应时间")
+            body = await _submit_and_settle(client, seed, quiz_id, "响应时间")
 
-        body = resp.json()
         assert body["judge_verdict"] == "incorrect"
         assert body["is_correct"] is False
         assert body["correct_answer"] == _FILL_REFERENCE
@@ -333,9 +372,10 @@ async def test_fill_partial_hides_the_reference_but_names_what_is_missing(
     )
     try:
         async with _client(monkeypatch, db, tmp_path) as client:
-            resp = await _submit(client, seed, quiz_id, "因为预测分析表每个格子只能填一条产生式")
+            body = await _submit_and_settle(
+                client, seed, quiz_id, "因为预测分析表每个格子只能填一条产生式"
+            )
 
-        body = resp.json()
         assert body["judge_verdict"] == "partial"
         assert body["is_correct"] is False
         # partial 与判对同一口径：不给参考答案
@@ -380,9 +420,8 @@ async def test_short_answer_follows_the_same_table(
     )
     try:
         async with _client(monkeypatch, db, tmp_path) as client:
-            resp = await _submit(client, seed, quiz_id, "写了点东西")
+            body = await _submit_and_settle(client, seed, quiz_id, "写了点东西")
 
-        body = resp.json()
         assert body["judge_verdict"] == verdict
         assert body["judge_reason"]
         assert body["quiz"]["explanation"] is None
@@ -403,7 +442,8 @@ async def test_short_answer_follows_the_same_table(
 async def test_judge_failure_gives_nothing_but_a_retry_hint(db, monkeypatch, tmp_path):
     """#6：`correct_answer` / `explanation` / `judge_verdict` 全 None。
 
-    只在提交响应上验：判卷失败的行刷新后被 `judge_status='done'` 过滤掉，详情里不存在。
+    出口是**详情**（Q5c）：判卷失败的行现在会出现在详情里（`judge_status='failed'`，
+    界面画灰的「判卷失败」+「重判」），正是用户刷新后看到的那份。
     """
     seed = await _seed(db)
     quiz_id = await _add_quiz(
@@ -413,10 +453,8 @@ async def test_judge_failure_gives_nothing_but_a_retry_hint(db, monkeypatch, tmp
     _use(monkeypatch, _StubJudge(RuntimeError("模型挂了")))
     try:
         async with _client(monkeypatch, db, tmp_path) as client:
-            resp = await _submit(client, seed, quiz_id, "短作业优先")
+            body = await _submit_and_settle(client, seed, quiz_id, "短作业优先")
 
-        body = resp.json()
-        assert resp.status_code == 200, resp.text
         assert body["judge_status"] == "failed"
         assert body["is_correct"] is None
         assert body["judge_verdict"] is None
@@ -463,9 +501,9 @@ async def test_numeric_check_line_only_on_incorrect(
     )
     try:
         async with _client(monkeypatch, db, tmp_path) as client:
-            resp = await _submit(client, seed, quiz_id, "13")
+            body = await _submit_and_settle(client, seed, quiz_id, "13")
 
-        reason = resp.json()["judge_reason"] or ""
+        reason = body["judge_reason"] or ""
         assert ("数值核对" in reason) is expects_numeric_line, reason
     finally:
         await cleanup_user(db, seed["user"])
@@ -632,8 +670,8 @@ async def test_regrade_from_failed_to_incorrect_returns_the_answer(db, monkeypat
     try:
         _use(monkeypatch, _StubJudge(RuntimeError("模型挂了")))
         async with _client(monkeypatch, db, tmp_path) as client:
-            first = await _submit(client, seed, quiz_id, "响应时间")
-            assert first.json()["judge_status"] == "failed"
+            first = await _submit_and_settle(client, seed, quiz_id, "响应时间")
+            assert first["judge_status"] == "failed"
 
             _use(
                 monkeypatch,
@@ -674,8 +712,10 @@ async def test_partial_answer_can_be_regraded(db, monkeypatch, tmp_path):
             ),
         )
         async with _client(monkeypatch, db, tmp_path) as client:
-            first = await _submit(client, seed, quiz_id, "因为表格每个格子只能填一条")
-            assert first.json()["judge_verdict"] == "partial"
+            first = await _submit_and_settle(
+                client, seed, quiz_id, "因为表格每个格子只能填一条"
+            )
+            assert first["judge_verdict"] == "partial"
 
             _use(monkeypatch, _StubJudge(_verdict_json("correct", ["要点"], [], "这次答全了")))
             resp = await client.post(

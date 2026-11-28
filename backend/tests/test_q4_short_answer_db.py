@@ -41,6 +41,8 @@ from notebook_test_utils import (
     fetch_all,
     fetch_scalar,
     headers_for,
+    settle_judge,
+    settle_latest_row,
     unique_user,
 )
 from services import quiz_judge_service as judge_module
@@ -157,7 +159,12 @@ def _use(monkeypatch, stub) -> None:
 
 
 async def _submit(db, seed: dict, quiz_id: str, answer: str) -> dict:
-    return await QuizSubmissionService(session_factory=db).submit_answer(
+    """提交 → 等后台判卷落地 → 把库里的结论并进返回的 dict（Q5c：提交是异步的）。
+
+    响应本身只有 `judge_status='pending'`；这里用 `settle_judge()` 等后台任务写完
+    （确定性等待，不轮询），再读回那一行的结论。用例体断言的仍是「判完之后的结论」。
+    """
+    result = await QuizSubmissionService(session_factory=db).submit_answer(
         notebook_id=seed["notebook_id"],
         quiz_id=quiz_id,
         quiz_type="material_quiz",
@@ -165,6 +172,8 @@ async def _submit(db, seed: dict, quiz_id: str, answer: str) -> dict:
         user_answer=answer,
         time_spent_seconds=5,
     )
+    await settle_judge()
+    return {**result, **await settle_latest_row(db, seed["user"], quiz_id)}
 
 
 async def _history(db, user: str) -> list[dict]:
@@ -670,6 +679,10 @@ async def test_judging_holds_no_connection(db, monkeypatch):
     """验收 #15：判卷期间另一条连接立刻能读到 `judge_status='pending'` 的行。
 
     池只有 1 条：只要判卷那段还攥着事务，下面这条查询就只能等 pool_timeout。
+
+    Q5c 之后断言更强也更直接：**提交先返回**（响应里是 pending），模型调用在后台
+    任务里跑；`checkedout()==0` 与「另一条会话读到 pending」都在判卷挂起期间成立。
+    后台任务不能泄漏出这个用例：`settle_judge()` 在池 dispose 之前等它落地。
     """
     seed = await _seed(db)
     quiz_id = await _add_quiz(db, set_id=seed["set_id"], slot=0, quiz_type="short_answer")
@@ -677,7 +690,7 @@ async def test_judging_holds_no_connection(db, monkeypatch):
 
     async with _bounded_pool(pool_size=1) as (engine, factory):
         _use(monkeypatch, chat)
-        task = asyncio.ensure_future(
+        result = await asyncio.wait_for(
             QuizSubmissionService(session_factory=factory).submit_answer(
                 notebook_id=seed["notebook_id"],
                 quiz_id=quiz_id,
@@ -685,9 +698,11 @@ async def test_judging_holds_no_connection(db, monkeypatch):
                 user_id=seed["user"],
                 user_answer="FIRST 集有交集会冲突",
                 time_spent_seconds=1,
-            )
+            ),
+            timeout=10,
         )
-        assert await asyncio.to_thread(chat.entered.wait, 10), "提交没有走到判卷"
+        assert result["judge_status"] == "pending", "提交不该等判卷"
+        assert await asyncio.to_thread(chat.entered.wait, 10), "后台任务没有走到判卷"
         try:
             # 判卷正在进行：一条连接都没被占，而且另一条会话能看到 pending 那一行
             assert engine.pool.checkedout() == 0
@@ -705,8 +720,8 @@ async def test_judging_holds_no_connection(db, monkeypatch):
         finally:
             chat.release.set()
 
-        result = await asyncio.wait_for(task, timeout=30)
-        assert result["judge_status"] == "done"
+        # 放行之后判卷落地：结论仍然是 done，而且那段时间一直没占连接
+        await settle_judge()
         assert engine.pool.checkedout() == 0
 
     await cleanup_user(db, seed["user"])

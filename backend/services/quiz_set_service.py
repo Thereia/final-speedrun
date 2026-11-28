@@ -69,6 +69,12 @@ from domain import (
 from exceptions import BadRequestError, NotFoundException, PermissionException
 from services.answer_visibility import reveals_answer, reveals_explanation
 from services.exam_reference_service import reference_questions
+from services.judge_scheduler import (
+    JUDGE_DONE,
+    JUDGE_PENDING,
+    JUDGE_STALE_PARAMS,
+    STALE_BEFORE_SQL,
+)
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet
 
@@ -888,9 +894,13 @@ class QuizSetService:
 
         题目列表不带 correct_answer：作答前不给答案，与旧列表接口一致。
         每题的 `latest_attempt` 带该用户最后一次作答（答过才回显标准答案），
-        前端刷新页面靠它恢复「已答」状态。每题还带 `knowledge_point_id`——它是
-        「这道题考哪个知识点」的唯一指向，知识点清单单独给一份（名字只在清单里
-        出现一次，不用每题重复一遍 chapter / point）。
+        前端刷新页面靠它恢复「已答 / 判卷中」状态。每题还带 `knowledge_point_id`
+        ——它是「这道题考哪个知识点」的唯一指向，知识点清单单独给一份（名字只在
+        清单里出现一次，不用每题重复一遍 chapter / point）。
+
+        **一次查询出两个投影**（Q5c §1.2）：卡片要「最后一次作答（不管判没判完）」，
+        统计要「最后一次**已判**的作答」。两者不是同一行，所以 `_latest_attempts`
+        一条 SQL 同时给出，`_quiz_item` 只吃卡片那几列、`_set_stats` 只吃 done 那几列。
         """
         async with self._session() as session:
             row = await self._load(session, set_id, user_id)
@@ -903,16 +913,18 @@ class QuizSetService:
                 )
             ).scalars().all()
 
-            # 一次捞全这套的最后一次作答，再按 quiz_id 映射：逐题查就是 N+1
-            latest = await _latest_attempts(session, row.id, user_id)
-            unjudged = await _unjudged_quizzes(session, row.id, user_id)
+            # 一次捞全这套的两个投影，再按 quiz_id 映射：逐题查就是 N+1
+            attempts = await _latest_attempts(session, row.id, user_id)
             points = await _knowledge_points(session, row.id, row.notebook_id)
 
         # 题数就是这份题目列表的长度：零额外查询，也就没有第二个口径
         data = _summary(row, len(quizzes))
-        data["quizzes"] = [_quiz_item(quiz, latest.get(str(quiz.id))) for quiz in quizzes]
-        # 统计是同一份题目列表的投影，不另发 SQL：两套口径迟早会互相打脸
-        data["stats"] = _set_stats(data["quizzes"], unjudged=unjudged)
+        data["quizzes"] = [
+            _quiz_item(quiz, (attempts.get(str(quiz.id)) or {}).get("attempt"))
+            for quiz in quizzes
+        ]
+        # 统计也只吃这一份查询的结果（done 那几列），不另发 SQL：两套口径迟早打脸
+        data["stats"] = _set_stats(data["quizzes"], attempts=attempts)
         data["knowledge_points"] = points
         return data
 
@@ -1186,6 +1198,9 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
     填空 / 简答只有判错才给。判据在 `services/answer_visibility.py`，与提交响应、
     历史列表、重判响应同一份。
 
+    `stale`（Q5c）随这条记录一起给：它是后端算的（判据在 `judge_scheduler`），前端
+    只读——前后端各算一份，一处改了另一处不会跟着改。
+
     `knowledge_point_id` 指向详情里的 `knowledge_points`，凭常识出的老题是 null。
 
     `source_pages` 是出处：老试卷卡退化成页码（「来自第 3 页」），课件题同理。
@@ -1197,7 +1212,8 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
         quiz.quiz_type, latest_attempt.get("judge_verdict")
     ):
         # 判对 / partial：把那条记录里的参考答案摘掉再给前端。整条记录照给（答案、
-        # 次数、评价都在），只是这一项变成 null。
+        # 次数、评价都在），只是这一项变成 null。pending 的 verdict 也是 null，
+        # 同样摘掉——「还没判」不该先把答案念出来。
         latest_attempt = {**latest_attempt, "correct_answer": None}
     return {
         "id": str(quiz.id),
@@ -1210,11 +1226,16 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
         # 的题型为什么是它」，补缺额之后也看不出某道题原本占哪一格。
         # 可空是库里的第三态（回滚到 R2 之后的行没有位置），不在这里编一个 0。
         "slot": quiz.slot,
-        # 解析只给选择题，且答过才给（Q5b §1.3）：填空 / 简答的 `explanation` 是
-        # 出题时的**评分要点**，答过就贴回页面等于把答案的提纲给出去。
+        # 解析只给选择题，且**有结论**才给（Q5b §1.3 / Q5c §1.3）：填空 / 简答的
+        # `explanation` 是出题时的**评分要点**，答过就贴回页面等于把答案的提纲给出去；
+        # 判卷中的行还没有结论，同样不给（那时 `answered` 按「有结论」算，不是「提交过」）。
         "explanation": (
             quiz.explanation
-            if reveals_explanation(quiz.quiz_type, answered=latest_attempt is not None)
+            if reveals_explanation(
+                quiz.quiz_type,
+                answered=latest_attempt is not None
+                and latest_attempt.get("judge_status") == JUDGE_DONE,
+            )
             else None
         ),
         "latest_attempt": latest_attempt,
@@ -1273,16 +1294,28 @@ async def _knowledge_points(session, set_id, notebook_id) -> list[dict]:
 
 
 async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:
-    """这套卡里每题的最后一次作答，按 quiz_id 索引。
+    """这套卡里每题的**两个投影**，一条 SQL 出，按 quiz_id 索引（Q5c §1.2）。
 
-    一条 DISTINCT ON 捞全这套（一次最多 50 题），不按题循环查——否则详情接口
-    的查询数随题数线性增长。这里是「每题最后一次作答」的唯一口径：`_set_stats`
-    只是按题数它的结果，不再自己查库。排序按 created_at，同刻用 attempt_number
-    兜底，保证「最后一次」是确定的那一条。
+    ```
+    attempt：最后一次作答（任意状态）  → 卡片用（要能显示「判卷中」）
+    done   ：最后一次**已判**的作答    → 统计用（口径不因「正在判」而波动）
+    ```
 
-    `judge_status = 'done'` 先过滤再取最后一次（024）：异步判卷的行没有对错，把它
-    算进 attempted 会让「已做 1 题、正确率 0%」凭空出现。过滤在 DISTINCT ON 之前，
-    所以「上次判完了、这次还没判」的题仍显示上一次的已判结果，判完自动变成新的那条。
+    为什么必须是两个投影，而不是「最后一次作答」一条：
+
+    - 只取最后一次（去掉 `judge_status='done'` 过滤）→ 用户重答一次，这题在判卷的
+      2–10 秒里从分母里掉出去，正确率来回跳；判卷失败则永久掉。
+    - 只取最后一次已判 → 卡片无法显示「判卷中」，用户提交完看到的是上一次的结果，
+      以为没提交上。
+
+    两个投影是同一次扫描出的（`ranked_any` / `ranked_done` 两个窗口函数），口径只在
+    这一条 SQL 里：`_quiz_item` 只读 `attempt`，`_set_stats` 只读 `done`，不要再写
+    第二份判断。
+
+    **`stale` 在 SQL 里算**（Q5c §1.5）：判据与常数都在 `services/judge_scheduler.py`，
+    前端不自己算（前后端各存一份，一处改了另一处不会跟着改）。用 DB 的 `now()` 而不是
+    应用时钟——两者在这台机器上差过 10 小时，拿应用钟一比，刚写进去的 pending 出生
+    就算滞留。
 
     `judge_reason` / `judge_verdict` 必须一起取（Q5b §1.2）：前端 `api/quiz-sets.ts`
     已经在读这两项，后端不取，刷新后判对的题就只剩一个绿勾，连评价都没了。
@@ -1292,110 +1325,133 @@ async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:
     rows = (
         await session.execute(
             text(
-                """
-                SELECT DISTINCT ON (h.quiz_id)
-                    h.quiz_id::text AS quiz_id,
-                    h.user_answer,
-                    h.correct_answer,
-                    h.is_correct,
-                    h.judge_status,
-                    h.judge_verdict,
-                    h.judge_reason,
-                    h.attempt_number,
-                    h.created_at
-                FROM user_quiz_history h
-                WHERE h.set_id = :set_id AND h.user_id = :user_id
-                  AND h.judge_status = 'done'
-                ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
+                f"""
+                WITH scoped AS (
+                    SELECT h.*
+                      FROM user_quiz_history h
+                     WHERE h.set_id = :set_id AND h.user_id = :user_id
+                ), ranked_any AS (
+                    SELECT scoped.*, ROW_NUMBER() OVER (
+                               PARTITION BY quiz_id
+                               ORDER BY created_at DESC, attempt_number DESC) AS rn
+                      FROM scoped
+                ), ranked_done AS (
+                    SELECT scoped.*, ROW_NUMBER() OVER (
+                               PARTITION BY quiz_id
+                               ORDER BY created_at DESC, attempt_number DESC) AS rn
+                      FROM scoped
+                     WHERE judge_status = 'done'
+                )
+                SELECT a.quiz_id::text AS quiz_id,
+                       a.user_answer,
+                       a.correct_answer,
+                       a.is_correct,
+                       a.judge_status,
+                       a.judge_verdict,
+                       a.judge_reason,
+                       a.attempt_number,
+                       a.created_at,
+                       d.is_correct AS done_is_correct,
+                       d.attempt_number AS done_attempt,
+                       CASE
+                           WHEN a.judge_status = 'failed' THEN true
+                           WHEN a.judge_status = 'pending'
+                                AND a.created_at <= {STALE_BEFORE_SQL} THEN true
+                           ELSE false
+                       END AS stale
+                  FROM ranked_any a
+                  LEFT JOIN ranked_done d
+                         ON d.quiz_id = a.quiz_id AND d.rn = 1
+                 WHERE a.rn = 1
                 """
             ),
-            {"set_id": set_id, "user_id": user_id},
+            {"set_id": set_id, "user_id": user_id, **JUDGE_STALE_PARAMS},
         )
     ).mappings().all()
 
-    return {
-        row["quiz_id"]: {
-            "user_answer": row["user_answer"],
-            # 简答题可以没有标准答案串（024 放松了 NOT NULL）：可能真的是 NULL。
-            # 读侧按 verdict 决定给不给（见 `_quiz_item`），这里不兜成空串——
-            # 空串会渲染成「标准答案：（空白）」，那比 null 更像 bug。
-            "correct_answer": row["correct_answer"],
-            "is_correct": row["is_correct"],
-            # 024 的判卷状态（过滤后恒为 done，但仍如实给：前端靠它区分
-            # 「答错」与「没判出来」，两者的 is_correct 都是假值）
-            "judge_status": row["judge_status"],
-            # 三档（032）：判对 / partial 不给参考答案的判据
-            "judge_verdict": row["judge_verdict"],
-            # 判完的评价本身：这一项就是产品里「AI 说了句什么」的全部
-            "judge_reason": row["judge_reason"],
-            "attempt_number": row["attempt_number"],
-            # created_at 是 NOT NULL 列（旧行也由 016 回填过），这里不设防御分支：
-            # 响应模型里它是 str，不能悄悄变成 null
-            "created_at": row["created_at"].isoformat(),
+    attempts: dict[str, dict] = {}
+    for row in rows:
+        attempts[row["quiz_id"]] = {
+            "attempt": {
+                "user_answer": row["user_answer"],
+                # 简答题可以没有标准答案串（024 放松了 NOT NULL）：可能真的是 NULL。
+                # 读侧按 verdict 决定给不给（见 `_quiz_item`），这里不兜成空串——
+                # 空串会渲染成「标准答案：（空白）」，那比 null 更像 bug。
+                "correct_answer": row["correct_answer"],
+                "is_correct": row["is_correct"],
+                # 024 的判卷状态。**不再恒为 done**（Q5c）：pending 是「正在判」，
+                # failed 是「没判出来」，前端靠它区分三态
+                "judge_status": row["judge_status"],
+                # 三档（032）：判对 / partial 不给参考答案的判据
+                "judge_verdict": row["judge_verdict"],
+                # 判完的评价本身：这一项就是产品里「AI 说了句什么」的全部
+                "judge_reason": row["judge_reason"],
+                "attempt_number": row["attempt_number"],
+                # created_at 是 NOT NULL 列（旧行也由 016 回填过），这里不设防御分支：
+                # 响应模型里它是 str，不能悄悄变成 null
+                "created_at": row["created_at"].isoformat(),
+                # 滞留（Q5c §1.5）：后端 SQL 里算，前端只读
+                "stale": bool(row["stale"]),
+            },
+            # done 投影：`done_attempt is None` 就是「这道题一次都没判出结论」。
+            # 用 attempt_number 当「有没有」的标记，而不是拿 is_correct 判 NULL——
+            # 老行的 done 也可能没有 is_correct，那时它仍是「已判过」。
+            "done": (
+                None
+                if row["done_attempt"] is None
+                else {
+                    "is_correct": row["done_is_correct"],
+                    "attempt_number": row["done_attempt"],
+                }
+            ),
         }
-        for row in rows
-    }
+    return attempts
 
 
-async def _unjudged_quizzes(session, set_id, user_id: str) -> int:
-    """这套有几题**最后一作答还没判出来**（`pending` / `failed`）。
+def _set_stats(quizzes: list[dict], *, attempts: dict[str, dict]) -> dict:
+    """按套统计（前端详情页要的几个数），是 `_latest_attempts` 两个投影的投影。
 
-    与 `_latest_attempts` 刻意用两个不同的题目集合：那个只取已判的那条（统计口径），
-    这个取「按时间最新的那一条，不管判没判」（告警口径）。两件事不能合并——
-    把未判的行塞进 `latest_attempt` 会让「已做」凭空多一条、正确率变低；而不数它们
-    又会让界面在「5 答 3 失败」时只写「正确率 2/2」。
-
-    一条 DISTINCT ON 拿全套（一次最多 50 题），不按题循环。
-    """
-    return int(
-        (
-            await session.execute(
-                text(
-                    """
-                    SELECT count(*)
-                      FROM (
-                        SELECT DISTINCT ON (h.quiz_id) h.judge_status
-                          FROM user_quiz_history h
-                         WHERE h.set_id = :set_id AND h.user_id = :user_id
-                         ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
-                      ) latest
-                     WHERE latest.judge_status <> 'done'
-                    """
-                ),
-                {"set_id": set_id, "user_id": user_id},
-            )
-        ).scalar()
-        or 0
-    )
-
-
-def _set_stats(quizzes: list[dict], *, unjudged: int = 0) -> dict:
-    """按套统计（前端详情页要的几个数），是 `_latest_attempts` 结果的投影。
-
-    「每题最后一次作答」的口径只有一处，就是 `_latest_attempts`；这里只是按题
-    数一遍它的结果，自己不发 SQL。以前这里另写了一条同源的 DISTINCT ON，改一处
-    忘一处就会出现「统计说已做 1，题目却显示未答」，统计和题目列表各说各话。
+    口径只有一处，就是那条 SQL（`_latest_attempts`）；这里只是按题数一遍它的结果，
+    自己不发 SQL。以前这里另写了一条同源的 DISTINCT ON，改一处忘一处就会出现
+    「统计说已做 1，题目却显示未答」。
 
     - total：这套有几道题
-    - attempted：有 latest_attempt 的题数（按题去重，不是记录条数）
-    - correct：latest_attempt 里 is_correct 为真的题数
-    - accuracy：correct / attempted，一道没答时是 0.0
-    - unjudged：最后一次作答**判卷失败或还在判**的题数（Q4）
+    - attempted / correct / accuracy：**只吃 `done` 投影**（最后一次已判的作答）。
+      正在判的那一题不进分母——否则用户每次提交都会看到正确率当场掉一截再弹回来。
+    - judging：卡片投影是「pending 且未滞留」的题数（「N 题判卷中」）
+    - unjudged：卡片投影是「failed 或滞留 pending」的题数（「N 题未判」）
 
-    `pending` / `failed` 的行在 `_latest_attempts` 里就被过滤掉了，所以这里看不到
-    「已做但未判」的题，`latest["is_correct"]` 拿到的一定是真布尔，不用按 NULL 兜。
-
-    `unjudged` 是**给界面用的一根刺**：它不进分母（口径不变），但必须显示，否则
-    「答了 5 题、3 题判卷失败」会被读成「正确率 2/2 = 我全对」（施工单 §5）。
+    `judging` 与 `unjudged` **必须分开**（Q5c §1.4）：合成一个数的话，每次提交都会
+    把正常在飞的那 2–10 秒闪成一次「未判」警报。这两个数与 attempted 不互斥：一题
+    「上次判完、这次重答还在判」既是 attempted（口径冻结在上次的结论）又是 judging
+    （卡片确实在判卷中）——那正是两个投影各自要回答的问题。
     """
-    latests = [item["latest_attempt"] for item in quizzes]
-    attempted = sum(1 for latest in latests if latest is not None)
-    correct = sum(1 for latest in latests if latest is not None and latest["is_correct"])
+    attempted = 0
+    correct = 0
+    judging = 0
+    unjudged = 0
+
+    for item in quizzes:
+        entry = attempts.get(item["id"])
+        if entry is None:
+            continue
+        done = entry["done"]
+        if done is not None:
+            attempted += 1
+            if done["is_correct"]:
+                correct += 1
+        attempt = entry["attempt"]
+        if attempt["judge_status"] == JUDGE_PENDING and not attempt["stale"]:
+            judging += 1
+        elif attempt["judge_status"] != JUDGE_DONE:
+            unjudged += 1
+
     return {
         "total": len(quizzes),
         "attempted": attempted,
         "correct": correct,
         "accuracy": round(correct / attempted, 3) if attempted else 0.0,
+        "judging": judging,
         "unjudged": unjudged,
     }
 

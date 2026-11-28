@@ -81,6 +81,12 @@ async def lifespan(app: FastAPI):
     from agent.runner import drain_background_writes
 
     await drain_background_writes()
+    # 在途判卷（Q5c）：取消 + **等到退出**。只 cancel 不 await 的话，任务会带着
+    # 未提交事务活到 close_db() 之后，日志里一批「Event loop is closed」。
+    # 必须排在这里：上面等完写库、下面才关引擎。
+    from services.judge_scheduler import drain_judge_tasks
+
+    await drain_judge_tasks()
     await close_db()
     await close_redis()
 

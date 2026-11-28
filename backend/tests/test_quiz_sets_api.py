@@ -250,6 +250,8 @@ async def test_detail_returns_quizzes_and_stats(no_worker, monkeypatch, tmp_path
                     "attempted",
                     "correct",
                     "accuracy",
+                    # Q5c：「还在判」与「没判出来」是两个数，界面分别显示
+                    "judging",
                     "unjudged",
                 }
                 assert body["stats"] == {
@@ -257,7 +259,8 @@ async def test_detail_returns_quizzes_and_stats(no_worker, monkeypatch, tmp_path
                     "attempted": 0,
                     "correct": 0,
                     "accuracy": 0.0,
-                    # 一道没答，也就没有「未判」的题（Q4）
+                    # 一道没答，也就没有「判卷中 / 未判」的题（Q4 / Q5c）
+                    "judging": 0,
                     "unjudged": 0,
                 }
                 # 没有按资料出题的卡没有知识点：返回空数组而不是缺字段
@@ -373,6 +376,8 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
                     "judge_reason",
                     "attempt_number",
                     "created_at",
+                    # Q5c：滞留判据由后端算，前端只读（不自己算第二份）
+                    "stale",
                 }
                 assert latest["user_answer"] == "对答案"
                 assert latest["is_correct"] is True
@@ -392,7 +397,8 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
                     "attempted": 1,
                     "correct": 1,
                     "accuracy": 1.0,
-                    # 这一次作答判完了，没有未判的题（Q4 的那一格）
+                    # 这一次作答判完了，没有判卷中 / 未判的题（Q4 / Q5c 的那两格）
+                    "judging": 0,
                     "unjudged": 0,
                 }
         finally:
@@ -494,6 +500,12 @@ async def test_stats_is_projection_of_latest_attempts(no_worker, monkeypatch, tm
     一次作答」，改一处忘一处就会出现「统计说已做 1，题目却显示未答」。这里除了
     核对数字，还把 stats 拿去和同一响应里的 latest_attempt 对账：谁再把口径拆成
     两套，这条就挂。
+
+    **对账成立的前提是这批作答全部判完了**（Q5c）：异步判卷之后，统计吃的是
+    「最后一次已判的作答」（done 投影），卡片吃的是「最后一次作答（任意状态）」。
+    两者在同一批数据上重合，正是这条用例的造数（没有 pending 行）；一旦有 pending，
+    `attempted` 会故意不跟卡片走（口径不因「正在判」而波动），那条契约在
+    `tests/test_q5c_async_judge.py` 的 #9 里单独钉。
     """
     from datetime import datetime, timedelta, timezone
 
@@ -583,7 +595,8 @@ async def test_stats_is_projection_of_latest_attempts(no_worker, monkeypatch, tm
                     "attempted": 2,
                     "correct": 2,
                     "accuracy": 1.0,
-                    # 三条作答都判完了；未判那一格是 0，且不进分母
+                    # 四条作答都判完了；判卷中与未判两格都是 0，且都不进分母
+                    "judging": 0,
                     "unjudged": 0,
                 }
 

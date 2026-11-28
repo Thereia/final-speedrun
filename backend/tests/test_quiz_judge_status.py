@@ -148,14 +148,19 @@ async def test_unjudged_row_is_writable_and_old_shape_defaults_to_done(db):
 
 @pytest.mark.asyncio
 async def test_set_stats_count_only_judged_answers(db):
-    """套卡统计：pending / failed 不进 attempted 与 correct，也不把已判结果顶掉。"""
+    """套卡统计：pending / failed 不进 attempted 与 correct，也不把已判结果顶掉。
+
+    Q5c 之后「未判」拆成两格（`judging` / `unjudged`，见施工单 §1.4）:刚提交的 pending
+    是「正在判」，算 `judging`；failed 是「没判出来」，算 `unjudged`。合成一个数的话，
+    每次提交都会把正常在飞的那几秒闪成一次未判警报。
+    """
     user, notebook_id, set_id = await _seed(db)
     answered = await _add_quiz(db, set_id, "已判的题", slot=0)
     waiting = await _add_quiz(db, set_id, "等判卷的题", slot=1)
     mixed = await _add_quiz(db, set_id, "判过一次又来一次的题", slot=2)
     try:
         await _answer(db, answered, set_id, notebook_id, user, 1, is_correct=True)
-        # 只有一条未判作答：这题就当没答过
+        # 只有一条未判作答：它不进分母，但卡片要能显示「判卷中」
         await _answer(
             db, waiting, set_id, notebook_id, user, 1,
             is_correct=None, judge_status="pending",
@@ -179,14 +184,20 @@ async def test_set_stats_count_only_judged_answers(db):
             "attempted": 2,
             "correct": 1,
             "accuracy": 0.5,
-            # Q4 加的一格：3 题里「等判卷的题」与「判过一次又来一次的题」的最后一次
-            # 作答都没判出来。它**不进分母**（attempted 仍是 2），只是必须显示出来。
-            "unjudged": 2,
+            # 刚插入的 pending 是「正在判」那一格（未滞留）
+            "judging": 1,
+            # 第三次作答是 failed（没判出来，也没人在接着判）
+            "unjudged": 1,
         }
-        assert by_question["等判卷的题"]["latest_attempt"] is None
+        # pending 行现在**可见**（Q5c #7）：卡片要能画出「正在判卷…」
+        pending_attempt = by_question["等判卷的题"]["latest_attempt"]
+        assert pending_attempt is not None
+        assert pending_attempt["judge_status"] == "pending"
+        assert pending_attempt["stale"] is False
+        # 最后一次作答是 failed，但统计仍用「最后一次已判」的第 1 次（口径不因重答而丢）
         latest = by_question["判过一次又来一次的题"]["latest_attempt"]
-        assert latest["is_correct"] is False
-        assert latest["attempt_number"] == 1
+        assert latest["judge_status"] == "failed"
+        assert latest["stale"] is True
     finally:
         await cleanup_user(db, user)
 

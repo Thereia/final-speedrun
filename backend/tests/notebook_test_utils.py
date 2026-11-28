@@ -56,6 +56,53 @@ async def fetch_all(session_factory, sql: str, params: dict | None = None):
         return (await session.execute(text(sql), params or {})).mappings().all()
 
 
+async def settle_judge() -> None:
+    """等后台判卷任务落地（Q5c）。
+
+    提交不再等判卷：响应里只有 `judge_status='pending'`，结论由后台任务写库。
+    这个函数就是「等它写完」的**确定性**做法——`wait_judge_tasks()` 等到每个在途
+    任务真的结束，返回时该写的都写完了，所以断言不靠轮询（轮询才 flaky）。
+
+    **不能用 `drain_judge_tasks()`**：那个是关停用的，会先 `cancel()`——取消一个还没
+    被调度的任务等于一次都没判，那一行就停在 pending。
+
+    用例要断言「判卷还没落地」的形状（pending 可见、任务在飞）时**不要**调它。
+    """
+    from services.judge_scheduler import wait_judge_tasks
+
+    remaining = await wait_judge_tasks()
+    assert remaining == 0, f"还有 {remaining} 个判卷任务没结束（桩卡住了？）"
+
+
+async def settle_latest_row(session_factory, user_id: str, quiz_id) -> dict:
+    """那道题最新一条作答的判卷结论（提交响应里已经没有它了，Q5c）。
+
+    `quiz_id` 是 uuid 列：asyncpg 只认 `uuid.UUID`，传字符串会报类型错，所以这里
+    统一转一次（用例里两者都有人传）。
+    """
+    import uuid as uuid_module
+
+    from sqlalchemy import text
+
+    qid = quiz_id if isinstance(quiz_id, uuid_module.UUID) else uuid_module.UUID(str(quiz_id))
+    async with session_factory() as session:
+        row = (
+            await session.execute(
+                text(
+                    """
+                    SELECT is_correct, judge_status, judge_verdict, judge_reason
+                      FROM user_quiz_history
+                     WHERE user_id = :uid AND quiz_id = :qid
+                     ORDER BY created_at DESC, attempt_number DESC
+                     LIMIT 1
+                    """
+                ),
+                {"uid": user_id, "qid": qid},
+            )
+        ).mappings().first()
+    return dict(row) if row is not None else {}
+
+
 async def fetch_scalar(session_factory, sql: str, params: dict | None = None):
     from sqlalchemy import text
 
