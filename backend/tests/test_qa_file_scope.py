@@ -31,7 +31,6 @@ from agent import nodes as nodes_mod
 from main import app
 from notebook_test_utils import (
     cleanup_user,
-    headers_for as db_headers_for,  # noqa: F401  (与 make_db 同源，保持与本文件一致)
     make_db,
     requires_db,
     unique_user,
@@ -389,6 +388,59 @@ def test_extra_search_without_scope_stays_unlimited(monkeypatch):
     asyncio.run(nodes_mod.execute_tools_node(_tool_state()))
 
     assert ingestion.calls[-1]["file_ids"] is None
+
+
+# --------------------------------------------------------------------------
+# 重新生成：同一句话，同一份范围
+# --------------------------------------------------------------------------
+
+
+def test_regenerate_keeps_the_requested_scope(client, redis, deps):
+    """重新生成时后端仍按请求里的 file_ids 收窄（范围由客户端带回来）。
+
+    为什么这条必须在后端：前端记不住范围时（刷新后）后端至少要如实执行它收到的
+    范围；「沿用上一条」这件事一半在前端（同一会话里记在提问上），另一半就是
+    `prepare` 在 regenerate 分支之前就把 file_ids 校验好、且不被提问替换冲掉。
+    """
+    notebook_id = deps.notebook()
+    _seed_materials(deps, notebook_id)
+    deps.repository.seed_history(notebook_id, [("user", "讲讲时间片轮转")])
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={
+            "message": "讲讲时间片轮转",
+            "learning_path": "C",
+            "regenerate": True,
+            "file_ids": [A],
+        },
+        headers=headers_for("alice"),
+    )
+
+    frames = parse_sse(resp.text)
+    assert _titles(frames) == {"讲义 A"}
+
+
+def test_regenerate_rejects_a_foreign_scope(client, redis, deps):
+    """重新生成不是越权的后门：校验在 regenerate 分支之前，同样 404。"""
+    notebook_id = deps.notebook()
+    _seed_materials(deps, notebook_id)
+    deps.repository.seed_history(notebook_id, [("user", "讲讲时间片轮转")])
+    deps.repository.seed_file(deps.notebook("bob"), STRANGER)
+
+    resp = client.post(
+        f"/api/notebooks/{notebook_id}/chat/stream",
+        json={
+            "message": "讲讲时间片轮转",
+            "learning_path": "C",
+            "regenerate": True,
+            "file_ids": [STRANGER],
+        },
+        headers=headers_for("alice"),
+    )
+
+    assert resp.status_code == 404
+    assert deps.llm.requests == []
 
 
 # --------------------------------------------------------------------------
