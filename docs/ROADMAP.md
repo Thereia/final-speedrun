@@ -29,6 +29,7 @@
 | **债务：028 的迁移测试会把 029 删的列加回来** | ⏳ 已知 | 全量跑一次 integration，共享库就回到「028 与 029 之间」的中间态；已在 028 用例末尾 `DROP COLUMN IF EXISTS` 还原，但根因是「迁移测试会重放历史迁移」，下次加迁移要留意 |
 | **债务：知识点清单每次打开都排一次分类任务** | ⏳ 待判断 | 早退是两条查询、很快，但面板被反复打开会一直 `create_task`；要不要加「本进程刚排过」的节流留给下一单 |
 | **环境债：VM 时钟漂移** | ⏳ 需在 guest 里修 | 共享库所在 Ubuntu 的 `.vmx` 原为 `tools.syncTime = "FALSE"`，VM 关机期间钟不走（实测落后宿主 37882 秒）；guest 里 open-vm-tools 未运行（`vmrun checkToolsState` 返回 unknown），改 `TRUE` 后不生效。修法：guest 里装/起 open-vm-tools，或跑一次 `ntpdate`。已改 `TRUE` 并备份 `.vmx.bak-timesync`。影响：所有「DB 钟 ↔ 宿主钟」混比的断言都会假红（`test_notebook_archive` 曾因此长期红，已改成比宿主钟） |
+| **问答按资料限定** | ✅ 完成 | `ChatRequest.file_ids` 贯通到 `AgentState`，预检索 / 补搜 / `list_exam_files` 三处同一范围；越权在 `prepare` 开流前 404；前端 `FileScopePicker` 替掉静态标签。**缺口**：刷新后历史消息带不回范围，重新生成会退回「全部」（要迁移） |
 | **Q4 简答 + 判卷** | ✅ 完成 | 施工单 `docs/archive/spec-q4-short-answer.md`（v2）。放行 `short_answer`、迁移 030 落 `quiz_type`、提交后**同步判卷**（两个短事务，模型调用在事务外）、`failed` 可 claim-first 重判、聚合处标「N 题未判」 |
 | **Q3 按知识点选点** | ✅ 完成 | 施工单 `docs/archive/spec-q3-point-selection.md`（v5）。选点单位从「节」换成「知识点」，**所有约束都是乘性因子、没有硬拦**：`weak × decay(套龄) × exposure(曝光) × topic × 0.25^点内 × 0.5^文件 × 0.5^节超2题`。删掉 9 个旧函数与 4 个常量，净减 257 行 |
 | **S5 试卷退出出题** | ✅ 完成 | 施工单 `docs/archive/spec-s5-exam-out-of-quiz.md`（v2）。出题只剩课件一条路；试卷切成题后只挂到知识点当**参考题**（只读）。删 `past_exam` 出题路径 + 迁移 029 删两列 + 分类改「打开知识点清单懒触发」+ 存量脚本 `scripts/backfill_exam_bank.py` |
