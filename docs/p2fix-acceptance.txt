@@ -1,0 +1,212 @@
+P2 四个缺陷：改动清单 + 红绿证据（原始输出）
+================================================================
+时间：2026-11-28 10:45-11:05（本机时间）
+worktree：E:\code\final-speedrun\.agents\worktrees\p2fix（分支 p2-fix）
+HEAD：6513d40 fix(p2): 试卷卡文案按来源分支，数字改用真实分类结果
+环境：共享真库（VM 已启动）、backend/.env 从主 checkout 复制一份；
+      全部用例的模型都是替身（ScriptedVision / _Chat），没有一个真模型调用。
+
+0. 两条命令（与任务给的基线同一条）
+================================================================
+cd backend
+python -m pytest -q                          # 默认（单元）：基线 468
+python -m pytest -q -m integration            # 集成：基线 286
+
+本单新增 4 条 integration 用例（tests/test_p2_defects.py），所以集成总数 286 -> 290。
+
+1. 改前（源码退回 fff0123，只留用例）：四条全红
+================================================================
+命令：
+  git checkout fff0123 -- backend/services backend/workers   # 只留用例，退回四处源码
+  python -m pytest tests/test_p2_defects.py -q -m integration --tb=line
+
+FFFF                                                                     [100%]
+================================== FAILURES ===================================
+E   AssertionError: 预算 8000 装不下这一页的思考 + 正文
+    assert 8000 >= 16000
+     +  where 8000 = <module 'services.exam_vision' from 'E:\\code\\final-speedrun\\.agents\\worktrees\\p2fix\\backend\\services\\exam_vision.py'>.PAGE_MAX_TOKENS
+---------------------------- Captured stdout call -----------------------------
+2026-11-28 10:57:01 [info     ] notebook_created               notebook_id=0310a941-f129-49f7-9307-aa6493092708 user_id=t_p2fx_dense_4dbcea611d
+2026-11-28 10:57:01 [info     ] exam_vision_ready              model=stub-vision probe_ms=53
+2026-11-28 10:57:01 [info     ] exam_split_pages               file_id=a0ee4522-438a-405b-8bb6-b73836a2857b pending=1 skipped=0 total=1
+2026-11-28 10:57:01 [warning  ] exam_split_page_failed         attempt=1 error=视觉返回空正文 file_id=a0ee4522-438a-405b-8bb6-b73836a2857b page=1
+2026-11-28 10:57:01 [warning  ] exam_split_page_failed         attempt=2 error=视觉返回空正文 file_id=a0ee4522-438a-405b-8bb6-b73836a2857b page=1
+2026-11-28 10:57:01 [info     ] exam_split_incomplete          failed=[1] file_id=a0ee4522-438a-405b-8bb6-b73836a2857b missing=[]
+2026-11-28 10:57:01 [info     ] exam_split_done                duration_ms=35 file_id=a0ee4522-438a-405b-8bb6-b73836a2857b layout=None pages=1
+E:\code\final-speedrun\.agents\worktrees\p2fix\backend\tests\test_p2_defects.py:215: AssertionError: 预算 8000 装不下这一页的思考 + 正文
+E   AssertionError: []
+    assert 0 == 2
+     +  where 0 = len([])
+---------------------------- Captured stdout call -----------------------------
+2026-11-28 10:57:01 [info     ] notebook_created               notebook_id=3b264577-0099-4bc2-b13b-20200884f8ce user_id=t_p2fx_fallback_9e4baf860e
+2026-11-28 10:57:01 [info     ] quiz_set_created               files=1 notebook_id=3b264577-0099-4bc2-b13b-20200884f8ce quiz_types=['single_choice', 'fill_blank'] requested_count=2 set_id=ec659732-44f1-4caf-a2b0-d7b6f39f205b source=past_exam
+2026-11-28 10:57:01 [info     ] quiz_set_claimed               lease_token=1 set_id=ec659732-44f1-4caf-a2b0-d7b6f39f205b
+2026-11-28 10:57:01 [info     ] quiz_set_pipeline_started      filled=0 free=2 requested=2 set_id=ec659732-44f1-4caf-a2b0-d7b6f39f205b
+2026-11-28 10:57:01 [warning  ] quiz_exam_questions_unclassified files=1 points=0 set_id=ec659732-44f1-4caf-a2b0-d7b6f39f205b
+2026-11-28 10:57:01 [info     ] quiz_slots_selected            capped=True free=2 requested=2 set_id=ec659732-44f1-4caf-a2b0-d7b6f39f205b
+2026-11-28 10:57:01 [info     ] quiz_set_auto_retry            attempt=1 last_error='试卷的题还没对上笔记本里的知识点；这份试卷既切不出题、也没有可出题的页；课件里只提炼出 0 个可出题的知识点（每个知识点最多 2 题），本次只出 0 道' missing=2 set_id=ec659732-44f1-4caf-a2b0-d7b6f39f205b
+2026-11-28 10:57:01 [info     ] quiz_set_pipeline_started      filled=0 free=2 requested=2 set_id=ec659732-44f1-4caf-a2b0-d7b6f39f205b
+2026-11-28 10:57:01 [warning  ] quiz_exam_questions_unclassified files=1 points=0 set_id=ec659732-44f1-4caf-a2b0-d7b6f39f205b
+2026-11-28 10:57:01 [info     ] quiz_slots_selected            capped=True free=2 requested=2 set_id=ec659732-44f1-4caf-a2b0-d7b6f39f205b
+E:\code\final-speedrun\.agents\worktrees\p2fix\backend\tests\test_p2_defects.py:259: AssertionError: []
+E   AssertionError: [{'slot': 0, 'exam_question_id': UUID('2a0853a8-dd36-4fc2-9e3a-4fb3fd68709c'), 'source_question_label': '第 1 题（第 1 问）'..._id': UUID('df6b3a7f-4feb-4c76-b843-fa665986249f'), 'source_question_label': '第 3 题（第 2 问）', 'source_pages': [2], ...}]
+    assert 3 == 4
+     +  where 3 = len([{'slot': 0, 'exam_question_id': UUID('2a0853a8-dd36-4fc2-9e3a-4fb3fd68709c'), 'source_question_label': '第 1 题（第 1 问）'...stion_label': '第 3 题（第 2 问）', 'source_pages': [2], 'knowledge_point_id': UUID('0c00fc9d-ef93-4e05-af01-f53476525334')}])
+---------------------------- Captured stdout call -----------------------------
+2026-11-28 10:57:01 [info     ] notebook_created               notebook_id=8f2e68ae-7e10-4ce9-bf19-b25e7eab232b user_id=t_p2fx_shared_44b386c7db
+2026-11-28 10:57:01 [info     ] quiz_set_created               files=1 notebook_id=8f2e68ae-7e10-4ce9-bf19-b25e7eab232b quiz_types=['single_choice', 'fill_blank'] requested_count=4 set_id=1e722698-f198-4b37-ae47-ffbb592fc837 source=past_exam
+2026-11-28 10:57:01 [info     ] quiz_set_claimed               lease_token=1 set_id=1e722698-f198-4b37-ae47-ffbb592fc837
+2026-11-28 10:57:01 [info     ] quiz_set_pipeline_started      filled=0 free=4 requested=4 set_id=1e722698-f198-4b37-ae47-ffbb592fc837
+2026-11-28 10:57:01 [info     ] quiz_knowledge_points_saved    count=4 set_id=1e722698-f198-4b37-ae47-ffbb592fc837
+2026-11-28 10:57:01 [info     ] quiz_exam_points_copied        points=4 set_id=1e722698-f198-4b37-ae47-ffbb592fc837
+2026-11-28 10:57:01 [warning  ] quiz_exam_questions_shortfall  planned=3 points=4 requested=4 set_id=1e722698-f198-4b37-ae47-ffbb592fc837
+2026-11-28 10:57:01 [info     ] quiz_slots_selected            capped=True free=4 requested=4 set_id=1e722698-f198-4b37-ae47-ffbb592fc837
+2026-11-28 10:57:01 [info     ] quiz_llm_call                  attempt=1 content_len=170 duration_ms=0.3 finish_reason=stop max_tokens=32000 stage=quiz
+2026-11-28 10:57:01 [info     ] quiz_generated                 attempt=1 question_len=26
+2026-11-28 10:57:01 [info     ] quiz_persisted                 knowledge_point_id=065289fe-a7f1-439b-b4b2-285c09567504 quiz_id=ed722339-aba4-43a7-abc2-a5f3e8c32d91 set_id=1e722698-f198-4b37-ae47-ffbb592fc837 slot=0
+2026-11-28 10:57:01 [info     ] quiz_set_quiz_generated        generated=1 requested=4 set_id=1e722698-f198-4b37-ae47-ffbb592fc837 slot=0
+2026-11-28 10:57:01 [info     ] quiz_llm_call                  attempt=1 content_len=170 duration_ms=0.4 finish_reason=stop max_tokens=32000 stage=quiz
+2026-11-28 10:57:01 [info     ] quiz_type_degraded             produced=single_choice question_len=26 wanted=fill_blank
+2026-11-28 10:57:01 [info     ] quiz_generated                 attempt=1 question_len=26
+2026-11-28 10:57:01 [info     ] quiz_persisted                 knowledge_point_id=71457eee-fc8f-4311-9e51-34c9c472bd1e quiz_id=026cd893-4324-46ff-a9d4-4926520f5553 set_id=1e722698-f198-4b37-ae47-ffbb592fc837 slot=1
+2026-11-28 10:57:01 [info     ] quiz_set_quiz_generated        generated=2 requested=4 set_id=1e722698-f198-4b37-ae47-ffbb592fc837 slot=1
+2026-11-28 10:57:01 [info     ] quiz_llm_call                  attempt=1 content_len=170 duration_ms=0.1 finish_reason=stop max_tokens=32000 stage=quiz
+2026-11-28 10:57:01 [info     ] quiz_generated                 attempt=1 question_len=26
+2026-11-28 10:57:01 [info     ] quiz_persisted                 knowledge_point_id=0c00fc9d-ef93-4e05-af01-f53476525334 quiz_id=94bb971a-357a-4ae6-82e7-63f68e657849 set_id=1e722698-f198-4b37-ae47-ffbb592fc837 slot=2
+2026-11-28 10:57:01 [info     ] quiz_set_quiz_generated        generated=3 requested=4 set_id=1e722698-f198-4b37-ae47-ffbb592fc837 slot=2
+2026-11-28 10:57:02 [info     ] quiz_set_claimed               lease_token=2 set_id=1e722698-f198-4b37-ae47-ffbb592fc837
+2026-11-28 10:57:02 [info     ] quiz_set_pipeline_started      filled=3 free=1 requested=4 set_id=1e722698-f198-4b37-ae47-ffbb592fc837
+2026-11-28 10:57:02 [warning  ] quiz_exam_questions_shortfall  planned=0 points=4 requested=1 set_id=1e722698-f198-4b37-ae47-ffbb592fc837
+2026-11-28 10:57:02 [info     ] quiz_slots_selected            capped=True free=1 requested=4 set_id=1e722698-f198-4b37-ae47-ffbb592fc837
+E:\code\final-speedrun\.agents\worktrees\p2fix\backend\tests\test_p2_defects.py:351: AssertionError: [{'slot': 0, 'exam_question_id': UUID('2a0853a8-dd36-4fc2-9e3a-4fb3fd68709c'), 'source_question_label': '第 1 题（第 1 问）'..._id': UUID('df6b3a7f-4feb-4c76-b843-fa665986249f'), 'source_question_label': '第 3 题（第 2 问）', 'source_pages': [2], ...}]
+E   AssertionError: 试卷里只有 2 道题对上了知识点（每个知识点最多 2 题），本次只出 2 道；课件里只提炼出 2 个可出题的知识点（每个知识点最多 2 题），本次只出 2 道
+    assert '课件' not in '试卷里只有 2 道题对... 题），本次只出 2 道'
+      
+      '课件' is contained here:
+        试卷里只有 2 道题对上了知识点（每个知识点最多 2 题），本次只出 2 道；课件里只提炼出 2 个可出题的知识点（每个知识点最多 2 题），本次只出 2 道
+      ?                                        ++
+---------------------------- Captured stdout call -----------------------------
+2026-11-28 10:57:02 [info     ] notebook_created               notebook_id=286a3dc2-ab60-4bc4-b0af-f93cc8cabf05 user_id=t_p2fx_words_1efa08e002
+2026-11-28 10:57:02 [info     ] quiz_set_created               files=1 notebook_id=286a3dc2-ab60-4bc4-b0af-f93cc8cabf05 quiz_types=['single_choice', 'fill_blank'] requested_count=3 set_id=64ac6c13-a5ce-42ed-8e07-37289d06f2d8 source=past_exam
+2026-11-28 10:57:02 [info     ] quiz_set_claimed               lease_token=1 set_id=64ac6c13-a5ce-42ed-8e07-37289d06f2d8
+2026-11-28 10:57:02 [info     ] quiz_set_pipeline_started      filled=0 free=3 requested=3 set_id=64ac6c13-a5ce-42ed-8e07-37289d06f2d8
+2026-11-28 10:57:02 [info     ] quiz_knowledge_points_saved    count=1 set_id=64ac6c13-a5ce-42ed-8e07-37289d06f2d8
+2026-11-28 10:57:02 [info     ] quiz_exam_points_copied        points=1 set_id=64ac6c13-a5ce-42ed-8e07-37289d06f2d8
+2026-11-28 10:57:02 [warning  ] quiz_exam_questions_shortfall  planned=2 points=1 requested=3 set_id=64ac6c13-a5ce-42ed-8e07-37289d06f2d8
+2026-11-28 10:57:02 [info     ] quiz_slots_selected            capped=True free=3 requested=3 set_id=64ac6c13-a5ce-42ed-8e07-37289d06f2d8
+2026-11-28 10:57:02 [info     ] quiz_llm_call                  attempt=1 content_len=170 duration_ms=0.4 finish_reason=stop max_tokens=32000 stage=quiz
+2026-11-28 10:57:02 [info     ] quiz_generated                 attempt=1 question_len=26
+2026-11-28 10:57:02 [info     ] quiz_persisted                 knowledge_point_id=68593af8-46b7-4d6a-8c45-7c7b82a80a88 quiz_id=0cbc6615-c64f-43ea-bf42-27b3de641823 set_id=64ac6c13-a5ce-42ed-8e07-37289d06f2d8 slot=0
+2026-11-28 10:57:02 [info     ] quiz_set_quiz_generated        generated=1 requested=3 set_id=64ac6c13-a5ce-42ed-8e07-37289d06f2d8 slot=0
+2026-11-28 10:57:02 [info     ] quiz_llm_call                  attempt=1 content_len=170 duration_ms=0.2 finish_reason=stop max_tokens=32000 stage=quiz
+2026-11-28 10:57:02 [info     ] quiz_type_degraded             produced=single_choice question_len=26 wanted=fill_blank
+2026-11-28 10:57:02 [info     ] quiz_generated                 attempt=1 question_len=26
+2026-11-28 10:57:02 [info     ] quiz_persisted                 knowledge_point_id=68593af8-46b7-4d6a-8c45-7c7b82a80a88 quiz_id=35ffd4f1-620e-424e-b21e-55233c7082c6 set_id=64ac6c13-a5ce-42ed-8e07-37289d06f2d8 slot=1
+2026-11-28 10:57:02 [info     ] quiz_set_quiz_generated        generated=2 requested=3 set_id=64ac6c13-a5ce-42ed-8e07-37289d06f2d8 slot=1
+E:\code\final-speedrun\.agents\worktrees\p2fix\backend\tests\test_p2_defects.py:398: AssertionError: 试卷里只有 2 道题对上了知识点（每个知识点最多 2 题），本次只出 2 道；课件里只提炼出 2 个可出题的知识点（每个知识点最多 2 题），本次只出 2 道
+=========================== short test summary info ===========================
+FAILED tests/test_p2_defects.py::test_dense_page_needs_the_16000_budget - Ass...
+FAILED tests/test_p2_defects.py::test_questions_path_falls_back_to_pages - As...
+FAILED tests/test_p2_defects.py::test_fill_draws_from_a_point_that_still_has_questions
+FAILED tests/test_p2_defects.py::test_exam_card_message_speaks_of_exam_with_real_numbers
+4 failed in 2.22s
+
+
+2. 改后（HEAD）：四条全绿
+================================================================
+命令：python -m pytest tests/test_p2_defects.py -q -m integration
+
+....                                                                     [100%]
+4 passed in 2.47s
+
+
+3. 两套测试（HEAD）
+================================================================
+3.1 默认（单元）：
+........................................................................ [ 15%]
+........................................................................ [ 30%]
+........................................................................ [ 46%]
+........................................................................ [ 61%]
+........................................................................ [ 76%]
+........................................................................ [ 92%]
+....................................                                     [100%]
+468 passed, 290 deselected in 14.22s
+
+
+3.2 integration：
+.....................................................................F.. [ 24%]
+........................................................................ [ 49%]
+........................................................................ [ 74%]
+........................................................................ [ 99%]
+..                                                                       [100%]
+================================== FAILURES ===================================
+E   assert 37881.830075 < 60
+     +  where 37881.830075 = abs(37881.830075)
+     +    where 37881.830075 = <built-in method total_seconds of datetime.timedelta object at 0x0000026D4BA18F60>()
+     +      where <built-in method total_seconds of datetime.timedelta object at 0x0000026D4BA18F60> = (datetime.datetime(2026, 11, 28, 2, 57, 45, 633879) - datetime.datetime(2026, 11, 27, 16, 26, 23, 803804)).total_seconds
+---------------------------- Captured stdout call -----------------------------
+{"notebook_id": "5ca65ff5-2da6-4f11-b58b-c0663b244600", "user_id": "t_nb_archive_b8a22ece8d", "event": "notebook_created", "level": "info", "timestamp": "2026-11-28T02:57:45.621855Z"}
+{"notebook_id": "5ca65ff5-2da6-4f11-b58b-c0663b244600", "title_changed": false, "is_pinned": null, "is_archived": true, "event": "notebook_updated", "level": "info", "timestamp": "2026-11-28T02:57:45.643347Z"}
+E:\code\final-speedrun\.agents\worktrees\p2fix\backend\tests\test_notebook_archive.py:174: assert 37881.830075 < 60
+=========================== short test summary info ===========================
+FAILED tests/test_notebook_archive.py::test_unarchive_sets_archived_at_back_to_null
+1 failed, 289 passed, 468 deselected in 83.97s (0:01:23)
+
+
+4. 那条 integration 失败是改前就有的（与本单无关）
+================================================================
+tests/test_notebook_archive.py::test_unarchive_sets_archived_at_back_to_null
+
+它在库时钟上比较 archived_at：裸 now() 存进 timestamp 按服务器 TimeZone 换算，
+这台 PG 的服务器时区与本机差 10.5 小时（37881 秒），断言 abs(diff) < 60 恒不成立。
+证明：把本单四处源码与用例全部 stash 掉、只留 7326f41 的树，跑同一文件：
+
+  $ git stash push -- backend/services backend/workers backend/tests/exam_test_utils.py
+  $ python -m pytest tests/test_notebook_archive.py -q -m integration --tb=line
+  E:\...\tests\test_notebook_archive.py:174: assert 37881.820244 < 60
+  FAILED tests/test_notebook_archive.py::test_unarchive_sets_archived_at_back_to_null
+  1 failed, 11 passed, 2 deselected
+  $ git stash pop
+
+HEAD 上同一条：assert 37881.830075 < 60。两次差值一样，不是本单引入的。
+
+5. 四条验收与代码的对应
+================================================================
+
+#  改前现象（红）                     改后（绿）                            用例
+-- ---------------------------------- ------------------------------------- -----------------------------------------------------------
+1  8000 下第 1 页返回空正文 -> 两次尝试  预算 16000 下这一页切出 3 道题，      test_dense_page_needs_the_16000_budget
+   都失败 -> exam_split_incomplete ->   layout=by_question（常量本身也断言 >=16000）
+   整卷不落结论（layout=NULL）
+2  0 道题、卡片 failed（按题 0 道，   2 道题、卡片 completed，引用是页码        test_questions_path_falls_back_to_pages
+   页路径根本没跑）                    （exam_question_id 为 NULL、source_pages 非空）
+3  第一轮 3 道，补缺额后仍是 3 道      补缺额后 4 道，第 4 道来自「还有未用题」  test_fill_draws_from_a_point_that_still_has_questions
+   （planned=0）                       的点，且用它唯一剩下的那道题；卡片 completed
+4  文案含「课件」+「只有 2 道题对上」  「试卷 5 道题里 5 道对上了知识点…本次   test_exam_card_message_speaks_of_exam_with_real_numbers
+   （库内 classified 是 5）            只出 2 道」；不含「课件」
+
+6. 改动清单（文件:行，HEAD 行号）
+================================================================
+  backend/services/exam_vision.py:38-45
+      PAGE_MAX_TOKENS 8000 -> 16000；上方注释补上 100dpi 的实测（6565 思考 + 1033 正文）
+
+  backend/services/quiz_generation_service.py:1926-1938  （_prepare_from_exams）
+      按题路径跑完 sources 为空且 by_question 非空 -> by_page = 全部 file_ids，
+      重算 _exam_units 再走页路径（§6.5 兜底）
+
+  backend/services/quiz_generation_service.py:2261-2310  （_prepare_from_questions）
+      seen 提前到规划之前；matched（有题的点）与 eligible（还有未用题的点）分开，
+      eligible 才算规划输入；matched_ids = 对上的题数（= classified_count 的来源）；
+      对上了但全被出过时另给 quiz_exam_questions_exhausted + 一句新文案
+
+  backend/services/quiz_generation_service.py:2345-2361
+      shortfall 文案改用真实数字：试卷 {total} 道题里 {matched} 道对上了知识点…
+      日志同时记 classified / questions
+
+  backend/workers/quiz_generation_worker.py:389-398
+      「课件里只提炼出 …」按 snapshot['source'] 分支：past_exam 写「试卷里」
+
+  backend/tests/exam_test_utils.py:100-124  （ScriptedVision 记 max_tokens，测试替身）
+  backend/tests/test_p2_defects.py:184/233/278/366  （四条验收）
+
+没动：llm/chat.py、P2 已有验收用例（一条都没改）、依赖、数据库结构。
