@@ -24,6 +24,7 @@ LLM 一律在进程里替掉（脚本化替身），一条网络请求都不发�
 from __future__ import annotations
 
 import json
+import re
 import uuid
 
 import pytest
@@ -179,6 +180,24 @@ def _points_from_prompt(prompt: str) -> str:
     return json.dumps({"knowledge_points": points}, ensure_ascii=False)
 
 
+def _file_points_payload(prompt: str) -> str:
+    """文件级清单（Q2 的 `file_knowledge_points` 档）：每片段 2 个点，点名带资料名。
+
+    点名必须带**资料名**：笔记本级的点是按归一化名去重的（同名 = 同一概念），
+    多份资料的替身都回「考点1-1」的话，它们会被合并成同一个点——「每份文件都有题」
+    （A2）那条断言就变成了在验主证据块恰好落在哪份文件（uuid 排序，随机）。
+    """
+    match = re.search(r"《([^》]+)》", prompt)
+    title = match.group(1) if match else "资料"
+    fragments = prompt.count("[片段 ")
+    points = [
+        {"fragment": fragment, "point": f"{title}-考点{fragment}-{slot}"}
+        for fragment in range(1, fragments + 1)
+        for slot in (1, 2)
+    ]
+    return json.dumps({"knowledge_points": points}, ensure_ascii=False)
+
+
 def _quiz_payload(
     kind: str,
     number: int,
@@ -215,7 +234,15 @@ def _default_quiz(prompt: str, number: int) -> str:
 
 
 class _Chat:
-    """脚本化问答客户端：按 stage 分派，记录每次 prompt（断言面）。"""
+    """脚本化问答客户端：按 stage 分派，记录每次 prompt（断言面）。
+
+    Q3 起**文件级清单是主路径的题库**：选题单位是知识点，点来自
+    `ensure_file_points`（`file_knowledge_points` 这一档）。所以这个替身在这里回
+    「每片段 2 个点」，走的是产品真正走的那条路。
+
+    `knowledge_points`（按套抽样提炼）仍然是降级路径的剧本：只有文件级清单一份都
+    拿不到时才会走到它（`tests/test_quiz_q2_file_points.py` 钉那条路）。
+    """
 
     def __init__(self, quiz=None, points=None) -> None:
         self.calls: list[dict] = []
@@ -235,13 +262,9 @@ class _Chat:
     ):
         prompt = messages[0]["content"]
         if stage == "file_knowledge_points":
-            # Q2 的文件级清单。**这套验收钉的是「按节分题」本身**，文件级缓存由
-            # `tests/test_quiz_q2_file_points.py` 覆盖。这里回空清单 → 本套退回按套
-            # 提炼，行为与 Q1 落地时逐项相同。
-            #
-            # 不记进 `self.calls`：本文件断言的是「按套提炼 / 出题」两条流的调用与
-            # prompt，多记一条会让按调用次序取剧本的用例错位。
-            return json.dumps({"knowledge_points": []}, ensure_ascii=False), "stop"
+            # 不记进 `self.calls`：本文件断言的是「选点 / 出题」两条流的调用与 prompt，
+            # 多记一条会让按调用次序取剧本的用例错位（与 Q1 时的理由相同）
+            return _file_points_payload(prompt), "stop"
         self.calls.append({"prompt": prompt, "stage": stage})
         if stage == "knowledge_points":
             return self._points(prompt), "stop"
@@ -342,14 +365,25 @@ async def _quiz_rows(db, set_id: str):
 
 
 # ==========================================================================
-# A. 按节分题
+# A. 一套题铺开（Q3：单位是知识点，三个套内因子取代「按节配额」）
 # ==========================================================================
+#
+# Q1 的 A1–A4 钉的是「节配额 + 等距铺开」（`_plan_section_quotas` /
+# `_plan_quizzes_by_section`）。Q3 把那套规划器整个删了：选题单位换成知识点，
+# 「别把题挤在开头 / 每份文件都有」改由文件因子与点内缩水承担。A3/A4（配额上限、
+# 重跑跳过填满的节）没有对应物，由 `tests/test_q3_point_selection.py` 的 #9/#13
+# 与「补缺额接着排」覆盖；留在这里的 A1/A2 改用行为断言，不再碰规划器。
 
 
 @requires_db
 @pytest.mark.asyncio
 async def test_section_plan_spreads_quizzes_across_sections(chat):
-    """A1：12 节、要 4 题 → 4 道题落在 4 个**不同**节，且铺开在文档两端。"""
+    """A1：12 节的资料、要 4 题 → 4 道题落在 4 个**不同**知识点上。
+
+    「铺开到文档两端」在 Q3 不再由等距索引保证，而是由「同一个点出一次就缩水
+    0.25」保证：只要候选比题多，4 道题就是 4 个不同的点。点跟着片段走，片段按
+    页码 / 块序分层抽样，所以覆盖的是全文而不只是开头。
+    """
     user = unique_user("t_q1_a1")
     async with make_db() as db:
         try:
@@ -366,12 +400,17 @@ async def test_section_plan_spreads_quizzes_across_sections(chat):
             )
             await _run_worker(db, created["id"])
 
-            rows = await _quiz_rows(db, created["id"])
-            sections = [row["section_idx"] for row in rows]
-            assert len(rows) == 4, [row["question"] for row in rows]
-            assert len(set(sections)) == 4, f"题目挤在少数几节：{sections}"
-            assert min(sections) <= 1, f"没从文档开头取：{sections}"
-            assert max(sections) >= 10, f"没覆盖到文档末尾：{sections}"
+            rows = await fetch_all(
+                db,
+                "SELECT q.knowledge_point_id::text AS point_id, kp.section_idx"
+                "  FROM quizzes q"
+                "  JOIN quiz_set_knowledge_points kp ON kp.id = q.knowledge_point_id"
+                " WHERE q.set_id = :id",
+                {"id": uuid.UUID(created["id"])},
+            )
+            points = [row["point_id"] for row in rows]
+            assert len(rows) == 4, "要 4 题就该出 4 题"
+            assert len(set(points)) == 4, f"题目挤在少数几个知识点上：{points}"
             assert await fetch_scalar(
                 db,
                 "SELECT status FROM quiz_sets WHERE id = :id",
@@ -384,7 +423,12 @@ async def test_section_plan_spreads_quizzes_across_sections(chat):
 @requires_db
 @pytest.mark.asyncio
 async def test_section_plan_covers_every_file(chat):
-    """A2：3 份文件、要 4 题 → 每份文件至少 1 节有题（勾了就该有题）。"""
+    """A2：3 份文件、要 4 题 → 每份文件至少 1 道（勾了就该有题）。
+
+    Q3 由**文件因子**（本套该文件每出 1 题 `×0.5`）保证：4 道题会让 4 个不同的
+    文件各降一次分，所以只要文件数 > 题数就会铺开；3 份文件 4 题时，先各落一道，
+    第 4 道落在分数还剩最高的那份。
+    """
     user = unique_user("t_q1_a2")
     async with make_db() as db:
         try:
@@ -415,44 +459,6 @@ async def test_section_plan_covers_every_file(chat):
             assert {row["file_id"] for row in rows} == set(files)
         finally:
             await cleanup_user(db, user)
-
-
-@pytest.mark.unit
-def test_section_quota_caps_two_quizzes():
-    """A3：8 节、要 20 题 → 每节最多 2 题，计划只有 16 道（不硬造）。"""
-    from services.quiz_generation_service import (
-        _plan_quizzes_by_section,
-        _plan_section_quotas,
-    )
-
-    sections = _units("f1", 8)
-    quotas = _plan_section_quotas(sections, 20, {}, {})
-    assert sum(unit["quota"] for unit in quotas) == 16
-
-    points = [
-        {"id": f"p{unit['section_idx']}", "file_id": "f1",
-         "section_idx": unit["section_idx"]}
-        for unit in sections
-    ]
-    plan = _plan_quizzes_by_section(points, quotas, {})
-    assert len(plan) == 16
-    per_section = {}
-    for point in plan:
-        per_section[point["section_idx"]] = per_section.get(point["section_idx"], 0) + 1
-    assert max(per_section.values()) == 2
-
-
-@pytest.mark.unit
-def test_section_rerun_skips_saturated_sections():
-    """A4：已经出满 2 题的节，补缺额时不再入选（否则后面的节永远没题）。"""
-    from services.quiz_generation_service import _plan_section_quotas
-
-    sections = _units("f1", 6)
-    used = {("f1", 0): 2, ("f1", 1): 2}
-    quotas = _plan_section_quotas(sections, 4, used, {})
-
-    picked = {unit["section_idx"] for unit in quotas if unit["quota"] > 0}
-    assert 0 not in picked and 1 not in picked, f"填满过的节又被选中：{picked}"
 
 
 # ==========================================================================
@@ -801,233 +807,6 @@ async def test_duplicate_twice_fails_the_slot(chat):
             assert len(await _quiz_rows(db, created["id"])) == 1
         finally:
             await cleanup_user(db, user)
-
-
-# ==========================================================================
-# F. 薄弱节
-# ==========================================================================
-
-
-async def _seed_history(db, *, user, notebook_id, file_id, section_idx, correct, count):
-    """给某一节造 `count` 道做过的题（每题最后一次尝试的对错由 correct 定）。"""
-    set_id = uuid.uuid4()
-    point_id = uuid.uuid4()
-    async with db() as session:
-        await session.execute(
-            text(
-                """
-                INSERT INTO quiz_sets
-                    (id, notebook_id, user_id, title, source, requested_count,
-                     generated_count, failed_count, status, origin, auto_retries_used,
-                     created_at)
-                VALUES (:id, :notebook_id, :user_id, '历史卡', 'material', :count,
-                        :count, 0, 'completed', 'generated', 0,
-                        now() AT TIME ZONE 'UTC')
-                """
-            ),
-            {
-                "id": set_id,
-                "notebook_id": uuid.UUID(str(notebook_id)),
-                "user_id": user,
-                "count": count,
-            },
-        )
-        await session.execute(
-            text(
-                """
-                INSERT INTO quiz_set_knowledge_points
-                    (id, set_id, file_id, page, chapter, point, section_idx, created_at)
-                VALUES (:id, :set_id, :file_id, NULL, :chapter, :point, :section,
-                        now() AT TIME ZONE 'UTC')
-                """
-            ),
-            {
-                "id": point_id,
-                "set_id": set_id,
-                "file_id": uuid.UUID(str(file_id)),
-                "chapter": f"第{section_idx}节",
-                "point": f"考点{section_idx}",
-                "section": section_idx,
-            },
-        )
-        for index in range(count):
-            quiz_id = uuid.uuid4()
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO quizzes
-                        (id, set_id, slot, question, correct_answer, options,
-                         created_at, updated_at, knowledge_point_id)
-                    VALUES (:id, :set_id, :slot, :question, '答案', NULL,
-                            now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', :point)
-                    """
-                ),
-                {
-                    "id": quiz_id,
-                    "set_id": set_id,
-                    "slot": index,
-                    "question": f"历史题 {section_idx}-{index}",
-                    "point": point_id,
-                },
-            )
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO user_quiz_history
-                        (id, quiz_id, set_id, user_id, notebook_id, user_answer,
-                         correct_answer, is_correct, time_spent_seconds,
-                         attempt_number, created_at)
-                    VALUES (:id, :quiz_id, :set_id, :user_id, :notebook_id, '写错了',
-                            '答案', :correct, 3, 1, now() AT TIME ZONE 'UTC')
-                    """
-                ),
-                {
-                    "id": uuid.uuid4(),
-                    "quiz_id": quiz_id,
-                    "set_id": set_id,
-                    "user_id": user,
-                    "notebook_id": uuid.UUID(str(notebook_id)),
-                    "correct": correct,
-                },
-            )
-        await session.commit()
-
-
-@requires_db
-@pytest.mark.asyncio
-async def test_weak_sections_prioritized(chat):
-    """F1：节 5 错 2 题、节 1 对 2 题 → 节 5 进计划，且排在覆盖轮之后的第一位。"""
-    from services.quiz_generation_service import _plan_section_quotas
-
-    user = unique_user("t_q1_f1")
-    async with make_db() as db:
-        try:
-            notebook_id = await _notebook(db, user)
-            file_id = await _seed_file(
-                db,
-                user_id=user,
-                notebook_id=notebook_id,
-                chunks=_section_chunks(8),
-            )
-            await _seed_history(
-                db, user=user, notebook_id=notebook_id, file_id=file_id,
-                section_idx=5, correct=False, count=2,
-            )
-            await _seed_history(
-                db, user=user, notebook_id=notebook_id, file_id=file_id,
-                section_idx=1, correct=True, count=2,
-            )
-            from services.quiz_generation_service import QuizGenerationService
-
-            weak = await QuizGenerationService(session_factory=db)._weak_sections(
-                notebook_id=notebook_id, user_id=user, file_ids=[file_id]
-            )
-            assert (file_id, 5) in weak, weak
-            assert (file_id, 1) not in weak, "全对的节不该进薄弱名单"
-
-            sections = [
-                {"file_id": file_id, "section_idx": index, "heading_path": f"第{index}节",
-                 "chunk_count": 2, "char_total": 100, "first_index": index * 2}
-                for index in range(8)
-            ]
-            quotas = _plan_section_quotas(sections, 4, {}, weak)
-            picked = [unit["section_idx"] for unit in quotas if unit["quota"] > 0]
-            # §7.4 ①：第 0 步先给这份文件的首节，薄弱节在覆盖轮里占一个名额
-            assert picked[0] == 0, picked
-            assert 5 in picked, f"薄弱节没被优先：{picked}"
-            # 没有历史时的等距计划取 0/1/4/7 —— 薄弱节换掉的正是等距抽到的那一节
-            plain = [unit["section_idx"] for unit in _plan_section_quotas(sections, 4, {}, {})]
-            assert plain == [0, 1, 4, 7], plain
-            assert 5 not in plain
-        finally:
-            await cleanup_user(db, user)
-
-
-@pytest.mark.unit
-def test_weak_section_share_capped():
-    """F2：6 个薄弱节、要 4 题 → 薄弱节最多占 ceil(4/2)=2 个名额。"""
-    from services.quiz_generation_service import _plan_section_quotas
-
-    sections = _units("f1", 12)
-    weak = {
-        ("f1", index): {"attempted": 4, "wrong": 2, "heading_path": ""}
-        for index in range(6)
-    }
-    quotas = _plan_section_quotas(sections, 4, {}, weak)
-    picked = [unit["section_idx"] for unit in quotas if unit["quota"] > 0]
-    assert len(picked) == 4
-    assert len([index for index in picked if index < 6]) <= 2, picked
-
-
-@pytest.mark.unit
-def test_min_attempts_filters_single_attempt():
-    """F3：只做过 1 题的节不参与薄弱排序（一次手滑不算证据）。"""
-    from services.quiz_generation_service import _plan_section_quotas
-
-    sections = _units("f1", 8)
-    weak = {("f1", 5): {"attempted": 1, "wrong": 1, "heading_path": ""}}
-    quotas = _plan_section_quotas(sections, 4, {}, weak)
-    picked = [unit["section_idx"] for unit in quotas if unit["quota"] > 0]
-    assert 5 not in picked, f"1 次尝试的节被当成薄弱节：{picked}"
-
-
-@pytest.mark.unit
-def test_cold_start_plan_matches_v1():
-    """F4：没有任何历史 → 计划与不带 weak 入参逐项相等（冷启动不改行为）。"""
-    from services.quiz_generation_service import _plan_section_quotas
-
-    sections = _units("f1", 12)
-    assert _plan_section_quotas(sections, 5, {}, {}) == _plan_section_quotas(
-        sections, 5, {}, None
-    )
-
-
-@pytest.mark.unit
-def test_file_priority_with_weak_sections_n_ge_f():
-    """§7.4 例子 1：F=3、N=5、薄弱节在文件 2 → 三份文件都有题，薄弱节占 1 个名额。"""
-    from services.quiz_generation_service import _plan_section_quotas
-
-    sections = _units("f1", 4) + _units("f2", 8) + _units("f3", 3)
-    weak = {("f2", 5): {"attempted": 2, "wrong": 2, "heading_path": ""}}
-    quotas = _plan_section_quotas(sections, 5, {}, weak)
-    assert sum(unit["quota"] for unit in quotas) == 5
-    assert {unit["file_id"] for unit in quotas if unit["quota"] > 0} == {"f1", "f2", "f3"}
-    assert (("f2", 5)) in [
-        (unit["file_id"], unit["section_idx"]) for unit in quotas if unit["quota"] > 0
-    ]
-
-
-@pytest.mark.unit
-def test_file_priority_with_weak_sections_n_lt_f():
-    """§7.4 例子 2：F=3、N=2、薄弱节在文件 2 → 文件 2 靠薄弱节入选，文件 3 没题。"""
-    from services.quiz_generation_service import _plan_section_quotas
-
-    sections = _units("f1", 4) + _units("f2", 8) + _units("f3", 3)
-    weak = {("f2", 5): {"attempted": 2, "wrong": 2, "heading_path": ""}}
-    quotas = _plan_section_quotas(sections, 2, {}, weak)
-    picked = [
-        (unit["file_id"], unit["section_idx"])
-        for unit in quotas
-        if unit["quota"] > 0
-    ]
-    assert len(picked) == 2
-    assert ("f2", 5) in picked
-    assert ("f1", 0) in picked
-    assert "f3" not in [file_id for file_id, _ in picked]
-
-
-@pytest.mark.unit
-def test_file_priority_with_weak_sections_single_file():
-    """§7.4 例子 3：F=1、N=5、薄弱节是第 3 节 → 第 0 节先占位，第 3 节再占 1 个名额。"""
-    from services.quiz_generation_service import _plan_section_quotas
-
-    sections = _units("f1", 8)
-    weak = {("f1", 3): {"attempted": 3, "wrong": 2, "heading_path": ""}}
-    quotas = _plan_section_quotas(sections, 5, {}, weak)
-    picked = [unit["section_idx"] for unit in quotas if unit["quota"] > 0]
-    assert picked[0] == 0
-    assert 3 in picked
-    assert len(picked) == 5, picked
 
 
 # ==========================================================================

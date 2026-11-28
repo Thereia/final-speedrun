@@ -120,10 +120,7 @@ from domain import (
     QUIZ_SET_INTERRUPTED,
     QUIZ_SET_RUNNING,
 )
-from services.quiz_generation_service import (
-    MAX_QUIZZES_PER_POINT,
-    quiz_generation_service,
-)
+from services.quiz_generation_service import quiz_generation_service
 from services.quiz_set_service import (
     DEFAULT_QUIZ_TYPES,
     LeaseLost,
@@ -387,10 +384,11 @@ class QuizGenerationWorker:
             sources = prepared["sources"] if prepared else None
             note = prepared["note"] if prepared else None
             if sources is not None and len(sources) < free:
+                # 主路径不可能短（分数恒正 → 候选永不为空 → M 道出得满）；能短的
+                # 只有降级路径：提炼失败时按片段直接出题，一个点都没有就少几道
                 last_error = (
-                    f"课件里只提炼出 {len(sources)} 个可出题的知识点"
-                    f"（每个知识点最多 {MAX_QUIZZES_PER_POINT} 题），本次只出 "
-                    f"{len(sources)} 道"
+                    f"课件里只提炼出 {len(sources)} 个可出题的知识点，"
+                    f"本次只出 {len(sources)} 道"
                 )
                 slots = slots[: len(sources)]
 
