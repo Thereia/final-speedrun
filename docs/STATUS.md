@@ -52,7 +52,7 @@
 
 ## 数字
 
-- 后端：默认 `pytest` **468 passed / ~18s**；`-m integration` **286 passed / ~90s**（全绿，无已知 flake）
+- 后端：默认 `pytest` **468 passed / ~15s**；`-m integration` **290 passed / ~81s**（全绿，无已知 flake）
 - 共享库（`192.168.153.129/final_speedrun`）：027 已执行（2026-11-27），`file_knowledge_points` / `file_knowledge_extractions` 已不存在，删前各 0 行，导出在 `backend/.backups/027/`。三张新表与 `quiz_set_knowledge_points.point_id` 都在，重启时的 `create_all` 不会再建出旧表（`models.py` 里已经没有那两个类）
 - 前端：45 文件 / **386 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
 - 浏览器用例：

@@ -25,6 +25,7 @@ COALESCE 的 NULL 恰好表示「保持原值」——这条三态 CASE 只有�
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
 from contextlib import asynccontextmanager
 
 import pytest
@@ -166,12 +167,19 @@ async def test_unarchive_sets_archived_at_back_to_null(monkeypatch):
         assert archived.status_code == 200, archived.text
         archived_at = await _archived_at(db, notebook_id)
         assert archived_at is not None
-        # 与库自己的 UTC 时钟比，不与宿主 datetime.utcnow() 比：本机 PG 在虚拟机上，
-        # 实测与宿主差 1226 秒，跨时钟比较会让人误判成代码写错（这条曾因此红过）。
-        # 裸 now() 存进 timestamp 列会按服务器 TimeZone 换算（+08 差 8 小时），
-        # 用库时钟比较仍然抓得住这个 bug。
-        db_utc_now = await fetch_scalar(db, "SELECT now() AT TIME ZONE 'UTC'")
-        assert abs((archived_at - db_utc_now).total_seconds()) < 60
+        # 与**宿主**时钟比，因为 `archived_at` 就是宿主时钟写的：
+        # `notebook_repository` 明说了「不用 SQL 的 now()（那读的是数据库服务器的钟）」，
+        # 时间由调用方以 `datetime.utcnow()` 传入。
+        #
+        # 曾经这里比的是 `SELECT now() AT TIME ZONE 'UTC'`，那在当时成立——写入侧也
+        # 用库时钟。后来「排序键混用两个钟」那次修复把写入侧换成宿主钟，这条断言就
+        # 变成了拿 A 表对 B 表；本机 PG 在虚拟机里，VM 关机期间钟不走，实测差 37882 秒，
+        # 于是它长期假红（与本单代码无关，已用 stash 验过）。
+        #
+        # 换回宿主钟之后，原先要抓的那个 bug 仍然抓得住：裸 `now()` 会按服务器
+        # TimeZone 换算（+08 差 8 小时），8 小时远大于 60 秒的容差。
+        host_utc_now = datetime.utcnow()
+        assert abs((archived_at - host_utc_now).total_seconds()) < 60
 
         unarchived = await _patch(client, notebook_id, {"is_archived": False}, user)
         assert unarchived.status_code == 200, unarchived.text
