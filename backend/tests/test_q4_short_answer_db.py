@@ -289,8 +289,10 @@ async def test_short_answer_covering_all_points_is_correct(db, monkeypatch):
         assert len(rows) == 1
         assert rows[0]["is_correct"] is True
         assert rows[0]["judge_status"] == "done"
-        # 参考答案（要点式）要随提交返回：答完才给不泄题
-        assert _REFERENCE in result["correct_answer"]
+        # 判对**不给**参考答案（Q5b §1.1）：给了就等于把答案念给学生。
+        # 老断言在这里要求「参考要点随提交返回」，那条口径已被 Q5b 推翻。
+        assert result["correct_answer"] is None
+        assert _REFERENCE not in (result["correct_answer"] or "")
     finally:
         await cleanup_user(db, seed["user"])
 

@@ -20,6 +20,13 @@
 调用。10s 全程占一条连接 + 一个事务，并发一上来就吃光连接池。这个结构也让「以后改
 异步」变成一行改动：`await self._judge_and_store(...)` 换成 `create_task(...)`。
 
+## 判完才给什么（Q5b）
+
+`user_quiz_history.correct_answer` 存的是**判卷用的参考答案**，不是「给用户看的答案」。
+读侧要按 `judge_verdict` 分叉（三档落列，迁移 032）：选择题永远给；填空 / 简答只有
+判错才给。判对 / partial 给了答案，等于把参考答案念给学生——分叉的判据只有一份，
+在 `services/answer_visibility.py`，提交响应与历史列表都调它。
+
 ## 关键设计
 
 1. attempt_number 由后端自动计算（不由前端传入）
@@ -46,8 +53,15 @@ from exceptions import (
     PermissionException,
 )
 from services.answer_text import normalize_answer
+from services.answer_visibility import (
+    SINGLE_CHOICE,
+    reveals_answer,
+    reveals_explanation,
+)
 from services.quiz_judge_service import (
     JudgeUnavailable,
+    VERDICT_CORRECT,
+    VERDICT_INCORRECT,
     judge_answer,
     judge_verdict_to_result,
 )
@@ -64,7 +78,8 @@ _LEGACY_TYPE_BY_SOURCE = {
 
 # 唯一**不**过模型的题型。它有真正的标准答案，文本比较就够，也没有模糊地带；
 # 其余（填空 / 简答）都要模型判——填空题的答案虽短，但「说得对」不等于「写得一样」。
-SINGLE_CHOICE = "single_choice"
+# 常量本身在 `services/answer_visibility.py`：判卷口径（给不给答案）按它分叉，
+# 那份口径要单独可测、被四个出口共用，定义只该有一处。
 
 # 判卷失败时给学生看的那句话。落 `failed` 的行 `is_correct` 是 NULL，界面不能只说
 # 「答错了」——那会把「没判出来」记成「答错」，而正确率又不统计它。
@@ -106,9 +121,12 @@ class QuizSubmissionService:
             {
                 "is_correct": bool | None,   # None = 判卷失败（填空/简答），可重判
                 "judge_status": "done" | "failed",
-                "judge_reason": str | None,  # 部分正确时带「命中 2/3 条要点，缺：…」，
-                                             # 涉及数值时带「数值核对：作答 … / 参考答案 …」
-                "correct_answer": str,
+                "judge_verdict": "correct" | "partial" | "incorrect" | None,
+                                             # None = 判卷失败（没有三档里的任何一档）
+                "judge_reason": str | None,  # 部分正确时带「命中 2/3 条要点，缺：…」；
+                                             # 判错且涉及数值时带「数值核对：…」
+                "correct_answer": str | None,  # 按 §1.1 分叉：选择题永远给，
+                                               # 填空/简答只有判错才给，其余 null
                 "user_answer": str,
                 "attempt_number": int,
                 "quiz": {
@@ -117,7 +135,8 @@ class QuizSubmissionService:
                     "question": str,
                     "difficulty": str,
                     "options": list or None,
-                    "explanation": str or None
+                    "explanation": str or None,  # 只有选择题给（填空的 explanation
+                                                 # 是出题时的评分要点，贴回页面等于泄题）
                 }
             }
 
@@ -179,6 +198,13 @@ class QuizSubmissionService:
                 == normalize_answer(correct_answer)
             )
             judge_status = JUDGE_PENDING if needs_judge else JUDGE_DONE
+            # 三档（032）：选择题当场就知道是哪一档；要过模型的题先留 NULL，
+            # 判完在事务 2 回填。**不能**从 is_correct 反推——partial 也落 false。
+            judge_verdict: str | None = (
+                None
+                if needs_judge
+                else (VERDICT_CORRECT if is_correct else VERDICT_INCORRECT)
+            )
 
             row = UserQuizHistory(
                 quiz_id=quiz.id,
@@ -190,6 +216,7 @@ class QuizSubmissionService:
                 is_correct=is_correct,
                 # 选择当场就是 done；要过模型的题先 pending，判完在事务 2 回填
                 judge_status=judge_status,
+                judge_verdict=judge_verdict,
                 time_spent_seconds=time_spent_seconds,
                 attempt_number=attempt_number,
                 created_at=datetime.now(timezone.utc),
@@ -205,9 +232,13 @@ class QuizSubmissionService:
                 "question": quiz.question,
                 "difficulty": quiz.difficulty,
                 "options": quiz.options,
-                # 提交响应直接带解析：答完才给不泄题，而错题讲解是学习产品最直接的
-                # 那点价值
-                "explanation": quiz.explanation,
+                # 解析只给选择题（Q5b §1.3）：填空 / 简答的 explanation 是**出题时的
+                # 评分要点**，贴回页面等于泄题；这道题自己答完答错都不给。
+                "explanation": (
+                    quiz.explanation
+                    if reveals_explanation(quiz.quiz_type, answered=True)
+                    else None
+                ),
             }
             question_text = quiz.question
             # 题型只在这一段（还持有 ORM 会话时）取一次：判卷 prompt 要按题型措辞，
@@ -221,6 +252,7 @@ class QuizSubmissionService:
             attempt_number=attempt_number,
             is_correct=is_correct,
             judge_status=judge_status,
+            judge_verdict=judge_verdict,
         )
 
         # ---- 事务外：填空 / 简答调模型（最长 10s，全程不持有连接/事务）---------
@@ -236,12 +268,20 @@ class QuizSubmissionService:
             is_correct = judged["is_correct"]
             judge_status = judged["judge_status"]
             judge_reason = judged["judge_reason"]
+            judge_verdict = judged["judge_verdict"]
 
         return {
             "is_correct": is_correct,
             "judge_status": judge_status,
+            "judge_verdict": judge_verdict,
             "judge_reason": judge_reason,
-            "correct_answer": correct_answer,
+            # 给不给参考答案按 §1.1 那张表分叉：选择题永远给；填空 / 简答只有判错才给。
+            # 这一列在库里存着判卷用的参考答案，读侧不分叉就等于「判对也念答案」。
+            "correct_answer": (
+                correct_answer
+                if reveals_answer(actual_quiz_type, judge_verdict)
+                else None
+            ),
             "user_answer": user_answer,
             "attempt_number": attempt_number,
             "quiz": quiz_payload,
@@ -278,8 +318,12 @@ class QuizSubmissionService:
             )
             is_correct, reason = judge_verdict_to_result(verdict)
             status = JUDGE_DONE
+            judge_verdict: str | None = verdict.verdict
         except JudgeUnavailable as exc:
             is_correct, reason, status = None, JUDGE_FAILED_REASON, JUDGE_FAILED
+            # 判卷失败没有「三档」里的任何一档：`judge_verdict` 留在 NULL，
+            # 读侧据此不给答案（§1.1 最后一行）
+            judge_verdict = None
             logger.warning(
                 "quiz_judge_failed",
                 quiz_id=quiz_id,
@@ -295,7 +339,8 @@ class QuizSubmissionService:
                     UPDATE user_quiz_history
                        SET is_correct = :is_correct,
                            judge_reason = :reason,
-                           judge_status = :status
+                           judge_status = :status,
+                           judge_verdict = :verdict
                      WHERE id = :id
                        AND judge_status = 'pending'
                     """
@@ -305,6 +350,7 @@ class QuizSubmissionService:
                     "is_correct": is_correct,
                     "reason": reason,
                     "status": status,
+                    "verdict": judge_verdict,
                 },
             )
             await session.commit()
@@ -315,11 +361,13 @@ class QuizSubmissionService:
             history_id=str(history_id),
             quiz_type=quiz_type,
             judge_status=status,
+            judge_verdict=judge_verdict,
             is_correct=is_correct,
         )
         return {
             "is_correct": is_correct,
             "judge_status": status,
+            "judge_verdict": judge_verdict,
             "judge_reason": reason,
         }
 
@@ -525,7 +573,10 @@ class QuizSubmissionService:
                          ELSE 'material_quiz' END as quiz_type,
                     q.question,
                     q.difficulty,
+                    -- 这一列决定「给不给参考答案」：选择题永远给，其余只有判错才给
+                    q.quiz_type,
                     h.is_correct,
+                    h.judge_verdict,
                     h.user_answer,
                     h.correct_answer,
                     h.time_spent_seconds,
@@ -649,10 +700,16 @@ class QuizSubmissionService:
                     "question": row["question"],
                     "difficulty": row["difficulty"],
                     "is_correct": row["is_correct"],
+                    "judge_verdict": row["judge_verdict"],
                     "user_answer": row["user_answer"],
-                    # 简答题可以没有标准答案串（024 放松了 NOT NULL）：回显空串而不是
-                    # null，响应模型里这一项是 str，null 会让整个历史接口 500
-                    "correct_answer": row["correct_answer"] or "",
+                    # 判对的填空 / 简答不给参考答案（Q5b §1.2 的第三个出口）：这一列在
+                    # 库里存着判卷用的参考答案，无条件回就等于在历史页上念答案。
+                    # 判错时才回；判卷失败的行 `judge_verdict` 是 NULL，同样不回。
+                    "correct_answer": (
+                        row["correct_answer"]
+                        if reveals_answer(row["quiz_type"], row["judge_verdict"])
+                        else None
+                    ),
                     "time_spent_seconds": row["time_spent_seconds"],
                     "attempt_number": row["attempt_number"],
                     "created_at": row["created_at"].isoformat() if row["created_at"] else None,

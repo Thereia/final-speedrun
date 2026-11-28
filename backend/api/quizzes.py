@@ -48,9 +48,17 @@ router = APIRouter(tags=["quiz"])
 
 
 class SubmitAnswerRequest(BaseModel):
-    """提交答案的请求体。"""
+    """提交答案的请求体。
+
+    `user_answer` 必填（填空 / 简答就是它本身）；选择题可以再带 `option_index`，
+    **两者给的冲突时以下标为准**（下标取到的那个选项才是用户真选的那个）。
+    """
+
     user_answer: str
     time_spent_seconds: int
+    # 选择题：用户在选项列表里点的第几项（0 起）。Q5b §4.1：
+    # 服务层先判题型、再判 options 非空、再判界，每一步都是 400 而不是 500。
+    option_index: int | None = None
 
 
 class SubmitAnswerResponse(BaseModel):
@@ -59,26 +67,39 @@ class SubmitAnswerResponse(BaseModel):
     `is_correct` **可空**（Q4）：要过模型的题（填空 / 简答）判卷失败时它是 NULL——那是
     「还没判出对错」，不是「答错了」。`judge_status` 说不清这一行现在是哪一种：`done`
     （有结论，选择题当场判完 / 填空与简答判出场了）或 `failed`（判卷失败，可以点重判）。
+
+    `judge_verdict`（Q5b）是三档：`correct` / `partial` / `incorrect`，判卷失败时是
+    NULL。界面按它分叉而不是按 `is_correct`——partial 落 `false`，展示上却是「小错」。
+
+    `correct_answer` 可空：填空 / 简答只在判错时才给参考答案（判对 / partial / 判卷
+    失败都是 null），选择题永远给。判据只有一份，在 `services/answer_visibility.py`。
     """
 
     is_correct: bool | None
     judge_status: str
+    judge_verdict: str | None = None
     judge_reason: str | None = None
-    correct_answer: str
+    correct_answer: str | None = None
     user_answer: str
     attempt_number: int
-    quiz: dict  # { id, type, question, difficulty, options }
+    quiz: dict  # { id, type, question, difficulty, options, explanation }
 
 
 class QuizHistoryItem(BaseModel):
-    """做题历史中的单条记录。"""
+    """做题历史中的单条记录。
+
+    `correct_answer` 可空（Q5b）：与提交响应同一张表——判对的填空 / 简答不给参考答案，
+    `judge_verdict` 给出是哪一档（判卷失败的行是 null）。
+    """
+
     quiz_id: str
     type: str
     question: str
     difficulty: str | None
     is_correct: bool
+    judge_verdict: str | None = None
     user_answer: str
-    correct_answer: str
+    correct_answer: str | None = None
     time_spent_seconds: int
     attempt_number: int
     created_at: str | None
