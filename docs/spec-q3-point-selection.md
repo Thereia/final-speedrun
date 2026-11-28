@@ -175,15 +175,19 @@ WITH sets_ordered AS (
   SELECT id, ROW_NUMBER() OVER (ORDER BY created_at DESC, id DESC) AS set_index
     FROM quiz_sets WHERE notebook_id = :nid
 ),
+-- 必须穿过 quiz_set_knowledge_points：quizzes.knowledge_point_id 指向的是
+-- quiz_set_knowledge_points.id（每套新建一批行），不是笔记本点 id。
+-- 直接按 q.knowledge_point_id 分组会把同一个笔记本点当成每套一个不同的点。
 attempts AS (
-  SELECT q.knowledge_point_id AS point_id, h.is_correct,
-         ROW_NUMBER() OVER (PARTITION BY q.knowledge_point_id
+  SELECT k.point_id AS point_id, h.is_correct,
+         ROW_NUMBER() OVER (PARTITION BY k.point_id
                             ORDER BY h.created_at DESC, h.attempt_number DESC) AS rn
     FROM user_quiz_history h
     JOIN quizzes q ON q.id = h.quiz_id
+    JOIN quiz_set_knowledge_points k ON k.id = q.knowledge_point_id
    WHERE h.user_id = :uid AND h.notebook_id = :nid
      AND h.judge_status = 'done'
-     AND q.knowledge_point_id IS NOT NULL
+     AND k.point_id IS NOT NULL
 ),
 recent AS (
   SELECT point_id,
@@ -192,14 +196,16 @@ recent AS (
     FROM attempts WHERE rn <= :K GROUP BY point_id
 ),
 -- F4 修：曝光必须来自「实际生成的题」，不是「候选清单」
+-- 同上，必须穿过中间表；F4 修的是"读哪张表"，这里修的是"按哪个字段分组"
 used AS (
-  SELECT q.knowledge_point_id AS point_id,
+  SELECT k.point_id AS point_id,
          MIN(so.set_index) AS sets_since_last_use,
          COUNT(*)          AS used_count
     FROM quizzes q
+    JOIN quiz_set_knowledge_points k ON k.id = q.knowledge_point_id
     JOIN sets_ordered so ON so.id = q.set_id
-   WHERE q.knowledge_point_id IS NOT NULL
-   GROUP BY q.knowledge_point_id
+   WHERE k.point_id IS NOT NULL
+   GROUP BY k.point_id
 )
 SELECT nkp.id                              AS point_id,
        COALESCE(r.wrong, 0)                AS wrong,
@@ -237,6 +243,19 @@ SELECT nkp.id                              AS point_id,
 它复制的是**全部候选点**，所以绝不能拿它当「曝光」信号。
 曝光读 quizzes.knowledge_point_id（实际出了题的）。
 ```
+
+### 2.2b 两个 CTE 的分组字段（v5 补，最容易错的一处）
+
+```
+quizzes.knowledge_point_id → quiz_set_knowledge_points.id   （不是笔记本点 id）
+quiz_set_knowledge_points.point_id → notebook_knowledge_points.id
+```
+
+`quiz_set_knowledge_points` 是**每套新建一批行**的，所以按 `quizzes.knowledge_point_id` 分组会把同一个笔记本点当成每套一个不同的点 → `used_count` 恒为 1、`sets_since_last_use` 恒为 1、最后 JOIN `nkp.id` 一个都对不上 → **全员 n=0/weak=0.5，选点退化成随机，且不报错**。
+
+两个 CTE 都必须 `JOIN quiz_set_knowledge_points k ON k.id = q.knowledge_point_id`，再 `GROUP BY k.point_id`。
+
+顺带把老数据也处理了：P1 之前的行 `k.point_id` 是 NULL，`WHERE k.point_id IS NOT NULL` 自然排除。
 
 ### 2.3 不存表的两个代价
 
@@ -366,6 +385,7 @@ SELECT e.point_id, c.id, c.content, c.page_number, c.section_idx, c.heading_path
 | 19 | 证据从表取 | 出了题的点，evidence 来自 `knowledge_point_evidence.chunk_id` |
 | 20 | 无证据的点被排除 | 证据被删（点表行还在）的点不出现 |
 | 21 | **`file_ids` 过滤** | 点只在不勾选的文件里有证据 → 不出现在候选里 |
+| 22a | **分组字段正确** | 同一个知识点在两套里各出过 1 题 → `used_count == 2`、`sets_since_last_use == 1`（不是 1 和 1） |
 | 22 | **曝光只数实际出题** | 建一套 5 题后，`_seed_file_points` 复制了 20 个点进 `quiz_set_knowledge_points`，但 `used_count` 只对这 5 个 +1（读 `quizzes`） |
 | 23 | 老数据不炸 | `point_id` 为 NULL 的历史行存在时，选点照常返回 |
 
