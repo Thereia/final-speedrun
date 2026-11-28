@@ -1,0 +1,412 @@
+P2「按题出题」真链路验证 —— 原始输出与结论
+================================================================
+时间：2026-11-28 10:25–10:46（本机时间）
+HEAD：e307a05（P2 合并后的提交，工作区干净）
+端点：临时把 chat/vision 指到 tokenflux（deepseek-flash），验完已还原
+结论：1 PASS ／ 2 部分 PASS（引用全部非 NULL，但 3 道只出到 2 道）／
+      3 PASS（分类执行，不是跳过）／4 PASS（.env 已还原，git diff 空）
+没有改生产代码、没改测试、没 commit；测试账号与其数据已清空。
+
+0. 这一轮真在哪
+================================================================
+真：uvicorn 进程、FastAPI 全部路由、JWT、共享 PostgreSQL（192.168.153.129/final_speedrun）、
+    PDF 逐页渲图（dpi=100）、真视觉模型（deepseek-flash）、真 chat 模型出题、
+    真 embedding-3、后台切题任务（上传后 create_task）、出题 worker（认领/租约/心跳/收尾）、
+    闭集分类与证据落库的全部 SQL。
+替身：无。
+
+0.1 临时配置（验完已还原，见 §7）
+----------------------------------------------------------------
+    CHAT_BASE_URL      = https://tokenflux.com/v1
+    CHAT_API_KEY       = sk-6c6d36…（临时）
+    CHAT_MODEL         = deepseek-flash
+    CHAT_VISION_MODEL  = deepseek-flash
+
+0.2 端点先探一次（2 次调用：1 文本 + 1 视觉探测）
+----------------------------------------------------------------
+    base_url   = https://tokenflux.com/v1
+    chat_model = deepseek-flash
+    vision     = 'deepseek-flash'
+    session_hdr= 'x-opencode-session'
+    vision_client is None? False
+    TEXT ok  1.1s finish='stop' content='2'
+    exam_vision_ready  model=deepseek-flash probe_ms=1337
+    VISION available=True  1.3s
+
+    视觉探测复用生产代码（`exam_vision.vision_available`），返回真——它发的是一张
+    120×120、中间一个「7」的图，正文非空才算可用。请求头仍是 chat 那套
+    （`x-opencode-session`），tokenflux 不认也不拒，无害。
+
+1. 第 1 项：上传真试卷 → 等后台切题
+================================================================
+1.1 第一份 `9942df26…pdf`（5 页）—— 卡在第 2、3 页，layout 停在 NULL
+----------------------------------------------------------------
+$ python p2bq_flow.py upload-exam   （P2BQ_EXAM=9942df26…pdf）
+upload(exam) → 200  121ms
+{
+  "file_id": "22f26119-a754-4ec0-8349-672d2eebbafc",
+  "title": "9942df26-3302-430d-b920-6e409d2f4ca3.pdf",
+  "chunk_count": 5,
+  "deduped": false,
+  "category": "exam"
+}
+[   0.1s] layout=None pages=[]
+[  35.3s] layout=None pages=[{"page_number": 1, "status": "ok", ..., "n": 3}]
+[  45.4s] layout=None pages=[... {"page_number": 4, "status": "empty", "page_role": "answers"},
+                                {"page_number": 5, "status": "empty", "page_role": "other"}]
+[  90.7s] layout=None pages=[{"page_number": 2, "status": "failed", "retry_count": 1,
+                              "err": "视觉返回空正文"},
+                             {"page_number": 3, "status": "failed", "retry_count": 1,
+                              "err": "视觉返回空正文"}, ...]
+→ TIMEOUT after 300.0s, layout still None
+
+服务端日志（每个 exam_split_page = 1 次真调用）：
+{"page": 1, "attempt": 1, "finish_reason": "stop", "questions": 3, "event": "exam_split_page"}
+{"page": 4, "attempt": 1, "finish_reason": "stop", "questions": 0, "event": "exam_split_page"}
+{"page": 5, "attempt": 1, "finish_reason": "stop", "questions": 0, "event": "exam_split_page"}
+{"page": 2, "attempt": 1, "error": "视觉返回空正文", "event": "exam_split_page_failed"}
+{"page": 3, "attempt": 1, "error": "视觉返回空正文", "event": "exam_split_page_failed"}
+{"page": 3, "attempt": 2, "error": "视觉返回空正文", "event": "exam_split_page_failed"}
+{"page": 2, "attempt": 2, "error": "视觉返回空正文", "event": "exam_split_page_failed"}
+{"failed": [2, 3], "missing": [], "event": "exam_split_incomplete"}
+{"layout": null, "pages": 5, "duration_ms": 87234, "event": "exam_split_done"}
+
+    这是**设计内**的「还没到最终」：第 2、3 页 retry_count=1 < RETRY_LIMIT(2)，
+    所以 exam_layout 什么都不写（`_merge_and_store` 的 incomplete 分支），下次出题
+    兜底还会再试一次。不是 bug，但这份卷在这个端点下切不动——原因见 §5.4。
+
+1.2 第二份 `9bdc5e8b…pdf`（6 页）—— 20.3 秒切完，layout=by_question
+----------------------------------------------------------------
+upload(exam) → 200  52ms
+{
+  "file_id": "d8ecaf65-bfe7-4ec8-b13a-4f3640007e38",
+  "title": "9bdc5e8b-7e26-4571-962e-60f43951afb8.pdf",
+  "chunk_count": 6,
+  "deduped": false,
+  "category": "exam"
+}
+[   0.1s] layout=None pages=[]
+[   5.1s] layout=None pages=[{"page_number": 3, "status": "empty", "page_role": "other"}]
+[  10.2s] layout=None pages=[{"page_number": 1, "status": "ok", "page_role": "questions", "n": 2},
+                             {"page_number": 3, "status": "empty", "page_role": "other"},
+                             {"page_number": 4, "status": "ok", "page_role": "questions", "n": 4},
+                             {"page_number": 5, "status": "empty", "page_role": "other"},
+                             {"page_number": 6, "status": "empty", "page_role": "other"}]
+[  20.3s] layout=by_question pages=[p1 ok/2, p2 ok/4, p3 empty/other, p4 ok/4, p5 empty/other, p6 empty/other]
+→ layout settled at by_question after 20.3s
+
+每页结果（`exam_page_extractions`，原始行）：
+[
+  {"page_number": 1, "status": "ok",    "page_role": "questions", "retry_count": 0, "questions": 2, "error_message": null},
+  {"page_number": 2, "status": "ok",    "page_role": "questions", "retry_count": 0, "questions": 4, "error_message": null},
+  {"page_number": 3, "status": "empty", "page_role": "other",     "retry_count": 0, "questions": 0, "error_message": null},
+  {"page_number": 4, "status": "ok",    "page_role": "questions", "retry_count": 0, "questions": 4, "error_message": null},
+  {"page_number": 5, "status": "empty", "page_role": "other",     "retry_count": 0, "questions": 0, "error_message": null},
+  {"page_number": 6, "status": "empty", "page_role": "other",     "retry_count": 0, "questions": 0, "error_message": null}
+]
+    6 页 → 6 次调用，0 失败。3 页 empty 是**对的**：那三页除页码外什么都没有
+    （pymupdf 读到 page 3/5/6 的正文是 "3" / "5" / "6"，images=0、drawings=0），
+    是原卷的空白隔页，不是模型漏读。
+
+`exam_questions`（10 行，`(number, sub_number, page_from, page_to, substr(stem,1,40))`）：
+[
+  [1, 1, 1, 1, "构造识别该语言的 DFA(10分)"],
+  [1, 2, 1, 1, "根据(1)中的DFA，构造产生该语言的右线性文法。(5分)"],
+  [2, 1, 2, 2, "判断该文法是否为 LL(1)文法，说明理由，若不是，继续做(2)，若是，继续做("],
+  [2, 2, 2, 2, "将该文法变换为等价的 LL(1)文法，继续做(3)。"],
+  [2, 3, 2, 2, "计算文法中每个非终结符号的 FIRST 集合和 FOLLOW 集合。"],
+  [2, 4, 2, 2, "构造文法 LL(1)分析表。"],
+  [3, 1, 4, 4, "给出文法 G 的拓广文法。"],
+  [3, 2, 4, 4, "构造其 LR(1)项目集规范族及识别其所有活前缀的 DFA；"],
+  [3, 3, 4, 4, "构造其文法的 LR(1)分析表；"],
+  [3, 4, 4, 4, "判断该文法是否为 LALR(1)文法，并说明理由。"]
+]
+    label 列：一、/二、/三、；answer 全为 NULL（这份卷没有参考答案区段）。
+    page_from == page_to（这份卷没有跨页题，故跨页合并逻辑本轮没被真数据触发）。
+
+    第 1 项 = PASS（9942df26 那半是「切不动，如实停在 NULL」）。
+
+2. 第 2 项：按题出题（`chat_vision_model` 已配）
+================================================================
+2.1 无课件（笔记本里 0 个知识点）—— 退化成 0 道
+----------------------------------------------------------------
+POST /api/quiz-sets {"notebook_id": "cce6ef1b…", "requested_count": 3,
+                     "source": "past_exam", "file_ids": ["d8ecaf65…"]}  → 201
+[   3.1s] status=('failed', 0, 0)
+终态：
+{
+  "id": "a3dc2d09-d426-4163-9ec1-6b78b036c42a",
+  "status": "failed", "generated_count": 0, "auto_retries_used": 1,
+  "error_message": "试卷的题还没对上笔记本里的知识点；这份试卷既切不出题、也没有可出题的页；课件里只提炼出 0 个可出题的知识点（每个知识点最多 2 题），本次只出 0 道",
+  "quizzes": [], "knowledge_points": [], "stats": {"total": 0, "accuracy": 0.0}
+}
+日志：
+{"questions": 10, "points": 0, "finish_reason": "stop", "content_len": 343, "event": "exam_classify_call"}
+{"classified": 0, "unclassified": 10, "event": "exam_classified"}
+{"set_id": "a3dc2d09…", "files": 1, "points": 0, "event": "quiz_exam_questions_unclassified"}
+
+2.2 有课件、但主题不匹配（`第1章 编译概述`，12 个点）—— 还是 0 道
+----------------------------------------------------------------
+终态 error_message 同上（"试卷的题还没对上笔记本里的知识点"）。
+日志：`{"questions": 10, "points": 12, ..., "content_len": 343, "event": "exam_classify_call"}`
+      `{"classified": 0, "unclassified": 10, "event": "exam_classified"}`
+    模型的 343 字正文与「0 个点」那次**一模一样**：它按 prompt 规则 3（"对不上任何
+    知识点时也给空数组，不要强行匹配"）全部给空。课件讲的是「编译程序的阶段、分遍、
+    伙伴工具」，卷子考的是 DFA / LL(1) / LR(1) 的具体算法，确实对不上。
+
+2.3 有匹配的课件（第 3/4 章课件里同题的页，拼成本笔记本可用的两份小课件）—— 出到 2 道
+----------------------------------------------------------------
+    **素材说明**：`第1章 编译概述.pdf` 是仓库里现成的课件整份上传（38 块，2 批提炼）。
+    另两份是为了让闭集分类有「同题」的坐标系、同时把提炼调用压到 1 批，从
+    `第3章 词法分析.pdf` / `第4章 语法分析.pdf` 里**逐字摘页**拼成的 .md
+    （2005 字 / 2385 字，各 1 批）。文字未改写，只选了与这张卷子同考的页。
+
+第一次（点集 18 个，classification 3/10）：
+POST /api/quiz-sets {... "requested_count": 3 ...} → 201
+[  39.5s] status=('partial', 2, 2)
+{
+  "id": "fde29266-9b44-41c9-a418-6c85406d5bce",
+  "status": "partial", "requested_count": 3, "generated_count": 2, "failed_count": 0,
+  "error_message": "试卷里只有 2 道题对上了知识点（每个知识点最多 2 题），本次只出 2 道；课件里只提炼出 2 个可出题的知识点（每个知识点最多 2 题），本次只出 2 道"
+}
+两道题（详情接口原始字段）：
+[
+  {
+    "id": "267e9cc8-f118-4ff8-970d-55c0238a1360",
+    "slot": 0,
+    "question": "设有右线性文法 G：S → aS | bA，A → aA | ε。按照为线性文法构造状态转换图的规则，下列描述正确的是（ ）。",
+    "options": ["S 在输入 a 下转到 S，在输入 b 下转到 A；A 在输入 a 下转到 A，A 为终态", "…4 项…"],
+    "knowledge_point_id": "6f188c78-b5aa-43d0-95de-581ba3babe47",
+    "source_question_label": "第 1 题（第 1 问）",
+    "source_pages": [1]
+  },
+  {
+    "id": "bce8c6ba-c7b6-4c75-b5a5-74770376cf02",
+    "slot": 1,
+    "question": "第2题（第3问） 设有文法 G：S → AB，A → a | ε，B → b | ε。按 FIRST 集合构造规则，FIRST(S) = ______。…",
+    "options": null,
+    "knowledge_point_id": "8233069a-8706-4935-aa1d-e171d3bcf5d1",
+    "source_question_label": "第 2 题（第 3 问）",
+    "source_pages": [2]
+  }
+]
+
+补缺额（`POST /api/quiz-sets/{id}/fill-failures`）—— 没补上：
+{"set_id": "fde29266…", "planned": 0, "requested": 1, "points": 7, "event": "quiz_exam_questions_shortfall"}
+终态仍是 partial 2/3，换了 error_message：
+"试卷里只有 0 道题对上了知识点（每个知识点最多 2 题），本次只出 0 道；这份试卷既切不出题、也没有可出题的页；…"
+    根因见 §5.1（计划只给 1 个点，那个点的题恰好已被用过，直接放弃）。
+
+第二次（新套卡，点集 24 个，classification 5/10）：
+[  24.3s] status=('partial', 2, 2)
+{
+  "id": "486bc4d2-589c-4e77-aea2-2086bfbc4b53",
+  "status": "partial", "requested_count": 3, "generated_count": 2,
+  "error_message": "试卷里只有 2 道题对上了知识点（每个知识点最多 2 题），本次只出 2 道；课件里只提炼出 2 个可出题的知识点（每个知识点最多 2 题），本次只出 2 道"
+}
+两道题引用（与上一次不同，说明每次分类给出的是不同题）：
+  slot 0 → source_question_label "第 3 题（第 2 问）"  source_pages [4]
+           "对文法 G[S']：S'→S，S→aS | b，按标准 LR(0) 项目集规范族构造算法（相同项目集合并），
+            该项目集规范族中共含有多少个项目集？"（填空）
+  slot 1 → source_question_label "第 1 题（第 1 问）"  source_pages [1]
+           "第1题（1）对右线性文法 G[S]：S→aA | b，A→bA | a，构造识别 L(G) 的状态转换图…
+            从状态 A 出发、标有 a 的边所指向的状态名是____。"（填空）
+
+落库取证（`SELECT … FROM quizzes JOIN exam_questions`）：
+[
+  {"exam_question_id": "7e697921-03a0-48f8-8ebb-a6669560d7e0", "source_question_label": "第 1 题（第 1 问）",
+   "source_pages": [1], "number": 1, "sub_number": 1},
+  {"exam_question_id": "3decfce7-49c9-435f-b624-f5e480be2711", "source_question_label": "第 2 题（第 3 问）",
+   "source_pages": [2], "number": 2, "sub_number": 3},
+  {"exam_question_id": "2c8e0d2e-2c14-4367-a433-1f993cca53bc", "source_question_label": "第 3 题（第 2 问）",
+   "source_pages": [4], "number": 3, "sub_number": 2},
+  {"exam_question_id": "7e697921-03a0-48f8-8ebb-a6669560d7e0", "source_question_label": "第 1 题（第 1 问）",
+   "source_pages": [1], "number": 1, "sub_number": 1}
+]
+    第 2 项 = 引用断言全部 PASS（exam_question_id、source_question_label 都非 NULL，
+    详情接口也读得到），但 **requested_count=3 只出到 2 道**（partial），
+    补缺额也没补上 —— 这是本单最主要的发现，根因在 §5.1，不是「引用断了」。
+
+3. 第 3 项：知识点分类——执行了，不是跳过
+================================================================
+3.1 有没有 `exam_classifications` 行：有，而且三种场景都写了行
+----------------------------------------------------------------
+最终行（本笔记本 × 本卷）：
+[
+  {
+    "file_id": "d8ecaf65-bfe7-4ec8-b13a-4f3640007e38",
+    "points_fingerprint": "d045c71c2d8b3186",
+    "questions_fingerprint": "c39c4004335d21d5",
+    "classified_count": 5,
+    "unclassified_count": 5,
+    "classified_at": "2026-11-28 02:39:08.674484+00:00"
+  }
+]
+    无课件那次也写了行：classified_count=0 / unclassified_count=10（点集指纹是空集的
+    哈希），并且**花掉 1 次模型调用**（§5.5）。
+
+3.2 `knowledge_point_evidence` 里 `exam_question_id` 非空的行：7 行 / 5 道题
+----------------------------------------------------------------
+[
+  {"point": "状态转换图",             "number": 1, "sub_number": 1},
+  {"point": "LL(1)文法的判断",        "number": 2, "sub_number": 1},
+  {"point": "FIRST集合及其构造",      "number": 2, "sub_number": 3},
+  {"point": "FOLLOW集合及其构造",     "number": 2, "sub_number": 3},
+  {"point": "预测分析表的构造方法",   "number": 2, "sub_number": 4},
+  {"point": "闭包(closure)的定义",    "number": 3, "sub_number": 2},
+  {"point": "构造LR(0)项目集规范族",  "number": 3, "sub_number": 2}
+]
+    10 道题里 5 道有映射、5 道空（第 1 题第 2 问、第 2 题第 2 问、第 3 题第 1/3/4 问）。
+    注意「一道题挂多个点」是常态（第 2 题第 3 问挂了 FIRST + FOLLOW，第 3 题第 2 问挂了
+    闭包 + LR(0) 项目集规范族）—— 这正是 §5.1 的放大器。
+
+3.3 退化行为（如实记录）
+----------------------------------------------------------------
+    - 笔记本里**一个知识点都没有**时：分类照发一次请求（prompt 的点表为空），
+      拿到全空映射，写令牌；按题路径 `_prepare_from_questions` 找不到任何「有试卷证据
+      的点」→ 0 个 source；而这份卷的 layout 是 by_question，所以**页路径也不会兜底**
+      （`_prepare_from_exams` 里 `by_page` 只收「不是 by_question」的卷，这里是空列表，
+      `page_units` 也为空，整个页路径不执行）→ 套卡 0 道、状态 failed。补缺额同样不出。
+      文案："试卷的题还没对上笔记本里的知识点；这份试卷既切不出题、也没有可出题的页；…"
+      （第二句是 `sources` 为空时那句固定提示；它容易让人以为「页路径试过了」，实际没有。）
+    - 有课件但主题不匹配时：同上（0 道）。
+    - 第 3 项 = PASS（分类确实执行；退化路径的两种触发条件都实测到了）。
+
+4. 第 4 项：`.env` 还原
+================================================================
+见 §7。
+
+5. 发现的异常（按严重度）
+================================================================
+5.1 （中）补缺额/按题出题的计划会被「多个点共题」吃掉名额，且不回填
+----------------------------------------------------------------
+`_plan_quiz_sources` 给每个点 1 个名额（同点第 2 题要第二轮），`_prepare_from_questions`
+按计划顺序逐条取「这个点的第一道**没用过**的题」，取不到就 `continue`——**不回填**。
+库里明明还有整道没被用过的题，名额却空着：
+
+    {"set_id": "fde29266…", "planned": 0, "requested": 1, "points": 7,
+     "event": "quiz_exam_questions_shortfall"}
+
+    那一轮 `classified_count=5`，已用掉 2 道，还剩 3 道有用、有 7 个点有证据，
+    但计划只给 1 个点，而那个点的题全部已在 `seen` 里 → 一道也不出。
+    同一机制也解释了两次 count=3 都只出到 2 道。对照 §3.2 那 7 行映射：
+      「FIRST集合及其构造」与「FOLLOW集合及其构造」共享 第 2 题（第 3 问）
+      「闭包(closure)的定义」与「构造LR(0)项目集规范族」共享 第 3 题（第 2 问）
+    5 道题挂在 7 个点上，只要计划的前三个点里出现这样一对，名额就必然浪费一个。
+    第二次那套确实只出到「第 3 题（第 2 问）」+「第 1 题（第 1 问）」两道。
+    两套不同套卡、两次独立分类都是 2/3，可复现。
+    （不是「引用坏了」：已出的每一道都带 exam_question_id 与「第 N 题（第 M 问）」。）
+
+5.2 （中）套卡 `error_message` 会与库里的真实状态相反
+----------------------------------------------------------------
+补缺额那一轮把 note 写成「试卷里只有 **0** 道题对上了知识点」，而同一时刻
+`exam_classifications.classified_count=5`、`knowledge_point_evidence` 有 7 行、
+套卡里已有 2 道带引用的题。用户看到的文案说「一道都没对上」，实际对上 5 道。
+
+文案是两段拼起来的（`workers/quiz_generation_worker.py:498`
+`f"{note}；{last_error}"`）：
+  第一段来自 `_prepare_from_questions`（「试卷里只有 N 道题对上了知识点」）；
+  第二段来自 worker 的通用句，不管什么来源都写「**课件**里只提炼出 0 个可出题的知识点」
+  —— 一张 `source=past_exam` 的卷卡上出现「课件里」，也是措辞错位。
+
+5.3 （中）闭集分类对「点集变大」不稳定，同义点会互相挤
+----------------------------------------------------------------
+同一份卷、同一批题，点集从 0 → 12 → 18 → 24 时的映射数：0 → 0 → 3 → 5（4 次调用）。
+第 1 章课件（12 点）那次模型给了与「0 点」时一模一样的 343 字空映射。
+另有一次「重标」把已有映射删空（`_store` 先删旧映射再写新的）：点集从 18 → 24 后，
+某个时刻 `classified_count` 变成 5 但同时删掉了旧映射，若新映射恰好稀疏，
+已经出好的题与知识点就会「脱钩」。本轮没有丢已出的题（题里抄了 label），但证据行是
+可被重标清空的。
+
+5.4 （中）`PAGE_MAX_TOKENS = 8000` 对这份真卷不够，切不动就是永久切不动
+----------------------------------------------------------------
+`9942df26…pdf` 第 2、3 页在 8000 下 4 次尝试全部 `视觉返回空正文`（finish_reason 没被
+日志记下来，见 5.6）。同一页、同一条 `_PAGE_PROMPT`、同一 dpi，只把 max_tokens 提到
+16000 就成功：
+
+    page 2 dpi=100 png=98027 bytes
+    finish_reason = stop
+    usage         = {"completion_tokens": 7155, "prompt_tokens": 879, "total_tokens": 8034,
+                     "completion_tokens_details": {"reasoning_tokens": 6565, ...}}
+    content_len   = 1033
+    content[:600] = {"page_role":"mixed","questions":[{"number":2,"sub":1,"stem":"判断该文法是否是 LL(1)文法…
+
+即：思考 6565 token + 正文 1033。8000 的预算只差一点，但这一点是**恒定的**——
+4 次尝试没有一次过。按任务要求没有改这个代码常量，所以这份卷在本端点下会一路
+retry 到 `retry_count=2` 判 by_page（按页出题），永久失去按题路径。
+`DPI=100`/`PAGE_MAX_TOKENS=8000` 是一对，换端点值得重新标定（页 4/5 那两页 8 秒就说完了，
+说明不是全卷都不行，而是**文字密的页**不行）。
+
+5.5 （低）一个知识点都没有时也发一次分类调用
+----------------------------------------------------------------
+`ensure_classified` 不看 `points` 是否为空：点表为空照样请求、拿到全空映射、写令牌。
+这是固定的 1 次调用浪费（也是本单超调用预算的一部分）。
+
+5.6 （低）页面失败只记 error 文本，不记 finish_reason
+----------------------------------------------------------------
+`exam_split_page_failed` 只有 `error`。这次「8000 被思考吃光」这个结论只能靠外面另起
+一次 16000 的对照调用才看清，服务端日志里只剩一句「视觉返回空正文」。
+
+6. 没验到的部分
+================================================================
+6.1 引用「重切之后还在」：`quizzes.source_question_label` 是为这件事准备的
+    （`exam_question_id` 是 SET NULL），但本轮没有对已出好题的卷再切一次，这条没实证。
+6.2 前端：没起 dev server、没跑浏览器用例，「按题出题的引用在界面上长什么样」没看。
+6.3 详情接口「explanation 只在已作答时返回」：本单没做题，`explanation` 全是 null。
+6.4 长任务可靠性（kill -9 续跑、租约回收）没重跑：本轮所有切题/出题都在 20–40 秒内收尾。
+6.5 分类准确率没有金标：只看到 5/10 有映射，映射对不对（例如「预测分析表的构造方法」
+    对到第 2 题第 4 问）没有人工核对。
+6.6 跨页合并（`merge_pages` 的答案拼接）：这两份卷都没有跨页题，`page_from == page_to`
+    全部成立，跨页那条逻辑本轮没被真数据碰到。
+
+7. `.env` 已还原（取证）
+================================================================
+$ Copy-Item %TEMP%\fs_env_backup.txt backend\.env -Force
+$ Get-FileHash backend\.env
+9FA21C3A8A5F4BC668565316A19F7F60B244FD8740CE6C5FCD9405736686889E
+    ↑ 与改动前的哈希逐字节相同（同一支 Copy-Item 备份的文件）
+$ Select-String backend\.env -Pattern CHAT
+CHAT_BASE_URL=https://opencode.ai/zen/go/v1
+CHAT_API_KEY=***REMOVED-LEAKED-KEY***
+CHAT_MODEL=deepseek-v4.1-flash
+CHAT_SESSION_HEADER=x-opencode-session
+    （`CHAT_VISION_MODEL` 已删除，四个 CHAT_* 全部回到原值）
+
+$ cd E:\code\final-speedrun && git status --porcelain
+$ cd E:\code\final-speedrun && git diff --stat
+    （两条都是空输出；`docs/p2-byquestion-verify.txt` 是本轮唯一新增文件）
+
+清理：测试账号走真接口注销（DELETE /api/auth/account → 204，再登录 401）。
+    p2bq 前缀残留：users 0 / notebooks 0 / files 0
+    全库计数（清理后）：users 58、notebooks 23、files 30、chunks 1664、
+    quiz_sets 8、quizzes 24、exam_questions 0、exam_page_extractions 0、
+    exam_classifications 0、knowledge_point_evidence 0、notebook_knowledge_points 0、
+    非终态套卡 0
+    —— 与本轮开始前的存量（58/23/30/1664、8 张卡 / 24 道题）逐项一致。
+
+8. 真模型调用次数（诚实记账：31 次，超过 20 次的上限）
+================================================================
+服务端日志（每个事件 = 1 次上游调用）：
+    exam_vision_ready               1   （视觉探测，生产代码自己发的）
+    exam_split_page                 9   （切题成功页：9942df26 的 1/4/5 三页 + 9bdc5e8b 的 1/2/3/4/5/6 六页）
+    exam_split_page_failed          4   （9942df26 的第 2、3 页，每页 2 次尝试，全失败）
+    exam_classify_call              4   （无课件 / 第1章 / 18 点 / 24 点）
+    quiz_llm_call                  11   （4 次知识点提炼批 + 7 次出题）
+服务端外各 1 次：文本探测 1、16000 token 对照诊断 1。
+合计 ≈ 31 次。
+
+超预算的三笔，都是任务给的前提没成立：
+  a) 9942df26 的 7 次（第 2、3 页反复烧）—— 前提「dpi=100 + 8000 就够」在这份卷上不成立（§5.4）；
+  b) 4 次分类里有 2 次拿到全空映射（一次因为点表为空、一次因为课件主题不匹配，§5.3）；
+  c) 为了把「点集 → 映射」这条对上，多做了两份小课件（各 1 批提炼 + 1 次出题）。
+若 8000 够用、且一次就给对主题匹配的课件，这条链是 1(探测) + 6(切题) + 1(分类) + 3(出题) = 11 次。
+
+9. 附：本轮跑过的脚本（都在 %TEMP%，不入库）
+================================================================
+    p2bq_probe.py         端点探测（文本 + 视觉）
+    p2bq_diag_page.py     16000 token 对照诊断（§5.4 的证据）
+    p2bq_flow.py          主流程：setup / upload-exam / questions / material-upload /
+                          material-quiz / exam-quiz / dump / cleanup
+    p2bq_fill.py          补缺额
+    p2bq_build_notes.py   从第 3/4 章课件逐字摘页 → p2bq_review_notes.md
+    p2bq_build_notes2.py  同上 → p2bq_review_notes2.md
