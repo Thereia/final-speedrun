@@ -31,11 +31,9 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
-import json
 import sys
 import uuid
 from pathlib import Path
-from typing import Any  # noqa: F401  —— 让替换签名读起来清楚
 
 import pytest
 from sqlalchemy import text
@@ -62,7 +60,6 @@ from notebook_test_utils import (
     unique_user,
 )
 from test_quiz_q1_acceptance import (
-    _Chat,
     _create_set,
     _notebook,
     _run_worker,
@@ -716,7 +713,7 @@ async def test_10_past_exam_card_is_still_answerable(monkeypatch, tmp_path, no_w
             async with make_client(monkeypatch, db, tmp_path / "store") as (client, *_):
                 headers = headers_for(user)
                 notebook_id = await _notebook(db, user, "S5 #10")
-                set_id, quiz_ids = await _seed_past_exam_card(
+                _set_id, quiz_ids = await _seed_past_exam_card(
                     db, user=user, notebook_id=notebook_id
                 )
 
@@ -754,7 +751,6 @@ async def test_11_past_exam_card_cannot_fill_failures(monkeypatch, tmp_path, no_
                 set_id, _quiz_ids = await _seed_past_exam_card(
                     db, user=user, notebook_id=notebook_id, status="partial"
                 )
-
                 resp = await client.post(
                     f"/api/quiz-sets/{set_id}/fill-failures", headers=headers
                 )
