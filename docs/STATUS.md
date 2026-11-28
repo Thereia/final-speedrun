@@ -1,6 +1,6 @@
 # 当前状态（唯一事实源）
 
-> 最后更新：2026-11-28（Q4 收尾 + 问答接资料范围：题型落列（迁移 030，已在共享库执行）+ 简答同步判卷 + 重判 + 问答 `file_ids`；基线 511 / 321 / 前端 421）。
+> 最后更新：2026-11-28（Q4 收尾 + 问答接资料范围：题型落列（迁移 030，已在共享库执行）+ 简答同步判卷 + 重判 + 问答 `file_ids`；基线 513 / 321 / 前端 421）。
 > 本文只写「现在是什么样」；历史过程见 git 提交。
 
 ## 一句话
@@ -54,7 +54,7 @@
 
 ## 数字
 
-- 后端：默认 `pytest` **511 passed / ~18s**；`-m integration` **321 passed / ~103s**（全绿，无已知 flake）
+- 后端：默认 `pytest` **513 passed / ~18s**；`-m integration` **321 passed / ~103s**（全绿，无已知 flake）
 - 共享库（`192.168.153.129/final_speedrun`）：027 已执行（2026-11-27），`file_knowledge_points` / `file_knowledge_extractions` 已不存在，删前各 0 行，导出在 `backend/.backups/027/`。三张新表与 `quiz_set_knowledge_points.point_id` 都在，重启时的 `create_all` 不会再建出旧表（`models.py` 里已经没有那两个类）
 - 共享库：**030 已执行（2026-11-28）**，`quizzes.quiz_type` 现在 `varchar(20) NOT NULL`、无默认值。回填 24 行（15 `single_choice` / 9 `fill_blank`，与「有没有 options」逐行一致），第二次跑 `backfilled=0`。**同一份数据按 `slot % len(quiz_types)` 回填会写错 12 行**（`docs/q4-red-evidence.md` §迁移）。任何直接 `INSERT INTO quizzes` 的代码都必须显式写这一列，否则撞 NOT NULL。回退方法：`ALTER TABLE quizzes ALTER COLUMN quiz_type DROP NOT NULL`（再 `DROP COLUMN`）；否则旧代码（不含这一列的 INSERT）插不进题
 - 前端：47 文件 / **421 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
