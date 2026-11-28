@@ -41,7 +41,7 @@ from pydantic import BaseModel
 
 from auth.dependencies import get_current_user
 from services.quiz_generation_service import quiz_generation_service
-from services.quiz_set_service import quiz_set_service
+from services.quiz_set_service import ensure_source_allowed, quiz_set_service
 from workers.quiz_generation_worker import schedule_generation
 
 logger = structlog.get_logger()
@@ -261,6 +261,9 @@ async def create_quiz_set(
             notebook_id=req.notebook_id,
             source=req.source,
         )
+    # 先判来源、再校验资料：反过来的话，「一本没有课件的笔记本 + source=past_exam」
+    # 会先报「没有可出题的课件」，用户看到的原因就不是真正的那一个
+    ensure_source_allowed(req.source)
     resolved_file_ids = await quiz_generation_service.validate_file_ids(
         notebook_id=req.notebook_id,
         user_id=current_user,

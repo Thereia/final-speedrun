@@ -172,6 +172,19 @@ async def test_migration_028_is_idempotent(monkeypatch):
             await migration.apply(session_factory=db)
             second = await migration.apply(session_factory=db)
 
+            # 028 会把 `quizzes.exam_question_id` / `source_question_label` **加回来**，
+            # 而 029（S5）删的正是这两列。这条用例跑完把库还原成迁移后的形状，否则
+            # 后面的用例看到的是「028 与 029 之间」的中间态（S5 的验收 #4 就栽在这上面）。
+            async with db() as session:
+                await session.execute(
+                    text(
+                        "ALTER TABLE quizzes"
+                        " DROP COLUMN IF EXISTS exam_question_id,"
+                        " DROP COLUMN IF EXISTS source_question_label"
+                    )
+                )
+                await session.commit()
+
             assert second.tables == [], f"第二次仍建了表：{second.tables}"
             assert second.evidence_without_chunk >= 1, "题目证据行被当成脏数据了"
 

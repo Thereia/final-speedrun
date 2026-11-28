@@ -58,7 +58,10 @@ logger = structlog.get_logger()
 # 整卷的上界就够——它只是上界，不是「每份都跑这么久」。
 PER_FILE_BUDGET_S = 300.0
 
-# 库里所有 exam 文件及其切题状态。按文件名排序，报告可对账
+# 库里所有 exam 文件及其切题状态。按文件名排序，报告可对账。
+# `:notebook_id` 为 NULL 时是「全库」；给了就只回填那一本（测试与单本重跑用）。
+# 用 EXISTS 而不是 JOIN + DISTINCT：同一份卷可以挂进多本笔记本，DISTINCT 配上
+# `ORDER BY f.original_filename, f.id` 会撞「ORDER BY 表达式必须出现在选择列表中」。
 LIST_SQL = """
     SELECT f.id::text                     AS file_id,
            f.original_filename            AS filename,
@@ -69,6 +72,12 @@ LIST_SQL = """
              WHERE q.file_id = f.id)      AS questions
       FROM files f
      WHERE f.category = 'exam'
+       AND EXISTS (
+             SELECT 1 FROM notebook_files nf
+              WHERE nf.file_id = f.id
+                AND (CAST(:notebook_id AS uuid) IS NULL
+                     OR nf.notebook_id = CAST(:notebook_id AS uuid))
+           )
      ORDER BY f.original_filename, f.id
 """
 
@@ -108,14 +117,29 @@ async def _count_questions(session) -> int:
     return int((await session.execute(text("SELECT count(*) FROM exam_questions"))).scalar() or 0)
 
 
-async def _list_files(session) -> list[dict]:
-    return [dict(row) for row in (await session.execute(text(LIST_SQL))).mappings().all()]
+async def _list_files(session, notebook_id: str | None) -> list[dict]:
+    return [
+        dict(row)
+        for row in (
+            await session.execute(text(LIST_SQL), {"notebook_id": notebook_id})
+        )
+        .mappings()
+        .all()
+    ]
 
 
 async def backfill(
-    session_factory=get_session, *, deadline_at: float | None = None
+    session_factory=get_session,
+    *,
+    notebook_id: str | None = None,
+    deadline_at: float | None = None,
 ) -> BackfillReport:
-    """逐份 `ensure_split` 还没切过的卷；返回逐份结果。可重复调用。"""
+    """逐份 `ensure_split` 还没切过的卷；返回逐份结果。可重复调用。
+
+    Args:
+        notebook_id: 只回填这一本笔记本里的卷；None = 全库（CLI 的默认）。测试用它
+            把范围收在自己的造数上——不然会拿替身视觉去切真实的试卷文件。
+    """
     service = ExamSplitService(session_factory=session_factory)
     vision_ready = exam_vision.configured()
 
@@ -124,7 +148,7 @@ async def backfill(
             question_rows_before=await _count_questions(session),
             question_rows_after=0,
         )
-        files = await _list_files(session)
+        files = await _list_files(session, notebook_id)
 
     for row in files:
         layout_before = row["layout"]

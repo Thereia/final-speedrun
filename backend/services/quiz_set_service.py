@@ -135,6 +135,19 @@ def normalize_quiz_types(values: Sequence[str] | None) -> list[str]:
 # 与库里已有的那两张卡对不上。
 SOURCE_LABELS = {"material": "课件自测", "past_exam": "试卷自测"}
 
+# 试卷不再作为出题来源（S5）。这句话是**唯一**的文案出处：接口层在落库前先判它
+# （不能反过来先校验资料——一本没有课件的笔记本会先报「没有可出题的课件」，用户看到
+# 的原因就不是这个了），服务层 `create()` 再判一次挡住直调方。
+SOURCE_NOT_ALLOWED = "试卷已并入题库，不再单独出题；试卷的题可在知识点里作为参考题查看"
+
+
+def ensure_source_allowed(source: str) -> None:
+    """`source` 只认 `material`；别的值一律 400。"""
+    if source not in SOURCE_LABELS:
+        raise BadRequestError(f"无效的来源：{source}")
+    if source != "material":
+        raise BadRequestError(SOURCE_NOT_ALLOWED)
+
 # 允许通过 update_fields 写的列：白名单而不是过滤黑名单，避免调用方拼出任意列名。
 # 租约六列（owner / lease_token / lease_expires_at / lease_reclaims /
 # next_visible_at / manual_next_visible_at）刻意不在里面：它们只有本文件的六个
@@ -793,12 +806,7 @@ class QuizSetService:
             raise BadRequestError(
                 f"requested_count 需在 1–{MAX_REQUESTED_COUNT} 之间"
             )
-        if source not in SOURCE_LABELS:
-            raise BadRequestError(f"无效的来源：{source}")
-        if source != "material":
-            raise BadRequestError(
-                "试卷已并入题库，不再单独出题；试卷的题可在知识点里作为参考题查看"
-            )
+        ensure_source_allowed(source)
         # 题型校验在落库前（与原来的难度校验同一位置，§6.3）：空列表 / short_answer 是
         # 业务判定，不该塞进 Pydantic 让它变成 422
         allowed_types = normalize_quiz_types(quiz_types)
@@ -939,9 +947,19 @@ class QuizSetService:
 
         已经是 `running` 时返回当前快照而不是 400：用户连点的第二次要的是「已经
         在跑了」，一条红色报错只会让他再点一次。
+
+        **老试卷卡（`source='past_exam'`）一律 400**（S5）：补全靠 worker 的
+        `prepare_quiz_sources`，而试卷出题那条路已经删了——不拦的话 worker 会把这些
+        卷当课件资料去提炼，prompt 里写「课件片段」，出一堆错题。老卡冻结，用户要的
+        是「再做一遍」或「新建一套」，重练走 duplicate。
         """
         async with self._session() as session:
             row = await self._load(session, set_id, user_id)
+
+            if row.source != "material":
+                raise BadRequestError(
+                    "这套是旧版试卷卡，不能再补题；可以重练或新建"
+                )
 
             if row.status == QUIZ_SET_RUNNING:
                 counts = await _counts(session, [row.id])
