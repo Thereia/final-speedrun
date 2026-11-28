@@ -72,7 +72,7 @@ from agent.graph import graph as default_graph
 from agent.runner import TurnOutcome, TurnRunner
 from agent.state import AgentState
 from config import get_settings
-from exceptions import ValidationError
+from exceptions import NotFoundException, ValidationError
 from preferences.scheduler import preference_scheduler
 from preferences.store import PreferenceStore
 from services.notebook_service import NotebookService, notebook_service
@@ -104,6 +104,9 @@ class ChatTurn:
     learning_path: str = "C"
     # True = 重新生成上一条回答：message 被忽略，提问从库里取，末尾的 assistant 被替换
     regenerate: bool = False
+    # 「只在这些资料里检索」（尚未校验）：None / 空 = 全部可用资料。
+    # 客户端给的原始值，校验与去重发生在 prepare 里（见 _resolve_file_scope）。
+    file_ids: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -118,6 +121,9 @@ class PreparedTurn:
 
     preference_snapshot 是这一轮开始前读到的偏好全文，整轮冻结：同一轮里节点
     多少次读状态都看到同一份，不会因为中途有人复盘而前后不一致。
+
+    file_ids 是**已校验**的检索范围：None = 不限定（= 全部已启用资料），非空 =
+    只在列出的这几份里检索。下游只判这一个值，不再区分「省略 / null / 空数组」。
     """
 
     turn: ChatTurn
@@ -125,6 +131,7 @@ class PreparedTurn:
     history: list[dict]
     replace_last_assistant: bool = False
     preference_snapshot: str = ""
+    file_ids: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -178,6 +185,40 @@ class ChatRepository:
 
     def __init__(self, session_factory=get_session) -> None:
         self._session = session_factory
+
+    async def eligible_file_ids(
+        self, notebook_id: str, user_id: str, file_ids: list[str]
+    ) -> list[str]:
+        """这些 id 里「本笔记本、本用户、已启用」的那几份（其余由调用方判 404）。
+
+        归属写在 SQL 里而不是查完再比：`notebook_files JOIN files JOIN notebooks`
+        三处都带 user_id，与检索侧「范围即归属」同一口径。非 UUID 的 id 在 Python
+        里先剔掉——它本来就该是 404，不该让 `CAST(... AS uuid[])` 炸成 500。
+        """
+        wanted = [parsed for parsed in map(_as_uuid, file_ids) if parsed is not None]
+        if not wanted:
+            return []
+        async with self._session() as session:
+            result = await session.execute(
+                text(
+                    "SELECT nf.file_id::text AS file_id "
+                    "FROM notebook_files nf "
+                    "JOIN files f ON f.id = nf.file_id "
+                    "JOIN notebooks n ON n.id = nf.notebook_id "
+                    "WHERE nf.notebook_id = :nid "
+                    "  AND n.user_id = :user_id "
+                    "  AND f.user_id = :user_id "
+                    "  AND nf.is_enabled "
+                    "  AND nf.file_id = ANY(CAST(:file_ids AS uuid[]))"
+                ),
+                {
+                    "nid": uuid.UUID(str(notebook_id)),
+                    "user_id": user_id,
+                    "file_ids": wanted,
+                },
+            )
+            rows = result.scalars().all()
+        return [str(row) for row in rows]
 
     async def load_messages(self, notebook_id: str) -> list[dict]:
         """按 created_at 升序取本笔记本的全部消息（截断在内存里做，见 select_recent）。
@@ -421,6 +462,14 @@ def _json(value) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _as_uuid(value) -> uuid.UUID | None:
+    """能解析成 UUID 就返回它，否则 None（非法的 id 一律交给 404，不抛 500）。"""
+    try:
+        return uuid.UUID(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
 default_repository = ChatRepository()
 
 
@@ -563,9 +612,9 @@ async def prepare(
 ) -> PreparedTurn:
     """校验归属、加载本笔记本历史、读一次偏好快照。
 
-    只剩一层归属判定：**笔记本是不是当前用户的**。查不到、不是我的，一律 404
-    （不区分 403/404——分叉本身就是一条探测信道）。没有第二层 id 可校验：
-    消息、运行记录、文件全都挂在同一个 notebook_id 上。
+    两层归属判定，都在这一个入口：**笔记本是不是当前用户的**（查不到、不是我的
+    一律 404），以及本轮 `file_ids` 里的每一份资料是不是这个笔记本、这个用户的。
+    第二层不能省：检索范围就是数据边界，前端勾选器拦住一遍不算数。
 
     Args:
         override_snapshot: 如提供，使用此快照而不从存储加载。用于 A/B 测试。
@@ -576,6 +625,7 @@ async def prepare(
 
     notebook = await notebooks.require_notebook(turn.notebook_id, turn.user_id)
     notebook_id = notebook["notebook_id"]
+    file_ids = await _resolve_file_scope(repo, notebook_id, turn.user_id, turn.file_ids)
 
     if turn.regenerate:
         # 重新生成要替换本笔记本末尾那条回答，提问取库里最后一条 user 消息。
@@ -612,6 +662,7 @@ async def prepare(
         regenerate=turn.regenerate,
         history_total=len(history),
         history_used=len(selected),
+        file_scope=len(file_ids) if file_ids else None,
     )
     return PreparedTurn(
         turn=prepared_turn,
@@ -619,7 +670,34 @@ async def prepare(
         history=selected,
         replace_last_assistant=replace_last_assistant,
         preference_snapshot=snapshot,
+        file_ids=file_ids,
     )
+
+
+async def _resolve_file_scope(
+    repo: ChatRepository,
+    notebook_id: str,
+    user_id: str,
+    file_ids: list[str] | None,
+) -> list[str] | None:
+    """把请求里的 `file_ids` 折成「这一轮的检索范围」。
+
+    省略 / null / 空数组三者同义（= 不限定，即全部已启用资料），与出题那边的
+    `file_ids` 契约一致，所以这里统一折成 None：下游只判一个值，不必再三处判空。
+
+    非空时每个 id 必须属于本笔记本、属于当前用户、且已启用。任何一个不满足就
+    404——与笔记本归属同一口径，不区分 403/404（分叉本身就是探测信道，而且
+    「这份资料在不在」比「笔记本在不在」更敏感）。刻意不回显是哪个 id 有问题。
+    """
+    # 去重但保持用户给的顺序：多轮结果因此可复现，日志也好读
+    wanted = list(dict.fromkeys(str(file_id) for file_id in (file_ids or [])))
+    if not wanted:
+        return None
+
+    allowed = set(await repo.eligible_file_ids(notebook_id, user_id, wanted))
+    if any(file_id not in allowed for file_id in wanted):
+        raise NotFoundException("资料不存在")
+    return wanted
 
 
 async def _regenerate_context(
@@ -683,6 +761,8 @@ def _initial_state(prepared: PreparedTurn) -> AgentState:
         "tool_results": [],
         # 本轮冻结的偏好快照（Markdown 原文）；空串 = 不注入
         "preference_snapshot": prepared.preference_snapshot,
+        # 已校验的检索范围：None = 不限定（节点只判这一个值，见 _resolve_file_scope）
+        "file_ids": prepared.file_ids,
         "final_response": "",
         "retry_count": 0,
         # 生成循环（生成 ↔ 工具）：初始无待执行调用、无工具往返、未用额度

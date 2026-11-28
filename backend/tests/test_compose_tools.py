@@ -51,14 +51,20 @@ class _FakeLLM:
 
 
 class _FakeIngestion:
-    """按调用顺序返回脚本结果；用完后重复最后一份。"""
+    """按调用顺序返回脚本结果；用完后重复最后一份。
+
+    `file_ids` 只记录不参与筛选：这批用例关心的是「补搜与预检索拿到同一个范围」，
+    范围本身的语义在 tests/test_qa_file_scope.py 里断言。
+    """
 
     def __init__(self, *batches):
         self._batches = [list(b) for b in batches] or [[]]
         self.queries: list[str] = []
+        self.file_ids: list[list[str] | None] = []
 
-    async def search(self, query, notebook_id, user_id, limit):
+    async def search(self, query, notebook_id, user_id, limit, file_ids=None):
         self.queries.append(query)
+        self.file_ids.append(file_ids)
         index = min(len(self.queries) - 1, len(self._batches) - 1)
         return list(self._batches[index])
 
@@ -69,7 +75,7 @@ class _BrokenIngestion:
     def __init__(self):
         self.calls = 0
 
-    async def search(self, query, notebook_id, user_id, limit):
+    async def search(self, query, notebook_id, user_id, limit, file_ids=None):
         self.calls += 1
         if self.calls == 1:
             return [{"doc_title": "讲义", "page_number": 3, "content": "A 的原文"}]

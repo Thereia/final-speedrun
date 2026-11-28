@@ -81,23 +81,30 @@ async def retrieve_documents(
 
     检索范围是「这个笔记本里的全部文件」，并且**在 SQL 里同时限定 user_id**：
     范围即归属，不能只靠调用前的人工校验。
+
+    再窄一层是用户勾的 `file_ids`（「只在这些资料里检索」）：None 不限定，非空
+    只查那几份。这个值在 services/chat_service.py 已过归属校验，这里只往下传。
     """
     _emit(writer, events.stage("retrieve"))
     last_message = state["messages"][-1].content if state["messages"] else ""
+    file_ids = state.get("file_ids")
     results = await _ingestion.search(
         query=last_message,
         notebook_id=state["notebook_id"],
         user_id=state["user_id"],
         limit=5,
+        file_ids=file_ids,
     )
     # 编号在进入状态前就分配好：写回答、引用校验、前端角标用的是同一套编号，
     # 不靠「列表下标」这种各算各的口径。
     results = [{**row, "number": index} for index, row in enumerate(results, 1)]
     _emit(writer, events.sources(results))
-    # 试卷/作业不参与向量检索，只把名单带进状态，供模型按需 read_document
+    # 试卷/作业不参与向量检索，只把名单带进状态，供模型按需 read_document。
+    # 名单同样受 file_ids 限定：用户说「只在这些资料里问」，就不该把别的卷子
+    # 塞进 prompt 让模型读。
     try:
         exam_files = await _ingestion.list_exam_files(
-            state["notebook_id"], state["user_id"]
+            state["notebook_id"], state["user_id"], file_ids=file_ids
         )
     except Exception as exc:
         logger.warning("list_exam_files_failed", error=str(exc))
@@ -680,6 +687,9 @@ async def execute_tools_node(
                 notebook_id=state["notebook_id"],
                 user_id=state["user_id"],
                 limit=limit,
+                # 补搜与预检索同一个范围：勾了「只在这几份里」就一路窄到底，
+                # 否则模型只要多搜一次就能绕过用户设的边界
+                file_ids=state.get("file_ids"),
             )
         except Exception as exc:
             logger.warning(

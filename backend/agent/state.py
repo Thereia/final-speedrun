@@ -20,6 +20,12 @@ class AgentState(TypedDict):
     # 本轮对话所属的笔记本（检索范围 + 消息持久化的归属，两者现在是同一个 id）
     notebook_id: str
 
+    # 本轮的检索范围收窄（「只在这些资料里检索」）：None = 不限定（全部已启用
+    # 资料），非空 = 只在这些 file_id 里检索。**已经过归属校验**（见
+    # services/chat_service.py 的 _resolve_file_scope），节点不再重判。
+    # NotRequired：手搭状态的单测没有这一项，语义与 None 相同。
+    file_ids: NotRequired[list[str] | None]
+
     # 本轮的总闸：`time.monotonic()` 域的绝对时刻，由 TurnRunner 在开跑时写入。
     # 节点用它和「本次调用的预算」取小，得到模型调用的 deadline_at。
     # NotRequired：状态还有手工搭出来的调用方（单测、重放脚本），没有这一项时

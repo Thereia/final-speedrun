@@ -13,9 +13,13 @@
 归属校验、历史加载、消息落库都在 services/chat_service.py——两个对话端点共用
 同一条执行路径，新增端点不会复制业务逻辑。
 
-请求体里没有 document_ids：检索范围就是所在笔记本的全部文件；也没有 user_id：
+请求体里没有 document_ids：检索范围默认是所在笔记本的全部文件；也没有 user_id：
 身份一律取 JWT；也**没有 conversation_id**：本笔记本就是这段对话，双 id 传参
 已随会话层一起删掉。
+
+`file_ids` 是「只在这些资料里检索」的可选收窄（省略 = 全部）。它只收窄范围、
+不放宽范围：每个 id 的归属与启用状态由 services/chat_service.py 在开流前校验，
+不合法一律 404——检索范围就是数据边界，前端拦住一遍不算数。
 """
 
 import json
@@ -55,6 +59,11 @@ class ChatRequest(BaseModel):
     # 重新生成上一条回答：message 被忽略——本轮提问取库里最后一条 user 消息，
     # 旧回答被新回答原地替换。空笔记本（没有 user 消息）在开流前 422。
     regenerate: bool = False
+    # 「只在这些资料里检索」：省略 / null / 空数组三者在出题那边同义（= 全部可用
+    # 资料），这里照抄同一份契约，所以同一个前端勾选结果可以喂给两条链路。
+    # 非空时每个 id 必须属于本笔记本、属于当前用户、且已启用，否则 404（见
+    # services/chat_service.py 的 _resolve_file_scope）。
+    file_ids: list[str] | None = None
 
 
 class ChatSource(BaseModel):
@@ -110,6 +119,7 @@ def _turn(notebook_id: str, req: ChatRequest, current_user: str) -> ChatTurn:
         message=req.message,
         learning_path=req.learning_path,
         regenerate=req.regenerate,
+        file_ids=req.file_ids,
     )
 
 
