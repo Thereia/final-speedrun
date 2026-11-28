@@ -478,10 +478,10 @@ async def test_22a_same_point_in_two_sets_counts_twice(db):
                             """
                             INSERT INTO quizzes
                                 (id, set_id, slot, question, correct_answer,
-                                 knowledge_point_id, created_at, updated_at)
+                                 knowledge_point_id, created_at, updated_at, quiz_type)
                             VALUES (:id, :set_id, 0, '老题', '答案', :seat,
                                     now() AT TIME ZONE 'UTC',
-                                    now() AT TIME ZONE 'UTC')
+                                    now() AT TIME ZONE 'UTC', 'fill_blank')
                             """
                         ),
                         {"id": uuid.uuid4(), "set_id": set_id, "seat": seat},
@@ -569,10 +569,10 @@ async def test_23_old_rows_without_point_id_do_not_break_selection(chat):
                         """
                         INSERT INTO quizzes
                             (id, set_id, slot, question, correct_answer,
-                             knowledge_point_id, created_at, updated_at)
+                             knowledge_point_id, created_at, updated_at, quiz_type)
                         VALUES (:id, :set_id, 0, '老题', '答案', :seat,
                                 now() AT TIME ZONE 'UTC' - interval '2 days',
-                                now() AT TIME ZONE 'UTC' - interval '2 days')
+                                now() AT TIME ZONE 'UTC' - interval '2 days', 'fill_blank')
                         """
                     ),
                     {"id": quiz_id, "set_id": old_set, "seat": seat},
@@ -680,10 +680,10 @@ async def test_rerun_continues_instead_of_filling_the_same_points(db):
                             """
                             INSERT INTO quizzes
                                 (id, set_id, slot, question, correct_answer,
-                                 knowledge_point_id, created_at, updated_at)
+                                 knowledge_point_id, created_at, updated_at, quiz_type)
                             VALUES (:id, :set_id, :slot, :question, '答案', :seat,
                                     now() AT TIME ZONE 'UTC',
-                                    now() AT TIME ZONE 'UTC')
+                                    now() AT TIME ZONE 'UTC', 'fill_blank')
                             """
                         ),
                         {

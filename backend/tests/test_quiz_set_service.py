@@ -109,9 +109,9 @@ async def _add_quiz(
                 """
                 INSERT INTO quizzes
                     (id, set_id, slot, question, correct_answer, difficulty,
-                     explanation, knowledge_point_id)
+                     explanation, knowledge_point_id, quiz_type)
                 VALUES (:id, :set_id, :slot, :q, :a, 'medium',
-                        :explanation, :kp)
+                        :explanation, :kp, 'fill_blank')
                 """
             ),
             {

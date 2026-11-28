@@ -133,10 +133,10 @@ async def _seed_past_exam_card(
                     """
                     INSERT INTO quizzes
                         (id, set_id, slot, question, correct_answer, options,
-                         created_at, updated_at, source_pages)
+                         created_at, updated_at, source_pages, quiz_type)
                     VALUES (:id, :set_id, :slot, :question, '答案', NULL,
                             now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC',
-                            CAST('[2]' AS jsonb))
+                            CAST('[2]' AS jsonb), 'fill_blank')
                     """
                 ),
                 {

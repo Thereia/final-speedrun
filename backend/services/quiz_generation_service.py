@@ -591,6 +591,26 @@ def _parse_json_payload(
     )
 
 
+def _settled_quiz_type(generated: dict, wanted: str) -> str:
+    """这道题**落库时**该记成哪个题型（`quizzes.quiz_type` 的唯一来源）。
+
+    判据与 `_coerce_quiz_type` 同一条：`options` 是不是 ≥2 个的字符串列表——是就说明
+    模型真出成了一道能选的选择题，按选择题存；不是就是「没有选项」的那一类，跟着
+    `wanted` 走（`fill_blank` 或 `short_answer`）。
+
+    为什么不能直接用 `wanted`：模型可能没按要求的类型出题（`_coerce_quiz_type` 就是
+    为这件事写的），记成 `wanted` 会让界面给一道有选项的题渲染填空框。反过来记成
+    `single_choice` 也不行——填空/简答没有选项，渲染出一排空按钮更糟。
+
+    调用点必须在 `_coerce_quiz_type` 与「选项对不上答案就降级成填空」**之后**：
+    那两步都会改 `options`，提前算就把降级结果记丢了。
+    """
+    options = generated.get("options")
+    if isinstance(options, list) and len(options) >= 2:
+        return "single_choice"
+    return wanted if wanted in ("fill_blank", "short_answer") else "fill_blank"
+
+
 def _coerce_quiz_type(generated: dict, wanted: str) -> dict:
     """模型给的题与请求类型不符时**降级，不丢弃**（§6.5）。
 
@@ -600,7 +620,7 @@ def _coerce_quiz_type(generated: dict, wanted: str) -> dict:
     """
     options = generated.get("options")
     as_choice = isinstance(options, list) and len(options) >= 2
-    produced = "single_choice" if as_choice else "fill_blank"
+    produced = _settled_quiz_type(generated, wanted)
     if produced != wanted:
         logger.info(
             "quiz_type_degraded",
@@ -2027,6 +2047,8 @@ class QuizGenerationService:
                     question=generated["question"],
                     correct_answer=generated.get("correct_answer", ""),
                     options=generated.get("options"),
+                    # 定型之后才算（顺序不能换）：上面两步都可能改 options
+                    quiz_type=_settled_quiz_type(generated, quiz_type),
                     explanation=generated.get("explanation"),
                     evidence=evidence,
                     knowledge_point=knowledge_point,
@@ -2149,6 +2171,7 @@ class QuizGenerationService:
         question: str,
         correct_answer: str,
         options: list[str] | None,
+        quiz_type: str,
         explanation: str | None = None,
         evidence: list[dict] | None = None,
         knowledge_point: dict | None = None,
@@ -2176,6 +2199,10 @@ class QuizGenerationService:
         `slot` 与 `lease_token` 必填、无默认值：默认 `None` 会变成「静默留一个空位」，
         那是数据缺陷而不是报错。漏传在第一次跑就炸（Python 自己抛 TypeError），显式
         传 None 由下面两行抛 ValueError。
+
+        `quiz_type` 同理必填、无默认值：它是**定型之后**的题型（`_coerce_quiz_type`
+        的输出），不是请求里那一格要的类型。给个默认值就成了「模型没按类型出题时
+        静默记成选择题」，而简答题/填空题的错记在界面上是「渲染了错的作答控件」。
 
         source_chunk_ids 与 source_pages 都按 evidence 的顺序，**同一下标就是
         同一段材料**，所以两个数组都不做过滤（缺文件 id 的片段在对应位置留 null，
@@ -2213,6 +2240,8 @@ class QuizGenerationService:
             slot=slot,
             question=question,
             correct_answer=correct_answer,
+            # 定型之后的题型（见 docstring）：这一列是读侧唯一依据，猜不出来
+            quiz_type=quiz_type,
             options=options,
             # 这段 token 在生成时**已经付过了**，删掉只是把结果扔掉；留着是错题讲解
             explanation=explanation,
@@ -2237,11 +2266,13 @@ class QuizGenerationService:
             """
             INSERT INTO quizzes (
                 id, set_id, slot, question, correct_answer, options, explanation,
+                quiz_type,
                 created_at, updated_at, source_chunk_ids, source_pages,
                 source_file_id, knowledge_point_id
             )
             SELECT :id, :set_id, :slot, :question, :correct_answer,
                    CAST(:options AS jsonb), :explanation,
+                   :quiz_type,
                    :created_at, :updated_at,
                    CAST(:source_chunk_ids AS jsonb), CAST(:source_pages AS jsonb),
                    :source_file_id, :knowledge_point_id
@@ -2262,6 +2293,7 @@ class QuizGenerationService:
             "correct_answer": correct_answer,
             "options": _json_or_none(options),
             "explanation": explanation,
+            "quiz_type": quiz_type,
             "created_at": now,
             "updated_at": now,
             "source_chunk_ids": _json_or_none(source_ids),
@@ -2385,6 +2417,7 @@ def _quiz_row(quiz: Quiz) -> dict:
         "slot": quiz.slot,
         "question": quiz.question,
         "correct_answer": quiz.correct_answer,
+        "quiz_type": quiz.quiz_type,
         "options": quiz.options,
         "explanation": quiz.explanation,
         "knowledge_point_id": (

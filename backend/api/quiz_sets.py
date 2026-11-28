@@ -157,11 +157,16 @@ class QuizSetQuizItem(BaseModel):
     `slot` 是这道题在套卡里的**绝对位置**（`quizzes.slot`，0 起）：题型由
     `slot % len(quiz_types)` 决定，接口不给这个数，轮转在 API 层就无法取证。
     可空与库列一致：回滚到 R2 之后插入的老行没有位置。
+
+    `quiz_type` 是这道题**实际出的**题型（`quizzes.quiz_type`，迁移 030 起必填）：
+    界面靠它选作答控件。曾经靠 `options.length > 0` 猜，简答题加进来之后猜不出来，
+    因为 `fill_blank` 与 `short_answer` 的 `options` 都是 null。
     """
 
     id: str
     question: str
     difficulty: str | None = None
+    quiz_type: str
     options: list[str] | None = None
     slot: int | None = None
     # 解析：**只在已作答时返回**（与 correct_answer 同一口径）。解析会说答案，作答前给

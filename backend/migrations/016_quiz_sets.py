@@ -186,7 +186,30 @@ async def _archive_legacy_quizzes(session) -> tuple[int, int]:
     按 (笔记本, 来源表) 分组：source 住在套卡上，所以一本笔记本的课件题与试卷题
     必须分两张集。user_id 取组内最小值，只用于归属展示（套卡的归属本来就由
     notebook_id 决定；同一本笔记本出现两个 user_id 是脏数据，不该因此多造一套）。
+
+    **030 之后这一支还要给 `quiz_type` 一个值**：那列 NOT NULL 且没有默认值，搬家
+    不带它就会被库拒掉，而 016 必须保持「可重复执行」（test_migration_016 每次都
+    重跑它）。判据与 030 的回填同一条——只看 `options` 有没有，不看 slot 轮转——
+    并且**先问列在不在**：在一个还没跑 030 的旧库上，这一列不存在，语句不能提它。
     """
+    has_quiz_type = (
+        await session.execute(
+            text(
+                "SELECT 1 FROM information_schema.columns"
+                " WHERE table_name = 'quizzes' AND column_name = 'quiz_type'"
+            )
+        )
+    ).scalar() is not None
+
+    type_column = ", quiz_type" if has_quiz_type else ""
+    type_value = (
+        ",\n                           CASE"
+        " WHEN options IS NOT NULL AND jsonb_array_length(options) > 0"
+        " THEN 'single_choice' ELSE 'fill_blank' END"
+        if has_quiz_type
+        else ""
+    )
+
     sets_touched = 0
     linked = 0
 
@@ -249,10 +272,10 @@ async def _archive_legacy_quizzes(session) -> tuple[int, int]:
                     f"""
                     INSERT INTO quizzes (
                         id, set_id, question, correct_answer, options, difficulty,
-                        source_chunk_ids, source_pages, created_at, updated_at
+                        source_chunk_ids, source_pages, created_at, updated_at{type_column}
                     )
                     SELECT id, :set_id, question, correct_answer, options, difficulty,
-                           source_chunk_ids, source_pages, created_at, updated_at
+                           source_chunk_ids, source_pages, created_at, updated_at{type_value}
                     FROM {table}
                     WHERE notebook_id = :nb
                     ON CONFLICT (id) DO UPDATE SET set_id = EXCLUDED.set_id

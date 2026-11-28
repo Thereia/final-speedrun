@@ -741,9 +741,9 @@ async def _seed_old_style_set(db, *, user, notebook_id, file_id, chapter="第3�
                 """
                 INSERT INTO quizzes
                     (id, set_id, slot, question, correct_answer, options,
-                     created_at, updated_at, knowledge_point_id)
+                     created_at, updated_at, knowledge_point_id, quiz_type)
                 VALUES (:id, :set_id, 0, '老题', '答案', NULL,
-                        now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', :point)
+                        now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', :point, 'fill_blank')
                 """
             ),
             {"id": uuid.uuid4(), "set_id": set_id, "point": row_id},

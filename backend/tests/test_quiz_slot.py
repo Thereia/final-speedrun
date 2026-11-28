@@ -111,8 +111,8 @@ class _StubGeneration:
             await session.execute(
                 text(
                     """
-                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer)
-                    VALUES (:id, :set_id, :slot, :q, '答案')
+                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer, quiz_type)
+                    VALUES (:id, :set_id, :slot, :q, '答案', 'fill_blank')
                     """
                 ),
                 {
@@ -167,8 +167,8 @@ async def _insert_quiz(
         await session.execute(
             text(
                 """
-                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
-                VALUES (:id, :set_id, :slot, :q, '答案', 'medium')
+                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty, quiz_type)
+                VALUES (:id, :set_id, :slot, :q, '答案', 'medium', 'fill_blank')
                 """
             ),
             {
@@ -338,6 +338,7 @@ async def test_stale_token_cannot_write_a_quiz_row():
                     question="旧持有者写的题",
                     correct_answer="答案",
                     options=None,
+                    quiz_type="fill_blank",
                 )
 
             assert await _quiz_count(db, set_id) == 0
@@ -376,6 +377,7 @@ async def test_occupied_slot_returns_none_without_raising():
                 question="想挤进位置 1 的另一道题",
                 correct_answer="答案",
                 options=None,
+                quiz_type="fill_blank",
             )
 
             assert written is None
@@ -469,10 +471,10 @@ async def test_migration_is_idempotent_and_backfills_same_instant_rows():
                             """
                             INSERT INTO quizzes
                                 (id, set_id, slot, question, correct_answer,
-                                 difficulty, created_at, updated_at)
+                                 difficulty, created_at, updated_at, quiz_type)
                             VALUES
                                 (:id, :set_id, NULL, :q, '答案', 'medium',
-                                 '2026-11-25 23:15:00+00', '2026-11-25 23:15:00+00')
+                                 '2026-11-25 23:15:00+00', '2026-11-25 23:15:00+00', 'fill_blank')
                             """
                         ),
                         {

@@ -421,9 +421,10 @@ class QuizSet(Base):
     source_file_ids = Column(JSONB)
     # 用户给的出题方向（如「第 3 章 LR 分析」）。生成在另一个进程里跑，必须落库
     topic = Column(String(200))
-    # 这套**允许**哪些题型（`single_choice` / `fill_blank`，Q4 再加 `short_answer`）。
+    # 这套**允许**哪些题型（`single_choice` / `fill_blank` / `short_answer`）。
     # 它是生成前的输入：worker 在另一个进程里只认库里这一份，不落库就传不过去。
-    # 每道题的题型**不落列**——从 `options` 有无就能推出来，落一列就是第二份真相。
+    # 每道题**实际出的**题型落在 `quizzes.quiz_type`（迁移 030）：`fill_blank` 与
+    # `short_answer` 的 `options` 都是 NULL，这里没有第二份能推出来的东西。
     # `server_default` 与迁移 022 的 DEFAULT 逐字一致：走迁移的老库拿库级默认，
     # 走 `create_all` 的新库拿这里的 server_default，两条路径必须给出同一个值。
     quiz_types = Column(
@@ -501,6 +502,16 @@ class Quiz(Base):
     slot = Column(Integer, nullable=True)
     question = Column(Text, nullable=False)
     correct_answer = Column(Text, nullable=False)
+    # 这道题**实际**是什么题型（`single_choice` / `fill_blank` / `short_answer`，迁移
+    # 030）。与 `quiz_sets.quiz_types`（这套「允许」哪些）是两件事：那个是生成前的
+    # 输入，这个是生成时模型真正产出的那一个（`_coerce_quiz_type` 定型之后的值）。
+    #
+    # 为什么必须落列、不能在读时用 `options` 有无推导：`fill_blank` 与 `short_answer`
+    # 都是 `options IS NULL`，推不出来；而且「按 `slot % len(quiz_types)` 轮转」隐含
+    # 「这套的题型列表从没改过」，是隐式耦合。界面也靠它选渲染哪个作答控件。
+    #
+    # 没有 DEFAULT 是有意的：漏写这一列应该当场撞 NOT NULL，而不是静默记成选择题。
+    quiz_type = Column(String(20), nullable=False)
     options = Column(JSONB)
     difficulty = Column(String(10))
     # 模型给的解析（为什么这是正确答案）。只在**已作答**时对外返回：解析会说答案，

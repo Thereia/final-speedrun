@@ -77,8 +77,8 @@ async def _insert_quiz(
         await session.execute(
             text(
                 """
-                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
-                VALUES (:id, :set_id, 0, :q, :a, :d)
+                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty, quiz_type)
+                VALUES (:id, :set_id, 0, :q, :a, :d, 'fill_blank')
                 """
             ),
             {"id": quiz_id, "set_id": set_id, "q": question, "a": answer, "d": difficulty},

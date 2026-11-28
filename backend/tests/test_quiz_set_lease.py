@@ -695,8 +695,8 @@ async def test_reconcile_finishes_satisfied_card():
                 await execute(
                     db,
                     """
-                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
-                    VALUES (:id, :set_id, :slot, :q, '答案', 'medium')
+                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty, quiz_type)
+                    VALUES (:id, :set_id, :slot, :q, '答案', 'medium', 'fill_blank')
                     """,
                     {
                         "id": uuid.uuid4(),
@@ -750,8 +750,8 @@ async def test_reconcile_finishes_null_lease_card():
             await execute(
                 db,
                 """
-                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
-                VALUES (:id, :set_id, 0, '唯一的一题', '答案', 'medium')
+                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty, quiz_type)
+                VALUES (:id, :set_id, 0, '唯一的一题', '答案', 'medium', 'fill_blank')
                 """,
                 {"id": uuid.uuid4(), "set_id": uuid.UUID(set_id)},
             )

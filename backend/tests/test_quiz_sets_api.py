@@ -215,8 +215,8 @@ async def test_detail_returns_quizzes_and_stats(no_worker, monkeypatch, tmp_path
                             text(
                                 f"""
                                 INSERT INTO quizzes
-                                    (id, set_id, slot, question, correct_answer, difficulty, options)
-                                VALUES (:id, :set_id, :slot, :q, '答案', 'medium', {options_sql})
+                                    (id, set_id, slot, question, correct_answer, difficulty, options, quiz_type)
+                                VALUES (:id, :set_id, :slot, :q, '答案', 'medium', {options_sql}, :quiz_type)
                                 """
                             ),
                             {
@@ -224,6 +224,9 @@ async def test_detail_returns_quizzes_and_stats(no_worker, monkeypatch, tmp_path
                                 "set_id": uuid.UUID(created["id"]),
                                 "slot": index,
                                 "q": question,
+                                "quiz_type": (
+                                    "single_choice" if index == 0 else "fill_blank"
+                                ),
                             },
                         )
                     await session.commit()
@@ -300,8 +303,8 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
                         await session.execute(
                             text(
                                 """
-                                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
-                                VALUES (:id, :set_id, :slot, :q, '标准答案', 'medium')
+                                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty, quiz_type)
+                                VALUES (:id, :set_id, :slot, :q, '标准答案', 'medium', 'fill_blank')
                                 """
                             ),
                             {
@@ -421,9 +424,9 @@ async def test_detail_returns_slot_matching_quiz_type_rotation(
                                 f"""
                                 INSERT INTO quizzes
                                     (id, set_id, slot, question, correct_answer,
-                                     difficulty, options)
+                                     difficulty, options, quiz_type)
                                 VALUES (:id, :set_id, :slot, :q, '答案', 'medium',
-                                        {options_sql})
+                                        {options_sql}, :quiz_type)
                                 """
                             ),
                             {
@@ -431,6 +434,9 @@ async def test_detail_returns_slot_matching_quiz_type_rotation(
                                 "set_id": uuid.UUID(created["id"]),
                                 "slot": slot,
                                 "q": f"第 {slot + 1} 题",
+                                "quiz_type": (
+                                    "single_choice" if slot % 2 == 0 else "fill_blank"
+                                ),
                             },
                         )
                     await session.commit()
@@ -455,6 +461,9 @@ async def test_detail_returns_slot_matching_quiz_type_rotation(
                     quiz_type = allowed[quiz["slot"] % len(allowed)]
                     has_options = quiz["options"] is not None
                     assert has_options is (quiz_type == "single_choice"), quiz
+                    # 落库那一列（迁移 030）与轮转算出来的必须一致：界面按这一列选
+                    # 控件，两者漂移就是「选择题渲染成填空框」
+                    assert quiz["quiz_type"] == quiz_type, quiz
         finally:
             await cleanup_user(db, user)
 
@@ -496,8 +505,8 @@ async def test_stats_is_projection_of_latest_attempts(no_worker, monkeypatch, tm
                         await session.execute(
                             text(
                                 """
-                                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
-                                VALUES (:id, :set_id, :slot, :q, '标准答案', 'medium')
+                                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty, quiz_type)
+                                VALUES (:id, :set_id, :slot, :q, '标准答案', 'medium', 'fill_blank')
                                 """
                             ),
                             {
@@ -661,8 +670,8 @@ async def test_fill_failures_accepts_retryable_states_only(
                         await execute(
                             db,
                             "INSERT INTO quizzes (id, set_id, slot, question, "
-                            "correct_answer, difficulty) VALUES "
-                            "(:id, :set_id, 0, '半套里的题', '答案', 'medium')",
+                            "correct_answer, difficulty, quiz_type) VALUES "
+                            "(:id, :set_id, 0, '半套里的题', '答案', 'medium', 'fill_blank')",
                             {"id": uuid.uuid4(), "set_id": uuid.UUID(created["id"])},
                         )
                     await sets.finish(
@@ -689,8 +698,8 @@ async def test_fill_failures_accepts_retryable_states_only(
                 await execute(
                     db,
                     "INSERT INTO quizzes (id, set_id, slot, question, "
-                    "correct_answer, difficulty) VALUES "
-                    "(:id, :set_id, 0, '唯一的一题', '答案', 'medium')",
+                    "correct_answer, difficulty, quiz_type) VALUES "
+                    "(:id, :set_id, 0, '唯一的一题', '答案', 'medium', 'fill_blank')",
                     {"id": uuid.uuid4(), "set_id": uuid.UUID(done["id"])},
                 )
                 await sets.finish(
@@ -734,8 +743,8 @@ async def test_duplicate_returns_new_entity_without_llm(
                         await session.execute(
                             text(
                                 """
-                                INSERT INTO quizzes (id, set_id, slot, question, correct_answer)
-                                VALUES (:id, :set_id, :slot, :q, '答案')
+                                INSERT INTO quizzes (id, set_id, slot, question, correct_answer, quiz_type)
+                                VALUES (:id, :set_id, :slot, :q, '答案', 'fill_blank')
                                 """
                             ),
                             {
@@ -790,8 +799,8 @@ async def test_delete_returns_204_and_cascades(no_worker, monkeypatch, tmp_path)
                     await session.execute(
                         text(
                             """
-                            INSERT INTO quizzes (id, set_id, slot, question, correct_answer)
-                            VALUES (:id, :set_id, 0, '题', '答案')
+                            INSERT INTO quizzes (id, set_id, slot, question, correct_answer, quiz_type)
+                            VALUES (:id, :set_id, 0, '题', '答案', 'fill_blank')
                             """
                         ),
                         {"id": uuid.uuid4(), "set_id": uuid.UUID(created["id"])},

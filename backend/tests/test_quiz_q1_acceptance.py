@@ -848,10 +848,10 @@ async def test_submit_with_prefixed_option_is_correct(no_worker, monkeypatch, tm
                         """
                         INSERT INTO quizzes
                             (id, set_id, slot, question, correct_answer, options,
-                             created_at, updated_at)
+                             created_at, updated_at, quiz_type)
                         VALUES (:id, :set_id, 0, '1NF 要求什么？', '原子',
                                 CAST(:options AS jsonb),
-                                now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC')
+                                now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', 'single_choice')
                         """
                     ),
                     {

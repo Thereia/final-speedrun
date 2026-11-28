@@ -89,8 +89,8 @@ class _StubGeneration:
             await session.execute(
                 text(
                     """
-                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer)
-                    VALUES (:id, :set_id, :slot, :q, '答案')
+                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer, quiz_type)
+                    VALUES (:id, :set_id, :slot, :q, '答案', 'fill_blank')
                     """
                 ),
                 {
@@ -264,8 +264,8 @@ async def test_worker_only_fills_the_deficit():
                 await session.execute(
                     text(
                         """
-                        INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
-                        VALUES (:id, :set_id, 0, '已经出好的题', '答案', 'medium')
+                        INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty, quiz_type)
+                        VALUES (:id, :set_id, 0, '已经出好的题', '答案', 'medium', 'fill_blank')
                         """
                     ),
                     {"id": kept_id, "set_id": uuid.UUID(set_id)},
@@ -320,8 +320,8 @@ async def test_terminal_set_is_not_claimed():
                 await session.execute(
                     text(
                         """
-                        INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
-                        VALUES (:id, :set_id, 0, '唯一的一题', '答案', 'medium')
+                        INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty, quiz_type)
+                        VALUES (:id, :set_id, 0, '唯一的一题', '答案', 'medium', 'fill_blank')
                         """
                     ),
                     {"id": uuid.uuid4(), "set_id": uuid.UUID(set_id)},
@@ -496,8 +496,8 @@ async def test_poll_scope_covers_pending_and_retryable_failed_only():
                 await session.execute(
                     text(
                         """
-                        INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty)
-                        VALUES (:id, :set_id, 0, '半套里的唯一一题', '答案', 'medium')
+                        INSERT INTO quizzes (id, set_id, slot, question, correct_answer, difficulty, quiz_type)
+                        VALUES (:id, :set_id, 0, '半套里的唯一一题', '答案', 'medium', 'fill_blank')
                         """
                     ),
                     {"id": uuid.uuid4(), "set_id": uuid.UUID(partial_id)},

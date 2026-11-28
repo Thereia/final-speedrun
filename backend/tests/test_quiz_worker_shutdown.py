@@ -120,8 +120,8 @@ class _StubGeneration:
             await session.execute(
                 text(
                     """
-                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer)
-                    VALUES (:id, :set_id, :slot, :q, '答案')
+                    INSERT INTO quizzes (id, set_id, slot, question, correct_answer, quiz_type)
+                    VALUES (:id, :set_id, :slot, :q, '答案', 'fill_blank')
                     """
                 ),
                 {

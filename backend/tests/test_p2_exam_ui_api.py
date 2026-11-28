@@ -135,11 +135,11 @@ async def test_past_exam_card_detail_is_readable_without_split_progress():
                         """
                         INSERT INTO quizzes
                             (id, set_id, slot, question, correct_answer, options,
-                             created_at, updated_at, source_pages)
+                             created_at, updated_at, source_pages, quiz_type)
                         VALUES (:id, :set_id, 0, '老卡上的一道题', '答案', NULL,
                                 now() AT TIME ZONE 'UTC',
                                 now() AT TIME ZONE 'UTC',
-                                CAST('[1]' AS jsonb))
+                                CAST('[1]' AS jsonb), 'fill_blank')
                         """
                     ),
                     {"id": uuid.uuid4(), "set_id": set_id},

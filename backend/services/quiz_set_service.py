@@ -1035,6 +1035,9 @@ class QuizSetService:
                         slot=quiz.slot,
                         question=quiz.question,
                         correct_answer=quiz.correct_answer,
+                        # 题型跟着抄：不抄的话重练卡这一列是 NULL（NOT NULL 直接拦下），
+                        # 而「抄成这套允许的第一种」会让只勾了填空的卡重练后全是选择题。
+                        quiz_type=quiz.quiz_type,
                         options=quiz.options,
                         difficulty=quiz.difficulty,
                         # 解析与知识点必须一起抄，否则重练卡不是「同一批题再做一遍」：
@@ -1186,11 +1189,15 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
     `knowledge_point_id` 指向详情里的 `knowledge_points`，凭常识出的老题是 null。
 
     `source_pages` 是出处：老试卷卡退化成页码（「来自第 3 页」），课件题同理。
+
+    `quiz_type` 是**每道题实际出的**题型（迁移 030）：界面按它选作答控件。`options`
+    有没有不能当判据——填空与简答都是 `options IS NULL`。
     """
     return {
         "id": str(quiz.id),
         "question": quiz.question,
         "difficulty": quiz.difficulty,
+        "quiz_type": quiz.quiz_type,
         "options": quiz.options,
         # 位置（`0 … requested_count-1`）。题型按**绝对 slot** 取模轮转
         # （`allowed[slot % len(allowed)]`），不给这个数，API 层就没法验证「同一位置
