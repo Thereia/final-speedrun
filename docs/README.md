@@ -35,6 +35,7 @@ docs/
 | S 数据结构 | `spec-s1-structured-chunking` / `spec-s2-page-images` / `spec-s3-pdf-sections` / `plan-structure-chunking` |
 | Q 出题 | `spec-q1-quiz-redesign` / `spec-q2-file-knowledge-points` / `spec-p1-notebook-points` / `spec-p2-exam-bank` |
 | S5 试卷退出出题 | `spec-s5-exam-out-of-quiz`（v2）+ `s5-red-evidence`（15 条验收的红证据） |
+| Q3 按知识点选点 | `spec-q3-point-selection`（v5）。另见 `research/research-practice-selection.md`（FSRS / SM-2 / Birdbrain / CAT 的机制调研） |
 
 ## research/ —— 调研
 
