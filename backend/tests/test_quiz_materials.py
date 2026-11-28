@@ -240,11 +240,11 @@ def _with_unique_question(content: str, call_no: int) -> str:
 
 @requires_db
 @pytest.mark.asyncio
-async def test_validate_file_ids_rejects_four_kinds_and_allows_exam_without_chunks():
-    """越权 / 未启用 / 没向量 / 类别不符 → 400；试卷没有 chunks 也能过。
+async def test_validate_file_ids_rejects_four_kinds():
+    """越权 / 未启用 / 没向量 / 试卷 → 400（四类各一条，文案分开）。
 
-    「试卷没有 chunks」这条是前端对过口径的：考试类文件本来就不切块，拿 embedding
-    去卡它会让试卷出题 100% 被拒。
+    试卷那一条是 S5 的兜底：界面只列课件，勾不到试卷；后端仍要拦住老前端与直调
+    接口传进来的 exam 文件，文案说清「试卷不能作为出题来源」。
     """
     from exceptions import BadRequestError
 
@@ -299,7 +299,6 @@ async def test_validate_file_ids_rejects_four_kinds_and_allows_exam_without_chun
             assert await service.validate_file_ids(
                 notebook_id=notebook_id,
                 user_id=user,
-                source="material",
                 file_ids=[usable],
             ) == [usable]
 
@@ -308,7 +307,6 @@ async def test_validate_file_ids_rejects_four_kinds_and_allows_exam_without_chun
                 await service.validate_file_ids(
                     notebook_id=notebook_id,
                     user_id=user,
-                    source="material",
                     file_ids=[foreign],
                 )
 
@@ -317,7 +315,6 @@ async def test_validate_file_ids_rejects_four_kinds_and_allows_exam_without_chun
                 await service.validate_file_ids(
                     notebook_id=notebook_id,
                     user_id=user,
-                    source="material",
                     file_ids=[disabled],
                 )
 
@@ -326,37 +323,22 @@ async def test_validate_file_ids_rejects_four_kinds_and_allows_exam_without_chun
                 await service.validate_file_ids(
                     notebook_id=notebook_id,
                     user_id=user,
-                    source="material",
                     file_ids=[no_vector],
                 )
 
-            # 类别不符：试卷当课件传
-            with pytest.raises(BadRequestError):
+            # 试卷不能作为出题来源（S5）：勾选里含试卷 → 400
+            with pytest.raises(BadRequestError) as rejected:
                 await service.validate_file_ids(
                     notebook_id=notebook_id,
                     user_id=user,
-                    source="material",
                     file_ids=[exam],
                 )
+            assert "试卷不能作为出题来源" in str(rejected.value)
 
             # 缺省 = 该来源下全部可用文件（课件只算有向量的那份）
             assert await service.validate_file_ids(
-                notebook_id=notebook_id, user_id=user, source="material", file_ids=None
+                notebook_id=notebook_id, user_id=user, file_ids=None
             ) == [usable]
-
-            # 试卷：没有 chunks 也能通过；缺省时列全部试卷
-            assert await service.validate_file_ids(
-                notebook_id=notebook_id,
-                user_id=user,
-                source="past_exam",
-                file_ids=[exam],
-            ) == [exam]
-            assert await service.validate_file_ids(
-                notebook_id=notebook_id,
-                user_id=user,
-                source="past_exam",
-                file_ids=None,
-            ) == [exam]
         finally:
             await cleanup_user(db, user)
             await cleanup_user(db, other)
@@ -370,7 +352,8 @@ async def test_create_rejects_file_ids_with_400_and_empty_notebook(
     """接口层：非法 file_ids → 400；一本没有课件的笔记本 → 400「没有可出题的课件」。
 
     接口只负责把服务层的异常翻成状态码，但这条仍是端到端验的：前端拿到的是
-    400 而不是 500/422。
+    400 而不是 500/422。试卷那一条（勾了 exam 文件）同理——它是 S5 之后**唯一**
+    会被「类别不符」挡下的情形。
     """
 
     async def _noop(set_id: str) -> None:  # noqa: ARG001
@@ -422,24 +405,19 @@ async def test_create_rejects_file_ids_with_400_and_empty_notebook(
                 )
                 assert mixed.status_code == 400, mixed.text
 
-                # 试卷来源、没有 chunks 的试卷文件：能受理（前端口径同此）
-                accepted = await client.post(
+                # 试卷文件不能作为出题来源（S5）：勾了它就是 400，文案说清原因
+                rejected = await client.post(
                     "/api/quiz-sets",
                     json={
                         "notebook_id": empty_notebook,
                         "requested_count": 2,
-                        "source": "past_exam",
+                        "source": "material",
                         "file_ids": [exam],
                     },
                     headers=headers,
                 )
-                assert accepted.status_code == 201, accepted.text
-                assert accepted.json()["status"] == "pending"
-                assert await fetch_scalar(
-                    db,
-                    "SELECT source_file_ids FROM quiz_sets WHERE id = :id",
-                    {"id": uuid.UUID(accepted.json()["id"])},
-                ) == [exam]
+                assert rejected.status_code == 400, rejected.text
+                assert "试卷不能作为出题来源" in rejected.text
         finally:
             await cleanup_user(db, user)
 
@@ -779,6 +757,9 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
                     "point",
                     # Q1 c8：知识点多了一列「出自第几节」（老知识点是 null）
                     "section_idx",
+                    # S5：参考题按笔记本级那一行的 id 查，所以它要在响应里
+                    "point_id",
+                    "reference_questions",
                 }
                 assert {quiz["knowledge_point_id"] for quiz in body["quizzes"]} == set(
                     point_ids

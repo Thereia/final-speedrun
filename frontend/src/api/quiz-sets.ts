@@ -1,4 +1,5 @@
 import http from './index'
+import type { ReferenceQuestion } from './files'
 import type { QuizDifficulty, QuizType } from './quizzes'
 
 /**
@@ -32,7 +33,6 @@ export type QuizSetStatus =
 
 /** 出题来源：课件题 / 试卷题（原来两张表的差异收敛到这一列） */
 export type QuizSetSource = 'material' | 'past_exam'
-
 /** 生成出来的是 LLM 出的，还是「重练」复制出来的 */
 export type QuizSetOrigin = 'generated' | 'cloned'
 
@@ -60,11 +60,6 @@ export interface QuizSet {
    * 有进度就把「已生成 0/5」换成「正在整理这份资料的知识点（1/3）」。
    */
   source_file_ids: string[]
-  /**
-   * 试卷还在切题时的进度（P2 §7）：`{done, total}` → 「正在整理试卷（2/4）」。
-   * 没在切题时是 null（那时卡片该说「已生成 x/y」）。后端给，前端不自己数页数。
-   */
-  exam_split?: { done: number; total: number } | null
 }
 
 /**
@@ -110,11 +105,11 @@ export interface QuizSetQuestion {
    */
   knowledge_point_id: string | null
   /**
-   * 出处（P2 §7 的三级回退）：写时抄下的「第 3 题（第 2 问）」→ `source_pages` 的
-   * 页码 → 什么都不显示。按题出的卷有标签，按页出的卷只有页码。
+   * 出处的页码（`quizzes.source_pages`）：课件题是「来自第 3 页」，老试卷卡同理。
+   *
+   * S5 删掉了「第 3 题（第 2 问）」那一级：试卷不再出题，题目行上那两个指针列随之
+   * 下线，老卡的引用退化为页码（它们的题本来也都是按页出的，页码其实更准）。
    */
-  source_question_label?: string | null
-  /** 页码可以含 null（DOCX 没有页）；按下标与证据一一对应，不过滤 */
   source_pages?: (number | null)[]
 }
 
@@ -144,6 +139,10 @@ export interface QuizSetKnowledgePoint {
   chapter: string
   /** 知识点短语（不超过 15 字） */
   point: string
+  /** 笔记本级知识点那一行；老知识点没有它（null），参考题也就永远为空 */
+  point_id?: string | null
+  /** S5：这个点以前考过的真题（只读参考，不参与出题） */
+  reference_questions?: ReferenceQuestion[]
 }
 
 /** GET /quiz-sets/{id}：实体 + 题目列表 + 按套统计 + 这套覆盖的知识点 */
@@ -154,10 +153,14 @@ export interface QuizSetDetail extends QuizSet {
 }
 
 /**
- * POST /quiz-sets 的入参：数量 / 难度 / 来源 + 可选的范围。
+ * POST /quiz-sets 的入参：数量 + 题型 + 可选的范围。
  *
- * `fileIds` 省略表示「这次用该来源下全部可用资料」——契约里省略与空数组同义，
- * 所以这里只留一种写法：要限定范围就传非空数组，其余情况一律不传（见 createQuizSet）。
+ * **没有「来源」**（S5）：出题只有课件一条路。试卷切成题之后挂到知识点上当参考题，
+ * 不参与生成；`source` 这个词现在只活在读侧（老卡的 `quizSet.source` 决定做题时提交
+ * 哪个 `quiz_type`）。
+ *
+ * `fileIds` 省略表示「这次用全部可用课件」——契约里省略与空数组同义，所以这里只留
+ * 一种写法：要限定范围就传非空数组，其余情况一律不传（见 createQuizSet）。
  */
 export interface CreateQuizSetOptions {
   count: number
@@ -166,7 +169,6 @@ export interface CreateQuizSetOptions {
    * Q1 把难度整条删了：请求里没有 `difficulty`，多说一句「适中」也是假信息。
    */
   quizTypes?: QuizKind[]
-  source: QuizSetSource
   /** 这次出题用哪几份资料；不传 = 全部可用资料 */
   fileIds?: string[]
   /** 可选方向（如「第 3 章 LR 分析」）；不传 = 按整份资料覆盖 */
@@ -301,9 +303,46 @@ function toKnowledgePoints(raw: unknown): QuizSetKnowledgePoint[] {
       page,
       chapter: chapter || '未标注',
       point,
+      point_id: typeof value.point_id === 'string' && value.point_id ? value.point_id : null,
+      // 参考题是增强字段（老知识点没有）：形状不对就当没有，不编一条假真题出来
+      reference_questions: toReferenceQuestions(value.reference_questions),
     })
   }
   return points
+}
+
+/**
+ * 参考题是外部数据（题库里的行）：题号不是整数就跳过那一条。
+ *
+ * 不抛错：一份老库没有这个字段是常态（迁移不回填），为它把整页打成白屏不值得。
+ * 也不补默认题号——「第 0 题」这种编出来的引用比没有更糟。
+ */
+export function toReferenceQuestions(raw: unknown): ReferenceQuestion[] {
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const questions: ReferenceQuestion[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') {
+      continue
+    }
+    const value = item as Partial<ReferenceQuestion>
+    const number = Number(value.number)
+    const subNumber = Number(value.sub_number ?? 0)
+    if (!Number.isFinite(number) || !Number.isFinite(subNumber)) {
+      continue
+    }
+    questions.push({
+      number: Math.trunc(number),
+      sub_number: Math.max(0, Math.trunc(subNumber)),
+      page_from:
+        typeof value.page_from === 'number' && Number.isFinite(value.page_from)
+          ? Math.trunc(value.page_from)
+          : null,
+      file_name: typeof value.file_name === 'string' && value.file_name ? value.file_name : null,
+    })
+  }
+  return questions
 }
 
 /**
@@ -358,7 +397,6 @@ export async function createQuizSet(
   const { data } = await http.post<Partial<QuizSet> & { id: string }>('/quiz-sets', {
     notebook_id: notebookId,
     requested_count: options.count,
-    source: options.source,
     ...(quizTypes ? { quiz_types: quizTypes } : {}),
     ...(fileIds.length > 0 ? { file_ids: fileIds } : {}),
     ...(topic ? { topic } : {}),

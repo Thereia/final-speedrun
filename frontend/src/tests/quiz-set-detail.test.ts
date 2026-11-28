@@ -464,6 +464,31 @@ describe('试题集页：本套覆盖的知识点', () => {
     expect(block.text()).not.toContain('页')
   })
 
+  it('参考题：每个知识点后面挂「真题 2024 第 3 题(2)」（S5）', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({
+        knowledge_points: [
+          {
+            ...POINTS[0]!,
+            point_id: 'p-1',
+            reference_questions: [
+              { number: 3, sub_number: 2, page_from: 2, file_name: '2024期末.pdf' },
+            ],
+          },
+          // 没考过的点：不摆一行空的「真题」
+          { ...POINTS[1]!, point_id: 'p-2', reference_questions: [] },
+        ],
+      }),
+    )
+    const wrapper = await mountPage()
+
+    const refs = wrapper.findAll('[data-block="reference-questions"]')
+    expect(refs).toHaveLength(1)
+    expect(refs[0]?.text()).toBe('真题 2024期末 第 3 题(2)')
+    // 短语本身还在
+    expect(wrapper.get('[data-block="knowledge-points"]').text()).toContain('LL(1) 判定条件')
+  })
+
   it('有 knowledge_point_id 的题旁边显示短语，没挂的不显示', async () => {
     quizSetsApi.getQuizSet.mockResolvedValue(
       detail({

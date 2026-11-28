@@ -188,6 +188,33 @@ describe('折叠区：状态各有各的话', () => {
     expect(text).not.toContain('上次整理没有成功')
   })
 
+  it('参考题：这个点以前考过的真题挂在短语后面（S5）', async () => {
+    filesApi.fetchFileKnowledgePoints.mockResolvedValue(
+      points({
+        points: [
+          {
+            point: '正则表达式',
+            chapter: '第1章 词法分析',
+            page: 3,
+            point_id: 'p-1',
+            reference_questions: [
+              { number: 3, sub_number: 2, page_from: 2, file_name: '2024期末.pdf' },
+            ],
+          },
+          // 没有参考题的点：整条不摆一行空的「真题」
+          { point: 'DFA 最小化', chapter: '第1章 词法分析', page: 9, point_id: 'p-2' },
+        ],
+      }),
+    )
+    const wrapper = await mountPanel()
+
+    await expand(wrapper)
+
+    const refs = wrapper.findAll('.file-panel__points-references')
+    expect(refs).toHaveLength(1)
+    expect(refs[0]?.text()).toBe('真题 2024期末 第 3 题(2)')
+  })
+
   it('还没提炼过就说下次出题时整理，不演成「已整理」', async () => {
     filesApi.fetchFileKnowledgePoints.mockResolvedValue(points({ status: 'missing' }))
     const wrapper = await mountPanel()

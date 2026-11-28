@@ -211,14 +211,13 @@ describe('产物区：生成', () => {
     await flushPromises()
     // 难度下拉已经删掉（§5）：表单上不再有 .quiz-generate__difficulty
     expect(document.querySelector('.quiz-generate__difficulty')).toBeNull()
-    el<HTMLButtonElement>('.quiz-generate__source:nth-child(2)').click()
-    await flushPromises()
+    // 「来源」也删掉（S5）：出题只有课件一条路，试卷只当知识点的参考题
+    expect(document.querySelector('.quiz-generate__source')).toBeNull()
     el<HTMLButtonElement>('.quiz-generate__confirm').click()
     await flushPromises()
 
     expect(quizSetsApi.createQuizSet).toHaveBeenCalledWith('nb-1', {
       count: 4,
-      source: 'past_exam',
       quizTypes: ['single_choice', 'fill_blank'],
     })
     // 表单收起，灰卡立刻在列表里 —— 这一条是旧实现（进度只活在前端内存）缺的
@@ -278,7 +277,6 @@ describe('产物区：生成', () => {
 
     expect(quizSetsApi.createQuizSet).toHaveBeenCalledWith('nb-1', {
       count: 5,
-      source: 'material',
       quizTypes: ['single_choice', 'fill_blank'],
       fileIds: ['f-lex'],
     })

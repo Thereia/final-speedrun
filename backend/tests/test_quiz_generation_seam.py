@@ -240,7 +240,7 @@ async def test_no_session_header_when_caller_passes_none(monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# 3. 落库：两条路径的出处列
+# 3. 落库：出处列
 # --------------------------------------------------------------------------
 
 
@@ -249,8 +249,7 @@ async def test_no_session_header_when_caller_passes_none(monkeypatch):
 async def test_evidence_round_trips_to_source_columns(monkeypatch):
     """evidence=None → 出处列为 NULL；给了两条片段 → 页码与来源标识落库。
 
-    016 之后题目只落 `quizzes`（按套卡归属），两张旧题库不再写；这里顺带验证
-    套卡来源不再是「题目落在哪张表」决定的，source 记在套卡上。
+    016 之后题目只落 `quizzes`（按套卡归属），两张旧题库不再写。
     """
     user = unique_user("t_quiz_seam")
     sent: list[dict] = []
@@ -264,7 +263,7 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
             ]
             sets = QuizSetService(session_factory=db)
 
-            async def _new_set(source: str, requested_count: int = 1) -> tuple[str, int]:
+            async def _new_set(requested_count: int = 1) -> tuple[str, int]:
                 """建一张套卡并**认领一次**：产物行写入要求「我还持有这张卡的租约」。
 
                 位置同理：`slot` 是必填的（裁决 3），同一套里两行不能占同一个位置。
@@ -273,7 +272,6 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
                     notebook_id=notebook_id,
                     user_id=user,
                     requested_count=requested_count,
-                    source=source,
                 )
                 claim = await sets.claim(
                     created["id"],
@@ -284,8 +282,7 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
                 assert claim is not None, "这张卡本该可认领"
                 return created["id"], claim["lease_token"]
 
-            material_set, material_token = await _new_set("material", requested_count=2)
-            exam_set, exam_token = await _new_set("past_exam")
+            material_set, material_token = await _new_set(requested_count=2)
 
             monkeypatch.setattr(
                 module,
@@ -305,29 +302,20 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
                 slot=1,
                 lease_token=material_token,
             )
-            exam = await service.generate_quiz_with_verification(
-                set_id=exam_set,
-                evidence=EVIDENCE,
-                slot=0,
-                lease_token=exam_token,
-            )
 
             assert plain["question"].startswith("时间片轮转")
             assert plain["set_id"] == material_set
-            assert exam["set_id"] == exam_set
 
-            # 三次都发出去了 prompt，且只有后两次带材料
-            assert len(sent) == 3
+            # 两次都发出去了 prompt，且只有后一次带材料
+            assert len(sent) == 2
             assert "参考片段" not in sent[0]["messages"][0]["content"]
             assert "参考片段" in sent[1]["messages"][0]["content"]
-            assert "参考片段" in sent[2]["messages"][0]["content"]
 
-            # 没给 session_id 时按套卡 + 难度推导，同一套的两次同一个标识（可复用）
+            # 没给 session_id 时按套卡推导，同一套的两次同一个标识（可复用）
             expected_session = f"quiz-{material_set}"
             assert [h["x-opencode-session"] for h in headers] == [
                 expected_session,
                 expected_session,
-                f"quiz-{exam_set}",
             ]
 
             rows = await fetch_all(
@@ -345,16 +333,5 @@ async def test_evidence_round_trips_to_source_columns(monkeypatch):
             assert by_id[grounded["id"]]["source_pages"] == [3, 7]
             assert by_id[grounded["id"]]["source_chunk_ids"] == ["file-1", "file-1"]
             assert by_id[grounded["id"]]["set_id"] == uuid.UUID(material_set)
-
-            # 试卷来源只是套卡上的 source，题目行形状与课件题完全一样
-            exam_rows = await fetch_all(
-                db,
-                "SELECT set_id, source_chunk_ids, source_pages FROM quizzes "
-                "WHERE id = :id",
-                {"id": uuid.UUID(exam["id"])},
-            )
-            assert exam_rows[0]["set_id"] == uuid.UUID(exam_set)
-            assert exam_rows[0]["source_pages"] == [3, 7]
-            assert exam_rows[0]["source_chunk_ids"] == ["file-1", "file-1"]
         finally:
             await cleanup_user(db, user)

@@ -14,12 +14,12 @@
 | 10 | 新库 | `test_acceptance_10_fresh_schema_uploads_and_generates` |
 | 11 | 迁移后可用性 | `test_acceptance_11_migrated_sets_stay_usable` |
 | 12 | aliases 并发 | `test_acceptance_12_concurrent_merge_keeps_both_spellings` |
-| 13 | 不回归 | `test_quiz_q1_acceptance.py` 的 A6 / E1 / E2（见 `_REGRESSION_NODES`） |
+| 13 | 不回归 | `test_quiz_q1_acceptance.py` 的 A6（见 `_REGRESSION_NODES`） |
 
 6 / 7 不在本文件重复写：它们的判据是「指纹与终态的关系」，那一层在
 `test_file_points_service.py` 里已经有一对一的最短用例，抄一份只会让两份慢慢对不上。
-13 也一样——A6（按节出题）、E1/E2（试卷按页）是既有真链路用例，它们**一行未改**，
-跑绿就是「行为不变」的证据。
+13 也一样——A6（按节出题）是既有真链路用例，它**一行未改**，跑绿就是「行为不变」的证据。
+E1/E2（试卷按页出题）在 S5 随那条路径一起删掉了，见 `_REGRESSION_NODES` 上面的注释。
 
 模型全部在进程里替掉，一条网络请求都不发。
 """
@@ -66,12 +66,13 @@ from test_quiz_q1_acceptance import (
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 MIGRATION_026 = BACKEND_ROOT / "migrations" / "026_notebook_knowledge_points.py"
 
-# 施工单 §6-13 的两条真链路用例（按节出题 A6、试卷按页 E1/E2）。它们**没有改过一行**，
-# 跑绿就说明「按节出题 / 按页出题」的行为没变。写在这里是为了让这张表能对上施工单。
+# 施工单 §6-13 的真链路用例（按节出题 A6）。它**没有改过一行**，跑绿就说明「按节出题」
+# 的行为没变。写在这里是为了让这张表能对上施工单。
+#
+# 试卷那条路（E1「按页出题」/ E2「不同页」）在 S5 删掉了：出题只剩课件一条路，
+# 试卷切成题之后只当知识点的参考题。用例随路径一起删，不是失效。
 _REGRESSION_NODES = (
     "tests/test_quiz_q1_acceptance.py::test_section_plan_spreads_quizzes_across_sections",
-    "tests/test_quiz_q1_acceptance.py::test_exam_units_are_pages",
-    "tests/test_quiz_q1_acceptance.py::test_exam_generation_uses_exam_pages",
 )
 
 

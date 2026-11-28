@@ -9,7 +9,6 @@ A1–A4        按节分题：题目铺开、每份文件都有、每节最多 2
 B1–B2        难度删掉：请求不带它也 201；老客户端多带被忽略（不 422、库里 NULL）
 C1–C5        题型是「允许哪些」：按绝对 slot 轮转、空列表 400、默认两种、不符降级、重跑稳定
 D1–D2        重复题重问一次：第一次重问成功，第二次记失败且卡片上看得见原因
-E1–E2        试卷按页出题：不落回「数据库系统」，题落在不同页
 F1–F4        薄弱节：优先占配额、上限一半、最少 2 次尝试、冷启动不变（+ §7.4 三个例子）
 G1–G2        判分归一化：选项带前缀也判对（真踩得到的 bug）、前缀只在行首剥
 H1–H3        产物质量：选项可判性守卫、解析作答前不给、prompt 三条硬要求
@@ -84,7 +83,7 @@ async def _seed_file(
 
     `chunks` 每项是 dict：`content` / `page`（默认 None）/ `section`（默认 None，
     写进 `chunks.section_idx`）/ `heading`（写进 `heading_path`）/ `embedded`
-    （默认 True；试卷是 False，它本来就没有向量）。
+    （默认 True；没有向量的那一档用来验「没向量不能出题」）。
     """
     file_id = uuid.uuid4()
     async with db() as session:
@@ -289,15 +288,13 @@ def no_worker(monkeypatch):
 # ==========================================================================
 
 
-async def _create_set(db, *, notebook_id, user, file_ids, count, source="material",
-                      quiz_types=None):
+async def _create_set(db, *, notebook_id, user, file_ids, count, quiz_types=None):
     from services.quiz_set_service import QuizSetService
 
     return await QuizSetService(session_factory=db).create(
         notebook_id=notebook_id,
         user_id=user,
         requested_count=count,
-        source=source,
         file_ids=file_ids,
         quiz_types=quiz_types,
     )
@@ -807,99 +804,6 @@ async def test_duplicate_twice_fails_the_slot(chat):
 
 
 # ==========================================================================
-# E. 试卷按页出题
-# ==========================================================================
-
-
-@requires_db
-@pytest.mark.asyncio
-async def test_exam_generation_uses_exam_pages(chat):
-    """E1：试卷 6 页、无向量 → 有出处、prompt 不落回「数据库系统」、带页号。"""
-    user = unique_user("t_q1_e1")
-    async with make_db() as db:
-        try:
-            notebook_id = await _notebook(db, user)
-            file_id = await _seed_file(
-                db,
-                user_id=user,
-                notebook_id=notebook_id,
-                filename="2023 期末卷.pdf",
-                category="exam",
-                chunks=[
-                    {"content": f"第 {page} 页：第 {page} 题考的是进程调度", "page": page,
-                     "embedded": False}
-                    for page in range(1, 7)
-                ],
-            )
-            created = await _create_set(
-                db,
-                notebook_id=notebook_id,
-                user=user,
-                file_ids=[file_id],
-                count=3,
-                source="past_exam",
-            )
-            await _run_worker(db, created["id"])
-
-            rows = await _quiz_rows(db, created["id"])
-            assert len(rows) == 3, [row["question"] for row in rows]
-            assert await fetch_scalar(
-                db,
-                "SELECT COUNT(*) FROM quizzes WHERE set_id = :id "
-                "AND source_chunk_ids IS NOT NULL",
-                {"id": uuid.UUID(created["id"])},
-            ) == 3
-            prompts = chat.prompts("quiz")
-            assert prompts, "一次出题调用都没有"
-            assert "数据库系统" not in prompts[0]
-            assert "第" in prompts[0] and "页" in prompts[0]
-        finally:
-            await cleanup_user(db, user)
-
-
-@requires_db
-@pytest.mark.asyncio
-async def test_exam_units_are_pages(chat):
-    """E2：3 道题来自 3 个**不同**页号（页就是试卷的单元）。"""
-    user = unique_user("t_q1_e2")
-    async with make_db() as db:
-        try:
-            notebook_id = await _notebook(db, user)
-            file_id = await _seed_file(
-                db,
-                user_id=user,
-                notebook_id=notebook_id,
-                filename="2023 期末卷.pdf",
-                category="exam",
-                chunks=[
-                    {"content": f"第 {page} 页：第 {page} 题考的是进程调度", "page": page,
-                     "embedded": False}
-                    for page in range(1, 7)
-                ],
-            )
-            created = await _create_set(
-                db,
-                notebook_id=notebook_id,
-                user=user,
-                file_ids=[file_id],
-                count=3,
-                source="past_exam",
-            )
-            await _run_worker(db, created["id"])
-
-            pages = await fetch_all(
-                db,
-                "SELECT source_pages FROM quizzes WHERE set_id = :id ORDER BY slot",
-                {"id": uuid.UUID(created["id"])},
-            )
-            flat = [page for row in pages for page in (row["source_pages"] or [])]
-            assert len(flat) == 3, flat
-            assert len(set(flat)) == 3, f"3 道题挤在同一页：{flat}"
-        finally:
-            await cleanup_user(db, user)
-
-
-# ==========================================================================
 # F. 薄弱节
 # ==========================================================================
 
@@ -1304,7 +1208,6 @@ def test_prompt_requirements_are_judgeable():
         evidence=None,
         knowledge_point=None,
         quiz_type="single_choice",
-        source="material",
     )
     assert "固定 4 个选项" in prompt
     assert "看起来合理但确实错误" in prompt
@@ -1315,7 +1218,6 @@ def test_prompt_requirements_are_judgeable():
         evidence=None,
         knowledge_point=None,
         quiz_type="fill_blank",
-        source="material",
     )
     assert "出填空题" in fill
     assert "options 必须是 null" in fill

@@ -2,10 +2,11 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { getQuizSet, quizTypeOf, renameQuizSet } from '../api/quiz-sets'
-import type { QuizSetDetail, QuizSetStatus } from '../api/quiz-sets'
+import type { QuizSetDetail, QuizSetKnowledgePoint, QuizSetStatus } from '../api/quiz-sets'
 import QuizSetQuestion from '../components/QuizSetQuestion.vue'
 import TextInputDialog from '../components/ui/TextInputDialog.vue'
 import { failureTextOf, formatSetTime, progressTextOf } from '../lib/quiz-set-cards'
+import { referenceQuestionsText } from '../lib/exam-import'
 import { difficultyLabel } from '../lib/quiz-labels'
 
 /**
@@ -45,16 +46,21 @@ const accuracyText = computed(() => {
  *
  * 顺序就是后端给的顺序，前端不排序：这份清单是出题时的覆盖顺序，
  * 重排一遍会让「先讲哪一章」看起来像前端决定的。
+ *
+ * 每条带整份 item（不只是短语）：S5 起每条还要显示「以前考过的真题」，
+ * 那几道题来自 `reference_questions`，只留字符串就拿不到。
  */
-const knowledgePointGroups = computed<{ chapter: string; points: string[] }[]>(() => {
-  const groups: { chapter: string; points: string[] }[] = []
+const knowledgePointGroups = computed<
+  { chapter: string; points: QuizSetKnowledgePoint[] }[]
+>(() => {
+  const groups: { chapter: string; points: QuizSetKnowledgePoint[] }[] = []
   for (const item of quizSet.value?.knowledge_points ?? []) {
     let group = groups.find((entry) => entry.chapter === item.chapter)
     if (!group) {
       group = { chapter: item.chapter, points: [] }
       groups.push(group)
     }
-    group.points.push(item.point)
+    group.points.push(item)
   }
   return groups
 })
@@ -226,10 +232,18 @@ onMounted(() => {
           <ul class="quiz-set-page__kp-list">
             <li
               v-for="point in group.points"
-              :key="point"
+              :key="point.id"
               class="quiz-set-page__kp-point"
             >
-              {{ point }}
+              <span class="quiz-set-page__kp-text">{{ point.point }}</span>
+              <!-- 参考题（S5）：这个点以前考过的真题。只读，不参与出题 -->
+              <span
+                v-if="referenceQuestionsText(point.reference_questions)"
+                class="quiz-set-page__kp-refs"
+                data-block="reference-questions"
+              >
+                {{ referenceQuestionsText(point.reference_questions) }}
+              </span>
             </li>
           </ul>
         </div>
@@ -440,6 +454,13 @@ onMounted(() => {
 .quiz-set-page__kp-point {
   color: var(--color-text-muted);
   font-size: var(--font-size-ui);
+}
+
+/* 参考题：跟在短语后面，弱一档——它是「以前考过」，不是这条知识点本身 */
+.quiz-set-page__kp-refs {
+  margin-left: 6px;
+  color: var(--color-text-faint);
+  font-size: 11px;
 }
 
 .quiz-set-page__status-line {

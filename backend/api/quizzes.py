@@ -25,6 +25,7 @@ from pydantic import BaseModel
 
 from auth.dependencies import get_current_user
 from exceptions import (
+    BadRequestError,
     NotFoundException,
     ValidationError,
     PermissionException,
@@ -265,7 +266,9 @@ class GenerateJobResponse(BaseModel):
     created_at: str
 
 
-# 旧 quiz_type ↔ 新 source 的对应：两张旧表的差异在 016 之后收敛到套卡上的 source
+# 旧 quiz_type ↔ 新 source 的对应：两张旧表的差异在 016 之后收敛到套卡上的 source。
+# S5 只留 `material_quiz` 一条活路：`past_exam_quiz` 仍然要认（老客户端的请求得读到
+# 一个说明原因的错误），由 `quiz_set_service.create` 判 400。
 _SOURCE_BY_LEGACY_TYPE = {
     "material_quiz": "material",
     "past_exam_quiz": "past_exam",
@@ -330,7 +333,9 @@ async def create_generation_job(
         raise HTTPException(status_code=403, detail=str(e))
     except NotFoundException as e:
         raise HTTPException(status_code=404, detail=str(e))
-    except ValidationError as e:
+    except (BadRequestError, ValidationError) as e:
+        # `past_exam_quiz` 走到服务层那条 400（「试卷已并入题库」）。不接住它的话
+        # 会落到下面那个 `except Exception`，老客户端看到的是 500。
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         logger.error("create_generation_job_error", error=str(e))

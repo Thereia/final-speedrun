@@ -67,6 +67,7 @@ from domain import (
     quiz_set_terminal_status,
 )
 from exceptions import BadRequestError, NotFoundException, PermissionException
+from services.exam_reference_service import reference_questions
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet
 
@@ -130,8 +131,22 @@ def normalize_quiz_types(values: Sequence[str] | None) -> list[str]:
         raise BadRequestError("至少选一种题型")
     return ordered
 
-# source → 卡片标题的前缀。「按 2023 期末卷仿写」这类语义由 title 表达（规格 §2.2）
+# source → 卡片标题的前缀。老卡的标题是「试卷自测 · …」，改这一格会让历史页的标题
+# 与库里已有的那两张卡对不上。
 SOURCE_LABELS = {"material": "课件自测", "past_exam": "试卷自测"}
+
+# 试卷不再作为出题来源（S5）。这句话是**唯一**的文案出处：接口层在落库前先判它
+# （不能反过来先校验资料——一本没有课件的笔记本会先报「没有可出题的课件」，用户看到
+# 的原因就不是这个了），服务层 `create()` 再判一次挡住直调方。
+SOURCE_NOT_ALLOWED = "试卷已并入题库，不再单独出题；试卷的题可在知识点里作为参考题查看"
+
+
+def ensure_source_allowed(source: str) -> None:
+    """`source` 只认 `material`；别的值一律 400。"""
+    if source not in SOURCE_LABELS:
+        raise BadRequestError(f"无效的来源：{source}")
+    if source != "material":
+        raise BadRequestError(SOURCE_NOT_ALLOWED)
 
 # 允许通过 update_fields 写的列：白名单而不是过滤黑名单，避免调用方拼出任意列名。
 # 租约六列（owner / lease_token / lease_expires_at / lease_reclaims /
@@ -781,6 +796,9 @@ class QuizSetService:
         `services/quiz_generation_service.validate_file_ids`），这里只负责落库：
         达 worker 的路上没有别的载体，`source_file_ids` 就是出题范围本身。
         `topic` 同理——生成在另一个进程里跑，方向只有落库才能传过去。
+
+        `source` 只认 `material`（S5）：试卷不再是出题来源，它切成题之后挂到知识点上
+        当参考题。字段留着判 400 而不是删掉，理由见 `api/quiz_sets.py` 的注释。
         """
         if not isinstance(requested_count, int) or not (
             1 <= requested_count <= MAX_REQUESTED_COUNT
@@ -788,8 +806,7 @@ class QuizSetService:
             raise BadRequestError(
                 f"requested_count 需在 1–{MAX_REQUESTED_COUNT} 之间"
             )
-        if source not in SOURCE_LABELS:
-            raise BadRequestError(f"无效的来源：{source}")
+        ensure_source_allowed(source)
         # 题型校验在落库前（与原来的难度校验同一位置，§6.3）：空列表 / short_answer 是
         # 业务判定，不该塞进 Pydantic 让它变成 422
         allowed_types = normalize_quiz_types(quiz_types)
@@ -863,13 +880,9 @@ class QuizSetService:
 
             # 一条 GROUP BY 拿到全部套卡的题数：逐套 count(*) 就是 N+1
             counts = await _counts(session, [row.id for row in rows])
-            progress = await _exam_split_progress(session, [row.id for row in rows])
 
         return [
-            {
-                **_summary(row, counts.get(row.id, 0)),
-                "exam_split": progress.get(str(row.id)),
-            }
+            {**_summary(row, counts.get(row.id, 0))}
             for row in rows
         ]
 
@@ -895,13 +908,10 @@ class QuizSetService:
 
             # 一次捞全这套的最后一次作答，再按 quiz_id 映射：逐题查就是 N+1
             latest = await _latest_attempts(session, row.id, user_id)
-            points = await _knowledge_points(session, row.id)
-            progress = await _exam_split_progress(session, [row.id])
+            points = await _knowledge_points(session, row.id, row.notebook_id)
 
         # 题数就是这份题目列表的长度：零额外查询，也就没有第二个口径
         data = _summary(row, len(quizzes))
-        # 试卷还在切题时卡片要显示「正在整理试卷（2/4）」（P2 §7），而不是「已生成 0/5」
-        data["exam_split"] = progress.get(str(row.id))
         data["quizzes"] = [_quiz_item(quiz, latest.get(str(quiz.id))) for quiz in quizzes]
         # 统计是同一份题目列表的投影，不另发 SQL：两套口径迟早会互相打脸
         data["stats"] = _set_stats(data["quizzes"])
@@ -937,9 +947,19 @@ class QuizSetService:
 
         已经是 `running` 时返回当前快照而不是 400：用户连点的第二次要的是「已经
         在跑了」，一条红色报错只会让他再点一次。
+
+        **老试卷卡（`source='past_exam'`）一律 400**（S5）：补全靠 worker 的
+        `prepare_quiz_sources`，而试卷出题那条路已经删了——不拦的话 worker 会把这些
+        卷当课件资料去提炼，prompt 里写「课件片段」，出一堆错题。老卡冻结，用户要的
+        是「再做一遍」或「新建一套」，重练走 duplicate。
         """
         async with self._session() as session:
             row = await self._load(session, set_id, user_id)
+
+            if row.source != "material":
+                raise BadRequestError(
+                    "这套是旧版试卷卡，不能再补题；可以重练或新建"
+                )
 
             if row.status == QUIZ_SET_RUNNING:
                 counts = await _counts(session, [row.id])
@@ -1028,11 +1048,6 @@ class QuizSetService:
                         knowledge_point_id=quiz.knowledge_point_id,
                         source_chunk_ids=quiz.source_chunk_ids,
                         source_pages=quiz.source_pages,
-                        # 出处的两个新列一起抄（P2 §6.3）：不抄的话重练卡是「同一批题
-                        # 再做一遍」但不显示出处——`exam_question_id` 只当指针用，
-                        # 标签是写时抄下来的，指针目标被重切删掉后只剩它
-                        exam_question_id=quiz.exam_question_id,
-                        source_question_label=quiz.source_question_label,
                         created_at=now,
                         updated_at=now,
                     )
@@ -1162,72 +1177,6 @@ async def _counts(session, set_ids: Sequence) -> dict:
     return {row[0]: int(row[1]) for row in rows}
 
 
-async def _exam_split_progress(session, set_ids: Sequence) -> dict[str, dict]:
-    """这套卡勾的试卷里，还在切题的那几份「切到第几页了」（P2 §7）。
-
-    卡片上的「正在整理试卷（2/4）」就是它。为什么要一条查询而不是逐套问：列表页是
-    唯一的批量读路径（与 `_counts` 同一个理由）。
-
-    只给**还没切完**的套卡：`total > 0` 且至少有一份卷的 `exam_layout` 是 NULL。
-    切完了（全部有 layout）就不该再显示进度——那时卡片该说「已生成 x/y」。
-
-    Returns:
-        `{set_id: {"done": n, "total": m}}`，不在结果里的套卡没有在途切题。
-    """
-    ids = [set_id for set_id in set_ids if set_id is not None]
-    if not ids:
-        return {}
-    rows = (
-        await session.execute(
-            text(
-                """
-                WITH target AS (
-                    SELECT s.id AS set_id,
-                           (elem)::uuid AS file_id
-                      FROM quiz_sets s
-                      CROSS JOIN LATERAL jsonb_array_elements_text(
-                          -- 防御：历史行里 `source_file_ids` 是双编码的 JSON 字符串
-                          -- （`"[\"id\"]"` 而不是 `["id"]`），直接当数组取元素会报
-                          -- 「不能从标量中提取元素」，把列表接口一起带挂
-                          CASE WHEN jsonb_typeof(s.source_file_ids) = 'array'
-                               THEN s.source_file_ids
-                               ELSE '[]'::jsonb END
-                      ) AS elem
-                     WHERE s.id = ANY(:set_ids)
-                       AND s.source = 'past_exam'
-                ),
-                pages AS (
-                    SELECT t.set_id,
-                           f.exam_layout,
-                           (SELECT count(DISTINCT c.page_number)
-                              FROM chunks c
-                             WHERE c.file_id = t.file_id
-                               AND c.page_number IS NOT NULL) AS total,
-                           (SELECT count(*) FROM exam_page_extractions e
-                             WHERE e.file_id = t.file_id
-                               AND e.status IN ('ok', 'empty')) AS done
-                      FROM target t
-                      JOIN files f ON f.id = t.file_id
-                )
-                SELECT set_id::text AS set_id,
-                       SUM(total)::int AS total,
-                       SUM(done)::int  AS done,
-                       bool_or(exam_layout IS NULL) AS pending
-                  FROM pages
-                 GROUP BY set_id
-                """
-            ),
-            {"set_ids": list(ids)},
-        )
-    ).mappings().all()
-
-    return {
-        row["set_id"]: {"done": int(row["done"] or 0), "total": int(row["total"] or 0)}
-        for row in rows
-        if row["pending"] and int(row["total"] or 0) > 0
-    }
-
-
 def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
     """题目对外形状：不带 correct_answer（作答前不给答案）。
 
@@ -1236,9 +1185,7 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
 
     `knowledge_point_id` 指向详情里的 `knowledge_points`，凭常识出的老题是 null。
 
-    `source_question_label` / `source_pages` 是出处（P2 §7 的三级回退）：
-    `label` → join `exam_question_id` 那行 → `source_pages` 的页码。`label` 是写时抄
-    下来的，所以重切把题目行删掉（`SET NULL`）之后引用仍然显示得出来。
+    `source_pages` 是出处：老试卷卡退化成页码（「来自第 3 页」），课件题同理。
     """
     return {
         "id": str(quiz.id),
@@ -1256,19 +1203,25 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
         "knowledge_point_id": (
             str(quiz.knowledge_point_id) if quiz.knowledge_point_id else None
         ),
-        "source_question_label": quiz.source_question_label,
         "source_pages": list(quiz.source_pages or []),
     }
 
 
-async def _knowledge_points(session, set_id) -> list[dict]:
-    """这套覆盖的知识点（提炼顺序）。派生值（出题数、正确率）不在这里算：
-    前端要的话按 `knowledge_point_id` 从题目列表数就是了，口径只留一处。"""
+async def _knowledge_points(session, set_id, notebook_id) -> list[dict]:
+    """这套覆盖的知识点（提炼顺序）与各自的**参考题**（S5）。
+
+    派生值（出题数、正确率）不在这里算：前端要的话按 `knowledge_point_id` 从题目列表
+    数就是了，口径只留一处。
+
+    `point_id` 是笔记本级知识点那一行（`notebook_knowledge_points.id`），参考题按它
+    查——套卡这一行的 `id` 是另一个 id，传错了恒 0 行且不报错。老行的 `point_id` 是
+    NULL（P1 之前），它们永远没有参考题。
+    """
     rows = (
         await session.execute(
             text(
                 """
-                SELECT id, file_id, page, chapter, point, section_idx
+                SELECT id, file_id, page, chapter, point, section_idx, point_id
                 FROM quiz_set_knowledge_points
                 WHERE set_id = :set_id
                 ORDER BY created_at, id
@@ -1277,6 +1230,13 @@ async def _knowledge_points(session, set_id) -> list[dict]:
             {"set_id": set_id},
         )
     ).mappings().all()
+
+    references = await reference_questions(
+        session,
+        notebook_id=notebook_id,
+        point_ids=[row["point_id"] for row in rows if row["point_id"]],
+    )
+
     return [
         {
             "id": str(row["id"]),
@@ -1285,6 +1245,10 @@ async def _knowledge_points(session, set_id) -> list[dict]:
             "chapter": row["chapter"],
             "point": row["point"],
             "section_idx": row["section_idx"],
+            "point_id": str(row["point_id"]) if row["point_id"] else None,
+            "reference_questions": (
+                references.get(str(row["point_id"]), []) if row["point_id"] else []
+            ),
         }
         for row in rows
     ]

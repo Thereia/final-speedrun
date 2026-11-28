@@ -78,6 +78,7 @@ import structlog
 from sqlalchemy import text
 
 from exceptions import DeadlineExceeded, UpstreamError, ValidationError
+from services.exam_reference_service import reference_questions
 from storage.database import get_session
 
 logger = structlog.get_logger()
@@ -678,8 +679,9 @@ class FilePointsService:
         Returns:
             `{"status", "truncated", "points", "batch_total", "batch_done"}`。
             没有任何记录时 `status` 是 `missing`——不是 `ok`，也不能装作 0 个点。
-            每条 point 是 `{point, chapter, page, shared}`：`shared` 表示这个概念在
-            本笔记本的**别的文件**里也有证据（施工单 §4）。
+            每条 point 是 `{point_id, point, chapter, page, shared, reference_questions}`：
+            `shared` 表示这个概念在本笔记本的**别的文件**里也有证据（施工单 §4）；
+            `reference_questions` 是「这个点以前考过什么」（S5，只读参考，不参与出题）。
         """
         empty = {
             "status": STATUS_MISSING,
@@ -710,15 +712,25 @@ class FilePointsService:
                     notebook_id=str(nid),
                 )
 
+        # 参考题：一条批量 SQL（不是逐点查）。只读，试卷切成题 + 标过之后才有值
+        async with self._session() as session:
+            references = await reference_questions(
+                session,
+                notebook_id=str(nid),
+                point_ids=[row["point_id"] for row in points],
+            )
+
         return {
             "status": status,
             "truncated": bool(state["truncated"]),
             "points": [
                 {
+                    "point_id": row["point_id"],
                     "point": row["point"],
                     "chapter": row["chapter"],
                     "page": row["page"],
                     "shared": row["shared"],
+                    "reference_questions": references.get(row["point_id"], []),
                 }
                 for row in points
             ],
