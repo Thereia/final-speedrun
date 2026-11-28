@@ -30,34 +30,25 @@ const props = defineProps<{
 const emit = defineEmits<{ confirm: [options: CreateQuizSetOptions]; cancel: [] }>()
 
 /**
-
-/**
  * 题型是「选择有什么」，不是「选择只要什么」（用户原话，§6）：勾了两种就应该两种
  * 都出现，后端按**绝对 slot** 轮转让它们交替。
  *
- * 简答置灰而不是不渲染：枚举里已经有这一项，用户看得到进度预期；Q1 不打开是因为
- * 判分链路还是文本全等（简答要模型判卷）。
+ * 简答题 Q4 起放行（以前置灰）：判卷走模型，判不出来可以重判，所以它和其他题型一样
+ * 只是一个可勾的选项。
  */
 interface TypeOption {
   value: QuizKind
   label: string
-  disabled?: boolean
-  hint?: string
 }
 
 const QUIZ_TYPES: TypeOption[] = [
   { value: 'single_choice', label: '单选题' },
   { value: 'fill_blank', label: '填空题' },
-  {
-    value: 'short_answer',
-    label: '简答题',
-    disabled: true,
-    hint: '简答题与 AI 判卷在 Q2',
-  },
+  { value: 'short_answer', label: '简答题' },
 ]
 
 /** 勾选顺序不重要，提交前按后端那份固定顺序归一（轮转序列才可复现） */
-const TYPE_ORDER: QuizKind[] = ['single_choice', 'fill_blank']
+const TYPE_ORDER: QuizKind[] = ['single_choice', 'fill_blank', 'short_answer']
 
 const DEFAULT_COUNT = 5
 
@@ -218,14 +209,12 @@ watch(
             v-for="option in QUIZ_TYPES"
             :key="option.value"
             class="quiz-generate__type"
-            :title="option.hint"
           >
             <input
               type="checkbox"
               class="quiz-generate__type-input"
               :data-type="option.value"
               :checked="hasType(option.value)"
-              :disabled="option.disabled"
               @change="toggleType(option.value, $event)"
             />
             <span class="quiz-generate__type-label">{{ option.label }}</span>
@@ -414,7 +403,7 @@ watch(
   gap: 8px;
 }
 
-/* 题型：勾选框 + 文案，简答那一项置灰（Q2 才做） */
+/* 题型：勾选框 + 文案，三种都可勾（Q4 起简答也放行） */
 .quiz-generate__type {
   display: flex;
   align-items: center;
@@ -424,10 +413,6 @@ watch(
 
 .quiz-generate__type-input {
   margin: 0;
-}
-
-.quiz-generate__type-input:disabled + .quiz-generate__type-label {
-  color: var(--color-text-faint);
 }
 
 .quiz-generate__choice {

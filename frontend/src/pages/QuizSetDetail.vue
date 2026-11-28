@@ -42,6 +42,14 @@ const accuracyText = computed(() => {
 })
 
 /**
+ * 还没判出结论的题数（spec-q4 §5）。
+ *
+ * 这些题**不进**正确率的分子分母，所以光看「正确率 2/2 = 100%」会读成「我全对了」，
+ * 而真相是另外 3 题根本没判出来。必须把这句话摆在统计旁边。
+ */
+const unjudgedCount = computed(() => quizSet.value?.stats.unjudged ?? 0)
+
+/**
  * 知识点按章节分组（§5：只列章节 + 短语，**不显示页码**）。
  *
  * 顺序就是后端给的顺序，前端不排序：这份清单是出题时的覆盖顺序，
@@ -215,6 +223,14 @@ onMounted(() => {
         </div>
       </div>
 
+      <!--
+        未判的题：只有真存在未判题才出现。它紧贴统计行，因为它说的就是那行数字的口径——
+        正确率只算已判出的题，剩下的题既不算对也不算错。
+      -->
+      <p v-if="unjudgedCount > 0" class="quiz-set-page__unjudged" data-stat="unjudged">
+        {{ unjudgedCount }} 题未判（判卷失败或还在判），正确率只按已判出的题算，这几题没算进去。
+      </p>
+
       <!-- 本套覆盖的知识点：没有就整块不渲染（老套卡没有这份数据，§6 明确不回填） -->
       <section
         v-if="knowledgePointGroups.length > 0"
@@ -262,6 +278,7 @@ onMounted(() => {
           v-for="(question, index) in quizSet.quizzes"
           :key="question.id"
           :question="question"
+          :set-id="quizSet.id"
           :index="index + 1"
           :notebook-id="quizSet.notebook_id"
           :quiz-type="quizType"
@@ -403,6 +420,19 @@ onMounted(() => {
 .quiz-set-page__stat-value {
   font-size: 22px;
   font-weight: 600;
+}
+
+/* 未判提示：紧挨统计行，橙色边框——它修正的是上面那行数字的口径，不能当脚注 */
+.quiz-set-page__unjudged {
+  margin: -6px 0 16px;
+  padding: 8px 12px;
+  border: 1px solid var(--color-border);
+  border-left: 3px solid var(--color-warning);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-warning-soft);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-aux);
+  line-height: 1.6;
 }
 
 .quiz-set-page__status {

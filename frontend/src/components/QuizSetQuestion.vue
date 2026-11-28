@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import type { QuizSetQuestion } from '../api/quiz-sets'
-import { submitQuizAnswer } from '../api/quizzes'
-import type { QuizType, SubmitAnswerResult } from '../api/quizzes'
-import { difficultyLabel } from '../lib/quiz-labels'
+import type { QuizKind, QuizSetQuestion } from '../api/quiz-sets'
+import { regradeQuizAnswer, submitQuizAnswer } from '../api/quizzes'
+import type { JudgeStatus, QuizType } from '../api/quizzes'
+import { difficultyLabel, quizKindLabel } from '../lib/quiz-labels'
 import { questionSourceText } from '../lib/exam-import'
 
 /**
@@ -15,11 +15,16 @@ import { questionSourceText } from '../lib/exam-import'
  * 上次结果的**初值来自详情带回的 `question.latest_attempt`**：不这样刷新页面就
  * 会退回答题表单（先前只在内存里，刷新即丢），库里明明有记录。之后由提交返回覆盖。
  *
+ * 作答控件按 `question.quiz_type` 分支（spec-q4 §6.1），不再按有没有选项猜：
+ * 填空与简答都是 `options = null`，猜出来两者一模一样。
+ *
  * `quizType` 由父页面按套卡的 source 推出来：合表后题目没有类型列，
  * 老 submit 接口的 `quiz_type` 参数仍要传（§4：保留兼容）。
  */
 const props = defineProps<{
   question: QuizSetQuestion
+  /** 这套卡的 id：重判端点挂在套卡下面（`/quiz-sets/{set}/quizzes/{qid}/regrade`） */
+  setId: string
   notebookId: string
   quizType: QuizType
   /** 第几题（从 1 开始），只用于显示 */
@@ -33,17 +38,43 @@ const props = defineProps<{
 
 const emit = defineEmits<{ answered: [] }>()
 
-/** 结果面板要的几个字段：提交返回与详情里的 latest_attempt 是同一批值 */
-type AnswerView = Pick<
-  SubmitAnswerResult,
-  'is_correct' | 'correct_answer' | 'user_answer' | 'attempt_number'
-> & {
+/**
+ * 结果面板要的字段：提交响应、重判响应、详情里的 latest_attempt 是同一批值，
+ * 在这里收敛成一种形状。模板只认 `judge_status`——「判卷失败」和「答错了」
+ * 是两个状态，颜色和下一步都不一样。
+ */
+type AnswerView = {
+  is_correct: boolean | null
+  judge_status: JudgeStatus
+  judge_reason: string | null
+  correct_answer: string
+  user_answer: string
+  attempt_number: number
   /** 解析：提交响应直接带，刷新后从详情的 `question.explanation` 拿 */
   explanation: string | null
 }
 
+/**
+ * 「这次判卷有没有结论」的唯一定义。
+ *
+ * 老后端没有 `judge_status`：只有明确的对/错才算判完，`is_correct` 是 NULL 一律当
+ * 没判出来。把 NULL 画成红色「答错了」等于替后端报一个不存在的错误——统计那边
+ * （`stats.unjudged`）也是把这种题既不算对也不算错。
+ */
+function judgeStatusOf(raw: {
+  is_correct?: boolean | null
+  judge_status?: JudgeStatus | null
+}): JudgeStatus {
+  if (raw.judge_status === 'done' || raw.judge_status === 'failed') {
+    return raw.judge_status
+  }
+  return typeof raw.is_correct === 'boolean' ? 'done' : 'failed'
+}
+
 const answer = ref('')
 const submitting = ref(false)
+/** 重判进行中：按钮置灰显示「判卷中…」，防连点（后端 409 会拦，但别主动撞上去） */
+const regrading = ref(false)
 const error = ref<string | null>(null)
 /**
  * 只在挂载时读一次 latest_attempt：题目对象在父页面静默刷新时会换新实例，
@@ -52,7 +83,12 @@ const error = ref<string | null>(null)
 const result = ref<AnswerView | null>(
   props.question.latest_attempt
     ? {
-        ...props.question.latest_attempt,
+        is_correct: props.question.latest_attempt.is_correct,
+        judge_status: judgeStatusOf(props.question.latest_attempt),
+        judge_reason: props.question.latest_attempt.judge_reason ?? null,
+        correct_answer: props.question.latest_attempt.correct_answer,
+        user_answer: props.question.latest_attempt.user_answer,
+        attempt_number: props.question.latest_attempt.attempt_number,
         // 刷新后解析不在 latest_attempt 里（那是答题记录），在题目自己身上
         explanation: props.question.explanation ?? null,
       }
@@ -62,11 +98,48 @@ const result = ref<AnswerView | null>(
 /** 开始作答时刻：后端要 time_spent_seconds，只能在前端按时间差算 */
 let startedAt = Date.now()
 
-/** 选项可能是 null（填空题）：收敛成空数组，模板里永远能 v-for */
+/** 选项可能是 null（填空 / 简答题）：收敛成空数组，模板里永远能 v-for */
 const options = computed(() => props.question.options ?? [])
 /** 出处那一行（三级回退，判定在 lib/exam-import.ts）；没有就什么都不显示 */
 const sourceText = computed(() => questionSourceText(props.question))
-const isChoice = computed(() => options.value.length > 0)
+
+/**
+ * 用哪种作答控件，只看 `quiz_type`。两处兜底都在这一处边界上做完：
+ *
+ * - 后端没给题型（老后端）或给了没见过的值 → 退回旧推断「有选项 = 选择题」，
+ *   一个坏字段不至于让整页题目都没法做（见 toQuestion）；
+ * - 声明成选择题却没有选项 → 同样退回填空：给一个点不动的空表单比猜错更糟。
+ */
+const kind = computed<QuizKind>(() => {
+  const declared = props.question.quiz_type
+  if (declared === 'short_answer' || declared === 'fill_blank') {
+    return declared
+  }
+  return options.value.length > 0 ? 'single_choice' : 'fill_blank'
+})
+
+/** 简答题提交即判卷（同步调模型，最长 10s）：按钮文案把这一步说清楚 */
+const submitText = computed(() => {
+  if (submitting.value) {
+    return '提交中…'
+  }
+  return kind.value === 'short_answer' ? '提交并判卷' : '提交答案'
+})
+
+/** 结果面板的结论行：三态。灰色「判卷失败」既不是对也不是错 */
+const verdict = computed<{ text: string; tone: 'right' | 'wrong' | 'pending' } | null>(() => {
+  const view = result.value
+  if (!view) {
+    return null
+  }
+  if (view.judge_status === 'failed') {
+    return { text: '判卷失败', tone: 'pending' }
+  }
+  return view.is_correct
+    ? { text: '✓ 答对了', tone: 'right' }
+    : { text: '✗ 答错了', tone: 'wrong' }
+})
+
 const canSubmit = computed(() => !submitting.value && answer.value.trim().length > 0)
 
 function messageOf(err: unknown, fallback: string): string {
@@ -87,6 +160,8 @@ async function submit(): Promise<void> {
     })
     result.value = {
       is_correct: submitted.is_correct,
+      judge_status: judgeStatusOf(submitted),
+      judge_reason: submitted.judge_reason ?? null,
       correct_answer: submitted.correct_answer,
       user_answer: submitted.user_answer,
       attempt_number: submitted.attempt_number,
@@ -98,6 +173,36 @@ async function submit(): Promise<void> {
     error.value = messageOf(err, '提交答案失败，请重试')
   } finally {
     submitting.value = false
+  }
+}
+
+/**
+ * 重判（spec-q4 §4.4）：判卷失败的那题再调一次模型，结果直接盖回面板。
+ *
+ * 409 = 已判完或正在判卷：那句话必须原样给用户看，静默吞掉会让人以为按钮没反应。
+ */
+async function regrade(): Promise<void> {
+  if (regrading.value || !result.value) {
+    return
+  }
+  regrading.value = true
+  error.value = null
+  try {
+    const updated = await regradeQuizAnswer(props.setId, props.question.id)
+    if (result.value) {
+      result.value = {
+        ...result.value,
+        is_correct: updated.is_correct,
+        judge_status: judgeStatusOf(updated),
+        judge_reason: updated.judge_reason ?? null,
+      }
+    }
+    // 判出结论后「未判」的题数与正确率都变了：让页面重新拉一次详情
+    emit('answered')
+  } catch (err) {
+    error.value = messageOf(err, '重判失败，请重试')
+  } finally {
+    regrading.value = false
   }
 }
 
@@ -118,7 +223,7 @@ function retry(): void {
       <span v-if="question.difficulty" class="quiz-set-question__tag">{{
         difficultyLabel(question.difficulty)
       }}</span>
-      <span class="quiz-set-question__tag">{{ isChoice ? '选择题' : '填空题' }}</span>
+      <span class="quiz-set-question__tag" data-quiz-type>{{ quizKindLabel(kind) }}</span>
       <!-- 这一题考的是哪个知识点：小字，缺了就不显示（老套卡没有） -->
       <span v-if="props.knowledgePoint" class="quiz-set-question__kp">
         {{ props.knowledgePoint }}
@@ -130,7 +235,7 @@ function retry(): void {
     <p class="quiz-set-question__text">{{ question.question }}</p>
 
     <div v-if="!result" class="quiz-set-question__form">
-      <template v-if="isChoice">
+      <template v-if="kind === 'single_choice'">
         <button
           v-for="option in options"
           :key="option"
@@ -143,16 +248,24 @@ function retry(): void {
           {{ option }}
         </button>
       </template>
+      <!-- 填空是单行：答案是一个词/短语，给个多行框只会让人以为要多写 -->
+      <input
+        v-else-if="kind === 'fill_blank'"
+        v-model="answer"
+        type="text"
+        class="quiz-set-question__input"
+        placeholder="写下你的答案"
+        aria-label="你的答案"
+      />
+      <!-- 简答：4 行（多数要点式答案刚好写开），提交即判卷 -->
       <textarea
         v-else
         v-model="answer"
         class="quiz-set-question__input"
-        rows="3"
-        placeholder="写下你的答案"
+        rows="4"
+        placeholder="写下你的答案，提交后由 AI 判卷"
         aria-label="你的答案"
       />
-
-      <p v-if="error" class="quiz-set-question__error" role="alert">{{ error }}</p>
 
       <button
         type="button"
@@ -160,21 +273,31 @@ function retry(): void {
         :disabled="!canSubmit"
         @click="submit"
       >
-        {{ submitting ? '提交中…' : '提交答案' }}
+        {{ submitText }}
       </button>
     </div>
 
     <div v-else class="quiz-set-question__result">
       <p
         class="quiz-set-question__verdict"
-        :class="
-          result.is_correct
-            ? 'quiz-set-question__verdict--right'
-            : 'quiz-set-question__verdict--wrong'
-        "
+        :class="`quiz-set-question__verdict--${verdict?.tone}`"
       >
-        {{ result.is_correct ? '✓ 答对了' : '✗ 答错了' }}
+        {{ verdict?.text }}
       </p>
+      <!-- 判卷理由原样显示：部分正确时它带「命中 2/3 条要点，缺：…」，改写就是抹掉信息 -->
+      <p v-if="result.judge_reason" class="quiz-set-question__reason">
+        {{ result.judge_reason }}
+      </p>
+      <!-- 没判出来才给重判：已判完的行后端会 409，摆个按钮只会让人白点一次 -->
+      <button
+        v-if="result.judge_status === 'failed'"
+        type="button"
+        class="quiz-set-question__regrade"
+        :disabled="regrading"
+        @click="regrade"
+      >
+        {{ regrading ? '判卷中…' : '重判' }}
+      </button>
       <dl class="quiz-set-question__facts">
         <dt>标准答案</dt>
         <dd class="quiz-set-question__correct">{{ result.correct_answer }}</dd>
@@ -190,6 +313,9 @@ function retry(): void {
       </dl>
       <button type="button" class="quiz-set-question__again" @click="retry">再答一次</button>
     </div>
+
+    <!-- 报错挂在表单与结果面板之外：提交失败与重判失败共用这一行 -->
+    <p v-if="error" class="quiz-set-question__error" role="alert">{{ error }}</p>
   </article>
 </template>
 
@@ -287,7 +413,7 @@ function retry(): void {
 }
 
 .quiz-set-question__error {
-  margin: 0;
+  margin: 8px 0 0;
   color: var(--color-danger);
   font-size: var(--font-size-aux);
 }
@@ -325,6 +451,40 @@ function retry(): void {
 
 .quiz-set-question__verdict--wrong {
   color: var(--color-danger);
+}
+
+/* 判卷失败：不是对也不是错，用灰的。红色会让人以为「我答错了」 */
+.quiz-set-question__verdict--pending {
+  color: var(--color-text-muted);
+}
+
+/* 判卷理由（部分正确时是「命中 2/3 条要点，缺：…」）：原文照排 */
+.quiz-set-question__reason {
+  margin: 0 0 10px;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-aux);
+  line-height: 1.6;
+  white-space: pre-wrap;
+}
+
+.quiz-set-question__regrade {
+  margin-bottom: 12px;
+  padding: 6px 14px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
+  background-color: transparent;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-ui);
+}
+
+.quiz-set-question__regrade:hover:not(:disabled) {
+  border-color: var(--color-accent);
+  color: var(--color-text);
+}
+
+.quiz-set-question__regrade:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 
 .quiz-set-question__facts {
@@ -365,6 +525,7 @@ function retry(): void {
 @media (pointer: coarse) {
   .quiz-set-question__option,
   .quiz-set-question__submit,
+  .quiz-set-question__regrade,
   .quiz-set-question__again {
     min-height: 44px;
   }

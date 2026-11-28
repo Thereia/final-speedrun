@@ -160,6 +160,41 @@ describe('生成表单：资料多选', () => {
   })
 })
 
+describe('生成表单：题型', () => {
+  it('简答题已放开：勾得上，勾了就会发给后端', async () => {
+    const wrapper = mountDialog(MATERIALS)
+    await flushPromises()
+
+    const shortAnswer = el<HTMLInputElement>('.quiz-generate__type-input[data-type="short_answer"]')
+    // Q4 之前这一项是置灰的（判卷链路还没模型判卷）
+    expect(shortAnswer.disabled).toBe(false)
+    expect(shortAnswer.checked).toBe(false)
+    expect(shortAnswer.closest('label')?.getAttribute('title')).toBeNull()
+
+    shortAnswer.click()
+    await flushPromises()
+
+    // 提交时按后端固定顺序归一：选择 / 填空 / 简答
+    expect((await confirm(wrapper)).quizTypes).toEqual([
+      'single_choice',
+      'fill_blank',
+      'short_answer',
+    ])
+  })
+
+  it('三种题型都能单独勾：只勾简答时只发简答', async () => {
+    const wrapper = mountDialog(MATERIALS)
+    await flushPromises()
+
+    el<HTMLInputElement>('.quiz-generate__type-input[data-type="single_choice"]').click()
+    el<HTMLInputElement>('.quiz-generate__type-input[data-type="fill_blank"]').click()
+    el<HTMLInputElement>('.quiz-generate__type-input[data-type="short_answer"]').click()
+    await flushPromises()
+
+    expect((await confirm(wrapper)).quizTypes).toEqual(['short_answer'])
+  })
+})
+
 describe('生成表单：方向', () => {
   it('填了就进 topic（去首尾空格）', async () => {
     const wrapper = mountDialog(MATERIALS)

@@ -1,11 +1,11 @@
 import http from './index'
 import type { ReferenceQuestion } from './files'
-import type { QuizDifficulty, QuizType } from './quizzes'
+import type { JudgeStatus, QuizDifficulty, QuizType } from './quizzes'
 
 /**
  * 这套**允许哪些**题型。与 `QuizType`（老 submit 的 `material_quiz` 兼容参数）是
  * 两件事，别混：那个说的是「题从哪来」，这个说的是「出成什么样」。
- * `short_answer` 留在枚举里但 Q1 不启用（后端 400，Q2 才做）。
+ * Q4 起三种全放行（`short_answer` 走模型判卷）。
  */
 export type QuizKind = 'single_choice' | 'fill_blank' | 'short_answer'
 
@@ -73,7 +73,18 @@ export interface QuizSetAttempt {
   user_answer: string
   /** 标准答案：提交接口答完就返回它，所以已作答的题不再藏 */
   correct_answer: string
-  is_correct: boolean
+  /** 判定结果：`null` = 这份作答还没有结论（判卷失败，见 judge_status） */
+  is_correct: boolean | null
+  /**
+   * 判卷状态（Q4）。
+   *
+   * 详情接口没承诺带它，所以这里可选：缺了按「有没有明确的对错」推导（见组件里
+   * 的 judgeStatusOf）。带上它才能区分「答错」与「没判出来」——两者的 `is_correct`
+   * 都是假值，界面颜色却相反（红 vs 灰）。
+   */
+  judge_status?: JudgeStatus | null
+  /** 判卷理由（部分正确时带「部分正确：命中 2/3 条要点，缺：…」） */
+  judge_reason?: string | null
   /** 第几次答这题（同题重做会累加） */
   attempt_number: number
   created_at: string
@@ -85,6 +96,16 @@ export interface QuizSetQuestion {
   question: string
   difficulty: QuizDifficulty | null
   options: string[] | null
+  /**
+   * 这道题的**实际题型**（`quizzes.quiz_type`，Q4 起落列）。
+   *
+   * 界面按它渲染作答控件。以前靠 `options.length > 0` 猜，但填空和简答都是
+   * `options IS NULL`，猜不出来（spec-q4 §0.1）。
+   *
+   * `null` = 后端没给或给了没见过的值：此时退回旧的「有选项 = 选择题」推断，
+   * 一个坏字段不该让整页空白（见 toQuestion）。
+   */
+  quiz_type: QuizKind | null
   /**
    * 这道题在套卡里的**绝对位置**（后端 `quizzes.slot`，0 起）。
    *
@@ -113,7 +134,7 @@ export interface QuizSetQuestion {
   source_pages?: (number | null)[]
 }
 
-/** 按套统计：详情页顶部三格（题数 / 已做 / 正确率） */
+/** 按套统计：详情页顶部三格数字（题数 / 已做 / 正确率）+ 一行未判提示 */
 export interface QuizSetStats {
   /** 这套一共几道题 */
   total: number
@@ -123,6 +144,13 @@ export interface QuizSetStats {
   correct: number
   /** 0–1；没做过时是 0，不返回 NaN */
   accuracy: number
+  /**
+   * 最后一条作答还没判出结论的题数（提交判卷失败或仍在判）。
+   *
+   * 这些题**不进**正确率的分子分母（spec-q4 §5）：不把它们说出来，
+   * 「答了 5 题、3 题判卷失败」会显示成「正确率 2/2 = 100%」，用户读成「全对」。
+   */
+  unjudged: number
 }
 
 /**
@@ -176,6 +204,7 @@ export interface CreateQuizSetOptions {
 }
 
 const SOURCES: readonly QuizSetSource[] = ['material', 'past_exam']
+const KINDS: readonly QuizKind[] = ['single_choice', 'fill_blank', 'short_answer']
 const STATUSES: readonly QuizSetStatus[] = [
   'pending',
   'running',
@@ -232,6 +261,9 @@ function toQuizSet(raw: Partial<QuizSet> & { id: string }): QuizSet {
 /**
  * 作答记录是外部数据（库里的历史行）：形状不对就当没答过。
  * 退回答题表单比拿半个对象渲染出「第 undefined 次」要好。
+ *
+ * `is_correct` 保留 `null`：简答题判卷失败时库里就是 NULL，把它收敛成 false 会让
+ * 界面画一个红色的「答错了」，而真相是「还没判出来」。
  */
 function toAttempt(raw: unknown): QuizSetAttempt | null {
   if (!raw || typeof raw !== 'object') {
@@ -241,7 +273,13 @@ function toAttempt(raw: unknown): QuizSetAttempt | null {
   return {
     user_answer: typeof value.user_answer === 'string' ? value.user_answer : '',
     correct_answer: typeof value.correct_answer === 'string' ? value.correct_answer : '',
-    is_correct: value.is_correct === true,
+    is_correct: typeof value.is_correct === 'boolean' ? value.is_correct : null,
+    judge_status:
+      value.judge_status === 'done' || value.judge_status === 'failed' ? value.judge_status : null,
+    judge_reason:
+      typeof value.judge_reason === 'string' && value.judge_reason.trim()
+        ? value.judge_reason
+        : null,
     attempt_number: toCount(value.attempt_number),
     created_at: typeof value.created_at === 'string' ? value.created_at : '',
   }
@@ -253,6 +291,9 @@ function toQuestion(raw: Partial<QuizSetQuestion> & { id: string }): QuizSetQues
     question: raw.question ?? '',
     difficulty: raw.difficulty ?? null,
     options: Array.isArray(raw.options) && raw.options.length > 0 ? raw.options : null,
+    // 题型是外部数据的枚举：没见过的值收敛成 null（组件据此退回「有选项 = 选择题」），
+    // 但不抛错——一个坏字段不该让整页题目都渲染不出来
+    quiz_type: KINDS.includes(raw.quiz_type as QuizKind) ? (raw.quiz_type as QuizKind) : null,
     // 位置是取证字段，不是展示字段：只做「是不是整数」这一层解析，
     // null / 缺字段都按 null（老行没有位置，编个 0 会让轮转看起来对得上）
     slot:
@@ -352,6 +393,10 @@ export function toReferenceQuestions(raw: unknown): ReferenceQuestion[] {
  *
  * 缺任何一项都说明契约破了，直接抛错——详情页的加载失败分支会显示原因与重试入口，
  * 不会静默显示「0 题 / 0.0%」这种假数字。
+ *
+ * `unjudged` 是 Q4 新加的第五项，**在这条规则之外**：老后端没有它，缺了就按 0
+ * （=「没有未判的题」，与老口径一致）。为它抛错会让整套卡在老后端上打不开，
+ * 而它只影响一行提示的显示。
  */
 function toStats(raw: Record<string, unknown> | undefined): QuizSetStats {
   const total = Number(raw?.total)
@@ -362,7 +407,13 @@ function toStats(raw: Record<string, unknown> | undefined): QuizSetStats {
     throw new Error('试题集详情缺少 stats 字段（后端契约已破）')
   }
   // 百分数只在这里夹一次，页面拿到的一定是 0–1
-  return { total, attempted, correct, accuracy: Math.min(1, Math.max(0, accuracy)) }
+  return {
+    total,
+    attempted,
+    correct,
+    accuracy: Math.min(1, Math.max(0, accuracy)),
+    unjudged: toCount(raw?.unjudged),
+  }
 }
 
 /** GET /quiz-sets?notebook_id= —— 产物区唯一数据源（后端按创建时间倒序） */

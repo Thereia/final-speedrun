@@ -172,7 +172,64 @@ describe('GET /quiz-sets/{id}', () => {
     expect(detail.quizzes).toHaveLength(2)
     expect(detail.quizzes[0]?.options).toEqual(['a', 'b'])
     expect(detail.quizzes[1]?.options).toBeNull()
-    expect(detail.stats).toEqual({ total: 2, attempted: 2, correct: 1, accuracy: 0.4 })
+    // unjudged 是 Q4 加的第五项：后端没给时按 0（老后端照样能打开这套卡）
+    expect(detail.stats).toEqual({
+      total: 2,
+      attempted: 2,
+      correct: 1,
+      accuracy: 0.4,
+      unjudged: 0,
+    })
+  })
+
+  it('stats.unjudged 读得出来；脏数据一律按 0，不让一行提示把整页打红', async () => {
+    http.get.mockResolvedValueOnce({
+      data: {
+        ...RAW_SET,
+        quizzes: [],
+        stats: { total: 5, attempted: 5, correct: 2, accuracy: 1, unjudged: 3 },
+      },
+    })
+    expect((await getQuizSet('set-1')).stats.unjudged).toBe(3)
+
+    // 负数 / 字符串 / 完全缺失：都是 0（「没有未判的题」），不是 NaN
+    for (const unjudged of [-2, 'oops', null, undefined]) {
+      http.get.mockResolvedValueOnce({
+        data: {
+          ...RAW_SET,
+          quizzes: [],
+          stats: { total: 1, attempted: 0, correct: 0, accuracy: 0, unjudged },
+        },
+      })
+      expect((await getQuizSet('set-1')).stats.unjudged).toBe(0)
+    }
+  })
+
+  it('每题的 quiz_type 原样透传，认不出的值收敛成 null（不抛错）', async () => {
+    http.get.mockResolvedValue({
+      data: {
+        ...RAW_SET,
+        quizzes: [
+          { id: 'q-1', question: '题干一', quiz_type: 'single_choice', options: ['a', 'b'] },
+          { id: 'q-2', question: '题干二', quiz_type: 'fill_blank', options: null },
+          { id: 'q-3', question: '题干三', quiz_type: 'short_answer', options: null },
+          // 后端没给 / 给了没见过的值：收敛成 null，界面退回旧推断
+          { id: 'q-4', question: '题干四', options: ['a', 'b'] },
+          { id: 'q-5', question: '题干五', quiz_type: 'essay', options: null },
+        ],
+        stats: { total: 5, attempted: 0, correct: 0, accuracy: 0, unjudged: 0 },
+      },
+    })
+
+    const detail = await getQuizSet('set-1')
+
+    expect(detail.quizzes.map((quiz) => quiz.quiz_type)).toEqual([
+      'single_choice',
+      'fill_blank',
+      'short_answer',
+      null,
+      null,
+    ])
   })
 
   it('每题带 latest_attempt：答过的读出来，没答过/脏数据都是 null', async () => {
@@ -207,6 +264,9 @@ describe('GET /quiz-sets/{id}', () => {
       user_answer: 'a',
       correct_answer: 'a',
       is_correct: true,
+      // Q4 的判卷字段：详情接口未必带它们，缺了就是 null（界面按 is_correct 推）
+      judge_status: null,
+      judge_reason: null,
       attempt_number: 2,
       created_at: '2026-11-25T14:05:00Z',
     })

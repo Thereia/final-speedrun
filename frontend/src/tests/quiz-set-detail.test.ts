@@ -8,7 +8,10 @@ const quizSetsApi = vi.hoisted(() => ({
   getQuizSet: vi.fn(),
   renameQuizSet: vi.fn(),
 }))
-const quizzesApi = vi.hoisted(() => ({ submitQuizAnswer: vi.fn() }))
+const quizzesApi = vi.hoisted(() => ({
+  submitQuizAnswer: vi.fn(),
+  regradeQuizAnswer: vi.fn(),
+}))
 
 vi.mock('../api/quiz-sets', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../api/quiz-sets')>()),
@@ -21,7 +24,11 @@ vi.mock('../api/quizzes', async (importOriginal) => ({
 
 import QuizSetDetail from '../pages/QuizSetDetail.vue'
 import { routes } from '../router'
-import type { QuizSetAttempt, QuizSetDetail as QuizSetDetailData } from '../api/quiz-sets'
+import type {
+  QuizSetAttempt,
+  QuizSetDetail as QuizSetDetailData,
+  QuizSetQuestion as QuizSetQuestionModel,
+} from '../api/quiz-sets'
 
 function detail(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
   return {
@@ -43,6 +50,7 @@ function detail(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
     quizzes: [
       {
         id: 'q-choice',
+        quiz_type: 'single_choice',
         question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
         difficulty: 'medium',
         options: ['向前看符集合不同', '状态数不同'],
@@ -51,6 +59,7 @@ function detail(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
       },
       {
         id: 'q-fill',
+        quiz_type: 'fill_blank',
         question: '写出消除左递归的通用形式',
         difficulty: 'hard',
         options: null,
@@ -58,8 +67,8 @@ function detail(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
         knowledge_point_id: null,
       },
     ],
-    // 已做 1 道、那道答对：正确率就是 1.0（1/1）
-    stats: { total: 2, attempted: 1, correct: 1, accuracy: 1 },
+    // 已做 1 道、那道答对：正确率就是 1.0（1/1）；没有未判的题
+    stats: { total: 2, attempted: 1, correct: 1, accuracy: 1, unjudged: 0 },
     // 知识点是增强字段：默认这份详情没有它（老套卡），要它的用例自己传
     knowledge_points: [],
     // Q2：卡片按它查「这份资料的知识点有没有在整理」，夹具给空数组
@@ -103,6 +112,8 @@ function el<T extends Element>(selector: string): T {
 beforeEach(() => {
   vi.clearAllMocks()
   quizSetsApi.getQuizSet.mockResolvedValue(detail())
+  // clearAllMocks 不清返回值：重判的桩每个用例自己给，别让上一个用例的结论漏进来
+  quizzesApi.regradeQuizAnswer.mockReset()
 })
 
 afterEach(() => {
@@ -195,6 +206,7 @@ describe('试题集页：逐题作答', () => {
         quizzes: [
           {
             id: 'q-choice',
+            quiz_type: 'single_choice',
             question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
             difficulty: null,
             options: ['向前看符集合不同', '状态数不同'],
@@ -329,6 +341,7 @@ describe('试题集页：刷新后仍是已答状态', () => {
         quizzes: [
           {
             id: 'q-choice',
+            quiz_type: 'single_choice',
             question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
             difficulty: 'medium',
             options: ['向前看符集合不同', '状态数不同'],
@@ -337,6 +350,7 @@ describe('试题集页：刷新后仍是已答状态', () => {
           },
           {
             id: 'q-fill',
+            quiz_type: 'fill_blank',
             question: '写出消除左递归的通用形式',
             difficulty: 'hard',
             options: null,
@@ -370,6 +384,7 @@ describe('试题集页：刷新后仍是已答状态', () => {
         quizzes: [
           {
             id: 'q-choice',
+            quiz_type: 'single_choice',
             question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
             difficulty: 'medium',
             options: ['向前看符集合不同', '状态数不同'],
@@ -427,6 +442,7 @@ describe('试题集页：本套覆盖的知识点', () => {
         quizzes: [
           {
             id: 'q-choice',
+            quiz_type: 'single_choice',
             question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
             difficulty: 'medium',
             options: ['向前看符集合不同', '状态数不同'],
@@ -435,6 +451,7 @@ describe('试题集页：本套覆盖的知识点', () => {
           },
           {
             id: 'q-fill',
+            quiz_type: 'fill_blank',
             question: '写出消除左递归的通用形式',
             difficulty: 'hard',
             options: null,
@@ -496,6 +513,7 @@ describe('试题集页：本套覆盖的知识点', () => {
         quizzes: [
           {
             id: 'q-choice',
+            quiz_type: 'single_choice',
             question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
             difficulty: 'medium',
             options: ['向前看符集合不同', '状态数不同'],
@@ -504,6 +522,7 @@ describe('试题集页：本套覆盖的知识点', () => {
           },
           {
             id: 'q-fill',
+            quiz_type: 'fill_blank',
             question: '写出消除左递归的通用形式',
             difficulty: 'hard',
             options: null,
@@ -538,6 +557,7 @@ describe('试题集页：本套覆盖的知识点', () => {
         quizzes: [
           {
             id: 'q-choice',
+            quiz_type: 'single_choice',
             question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
             difficulty: 'medium',
             options: ['向前看符集合不同', '状态数不同'],
@@ -581,5 +601,321 @@ describe('试题集页：没生成完的状态', () => {
 
     expect(wrapper.get('.quiz-set-page__status').text()).toContain('JSON 被 max_tokens 截断')
     expect(wrapper.findAll('.quiz-set-question')).toHaveLength(0)
+  })
+})
+
+/**
+ * Q4（`docs/spec-q4-short-answer.md` §6.1）：作答控件按 `quiz_type` 分支。
+ *
+ * 关键是填空与简答：两者的 `options` 都是 `null`，靠「有没有选项」永远分不出来
+ * （这正是 Q4 给 quizzes 加一列 `quiz_type` 的原因）。所以这组用例同时钉住控件与
+ * 题头标签，写死 `options: null`。
+ */
+function shortQuestion(patch: Partial<QuizSetQuestionModel> = {}): QuizSetQuestionModel {
+  return {
+    id: 'q-short',
+    quiz_type: 'short_answer',
+    question: '消除左递归的两条通用做法，各写一句。',
+    difficulty: null,
+    options: null,
+    latest_attempt: null,
+    knowledge_point_id: null,
+    ...patch,
+  }
+}
+
+/** 只放一道简答题的套卡：结果面板的用例都从它开始 */
+function shortOnly(patch: Partial<QuizSetDetailData> = {}): QuizSetDetailData {
+  return detail({
+    requested_count: 1,
+    generated_count: 1,
+    quizzes: [shortQuestion()],
+    stats: { total: 1, attempted: 0, correct: 0, accuracy: 0, unjudged: 0 },
+    ...patch,
+  })
+}
+
+describe('Q4：quiz_type 决定作答控件', () => {
+  it('选择 → 选项按钮，填空 → 单行 input，简答 → 4 行 textarea + 「提交并判卷」', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({
+        requested_count: 3,
+        generated_count: 3,
+        quizzes: [
+          {
+            id: 'q-choice',
+            quiz_type: 'single_choice',
+            question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+            difficulty: null,
+            options: ['向前看符集合不同', '状态数不同'],
+            latest_attempt: null,
+            knowledge_point_id: null,
+          },
+          // 填空与简答的 options 完全一样（都是 null）：题型只能来自 quiz_type
+          shortQuestion({
+            id: 'q-fill',
+            quiz_type: 'fill_blank',
+            question: '写出消除左递归的通用形式',
+          }),
+          shortQuestion(),
+        ],
+        stats: { total: 3, attempted: 0, correct: 0, accuracy: 0, unjudged: 0 },
+      }),
+    )
+    const wrapper = await mountPage()
+
+    const [choice, fill, short] = wrapper.findAll('.quiz-set-question')
+
+    // 选择题：选项按钮，没有输入控件
+    expect(choice!.findAll('.quiz-set-question__option')).toHaveLength(2)
+    expect(choice!.find('.quiz-set-question__input').exists()).toBe(false)
+    expect(choice!.get('[data-quiz-type]').text()).toBe('选择题')
+    expect(choice!.get('.quiz-set-question__submit').text()).toBe('提交答案')
+
+    // 填空题：单行 input
+    const fillInput = fill!.get('.quiz-set-question__input')
+    expect(fillInput.element.tagName).toBe('INPUT')
+    expect(fill!.get('[data-quiz-type]').text()).toBe('填空题')
+    expect(fill!.findAll('.quiz-set-question__option')).toHaveLength(0)
+
+    // 简答题：4 行 textarea，按钮文案说清「提交就会判卷」
+    const shortInput = short!.get('.quiz-set-question__input')
+    expect(shortInput.element.tagName).toBe('TEXTAREA')
+    expect((shortInput.element as HTMLTextAreaElement).rows).toBe(4)
+    expect(short!.get('[data-quiz-type]').text()).toBe('简答题')
+    expect(short!.get('.quiz-set-question__submit').text()).toBe('提交并判卷')
+  })
+
+  it('后端没给 quiz_type 时退回旧推断（有选项 = 选择题），页面不白', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({
+        quizzes: [
+          {
+            id: 'q-choice',
+            quiz_type: null,
+            question: 'LR(1) 与 SLR(1) 的核心区别是什么？',
+            difficulty: null,
+            options: ['向前看符集合不同', '状态数不同'],
+            latest_attempt: null,
+            knowledge_point_id: null,
+          },
+          shortQuestion({ id: 'q-fill', quiz_type: null }),
+        ],
+        stats: { total: 2, attempted: 0, correct: 0, accuracy: 0, unjudged: 0 },
+      }),
+    )
+    const wrapper = await mountPage()
+
+    const [choice, fill] = wrapper.findAll('.quiz-set-question')
+    expect(choice!.findAll('.quiz-set-question__option')).toHaveLength(2)
+    expect(choice!.get('[data-quiz-type]').text()).toBe('选择题')
+    expect(fill!.get('.quiz-set-question__input').element.tagName).toBe('INPUT')
+  })
+})
+
+describe('Q4：判卷结果', () => {
+  it('判卷失败：灰色「判卷失败」+「重判」，不冒充「答错了」', async () => {
+    quizzesApi.submitQuizAnswer.mockResolvedValue({
+      is_correct: null,
+      judge_status: 'failed',
+      judge_reason: '判卷失败，可点重判',
+      correct_answer: '提取公共左因子；代入法消除间接左递归',
+      user_answer: '提取公共左因子',
+      attempt_number: 1,
+      quiz: {
+        id: 'q-short',
+        type: 'material_quiz',
+        question: '消除左递归的两条通用做法，各写一句。',
+        difficulty: null,
+        options: null,
+      },
+    })
+    quizSetsApi.getQuizSet.mockResolvedValue(shortOnly())
+    const wrapper = await mountPage()
+
+    const question = wrapper.findAll('.quiz-set-question')[0]!
+    await question.get('.quiz-set-question__input').setValue('提取公共左因子')
+    await question.get('.quiz-set-question__submit').trigger('click')
+    await flushPromises()
+
+    const verdict = question.get('.quiz-set-question__verdict')
+    expect(verdict.text()).toBe('判卷失败')
+    expect(verdict.classes()).toContain('quiz-set-question__verdict--pending')
+    expect(question.text()).not.toContain('答对了')
+    expect(question.text()).not.toContain('答错了')
+    expect(question.get('.quiz-set-question__regrade').text()).toBe('重判')
+    // 判卷理由照样给用户看（后端在那句话里说「可点重判」）
+    expect(question.get('.quiz-set-question__reason').text()).toBe('判卷失败，可点重判')
+    // 标准答案仍然显示：已经答过，藏起来没有意义
+    expect(question.get('.quiz-set-question__facts').text()).toContain('代入法消除间接左递归')
+  })
+
+  it('刷新后（latest_attempt 没有结论）也是「判卷失败」，不是红色的「答错了」', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      shortOnly({
+        quizzes: [
+          shortQuestion({
+            latest_attempt: attempt({
+              user_answer: '不知道',
+              correct_answer: '提取公共左因子；代入法消除间接左递归',
+              is_correct: null,
+              attempt_number: 1,
+            }),
+          }),
+        ],
+        stats: { total: 1, attempted: 1, correct: 0, accuracy: 0, unjudged: 1 },
+      }),
+    )
+    const wrapper = await mountPage()
+
+    const verdict = wrapper.get('.quiz-set-question__verdict')
+    expect(verdict.text()).toBe('判卷失败')
+    expect(wrapper.find('.quiz-set-question__regrade').exists()).toBe(true)
+  })
+
+  it('重判成功：面板换成新结论，「重判」按钮消失，并让页面刷新统计', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      shortOnly({
+        quizzes: [
+          shortQuestion({
+            latest_attempt: attempt({
+              user_answer: '提取公共左因子；代入法',
+              correct_answer: '提取公共左因子；代入法消除间接左递归',
+              is_correct: null,
+              attempt_number: 1,
+            }),
+          }),
+        ],
+        stats: { total: 1, attempted: 1, correct: 0, accuracy: 0, unjudged: 1 },
+      }),
+    )
+    quizzesApi.regradeQuizAnswer.mockResolvedValue({
+      is_correct: true,
+      judge_status: 'done',
+      judge_reason: '命中全部要点',
+    })
+    const wrapper = await mountPage()
+
+    const question = wrapper.findAll('.quiz-set-question')[0]!
+    expect(question.get('.quiz-set-question__verdict').text()).toBe('判卷失败')
+
+    await question.get('.quiz-set-question__regrade').trigger('click')
+    await flushPromises()
+
+    expect(quizzesApi.regradeQuizAnswer).toHaveBeenCalledWith('set-1', 'q-short')
+    expect(question.get('.quiz-set-question__verdict').text()).toBe('✓ 答对了')
+    expect(question.get('.quiz-set-question__reason').text()).toBe('命中全部要点')
+    expect(question.find('.quiz-set-question__regrade').exists()).toBe(false)
+    // 判出结论后「未判」的题数变了：重新拉一次详情
+    expect(quizSetsApi.getQuizSet).toHaveBeenCalledTimes(2)
+  })
+
+  it('重判进行中：按钮置灰显示「判卷中…」，连点也不会发第二次请求', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      shortOnly({
+        quizzes: [shortQuestion({ latest_attempt: attempt({ is_correct: null }) })],
+      }),
+    )
+    let finishRegrade: (value: unknown) => void = () => {}
+    quizzesApi.regradeQuizAnswer.mockReturnValue(
+      new Promise((resolve) => {
+        finishRegrade = resolve
+      }),
+    )
+    const wrapper = await mountPage()
+
+    const question = wrapper.findAll('.quiz-set-question')[0]!
+    const button = question.get('.quiz-set-question__regrade')
+    await button.trigger('click')
+
+    expect(button.text()).toBe('判卷中…')
+    expect(button.attributes('disabled')).toBeDefined()
+    await button.trigger('click')
+    expect(quizzesApi.regradeQuizAnswer).toHaveBeenCalledTimes(1)
+
+    finishRegrade({ is_correct: true, judge_status: 'done', judge_reason: null })
+    await flushPromises()
+    expect(question.get('.quiz-set-question__verdict').text()).toBe('✓ 答对了')
+  })
+
+  it('重判 409（已判完或正在判）：错误原样显示，面板保持「判卷失败」', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      shortOnly({
+        quizzes: [shortQuestion({ latest_attempt: attempt({ is_correct: null }) })],
+      }),
+    )
+    // http 层把 409 的 detail 包成 Error.message
+    quizzesApi.regradeQuizAnswer.mockRejectedValue(new Error('这道题已经判完了，无需重判'))
+    const wrapper = await mountPage()
+
+    const question = wrapper.findAll('.quiz-set-question')[0]!
+    await question.get('.quiz-set-question__regrade').trigger('click')
+    await flushPromises()
+
+    expect(question.get('.quiz-set-question__error').text()).toContain('这道题已经判完了')
+    // 状态不变：没拿到新结论就还是未判，按钮留在原地可以再试
+    expect(question.get('.quiz-set-question__verdict').text()).toBe('判卷失败')
+    expect(question.find('.quiz-set-question__regrade').exists()).toBe(true)
+  })
+
+  it('部分正确：判错的红色结论 + judge_reason 原文照排（命中 2/3 条要点）', async () => {
+    const REASON = '部分正确：命中 2/3 条要点，缺：消除间接左递归'
+    quizzesApi.submitQuizAnswer.mockResolvedValue({
+      is_correct: false,
+      judge_status: 'done',
+      judge_reason: REASON,
+      correct_answer: '提取公共左因子；代入法消除间接左递归；消除直接左递归',
+      user_answer: '提取公共左因子；消除直接左递归',
+      attempt_number: 1,
+      quiz: {
+        id: 'q-short',
+        type: 'material_quiz',
+        question: '消除左递归的两条通用做法，各写一句。',
+        difficulty: null,
+        options: null,
+      },
+    })
+    quizSetsApi.getQuizSet.mockResolvedValue(shortOnly())
+    const wrapper = await mountPage()
+
+    const question = wrapper.findAll('.quiz-set-question')[0]!
+    await question.get('.quiz-set-question__input').setValue('提取公共左因子；消除直接左递归')
+    await question.get('.quiz-set-question__submit').trigger('click')
+    await flushPromises()
+
+    const verdict = question.get('.quiz-set-question__verdict')
+    expect(verdict.text()).toBe('✗ 答错了')
+    expect(verdict.classes()).toContain('quiz-set-question__verdict--wrong')
+    // 一字不改：那句话里的「命中 2/3 条要点」是用户判断判卷质量的全部依据
+    expect(question.get('.quiz-set-question__reason').text()).toBe(REASON)
+    // 部分正确不该给「重判」：已经判完了（后端会 409）
+    expect(question.find('.quiz-set-question__regrade').exists()).toBe(false)
+  })
+})
+
+describe('Q4：套卡统计里的未判题数', () => {
+  it('unjudged > 0 时在正确率旁边写「N 题未判」', async () => {
+    quizSetsApi.getQuizSet.mockResolvedValue(
+      detail({
+        requested_count: 5,
+        generated_count: 5,
+        // 答了 5 题、3 题判卷失败：正确率只按已判出的 2 题算（spec-q4 §5）
+        stats: { total: 5, attempted: 5, correct: 2, accuracy: 1, unjudged: 3 },
+      }),
+    )
+    const wrapper = await mountPage()
+
+    expect(wrapper.get('[data-stat="accuracy"]').text()).toBe('100.0%')
+    const notice = wrapper.get('[data-stat="unjudged"]')
+    expect(notice.text()).toContain('3 题未判')
+    // 说清口径：这几题既不算对也不算错
+    expect(notice.text()).toContain('正确率只按已判出的题算')
+  })
+
+  it('unjudged = 0 时一个字都不出现', async () => {
+    const wrapper = await mountPage()
+
+    expect(wrapper.get('[data-stat="accuracy"]').text()).toBe('100.0%')
+    expect(wrapper.find('[data-stat="unjudged"]').exists()).toBe(false)
   })
 })

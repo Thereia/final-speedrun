@@ -23,6 +23,13 @@
         <div class="stat-label">总体正确率</div>
         <div class="stat-value">{{ (stats.overall_accuracy * 100).toFixed(1) }}%</div>
         <div class="stat-unit">{{ stats.total_attempts }} 条记录</div>
+        <!--
+          未判的题没进正确率的分子分母（Q4 §5）：不说出来，「100%」就会被读成「全对」，
+          而实际可能是「答了 5 题，3 题判卷失败」。
+        -->
+        <div v-if="unjudgedQuizzes > 0" class="stat-unjudged" data-stat="unjudged">
+          {{ unjudgedQuizzes }} 题未判（未计入正确率）
+        </div>
       </div>
     </div>
 
@@ -124,6 +131,11 @@ interface Stats {
   unique_quizzes: number
   total_correct: number
   overall_accuracy: number
+  /**
+   * 最新一次作答还没判出结论的题数（Q4）。老后端没有这一项：缺了按 0 处理，
+   * 也就是不显示那一行提示，而不是编一个数字出来。
+   */
+  unjudged_quizzes?: number
   by_difficulty: {
     [key: string]: {
       total_attempts: number
@@ -175,6 +187,14 @@ const notebooks = computed(() => notebooks_store.notebooks)
 
 const currentPage = computed(() => Math.floor(pagination.value.offset / pagination.value.limit) + 1)
 const totalPages = computed(() => Math.ceil(pagination.value.total / pagination.value.limit))
+
+/**
+ * 未判的题数（Q4 §5）：正确率只算已判出的题，缺字段/脏数据都当 0（不显示提示）。
+ */
+const unjudgedQuizzes = computed(() => {
+  const value = Number(stats.value.unjudged_quizzes)
+  return Number.isFinite(value) && value > 0 ? Math.round(value) : 0
+})
 
 function difficultyLabel(level: string): string {
   const labels: { [key: string]: string } = {
@@ -306,6 +326,17 @@ onMounted(async () => {
     .stat-unit {
       font-size: 12px;
       opacity: 0.8;
+    }
+
+    /* 未判提示：卡片是渐变紫底，用一个压暗的小块和上面那个大数字区分开 */
+    .stat-unjudged {
+      display: inline-block;
+      margin-top: 10px;
+      padding: 2px 8px;
+      border-radius: 4px;
+      background: rgba(0, 0, 0, 0.18);
+      font-size: 12px;
+      font-weight: 600;
     }
   }
 }

@@ -122,6 +122,7 @@ describe('题目：出处那一行', () => {
   ): QuizSetQuestionModel {
     return {
       id: 'q1',
+      quiz_type: 'single_choice',
       question: '简述 DFA 与 NFA 的等价性。',
       difficulty: null,
       options: ['一', '二'],
@@ -135,6 +136,7 @@ describe('题目：出处那一行', () => {
     return mount(QuizSetQuestion, {
       props: {
         question: model,
+        setId: 'set-1',
         notebookId: 'nb-1',
         quizType: 'past_exam_quiz' as const,
         index: 1,

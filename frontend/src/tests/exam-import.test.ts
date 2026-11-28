@@ -33,6 +33,7 @@ function file(overrides: Partial<NotebookFile> = {}): NotebookFile {
 function question(overrides: Partial<QuizSetQuestion> = {}): QuizSetQuestion {
   return {
     id: 'q1',
+    quiz_type: 'fill_blank',
     question: '这题考什么？',
     difficulty: null,
     options: null,

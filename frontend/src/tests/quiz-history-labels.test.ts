@@ -58,3 +58,56 @@ describe('我的做题：难度文案', () => {
     expect(wrapper.text()).not.toContain('unknown')
   })
 })
+
+/**
+ * Q4（`docs/spec-q4-short-answer.md` §5）：正确率只算已判出的题，所以「100%」可能只是
+ * 「已判的 2 题全对」。不把未判的题数说出来，用户会读成「我全对了」。
+ */
+describe('我的做题：未判的题数', () => {
+  function stubSummary(patch: Record<string, unknown>): void {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        reply({
+          summary: {
+            total_attempts: 5,
+            unique_quizzes: 5,
+            total_correct: 2,
+            overall_accuracy: 1,
+            by_difficulty: {},
+            ...patch,
+          },
+          history: [],
+          pagination: { total: 0, limit: 20, offset: 0 },
+        }),
+      ),
+    )
+    setActivePinia(createPinia())
+  }
+
+  async function mountPage() {
+    const wrapper = mount(UserQuizHistory, { global: { plugins: [createPinia()] } })
+    await flushPromises()
+    return wrapper
+  }
+
+  it('unjudged_quizzes > 0 时在总体正确率旁边写「N 题未判」', async () => {
+    stubSummary({ unjudged_quizzes: 3 })
+    const wrapper = await mountPage()
+
+    expect(wrapper.text()).toContain('100.0%')
+    const notice = wrapper.get('[data-stat="unjudged"]')
+    expect(notice.text()).toContain('3 题未判')
+    // 说清它没进分母，不是「答错了 3 题」
+    expect(notice.text()).toContain('未计入正确率')
+  })
+
+  it('0 与「后端没给这个字段」都不显示任何未判字样', async () => {
+    stubSummary({ unjudged_quizzes: 0 })
+    expect((await mountPage()).find('[data-stat="unjudged"]').exists()).toBe(false)
+
+    // 老后端没有这一项：就当没有未判的题，不能编一个数字出来
+    stubSummary({})
+    expect((await mountPage()).find('[data-stat="unjudged"]').exists()).toBe(false)
+  })
+})
