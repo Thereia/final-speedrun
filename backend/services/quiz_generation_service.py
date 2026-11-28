@@ -2168,8 +2168,6 @@ class QuizGenerationService:
         quiz_type: str = "single_choice",
         blocked_question: str | None = None,
         duplicate_retries: int = 1,
-        exam_question_id: str | None = None,
-        source_question_label: str | None = None,
         *,
         slot: int,
         lease_token: int,
@@ -2205,10 +2203,6 @@ class QuizGenerationService:
             avoid_questions: 这套里已经出过的题干，prompt 里用来防重复
             blocked_question: 上一版撞了重复的那道题干（重问时作为「换考法」的靶子）
             duplicate_retries: 撞重复后还能重问几次（默认 1：只重问一次）
-            exam_question_id: 这道题出自试卷的哪一道题（P2 §6.3）。按页出题与课件出题
-                都不传它，NULL 就是「不是按题出的」
-            source_question_label: 写时抄下的「第 3 题（第 2 问）」。与 `exam_question_id`
-                必须一起给：指针会被 `ON DELETE SET NULL` 清掉，标签不会
             slot: 这道题写进套卡的哪一位（`0 … requested_count-1`）
             lease_token: 这次认领的令牌；写入被它挡住说明卡已经不归我了
 
@@ -2293,8 +2287,6 @@ class QuizGenerationService:
                     explanation=generated.get("explanation"),
                     evidence=evidence,
                     knowledge_point=knowledge_point,
-                    exam_question_id=exam_question_id,
-                    source_question_label=source_question_label,
                 )
                 if quiz is None:
                     # 这个位置已经有题了：这一位算完成，不再重试（重试只会再撞一次）
@@ -2417,8 +2409,6 @@ class QuizGenerationService:
         explanation: str | None = None,
         evidence: list[dict] | None = None,
         knowledge_point: dict | None = None,
-        exam_question_id: str | None = None,
-        source_question_label: str | None = None,
     ) -> dict | None:
         """把这一道题写进套卡的第 `slot` 位（自己开一个短事务）。
 
@@ -2489,8 +2479,6 @@ class QuizGenerationService:
             source_pages=source_pages,
             source_file_id=_optional_uuid(source_file_id),
             knowledge_point_id=_optional_uuid(point_id),
-            exam_question_id=_optional_uuid(exam_question_id),
-            source_question_label=source_question_label,
         )
 
         # 一条语句两件事：租约条件（我**现在**还有没有资格为这张卡写产物）与
@@ -2507,15 +2495,13 @@ class QuizGenerationService:
             INSERT INTO quizzes (
                 id, set_id, slot, question, correct_answer, options, explanation,
                 created_at, updated_at, source_chunk_ids, source_pages,
-                source_file_id, knowledge_point_id,
-                exam_question_id, source_question_label
+                source_file_id, knowledge_point_id
             )
             SELECT :id, :set_id, :slot, :question, :correct_answer,
                    CAST(:options AS jsonb), :explanation,
                    :created_at, :updated_at,
                    CAST(:source_chunk_ids AS jsonb), CAST(:source_pages AS jsonb),
-                   :source_file_id, :knowledge_point_id,
-                   :exam_question_id, :source_question_label
+                   :source_file_id, :knowledge_point_id
               FROM quiz_sets s
              WHERE s.id = :set_id
                AND s.status = 'running'
@@ -2539,8 +2525,6 @@ class QuizGenerationService:
             "source_pages": _json_or_none(source_pages),
             "source_file_id": quiz.source_file_id,
             "knowledge_point_id": quiz.knowledge_point_id,
-            "exam_question_id": quiz.exam_question_id,
-            "source_question_label": quiz.source_question_label,
             "lease_token": int(lease_token),
         }
 
@@ -2663,11 +2647,6 @@ def _quiz_row(quiz: Quiz) -> dict:
         "knowledge_point_id": (
             str(quiz.knowledge_point_id) if quiz.knowledge_point_id else None
         ),
-        # 按题出题的出处（P2 §6.3）：worker 的日志与「这道题来自哪一道题」都读它
-        "exam_question_id": (
-            str(quiz.exam_question_id) if quiz.exam_question_id else None
-        ),
-        "source_question_label": quiz.source_question_label,
     }
 
 

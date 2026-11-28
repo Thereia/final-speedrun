@@ -422,14 +422,6 @@ class QuizGenerationWorker:
                         # 有知识点就有支撑片段；没有就是凭常识出题（evidence=None）
                         knowledge_point=source["knowledge_point"] if source else None,
                         evidence=source["evidence"] if source else None,
-                        # 按题出题时把出处一路传下去（P2 §6.3）：这两个字段是
-                        # 「引用第 3 题」的唯一来路，缺一处 INSERT 里就永远是 NULL
-                        exam_question_id=(
-                            source.get("exam_question_id") if source else None
-                        ),
-                        source_question_label=(
-                            source.get("source_question_label") if source else None
-                        ),
                         avoid_questions=asked,
                         slot=slot,
                         lease_token=token,

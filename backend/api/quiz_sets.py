@@ -169,10 +169,6 @@ class QuizSetQuizItem(BaseModel):
     explanation: str | None = None
     latest_attempt: QuizSetLatestAttempt | None = None
     knowledge_point_id: str | None = None
-    # 出处的三级回退（P2 §7）：标签 → join 题目 → source_pages 的页码。
-    # `source_question_label` 是写时抄下来的「第 3 题（第 2 问）」，重切删掉那一行
-    # 之后它还在；按页出题的题没有它，退回页码。
-    source_question_label: str | None = None
     # 页码可以含 null：DOCX 没有页，`source_pages` 与 `source_chunk_ids` 一样按证据
     # 下标一一对应、不做过滤（过滤会让后面的页码整体错位）
     source_pages: list[int | None] = []

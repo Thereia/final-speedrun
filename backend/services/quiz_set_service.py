@@ -1029,11 +1029,6 @@ class QuizSetService:
                         knowledge_point_id=quiz.knowledge_point_id,
                         source_chunk_ids=quiz.source_chunk_ids,
                         source_pages=quiz.source_pages,
-                        # 出处的两个新列一起抄（P2 §6.3）：不抄的话重练卡是「同一批题
-                        # 再做一遍」但不显示出处——`exam_question_id` 只当指针用，
-                        # 标签是写时抄下来的，指针目标被重切删掉后只剩它
-                        exam_question_id=quiz.exam_question_id,
-                        source_question_label=quiz.source_question_label,
                         created_at=now,
                         updated_at=now,
                     )
@@ -1161,6 +1156,8 @@ async def _counts(session, set_ids: Sequence) -> dict:
         .group_by(Quiz.set_id)
     )
     return {row[0]: int(row[1]) for row in rows}
+
+
 def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
     """题目对外形状：不带 correct_answer（作答前不给答案）。
 
@@ -1169,9 +1166,7 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
 
     `knowledge_point_id` 指向详情里的 `knowledge_points`，凭常识出的老题是 null。
 
-    `source_question_label` / `source_pages` 是出处（P2 §7 的三级回退）：
-    `label` → join `exam_question_id` 那行 → `source_pages` 的页码。`label` 是写时抄
-    下来的，所以重切把题目行删掉（`SET NULL`）之后引用仍然显示得出来。
+    `source_pages` 是出处：老试卷卡退化成页码（「来自第 3 页」），课件题同理。
     """
     return {
         "id": str(quiz.id),
@@ -1189,7 +1184,6 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
         "knowledge_point_id": (
             str(quiz.knowledge_point_id) if quiz.knowledge_point_id else None
         ),
-        "source_question_label": quiz.source_question_label,
         "source_pages": list(quiz.source_pages or []),
     }
 

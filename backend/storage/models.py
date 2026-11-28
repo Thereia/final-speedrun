@@ -521,18 +521,6 @@ class Quiz(Base):
         ForeignKey("quiz_set_knowledge_points.id", ondelete="SET NULL"),
         nullable=True,
     )
-    # 这道题从试卷的哪一道题来（迁移 028）。`SET NULL` 是刻意的：重切会删旧题，
-    # 历史题的引用变成 NULL，但下面那列抄下来的标签还在——「引用第 3 题」不会变成
-    # 「（未知）」。两个数组型出处（source_chunk_ids / source_pages）本来就是拷贝，
-    # 这两列同一个逻辑。
-    exam_question_id = Column(
-        UUID(as_uuid=True),
-        ForeignKey("exam_questions.id", ondelete="SET NULL"),
-        nullable=True,
-    )
-    # 写时抄下的「第 3 题（第 2 问）」。读侧三级回退的第一级：label → join 题目 →
-    # source_pages 的页码。
-    source_question_label = Column(String(20))
     created_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
     )
