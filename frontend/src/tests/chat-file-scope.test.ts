@@ -4,6 +4,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
 import type { ChatStreamHandlers } from '../api/chat'
 import type { NotebookDetail, NotebookFile } from '../api/notebooks'
+import type { ChatHistoryMessage } from '../types'
 
 /**
  * 「只在这些资料里检索」的前端一半：选择器 + 请求体。
@@ -211,6 +212,97 @@ describe('重新生成沿用上一条提问的范围', () => {
 
     expect(lastBody().regenerate).toBe(true)
     expect('file_ids' in lastBody()).toBe(false)
+  })
+})
+
+// --------------------------------------------------------------------------
+// 刷新之后：范围从库里来
+// --------------------------------------------------------------------------
+
+/**
+ * 一条历史消息（后端 `GET /messages` 的形状）。
+ *
+ * 用 `as unknown as ChatHistoryMessage` 是故意的：`file_ids` 是这次才加上的字段，
+ * 直接写进对象字面量的话，红的那一步会挂在类型检查上——那就不是「行为错了」的
+ * 证据了。这里让类型检查闭嘴，红绿落在**发出去的请求体**上。
+ */
+function historyRow(row: Record<string, unknown>): ChatHistoryMessage {
+  return row as unknown as ChatHistoryMessage
+}
+
+/** 刷新页面：内存清空，消息全部从历史接口重建 */
+async function refresh(
+  store: ReturnType<typeof useNotebooksStore>,
+  history: ChatHistoryMessage[],
+): Promise<void> {
+  chatApi.loadNotebookMessages.mockResolvedValue(history)
+  api.getNotebook.mockResolvedValue(detail(FILES))
+  await store.openNotebook('nb-1')
+  await flushPromises()
+}
+
+const STORED_SCOPE_HISTORY: ChatHistoryMessage[] = [
+  historyRow({
+    role: 'user',
+    content: '讲讲词法分析',
+    created_at: '2026-11-28T10:00:00Z',
+    sources: null,
+    file_ids: [LEX],
+  }),
+  historyRow({
+    role: 'assistant',
+    content: '词法分析把字符流切成记号',
+    created_at: '2026-11-28T10:00:01Z',
+    sources: [],
+    stages: [],
+    file_ids: null,
+  }),
+]
+
+describe('刷新后重新生成：范围以库里那条消息为准', () => {
+  it('历史带回的范围就是重新生成要带的范围', async () => {
+    const { store } = await mountInputBar()
+    await refresh(store, STORED_SCOPE_HISTORY)
+
+    await store.regenerate()
+
+    expect(lastBody().regenerate).toBe(true)
+    // 刷新之后内存里没有任何「当时勾了什么」的痕迹，这一份只能来自历史
+    expect(lastBody().file_ids).toEqual([LEX])
+  })
+
+  it('历史里是 null 的提问（全部资料）重新生成也不带 file_ids', async () => {
+    const { store } = await mountInputBar()
+    await refresh(store, [
+      historyRow({
+        role: 'user',
+        content: '讲讲词法分析',
+        created_at: '2026-11-28T10:00:00Z',
+        sources: null,
+        file_ids: null,
+      }),
+      historyRow({
+        role: 'assistant',
+        content: '答',
+        created_at: '2026-11-28T10:00:01Z',
+        sources: [],
+      }),
+    ])
+
+    await store.regenerate()
+
+    expect(lastBody().regenerate).toBe(true)
+    expect('file_ids' in lastBody()).toBe(false)
+  })
+
+  it('选择器的当前状态不参与：刷新后勾选回到全选，重跑仍用库里那份', async () => {
+    const { wrapper, store } = await mountInputBar()
+    await refresh(store, STORED_SCOPE_HISTORY)
+    expect(scopeLabel(wrapper)).toContain('全部 2 份课件')
+
+    await store.regenerate()
+
+    expect(lastBody().file_ids).toEqual([LEX])
   })
 })
 
