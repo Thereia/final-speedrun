@@ -248,6 +248,18 @@ def _numeric_line(verdict: JudgeVerdict) -> str:
     return f"{_NUMERIC_LINE_PREFIX}：" + " / ".join(parts)
 
 
+def _join_sentences(head: str, tail: str | None) -> str:
+    """把两句话接起来，中间只留一个句号。
+
+    模型的 `reason` 常常自带句尾「。」（实测真模型就带），直接 `f"{head}。{tail}"`
+    会得到「…不相等。。数值核对：…」。这里先剥掉 head 末尾的句号/句点。
+    """
+    head = head.rstrip().rstrip("。.．").rstrip()
+    if not tail:
+        return head
+    return f"{head}。{tail}" if head else tail
+
+
 def judge_verdict_to_result(verdict: JudgeVerdict) -> tuple[bool, str]:
     """三档 → `(is_correct, judge_reason)`。
 
@@ -277,7 +289,7 @@ def judge_verdict_to_result(verdict: JudgeVerdict) -> tuple[bool, str]:
     # incorrect：答案式说明本来就该给正确结论，数值核对是它的一部分
     main = reason or "答得不对：参考答案里的要点没有命中"
     numeric = _numeric_line(verdict)
-    return False, f"{main}。{numeric}" if numeric else main
+    return False, _join_sentences(main, numeric)
 
 
 async def judge_answer(

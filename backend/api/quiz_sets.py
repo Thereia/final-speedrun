@@ -147,7 +147,8 @@ class QuizSetLatestAttempt(BaseModel):
     （没判出来）都没有对错，前端靠状态区分三态，不能靠它。
 
     `stale`（Q5c §1.5）**由后端算**（判据在 `services/judge_scheduler.py`，常数
-    `JUDGE_STALE_SECONDS` 只有那一份）：`pending` 老过 60 秒就是「那一轮已经死了」，
+    `JUDGE_STALE_SECONDS` 只有那一份）：`failed` **恒为 true**（判卷已经失败退出，
+    没人在接着判它，界面直接给「重判」）；`pending` 老过 60 秒才是「那一轮已经死了」，
     界面据此把「正在判卷…」换成「判卷可能卡住了」+「重判」，轮询也据此停下
     （不判断滞的话，被 kill 的行会让前端每 2 秒打一次接口直到关页面）。
     """

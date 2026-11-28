@@ -1,0 +1,229 @@
+Q5 真链路验证：判分 + 异步判卷（真后端 / 真共享库 / 真模型）
+================================================================
+执行时间：2026-11-28 21:00–21:04（宿主钟）
+后端：本机 uvicorn main:app --port 8010（真进程，非 TestClient）
+库：共享库 192.168.153.129/final_speedrun（VM 时钟慢 37888 秒，本单不改，也不做钟混比断言）
+模型通道：https://tokenflux.com/v1 + deepseek-flash（opencode-go 周配额 429）
+QUIZ_WORKER_ENABLED=false（轮询器不开，只有 create 时的 schedule_generation 跑本单那一张卡）
+生产代码/测试/迁移：一行未改。只临时改 backend/.env（已还原，见 §六）。
+验证脚本与原始日志留在 %TEMP%\q5verify\（不入库）。
+
+一、造数据（真模型出题）
+------------------------------------------------
+上传 backend/tests/fixtures/os-ch3-scheduling.docx → 8 块，0.5s
+POST /api/quiz-sets {requested_count:5, quiz_types:[single_choice,fill_blank,short_answer], file_ids:[1 份]}
+ → pending → running → completed，36.1s 出满 5/5，error_message=null，知识点 6 条
+题型按 slot % 3 轮转（与 STATUS 的口径一致）：slot0 选择 / slot1 填空 / slot2 简答 /
+slot3 选择 / slot4 填空。生成侧一次成的（每题一次调用，finish_reason=stop，无重试）。
+
+模型调用记账（按日志事件数，跨 3 个阶段的日志求和）：
+  quiz_llm_call           = 6   （1 次知识点提炼 + 5 次出题）
+  quiz_judge_done         = 8   （#2/#4/#6 + 数值 4 次 + 重判 1 次）
+  quiz_judge_call_failed  = 1   （#7 判卷失败那一次，403）
+  quiz_judge_bad_payload  = 0
+  合计 15 次尝试（预算 25 次，余 10 次）
+
+二、七件逐条
+------------------------------------------------
+【1】选择题：给答案与解析，判分靠 option_index —— PASS
+提交体：{"user_answer": "1", "option_index": 0, "time_spent_seconds": 12}
+（user_answer 故意传错字「1」，与任何选项都不相等，所以判对只可能来自下标）
+响应（HTTP 200，54.9ms）：
+  {"is_correct": true, "judge_status": "done", "judge_verdict": "correct",
+   "judge_reason": null,
+   "correct_answer": "从就绪队列中选择服务时间最短的进程",
+   "user_answer": "从就绪队列中选择服务时间最短的进程",
+   "attempt_number": 1,
+   "quiz": {"options": ["从就绪队列中选择服务时间最短的进程", "从就绪队列中选择剩余时间最短的进程",
+                        "从就绪队列中选择等待时间最长的进程", "从就绪队列中选择优先级最高的进程"],
+            "explanation": "SJF 的核心规则是在就绪队列中选择服务时间最短的进程投入运行；非抢占式 SJF
+                            不会因为新进程到达而抢占当前正在运行的进程。选择剩余时间最短是 SRTF 的特征，
+                            选择等待时间最长和选择优先级最高分别对应其他调度思路。"}}
+库里的那一行：
+  user_answer = "从就绪队列中选择服务时间最短的进程"     ← options[0] 的文字，不是 "1"
+  correct_answer 同上，is_correct=true，judge_status=done，judge_verdict=correct
+模型调用：提交前后 quiz_llm_call+judge* 计数 6 → 6，delta = 0
+
+反向取证（同一套的另一道选择题，故意点错的那一项）：
+{"user_answer":"1","option_index":2} → 10.7ms，is_correct=false，judge_verdict=incorrect，
+correct_answer="31/3 个时间单位"，解析非空，模型调用 delta = 0（库内行 user_answer="17/3 个时间单位"，
+即 options[2] 的文字）
+
+【2】填空题：异步生效 —— PASS
+提交体：{"user_answer": "周转时间", "time_spent_seconds": 9}
+提交响应（9.2ms 返回，HTTP 200）：
+  {"is_correct": null, "judge_status": "pending", "judge_verdict": null,
+   "judge_reason": null, "correct_answer": null,
+   "quiz": {..., "options": null, "explanation": null}, "attempt_number": 1}
+四个字段全 null ✓，解析也是 null ✓
+轮询详情（这一条用 0.2s 粒度，看得清 pending 的尾巴）：第一次读到的 latest_attempt.judge_status = "pending"，
+最后几次：[0.88s pending] [1.10s pending] [1.32s pending] [1.53s pending] [1.75s pending] → [1.97s done]
+提交 → done 的实测耗时：1.97s（同一轮内另外三题的对照值见 §三）
+判卷模型调用 1 次（delta=1）
+
+【3】填空判对：不给答案 —— PASS
+提交的「周转时间」就是标准答案（判卷结果反推：正确 = 与参考答案「周转时间」一致）
+详情 latest_attempt（done 之后）：
+  {"user_answer": "周转时间", "correct_answer": null, "is_correct": true,
+   "judge_status": "done", "judge_verdict": "correct",
+   "judge_reason": "术语填写准确，完全符合该评价指标的定义。", "attempt_number": 1, "stale": false}
+提交响应的 correct_answer = null，quiz.explanation = null，详情 quiz.explanation = null ✓
+judge_reason 是评价（不是答案，没念出「周转时间」）✓
+
+【4】填空判错：给答案 —— PASS
+题目=「某进程的到达时刻为 2，完成时刻为 9，其周转时间为____」（参考答案 7）；答 "999"
+详情 latest_attempt：
+  {"user_answer": "999", "correct_answer": "7", "is_correct": false,
+   "judge_status": "done", "judge_verdict": "incorrect",
+   "judge_reason": "正确答案是 7 个时间单位。周转时间等于完成时刻减到达时刻，即 9 - 2 = 7；
+                    你答 999，数值不对。。数值核对：作答 999 / 参考答案 7"}
+correct_answer 非空 ✓，explanation 仍 null ✓（提交响应的 quiz.explanation 也是 null）
+
+【5】数值题 —— PASS（4/4 与期望一致，详见 §四）
+自造题（直接 INSERT 一行 quizzes，slot=5，不属于生成结果，收尾已随账号删除）：
+  「某进程的到达时刻为 2.5，完成时刻为 15，忽略其他因素，其周转时间为____个时间单位。」参考答案 12.5
+  "十二点五" → correct / "25/2" → correct / "12.5" → correct / "13" → incorrect
+「12.5 与 13 被判成同一档」这件事没有发生：13 明确判 incorrect，且理由里带「数值核对」行。
+
+【6】简答：空话判错 —— PASS
+题目=「优先级调度中低优先级进程为什么可能长期得不到 CPU？可采用什么方法缓解？」
+答 "不会" → 2.17s 后 done：
+  {"is_correct": false, "judge_verdict": "incorrect", "correct_answer": "<5 条参考要点全文>",
+   "judge_reason": "正确结论是：优先级调度每次选择优先级最高的进程，若不断有更高优先级进程到达或就绪，
+                    低优先级进程可能长期得不到CPU，这种现象称为饥饿；可采用老化，让等待时间越长的进程
+                    优先级逐渐提高，最终获得CPU，从而避免无限期等待。学生只答“不会”，没有提供任何实质内容。"}
+理由里点明「没有提供任何实质内容」✓
+
+【7】刷新不泄漏 + 重判入口 —— PASS（三段）
+(a) 判对之后重新拉详情（模拟刷新）：
+  latest_attempt = {"judge_reason": "术语填写准确，完全符合该评价指标的定义。",
+                    "correct_answer": null, "is_correct": true, "judge_status": "done", ...}
+  quiz 项里没有 correct_answer 字段，explanation = null
+  stats = {"total":5,"attempted":5,"correct":2,"accuracy":0.4,"judging":0,"unjudged":0}
+
+(b) 人为造判卷失败：把 CHAT_MODEL 改成不存在的 no-such-model-q5，重启后端再提交同一道填空
+  提交 63.8ms 返回 200 / judge_status=pending；2.28s 后详情：
+  {"is_correct": null, "judge_status": "failed", "judge_verdict": null,
+   "judge_reason": "判卷失败，可点重判", "stale": true, "attempt_number": 2}
+  后端日志（3 条，未重试 4xx）：
+  {"attempt":1, "quiz_type":"fill_blank", "error":"503: quiz_judge 调用失败（已尝试 1 次）：
+    Error code: 403 - The current group does not support the requested model \"no-such-model-q5\".
+    Available models: deepseek-flash, deepseek-v4-pro", "event":"quiz_judge_call_failed"}
+  {"...","error":"判卷调用失败：503: …","event":"quiz_judge_failed"}
+  {"judge_status":"failed","judge_verdict":null,"is_correct":null,"event":"quiz_judged"}
+
+(c) 模型改回 deepseek-flash、重启后端，POST /api/quiz-sets/{set}/quizzes/{qid}/regrade
+  HTTP 200，2108.3ms（同步调一次模型）：
+  {"is_correct": true, "judge_status": "done", "judge_verdict": "correct",
+   "judge_reason": "你准确命中了该指标的标准术语，理解正确。", "correct_answer": null}
+  重判后详情：latest_attempt.judge_status=done / stale=false；stats.unjudged 1→0
+  同一行的 attempt_number 仍是 2（重判不新增作答行）✓
+
+前端「failed → 仍显示判卷失败 + 给重判按钮」这一条由单测取证（不需要浏览器）：
+  npx vitest run src/tests/quiz-set-judge-pending.test.ts → 8 passed（含
+  「failed → 仍是「判卷失败」+「重判」（三态各说各的）」）
+
+三、异步实际耗时（提交 → done，全部来自本轮）
+------------------------------------------------
+#2 填空（周转时间）       提交 9.2ms   → done 1.97s
+#4 填空（999 判错）       提交 9.2ms   → done 1.74s
+#6 简答（不会）           提交 9.1ms   → done 2.17s
+#5 十二点五               提交 28.9ms  → done 2.18s
+#5 25/2                   提交 8.9ms   → done 1.97s
+#5 12.5                   提交 38.3ms  → done 2.16s
+#5 13                     提交 8.3ms   → done 2.17s
+#7 判卷失败（403）        提交 63.8ms  → terminal(failed) 2.28s
+结论：提交侧 8–64ms（不含模型），判卷侧 1.7–2.3s 落库；0.2s 粒度下能看到连续 5 次 pending 再翻 done，
+「提交立刻返回、几秒后变 done」的口径成立。0.7s 粒度的三条（#7 与 #5）同样先读到 pending。
+
+四、数值那条的原始输出全文（judge_verdict + judge_reason）
+------------------------------------------------
+作答「十二点五」 期望 correct
+{"answer":"十二点五","expected":"correct","submit_latency_ms":28.9,"submit_judge_status":"pending",
+ "attempt_number":1,"judge_verdict":"correct","is_correct":true,"correct_answer":null,
+ "judge_reason":"回答正确，数值相等，用汉字写法表达的是同一个周转时间。",
+ "elapsed_submit_to_done_s":2.18,"judge_calls_delta":1,"matches_expectation":true}
+
+作答「25/2」 期望 correct
+{"answer":"25/2","expected":"correct","submit_latency_ms":8.9,"submit_judge_status":"pending",
+ "attempt_number":2,"judge_verdict":"correct","is_correct":true,"correct_answer":null,
+ "judge_reason":"分数形式与标准值等价，计算结果正确。",
+ "elapsed_submit_to_done_s":1.97,"judge_calls_delta":1,"matches_expectation":true}
+
+作答「12.5」 期望 correct
+{"answer":"12.5","expected":"correct","submit_latency_ms":38.3,"submit_judge_status":"pending",
+ "attempt_number":3,"judge_verdict":"correct","is_correct":true,"correct_answer":null,
+ "judge_reason":"数值正确，周转时间的计算掌握无误。",
+ "elapsed_submit_to_done_s":2.16,"judge_calls_delta":1,"matches_expectation":true}
+
+作答「13」 期望 incorrect
+{"answer":"13","expected":"incorrect","submit_latency_ms":8.3,"submit_judge_status":"pending",
+ "attempt_number":4,"judge_verdict":"incorrect","is_correct":false,"correct_answer":"12.5",
+ "judge_reason":"周转时间应为 12.5 个时间单位；你填 13，数值不相等。。数值核对：作答 13 / 参考答案 12.5",
+ "elapsed_submit_to_done_s":2.17,"judge_calls_delta":1,"matches_expectation":true}
+
+ALL MATCH EXPECTATION: True
+
+判卷理由里有没有「数值核对」行：
+  判错（13、以及 #4 的 999）有：「数值核对：作答 13 / 参考答案 12.5」；
+  判对（十二点五 / 25/2 / 12.5）没有——与 STATUS 里「只在判错时拼，判对时那行会念出参考答案」一致。
+模型自报的两个旁证（日志 quiz_judge_done，非落库字段）：
+  {"verdict":"correct","user_value":"十二点五","reference_value":"12.5"}   ← "25/2" 那次 user_value="25/2"
+
+五、发现的异常（含看起来无害的）
+------------------------------------------------
+1. judge_reason 出现连续两个句号：「…你答 999，数值不对。。数值核对：…」。
+   原因：模型的 reason 本身以「。」结尾，quiz_judge_service.judge_verdict_to_result 又拼 f"{main}。{numeric}"。
+   纯文案瑕疵，不影响判定，但会显示在界面上（两处都见到：#4 与 #5 的 13）。
+2. `stale=true` 出现在刚判失败的行上（2 秒前创建），与 api/quiz_sets.py 的字段注释
+   「pending 老过 60 秒就是那一轮已经死了」不符。代码（quiz_set_service 的 CASE）是
+   `judge_status='failed' THEN true`，即 failed 恒为 stale。行为对（failed 必须有重判入口），
+   是注释落后于代码，不是判定错误。
+3. 限流是 60 次/分钟/用户名（固定自然分钟窗口）。我第一版用 200ms 轮询，一分钟内把额度打光，
+   GET 与 POST 一起 429（POST 被拒的那次没有落任何作答行，数据没脏）。
+   前端 2s 轮询下正常，但「2s 轮询 + 用户快速连点提交 + 界面其它请求」共享同一个 60 的桶，
+   余量不厚：本轮一旦撞上，用户看到的是提交失败（429 而不是「判卷中」）。
+4. 知识点提炼一次调用 returned=16 条，normalize 后只留 6 个点（file_points_batch_extracted 日志
+   returned=16 / points=6）。可能是同名合并 + 过滤，但 16→6 的落差值得下一单看一眼是不是丢多了。
+5. 造题时模型对同一份课件的 5 道题里 3 道是数值题（周转时间/FCFS 平均周转），
+   数值规则因此被反复踩到——对本单是好事（规则确实生效），但说明出题偏向数值考点。
+6. VM 时钟慢 37888 秒：本单所有判据都用「提交前后的相对时间」和 API 返回，不涉及 DB 钟与宿主钟混比，
+   所以没有被这条环境债影响（未修，按任务要求不动）。
+
+六、.env 证据
+------------------------------------------------
+改前备份：backend/.env → backend/.env.bak-q5verify（Copy-Item，字节一致）
+改前 / 改后（还原后）的 SHA256 完全相同：
+  baseline  9FA21C3A8A5F4BC668565316A19F7F60B244FD8740CE6C5FCD9405736686889E  backend/.env
+  backup    9FA21C3A8A5F4BC668565316A19F7F60B244FD8740CE6C5FCD9405736686889E  backend/.env.bak-q5verify
+  restored  9FA21C3A8A5F4BC668565316A19F7F60B244FD8740CE6C5FCD9405736686889E  backend/.env
+临时值（现已全部还原）：
+  CHAT_BASE_URL=https://tokenflux.com/v1 / CHAT_API_KEY=sk-6c6d…2b11 / CHAT_MODEL=deepseek-flash
+  CHAT_VISION_MODEL=（空）/ QUIZ_WORKER_ENABLED=false
+  CHAT_SESSION_HEADER 未动（实测 tokenflux 对 x-opencode-session 不报错，保持原值以缩小 diff）
+中间为 #7 把 CHAT_MODEL 改成 no-such-model-q5 又改回 deepseek-flash，最终值与原始文件逐字节相同
+（哈希相等即证明）。备份文件 .env.bak-q5verify 已删除；git status 里只剩本报告这一个新的未跟踪文件。
+
+七、清理
+------------------------------------------------
+DELETE /api/auth/account（204）→ 外键级联把所有派生数据一起删干净，补删阶段 0 行可删：
+  users 0 / notebooks 0 / files 0 / quiz_sets 0 / quizzes 0 / user_quiz_history 0 /
+  quiz_set_knowledge_points 0 / notebook_knowledge_extractions 0 / notebook_knowledge_points 0 /
+  knowledge_point_evidence 0
+自造的数值题（slot=5 那一行）随 quiz_sets 级联删除。
+后端进程已停（8010 无监听），三个阶段的日志已移出仓库到 %TEMP%\q5verify\logs\。
+
+八、没验证到的部分
+------------------------------------------------
+1. 浏览器用例没跑：`frontend/e2e/quiz-set-judge-pending-verify.mjs` 需要起 Vite + Playwright，
+   本轮只跑了它的组件级单测（8 条）。所以「界面在 pending → done 之间真的换面板」「按钮真的可点」
+   这两件事是单测 + 接口证据，不是真浏览器点出来的。
+2. 「判卷中不给『再答一次』」「滞留 pending 显示『判卷可能卡住了』」这两条只由单测覆盖，
+   真链路上我造的是 failed（stale=true），没有等满 60 秒去造滞留 pending。
+3. 半自动部分正确（partial）未单独验：本轮四个数值 + 简答空话都落在 correct / incorrect 两端，
+   没造出「命中 2/3 条要点」的答案，所以 partial 的 judge_reason 拼装（「部分正确：命中 X/Y 条要点，缺：…」）
+   这次没有被真模型触发。
+4. 简答题判对（有实质内容的长答案）未验：本单只验了空话判错。
+5. 判卷坏 JSON 的重试路径（quiz_judge_bad_payload）本轮 0 次：deepseek-flash 每次都回合法 JSON。
+6. 并发/双提交那条已知债务（attempt_number MAX+1 撞唯一约束）本轮没碰。
+7. 视觉模型（CHAT_VISION_MODEL 留空）与试卷切题不在本单范围。
