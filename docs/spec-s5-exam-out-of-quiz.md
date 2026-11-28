@@ -99,32 +99,65 @@ reference_questions: [{number, sub_number, stem, answer, file_name}]
 
 ---
 
-## 4. 必须定的三个决策点
+## 4. 三个决策（用户已拍板）
 
-### 决策一：`source` 是删还是留成常量
+### 决策一：`source` 参数**删掉**，但收到要留痕
 
-- **A 删掉**：`POST /api/quiz-sets` 不再接受 `source`；老请求带 `source` 会被 Pydantic 忽略（`extra="ignore"`）。老卡里 `source='past_exam'` 的行怎么办？
-- **B 留成只读**：接口仍收，但非 `material` 一律 400「试卷已并入题库，不再单独出题」。
+用户原话：「删，别让旧的参数影响决策」。
 
-**我倾向 B**：明确报错比静默忽略好；老卡照旧能打开（它们的题已经存好了，只是不能再新建）。
+```python
+# CreateQuizSetRequest 里删掉 source 字段
+# 删后：source 不再参与任何决策（这次用什么资料，只看 notebook_id + file_ids）
+```
 
-### 决策二：`quizzes.exam_question_id` / `source_question_label` 两列
+**但"删字段"不等于"静默"**：Pydantic 默认 `extra="ignore"`，老客户端传 `source="past_exam"` 会被悄悄丢掉。所以要加一条**可观测**：
 
-P2 加这两列是为了让出题时能引用真题。现在题不再来自真题，这两列永远 NULL。
+```python
+# 建卡入口：如果请求体里出现了 source，记一条 warning
+logger.warning("quiz_set_source_ignored", value=..., set_id=...)
+```
 
-- **A 删列**（迁移 029）：干净，但要动 P2 的测试
-- **B 留列不填**：零风险，但库里留两列死字段
+理由：决策不受它影响（用户的要求），但日志里查得到"有老客户端还在传"。没有这条，将来排查「为什么试卷卡变成了课件卡」会毫无线索。
 
-**我倾向 A**：P2 的「引用第 N 题」整条要删，留着两列只会让下一个人以为"以后还能用"。删列时把 `_save_quiz` 的 INSERT、`_quiz_item`、`duplicate` 里的引用一起删。
+**`quiz_sets.source` 列不动**：老卡有值，删了历史页会错。新卡一律写 `'material'`。
 
-### 决策三：勾选里混进试卷文件怎么办
+### 决策二：`quizzes.exam_question_id` / `source_question_label` **删列**
 
-现在建卡勾的是"文件"。只出课件之后：
+用户原话：「如果他们不是题库的话，就删了吧。我们出题只用题库里的真题作为参考，不直接写真题」。
 
-- **A 400 报错**「试卷不能作为出题来源」
-- **B 自动忽略**试卷文件，只考课件
+```
+quizzes 行 = 我们**生成**的题，不是题库
+题库 = exam_questions（真题）
+生成的题不该反向指向真题 → 两列删掉
+```
 
-**我倾向 A**：静默忽略会让用户以为"我勾了 6 份，怎么只考 5 份"。报错更诚实。
+迁移 029 两句 `DROP COLUMN`。**同时删**这三处引用：
+
+| 位置 | 删什么 |
+|---|---|
+| `_save_quiz` 的 INSERT（`:2662-2666`） | 列清单里那两列 |
+| `_quiz_item`（`quiz_set_service.py:1150-1174`） | 返回值里的 `source_question_label` |
+| `duplicate`（`:1000-1023`） | 复制时抄那两列 |
+
+**代价**：`test_p2_quiz_from_questions.py` 整个文件、`test_p2_defects.py` 的 ②③④ 本来就要删，净成本低。
+**前端**：`QuizSetQuiz` 里的 `exam_question_id` / `source_question_label` 一起删，引用展示改回「页码/章节」。
+
+### 决策三：前端不呈现，后端只做兜底校验
+
+用户原话：「我们干脆别在页面里呈现试卷文件不就行了吗」。
+
+```
+出题弹框的「来源」只列 category='material' 的文件
+→ 用户根本勾不到试卷
+```
+
+后端仍保留一条校验（防老前端、防直接调接口）：
+
+```
+file_ids 里含 category='exam' → 400「试卷不能作为出题来源」
+```
+
+**但它不再是"用户会撞到的场景"，只是非法请求**，验收挂在"建卡校验"那批里，不单独立决策点。
 
 ---
 
