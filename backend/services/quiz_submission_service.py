@@ -62,6 +62,7 @@ from services.quiz_judge_service import (
     JudgeUnavailable,
     VERDICT_CORRECT,
     VERDICT_INCORRECT,
+    VERDICT_PARTIAL,
     judge_answer,
     judge_verdict_to_result,
 )
@@ -90,6 +91,18 @@ JUDGE_FAILED_REASON = "判卷失败，可点重判"
 JUDGE_DONE = "done"
 JUDGE_PENDING = "pending"
 JUDGE_FAILED = "failed"
+
+
+def _regradable(judge_status: str, judge_verdict: str | None) -> bool:
+    """这一行还能不能重判（Q5b §3.1）。
+
+    - `failed`：上次没判出来，当然能再判一次；
+    - `partial`：判完了但「没答全」。不放行等于用户既看不到参考答案、也没有第二次
+      机会——而重判正是这个档位唯一的补救入口；
+    - `correct` / `incorrect`：已经有确定的结论，答案该给的也给过了，重判只会再买
+      一次同样的模型调用（并发与钱的防线在 claim 那条 SQL 上，这里只是先读一次）。
+    """
+    return judge_status == JUDGE_FAILED or judge_verdict == VERDICT_PARTIAL
 
 
 class QuizSubmissionService:
@@ -375,7 +388,8 @@ class QuizSubmissionService:
         """重判一道要过模型的题（填空 / 简答）：**先 claim 再调模型**（施工单 §4.4）。
 
         ```
-        ① UPDATE … SET judge_status='pending' WHERE id=:id AND judge_status='failed'
+        ① UPDATE … SET judge_status='pending'
+             WHERE id=:id AND (judge_status='failed' OR judge_verdict='partial')
            rowcount = 0 → 409「已判完或正在判」，**不调模型**
         ② 拿到 claim 才调模型（10s）
         ③ 第二事务回写结果
@@ -384,11 +398,16 @@ class QuizSubmissionService:
         反例（先调模型再改状态）的两个代价：两个并发重判**各调一次模型**（双倍钱，
         而且两次结论可能不同、后写的赢）；409 也要等 10s 才回。
 
-        **claim 只认 `failed`，不认 `pending`**：`pending` 的含义是「已经有人认领、
-        正在判」。把 `pending` 也放进 claim 条件，两个并发请求会先后都拿到 claim
-        （第二个在行锁释放后重判条件仍成立），一人一次模型调用——那正是这条要防的。
+        **claim 只认 `failed` 或 `partial`，不认 `pending`**：`pending` 的含义是
+        「已经有人认领、正在判」。把 `pending` 也放进 claim 条件，两个并发请求会先后
+        都拿到 claim（第二个在行锁释放后重判条件仍成立），一人一次模型调用——那正是
+        这条要防的。
         代价：进程被 kill 在 ①③ 之间的行会停在 `pending`。读侧把它当「没答过」
         （只认 done），用户重答一次就是一条新记录，不需要额外的解封入口。
+
+        **`partial` 也放行**（Q5b §3.1）：它是「没答全」，判完就锁死等于用户既看不到
+        参考答案、也没有第二次机会——而「再答一次让模型重判」正是这个档位能补救的
+        那份缺。`incorrect` 不放行：那时答案已经给过了，重判只会再买一次同样的结论。
         """
         parsed_quiz_id = self._parse_uuid(quiz_id, "题目不存在")
 
@@ -412,7 +431,7 @@ class QuizSubmissionService:
                 await session.execute(
                     text(
                         """
-                        SELECT id, judge_status
+                        SELECT id, judge_status, judge_verdict
                           FROM user_quiz_history
                          WHERE user_id = :user_id AND quiz_id = :quiz_id
                          ORDER BY created_at DESC, attempt_number DESC
@@ -424,11 +443,11 @@ class QuizSubmissionService:
             ).mappings().first()
             if latest is None:
                 raise NotFoundException("这道题还没有作答记录，没有可重判的判卷")
-            if latest["judge_status"] == JUDGE_DONE:
-                raise ConflictError("这道题已经判完了，不能重判")
             if latest["judge_status"] == JUDGE_PENDING:
                 # 先读一遍只是让这条路径**不写库**：真正防并发的是下面的 claim
                 raise ConflictError("正在判卷，稍后再试")
+            if not _regradable(latest["judge_status"], latest["judge_verdict"]):
+                raise ConflictError("这道题已经判完了，不能重判")
 
             history_id = latest["id"]
             question_text = quiz.question
@@ -450,7 +469,7 @@ class QuizSubmissionService:
             raise ConflictError("已判完或正在判卷，不能重判")
 
         # ---- 事务外判卷 + 第三段短事务回写（与提交同一条路径）-----------------
-        return await self._judge_and_store(
+        judged = await self._judge_and_store(
             history_id=history_id,
             quiz_id=str(quiz.id),
             question=question_text,
@@ -458,13 +477,26 @@ class QuizSubmissionService:
             user_answer=user_answer,
             quiz_type=actual_quiz_type,
         )
+        return {
+            **judged,
+            # 第四个出口也要按同一张表分叉（§1.2）：「failed → 重判成 incorrect →
+            # 给答案」是最该给答案的那条路径，响应里没有它就是渲染不出来
+            "correct_answer": (
+                reference_answer
+                if reveals_answer(actual_quiz_type, judged["judge_verdict"])
+                else None
+            ),
+        }
 
     async def _claim_for_regrade(self, history_id: uuid.UUID) -> bool:
-        """把一行 `failed` 抢成本次重判的 `pending`；抢不到返回 False。
+        """把一行 `failed` / `partial` 抢成本次重判的 `pending`；抢不到返回 False。
 
         拿到 True 的调用方独占这次判卷。并发下第二个请求会等在行锁上，锁一放开
-        `judge_status` 已经是 `pending`，`AND judge_status = 'failed'` 不再成立 →
+        `judge_status` 已经是 `pending`，条件里的 `failed OR partial` 不再成立 →
         0 行 → 调用方立即 409，不调模型。
+
+        `judge_verdict` 同时清空：这次重判还没出结论，旧档位留着会让读侧在
+        `pending` 期间依据一个已经作废的判断决定「给不给答案」。
         """
         async with self._session() as session:
             result = await session.execute(
@@ -472,9 +504,10 @@ class QuizSubmissionService:
                     """
                     UPDATE user_quiz_history
                        SET judge_status = 'pending',
-                           judge_reason = NULL
+                           judge_reason = NULL,
+                           judge_verdict = NULL
                      WHERE id = :id
-                       AND judge_status = 'failed'
+                       AND (judge_status = 'failed' OR judge_verdict = 'partial')
                     """
                 ),
                 {"id": history_id},

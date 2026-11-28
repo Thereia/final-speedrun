@@ -509,3 +509,182 @@ async def test_history_list_forks_the_reference_by_verdict(db, monkeypatch, tmp_
         assert items[wrong_quiz]["correct_answer"] == _FILL_REFERENCE
     finally:
         await cleanup_user(db, seed["user"])
+
+
+# --------------------------------------------------------------------------
+# §6.2 刷新出口
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_detail_latest_attempt_carries_the_judge_triplet(db, monkeypatch, tmp_path):
+    """#8：判对后刷新，`latest_attempt` 里必须有评价与三档。
+
+    冲的是「详情 SELECT 根本没取 judge_reason」：前端 `api/quiz-sets.ts` 已经在读它，
+    后端不给，刷新后判对的题就只剩一个绿勾，连一句评价都没有。
+    """
+    seed = await _seed(db)
+    quiz_id = await _add_quiz(db, set_id=seed["set_id"], slot=0, quiz_type="fill_blank")
+    _use(monkeypatch, _StubJudge(_verdict_json("correct", ["短作业优先"], [], "答到了")))
+    try:
+        async with _client(monkeypatch, db, tmp_path) as client:
+            assert (await _submit(client, seed, quiz_id, "短作业优先")).status_code == 200
+            resp = await client.get(
+                f"/api/quiz-sets/{seed['set_id']}", headers=headers_for(seed["user"])
+            )
+
+        assert resp.status_code == 200, resp.text
+        quiz = next(item for item in resp.json()["quizzes"] if item["id"] == quiz_id)
+        attempt = quiz["latest_attempt"]
+        assert attempt["is_correct"] is True
+        assert attempt["judge_status"] == "done"
+        assert attempt["judge_verdict"] == "correct"
+        assert attempt["judge_reason"] == "答到了"
+        # 判对不给参考答案：详情出口与提交响应同一张表
+        assert attempt["correct_answer"] is None
+    finally:
+        await cleanup_user(db, seed["user"])
+
+
+@pytest.mark.asyncio
+async def test_detail_explanation_is_only_for_choice_questions(db, monkeypatch, tmp_path):
+    """#9：答过一道填空 → 详情里 `quiz.explanation` 仍是 null；选择题才给。
+
+    填空的 `quizzes.explanation` 是**出题时的评分要点**，答过就贴回页面等于泄题
+    （它和「解析」不是一个东西）。
+    """
+    seed = await _seed(db)
+    fill_quiz = await _add_quiz(
+        db, set_id=seed["set_id"], slot=0, quiz_type="fill_blank",
+        explanation="出题时的评分要点：SJF 让平均等待时间最小。",
+    )
+    choice_quiz = await _add_quiz(
+        db, set_id=seed["set_id"], slot=1, quiz_type="single_choice",
+        correct_answer=_FILL_REFERENCE, options=_OPTIONS, explanation=_CHOICE_EXPLANATION,
+    )
+    _use(monkeypatch, _StubJudge(_verdict_json("correct", ["短作业优先"], [], "答到了")))
+    try:
+        async with _client(monkeypatch, db, tmp_path) as client:
+            assert (await _submit(client, seed, fill_quiz, "短作业优先")).status_code == 200
+            assert (await _submit(client, seed, choice_quiz, _OPTIONS[1])).status_code == 200
+            resp = await client.get(
+                f"/api/quiz-sets/{seed['set_id']}", headers=headers_for(seed["user"])
+            )
+
+        assert resp.status_code == 200, resp.text
+        quizzes = {item["id"]: item for item in resp.json()["quizzes"]}
+        assert quizzes[fill_quiz]["latest_attempt"] is not None
+        assert quizzes[fill_quiz]["explanation"] is None
+        assert quizzes[choice_quiz]["explanation"] == _CHOICE_EXPLANATION
+    finally:
+        await cleanup_user(db, seed["user"])
+
+
+@pytest.mark.asyncio
+async def test_partial_attempt_hides_the_reference_after_refresh(db, monkeypatch, tmp_path):
+    """#11：partial 的作答刷新后 `latest_attempt.correct_answer` 仍是 null。
+
+    partial 是「没答全」，参考答案里那些他没答到的要点正是答案本身；刷新一下就
+    露出来，等于「先不给、再给」。
+    """
+    seed = await _seed(db)
+    quiz_id = await _add_quiz(
+        db, set_id=seed["set_id"], slot=0, quiz_type="short_answer",
+        question="LL(1) 为什么要求 FIRST 集不相交？", correct_answer=_SHORT_REFERENCE,
+    )
+    _use(
+        monkeypatch,
+        _StubJudge(
+            _verdict_json(
+                "partial", ["预测分析表每格子只能一条"], ["FIRST 集有交集时格子会冲突"],
+                "只答了结论",
+            )
+        ),
+    )
+    try:
+        async with _client(monkeypatch, db, tmp_path) as client:
+            assert (await _submit(client, seed, quiz_id, "因为表格每个格子只能填一条")).status_code == 200
+            resp = await client.get(
+                f"/api/quiz-sets/{seed['set_id']}", headers=headers_for(seed["user"])
+            )
+
+        quiz = next(item for item in resp.json()["quizzes"] if item["id"] == quiz_id)
+        attempt = quiz["latest_attempt"]
+        assert attempt["judge_verdict"] == "partial"
+        assert attempt["correct_answer"] is None
+        assert "部分正确" in (attempt["judge_reason"] or "")
+    finally:
+        await cleanup_user(db, seed["user"])
+
+
+@pytest.mark.asyncio
+async def test_regrade_from_failed_to_incorrect_returns_the_answer(db, monkeypatch, tmp_path):
+    """#12：判卷失败 → 重判成判错，响应里必须带答案、三档与理由。
+
+    这是最该给答案的那条路径：用户第一次没判出来，第二次被判错，界面得能画出
+    「正确答案是什么」。老响应只有三个字段，前端渲染不出答案。
+    """
+    seed = await _seed(db)
+    quiz_id = await _add_quiz(
+        db, set_id=seed["set_id"], slot=0, quiz_type="fill_blank",
+        question="该作业的平均周转时间是多少？", correct_answer=_FILL_REFERENCE,
+    )
+    try:
+        _use(monkeypatch, _StubJudge(RuntimeError("模型挂了")))
+        async with _client(monkeypatch, db, tmp_path) as client:
+            first = await _submit(client, seed, quiz_id, "响应时间")
+            assert first.json()["judge_status"] == "failed"
+
+            _use(
+                monkeypatch,
+                _StubJudge(_verdict_json("incorrect", [], ["短作业优先"], "答的是响应时间")),
+            )
+            resp = await client.post(
+                f"/api/quiz-sets/{seed['set_id']}/quizzes/{quiz_id}/regrade",
+                headers=headers_for(seed["user"]),
+            )
+
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["judge_status"] == "done"
+        assert body["judge_verdict"] == "incorrect"
+        assert body["is_correct"] is False
+        assert body["correct_answer"] == _FILL_REFERENCE
+        assert "响应时间" in body["judge_reason"]
+    finally:
+        await cleanup_user(db, seed["user"])
+
+
+@pytest.mark.asyncio
+async def test_partial_answer_can_be_regraded(db, monkeypatch, tmp_path):
+    """§3.1：partial 判完不该锁死——它是「没答全」，用户可能想再判一次。
+
+    准入条件从「只认 `failed`」放开到「`failed` 或 `partial`」。
+    """
+    seed = await _seed(db)
+    quiz_id = await _add_quiz(
+        db, set_id=seed["set_id"], slot=0, quiz_type="short_answer",
+        question="LL(1) 为什么要求 FIRST 集不相交？", correct_answer=_SHORT_REFERENCE,
+    )
+    try:
+        _use(
+            monkeypatch,
+            _StubJudge(
+                _verdict_json("partial", ["预测分析表每格子只能一条"], ["FIRST 集有交集"], "只答了结论")
+            ),
+        )
+        async with _client(monkeypatch, db, tmp_path) as client:
+            first = await _submit(client, seed, quiz_id, "因为表格每个格子只能填一条")
+            assert first.json()["judge_verdict"] == "partial"
+
+            _use(monkeypatch, _StubJudge(_verdict_json("correct", ["要点"], [], "这次答全了")))
+            resp = await client.post(
+                f"/api/quiz-sets/{seed['set_id']}/quizzes/{quiz_id}/regrade",
+                headers=headers_for(seed["user"]),
+            )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["judge_verdict"] == "correct"
+        assert resp.json()["correct_answer"] is None
+    finally:
+        await cleanup_user(db, seed["user"])

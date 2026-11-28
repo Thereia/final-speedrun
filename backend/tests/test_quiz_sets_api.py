@@ -323,20 +323,20 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
                             },
                         )
 
-                    for attempt, answer, is_correct in (
-                        (1, "错答案", False),
-                        (2, "对答案", True),
+                    for attempt, answer, is_correct, verdict in (
+                        (1, "错答案", False, "incorrect"),
+                        (2, "对答案", True, "correct"),
                     ):
                         await session.execute(
                             text(
                                 """
                                 INSERT INTO user_quiz_history
                                     (id, quiz_id, set_id, user_id, notebook_id, user_answer,
-                                     correct_answer, is_correct, time_spent_seconds,
-                                     attempt_number, created_at)
+                                     correct_answer, is_correct, judge_verdict,
+                                     time_spent_seconds, attempt_number, created_at)
                                 VALUES (:id, :quiz_id, :set_id, :user_id, :notebook_id,
-                                        :answer, '标准答案', :is_correct, 3, :attempt,
-                                        :created_at)
+                                        :answer, '标准答案', :is_correct, :verdict, 3,
+                                        :attempt, :created_at)
                                 """
                             ),
                             {
@@ -347,6 +347,7 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
                                 "notebook_id": uuid.UUID(notebook_id),
                                 "answer": answer,
                                 "is_correct": is_correct,
+                                "verdict": verdict,
                                 "attempt": attempt,
                                 "created_at": first_at + timedelta(minutes=attempt),
                             },
@@ -359,19 +360,26 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
                 assert detail.status_code == 200, detail.text
                 by_id = {quiz["id"]: quiz for quiz in detail.json()["quizzes"]}
 
-                # 已作答：最新一次（attempt 2）的摘要，标准答案答过之后才回显
+                # 已作答：最新一次（attempt 2）的摘要，判卷三档一起带回来
                 latest = by_id[str(answered_quiz)]["latest_attempt"]
                 assert latest is not None
                 assert set(latest) == {
                     "user_answer",
                     "correct_answer",
                     "is_correct",
+                    # Q5b 补的三项：前端 api/quiz-sets.ts 早就在读它们
+                    "judge_status",
+                    "judge_verdict",
+                    "judge_reason",
                     "attempt_number",
                     "created_at",
                 }
                 assert latest["user_answer"] == "对答案"
-                assert latest["correct_answer"] == "标准答案"
                 assert latest["is_correct"] is True
+                assert latest["judge_status"] == "done"
+                assert latest["judge_verdict"] == "correct"
+                # 判对的填空**不给**参考答案（Q5b §1.1）：库里存着，读侧按 verdict 摘掉
+                assert latest["correct_answer"] is None
                 assert latest["attempt_number"] == 2
                 assert latest["created_at"].startswith("2026-11-25T10:02")
 

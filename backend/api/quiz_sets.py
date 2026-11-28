@@ -136,13 +136,20 @@ class QuizSetListResponse(BaseModel):
 class QuizSetLatestAttempt(BaseModel):
     """该用户在这道题上的最后一次作答。
 
-    `correct_answer` 在这条记录里回显是允许的：提交接口答完就把标准答案返回了，
-    已作答的题再藏一遍只会让刷新后的页面显示不出标准答案。
+    `correct_answer` **可空**（Q5b）：选择题与「填空 / 简答判错」时才给参考答案，
+    判对 / partial 一律 null。判据在 `services/answer_visibility.py`，与提交响应
+    同一个口径——两处不一致，用户会看到「刷新前给了答案、刷新后没给」。
+
+    `judge_status` / `judge_verdict` / `judge_reason` 是 Q5b 补上的三项：前端
+    `api/quiz-sets.ts` 早就在读它们，后端不返回，刷新后判对的题就只剩一个绿勾。
     """
 
     user_answer: str
-    correct_answer: str
+    correct_answer: str | None = None
     is_correct: bool
+    judge_status: str | None = None
+    judge_verdict: str | None = None
+    judge_reason: str | None = None
     attempt_number: int
     created_at: str
 
@@ -221,11 +228,18 @@ class QuizSetStats(BaseModel):
 
 
 class RegradeResponse(BaseModel):
-    """重判一道简答题的响应（与提交响应里判卷那几项同一个形状）。"""
+    """重判一道填空 / 简答题的响应（与提交响应里判卷那几项同一个形状）。
+
+    `correct_answer` / `judge_verdict` 是 Q5b 补上的（§1.2 的第四个出口）：
+    「判卷失败 → 重判成判错 → 给答案」这条路径最该给答案，而老响应只有三个字段，
+    前端渲染不出答案。`correct_answer` 按与提交响应同一张表分叉：判错才给。
+    """
 
     is_correct: bool | None
     judge_status: str
+    judge_verdict: str | None = None
     judge_reason: str | None = None
+    correct_answer: str | None = None
 
 
 class QuizSetDetail(QuizSetItem):

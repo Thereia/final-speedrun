@@ -67,6 +67,7 @@ from domain import (
     quiz_set_terminal_status,
 )
 from exceptions import BadRequestError, NotFoundException, PermissionException
+from services.answer_visibility import reveals_answer, reveals_explanation
 from services.exam_reference_service import reference_questions
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet
@@ -1181,7 +1182,9 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
     """题目对外形状：不带 correct_answer（作答前不给答案）。
 
     `latest_attempt` 是该用户在这道题上的最后一次作答，没答过是 None；标准答案
-    只藏在这条记录里，答过之后才回显。前端拿它区分「答过」与「没答过」。
+    只藏在这条记录里，答过之后**按 verdict 分叉**才回显（Q5b §1.1）：选择题永远给，
+    填空 / 简答只有判错才给。判据在 `services/answer_visibility.py`，与提交响应、
+    历史列表、重判响应同一份。
 
     `knowledge_point_id` 指向详情里的 `knowledge_points`，凭常识出的老题是 null。
 
@@ -1190,6 +1193,12 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
     `quiz_type` 是**每道题实际出的**题型（迁移 030）：界面按它选作答控件。`options`
     有没有不能当判据——填空与简答都是 `options IS NULL`。
     """
+    if latest_attempt is not None and not reveals_answer(
+        quiz.quiz_type, latest_attempt.get("judge_verdict")
+    ):
+        # 判对 / partial：把那条记录里的参考答案摘掉再给前端。整条记录照给（答案、
+        # 次数、评价都在），只是这一项变成 null。
+        latest_attempt = {**latest_attempt, "correct_answer": None}
     return {
         "id": str(quiz.id),
         "question": quiz.question,
@@ -1201,8 +1210,13 @@ def _quiz_item(quiz: Quiz, latest_attempt: dict | None = None) -> dict:
         # 的题型为什么是它」，补缺额之后也看不出某道题原本占哪一格。
         # 可空是库里的第三态（回滚到 R2 之后的行没有位置），不在这里编一个 0。
         "slot": quiz.slot,
-        # 解析只在答过之后给：与 correct_answer 同一口径（它本身就在 latest_attempt 里）
-        "explanation": quiz.explanation if latest_attempt else None,
+        # 解析只给选择题，且答过才给（Q5b §1.3）：填空 / 简答的 `explanation` 是
+        # 出题时的**评分要点**，答过就贴回页面等于把答案的提纲给出去。
+        "explanation": (
+            quiz.explanation
+            if reveals_explanation(quiz.quiz_type, answered=latest_attempt is not None)
+            else None
+        ),
         "latest_attempt": latest_attempt,
         "knowledge_point_id": (
             str(quiz.knowledge_point_id) if quiz.knowledge_point_id else None
@@ -1269,6 +1283,11 @@ async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:
     `judge_status = 'done'` 先过滤再取最后一次（024）：异步判卷的行没有对错，把它
     算进 attempted 会让「已做 1 题、正确率 0%」凭空出现。过滤在 DISTINCT ON 之前，
     所以「上次判完了、这次还没判」的题仍显示上一次的已判结果，判完自动变成新的那条。
+
+    `judge_reason` / `judge_verdict` 必须一起取（Q5b §1.2）：前端 `api/quiz-sets.ts`
+    已经在读这两项，后端不取，刷新后判对的题就只剩一个绿勾，连评价都没了。
+    `correct_answer` 原样取（可能是 NULL），给不给用户看由 `_quiz_item` 按 verdict
+    分叉——这里只是读库，不做展示判断。
     """
     rows = (
         await session.execute(
@@ -1279,6 +1298,9 @@ async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:
                     h.user_answer,
                     h.correct_answer,
                     h.is_correct,
+                    h.judge_status,
+                    h.judge_verdict,
+                    h.judge_reason,
                     h.attempt_number,
                     h.created_at
                 FROM user_quiz_history h
@@ -1294,10 +1316,18 @@ async def _latest_attempts(session, set_id, user_id: str) -> dict[str, dict]:
     return {
         row["quiz_id"]: {
             "user_answer": row["user_answer"],
-            # 简答题可以没有标准答案串（024 放松了 NOT NULL）：回显空串而不是 null，
-            # 响应模型里这一项是 str
-            "correct_answer": row["correct_answer"] or "",
+            # 简答题可以没有标准答案串（024 放松了 NOT NULL）：可能真的是 NULL。
+            # 读侧按 verdict 决定给不给（见 `_quiz_item`），这里不兜成空串——
+            # 空串会渲染成「标准答案：（空白）」，那比 null 更像 bug。
+            "correct_answer": row["correct_answer"],
             "is_correct": row["is_correct"],
+            # 024 的判卷状态（过滤后恒为 done，但仍如实给：前端靠它区分
+            # 「答错」与「没判出来」，两者的 is_correct 都是假值）
+            "judge_status": row["judge_status"],
+            # 三档（032）：判对 / partial 不给参考答案的判据
+            "judge_verdict": row["judge_verdict"],
+            # 判完的评价本身：这一项就是产品里「AI 说了句什么」的全部
+            "judge_reason": row["judge_reason"],
             "attempt_number": row["attempt_number"],
             # created_at 是 NOT NULL 列（旧行也由 016 回填过），这里不设防御分支：
             # 响应模型里它是 str，不能悄悄变成 null

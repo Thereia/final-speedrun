@@ -160,11 +160,15 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
         chat_module, "repository", ChatRepository(session_factory=session_factory)
     )
     # 题目集：提交/历史/套卡都走测试库，否则会连全局引擎（连接绑在别的 event loop 上）
-    monkeypatch.setattr(
-        quizzes_module,
-        "quiz_submission_service",
-        QuizSubmissionService(session_factory=session_factory),
-    )
+    # 两个路由模块各自 import 了 `quiz_submission_service`：提交在 api/quizzes，重判在
+    # api/quiz_sets。只换一处，另一处仍连全局引擎，打过去就是「Event loop is closed」。
+    for module in (quizzes_module, quiz_sets_module):
+        monkeypatch.setattr(
+            module,
+            "quiz_submission_service",
+            QuizSubmissionService(session_factory=session_factory),
+            raising=False,
+        )
     # 两个路由模块各自 import 了 quiz_set_service 这个名字，两处都要换：
     # 只换一处，另一处仍连全局引擎，下一条用例就会撞「Event loop is closed」
     for module in (quizzes_module, quiz_sets_module):
