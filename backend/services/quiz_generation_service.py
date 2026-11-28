@@ -137,9 +137,24 @@ _QUIZ_FILL_REQUIREMENTS = """1. 出填空题
    - explanation: 解答过程或为什么这是正确答案
 """
 
+# 简答题的要求段（Q4）。`correct_answer` **必须是要点式**：判卷是逐条核对要点覆盖
+# （见 `services/quiz_judge_service.py`），一句话的参考答案没有可比对象，模型判卷
+# 就只能凭感觉。条数 3–5 是判卷 prompt 里「命中 X/Y 条」那个分母的来源。
+_QUIZ_SHORT_ANSWER_REQUIREMENTS = """1. 出简答题：问「为什么 / 怎么算 / 有什么区别」这类要自己组织答案的问题，不要问成填空
+2. options 必须是 null
+3. correct_answer 写成**要点式参考答案**：3–5 条要点，每条一行，用「1. 」「2. 」编号
+4. explanation 里写「评分要点」：命中哪几条算答对、常见错答长什么样
+5. 返回 JSON 格式，必须包含以下字段：
+   - question: 题目文本
+   - correct_answer: 要点式参考答案（多行，每条要点一行）
+   - options: null
+   - explanation: 评分要点
+"""
+
 _QUIZ_REQUIREMENTS = {
     "single_choice": _QUIZ_CHOICE_REQUIREMENTS,
     "fill_blank": _QUIZ_FILL_REQUIREMENTS,
+    "short_answer": _QUIZ_SHORT_ANSWER_REQUIREMENTS,
 }
 
 # 示例块按题型分开，两个都**不带 `A) ` 前缀**：改造前那段示例教的正是错误写法
@@ -166,9 +181,23 @@ _QUIZ_EXAMPLE_FILL = """
 
 """
 
+# 示例里的 `\n` 是**字面量**（JSON 字符串里的换行转义）：写成真换行，模型就会照着
+# 把 JSON 拆成几行，解析直接失败。
+_QUIZ_EXAMPLE_SHORT_ANSWER = """
+示例：
+{
+  "question": "LL(1) 文法为什么要求同一非终结符各候选的 FIRST 集不相交？",
+  "correct_answer": "1. 预测分析表的每个格子只能填一条产生式\\n2. FIRST 集有交集时，同一个格子会被填进两条候选\\n3. 那样只看下一个输入符号就无法唯一确定用哪条产生式",
+  "options": null,
+  "explanation": "评分要点：命中「表格格子冲突」与「无法唯一确定候选」两条即算答对；只答「会冲突」而说不出为什么算部分正确。"
+}
+
+"""
+
 _QUIZ_EXAMPLES = {
     "single_choice": _QUIZ_EXAMPLE_CHOICE,
     "fill_blank": _QUIZ_EXAMPLE_FILL,
+    "short_answer": _QUIZ_EXAMPLE_SHORT_ANSWER,
 }
 
 # 允许生成的题型。顺序与 `services/quiz_set_service.QUIZ_TYPES` 一致（同一份语义只写
