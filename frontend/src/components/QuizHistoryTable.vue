@@ -83,14 +83,15 @@
                   <div
                     v-for="(attempt, idx) in record.allAttempts"
                     :key="idx"
-                    :class="`attempt-item ${
-                      idx === record.allAttempts.length - 1 ? 'latest' : ''
-                    }`"
+                    :class="`attempt-item ${idx === 0 ? 'latest' : ''}`"
                   >
                     <div class="attempt-header">
                       <span class="attempt-number">第 {{ attempt.attempt_number }} 次尝试</span>
                       <span class="attempt-time">{{ formatDate(attempt.created_at) }}</span>
-                      <span v-if="idx === record.allAttempts.length - 1" class="latest-badge">
+                      <!-- `allAttempts` 是**新→旧**排序（上面按 attempt_number 降序），
+                           所以"最后一次尝试"是 idx 0，不是 idx length-1。
+                           原来写反了，徽标一直挂在最早一次上。 -->
+                      <span v-if="idx === 0" class="latest-badge">
                         最后一次（用于统计）
                       </span>
                     </div>
