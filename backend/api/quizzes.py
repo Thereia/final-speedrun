@@ -190,6 +190,8 @@ async def submit_quiz_answer(
             user_id=current_user,
             user_answer=req.user_answer,
             time_spent_seconds=req.time_spent_seconds,
+            # 选择题的下标一路带到服务层：只有那里知道题型与 options 的形状
+            option_index=req.option_index,
         )
         return SubmitAnswerResponse(**result)
     except PermissionException as e:

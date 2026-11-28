@@ -119,6 +119,7 @@ class QuizSubmissionService:
         user_id: str,
         user_answer: str,
         time_spent_seconds: int,
+        option_index: int | None = None,
     ) -> dict:
         """提交答案：记录历史、判断对错、自动计算 attempt_number。
 
@@ -129,6 +130,9 @@ class QuizSubmissionService:
             user_id: 当前用户（来自 JWT）
             user_answer: 用户提交的答案
             time_spent_seconds: 用户花费的秒数
+            option_index: 选择题「用户点了第几项」（0 起）。给了它就以下标为准
+                （见下面那段顺序注释）；省略时回退成用 `user_answer` 文本比，
+                老客户端照旧可用
 
         Returns:
             {
@@ -196,6 +200,31 @@ class QuizSubmissionService:
             # 只有选择题不过模型：它有真正的标准答案，文本比较就够，没有模糊地带。填空
             # 虽然答案短，但「说得对」不等于「写得一样」（同义词、另一种数值写法都算对）。
             needs_judge = quiz.quiz_type != SINGLE_CHOICE
+
+            # ---- 选择题比下标（Q5b §4.1）：四步顺序写死，每一步都是 400 ---------
+            # ① 先判题型：不碰 options——填空题 / 简答题的 options 是 NULL，
+            #    先取长度就是 TypeError（500）
+            if option_index is not None:
+                if quiz.quiz_type != SINGLE_CHOICE:
+                    raise ValidationError("只有选择题按选项下标提交")
+                # ② 再判 options 是非空 list：脏数据（选择题却没有选项）也是 400
+                pick_options = quiz.options
+                if not isinstance(pick_options, list) or not pick_options:
+                    raise ValidationError("这道题没有选项，不能按选项下标提交")
+                # ③ 再判界
+                if not 0 <= option_index < len(pick_options):
+                    raise ValidationError(f"选项下标越界：{option_index}")
+                # ④ 用户答案 = 选项原文：存库与回响应都用这个值（不是请求里那串字）。
+                #    静默覆盖要留痕，否则「前端拿旧 options 渲染」这类 bug 永远看不见。
+                picked = str(pick_options[option_index])
+                logger.info(
+                    "quiz_option_index_used",
+                    quiz_id=str(quiz.id),
+                    option_index=option_index,
+                    option_count=len(pick_options),
+                    text_matches=str(user_answer).strip() == picked,
+                )
+                user_answer = picked
 
             # correct_answer 024 起可空：读侧兜空串，不让 None.strip() 打成 500。
             # 需要模型判卷的题，这一列装的是**参考答案**，是判卷的输入，不做文本比较。
