@@ -437,29 +437,6 @@ def _render_grounding_requirement(
     return "\n".join(lines) + "\n" if lines else ""
 
 
-def _render_topic_hint(
-    topic: str | None,
-    knowledge_point: dict | None,
-    items: list[dict],
-) -> str:
-    """开头那句「生成一道 … 的 ?? 题目」里的 ??。
-
-    优先级：知识点所在章节 → 调用方给的方向 →「课件片段」（有片段没知识点，即降级
-    路径）→ 兜底的「数据库系统」（凭常识出题）。
-
-    有片段时绝不能落回「数据库系统」：真实链路上就是这样给编译原理的课件出了一道
-    「关系数据库中主键约束」的题。
-    """
-    if knowledge_point:
-        chapter = (knowledge_point.get("chapter") or "").strip()
-        return chapter if chapter and chapter != "未标注" else "课件"
-    if topic:
-        return f"主题：{topic}"
-    if items:
-        return "课件片段"
-    return _DEFAULT_TOPIC
-
-
 def _render_quiz_prompt(
     *,
     topic: str | None,
@@ -472,11 +449,34 @@ def _render_quiz_prompt(
     """渲染出题 prompt。纯函数：同样的入参永远得到同一段文字。
 
     `quiz_type` 决定要求段与示例块（§6.7）。
+
+    开头那句「生成一道 … 的 ?? 题目」里的 ?? 按这个顺序取（Q3 起的口径）：
+
+    1. 知识点所在章节（主路径每一题都有知识点，所以这是常态）
+    2. 「课件片段」——有片段没知识点，即降级路径
+    3. 用户填的方向——只在**凭常识出题**（连片段都没有）时当 flavor
+    4. 兜底的「数据库系统」
+
+    `topic` 的**选点**作用不在这里：它是 `point_selection.topic_factor`（×1.5 的软
+    因子，匹配不上就是 1.0），管的是「先考哪几个点」，不是「能考哪些点」。所以
+    prompt 里它最多是一句方向提示，界面文案也不承诺「只考这个方向」。
+
+    有片段时绝不能落回「数据库系统」：真实链路上就是这样给编译原理的课件出了一道
+    「关系数据库中主键约束」的题。
     """
     items = _evidence_items(evidence)
     requirement = _QUIZ_REQUIREMENTS.get(quiz_type, _QUIZ_CHOICE_REQUIREMENTS)
+    if knowledge_point:
+        chapter = (knowledge_point.get("chapter") or "").strip()
+        topic_hint = chapter if chapter and chapter != "未标注" else "课件"
+    elif items:
+        topic_hint = "课件片段"
+    elif topic:
+        topic_hint = f"主题：{topic}"
+    else:
+        topic_hint = _DEFAULT_TOPIC
     return _QUIZ_PROMPT_TEMPLATE.format(
-        topic_hint=_render_topic_hint(topic, knowledge_point, items),
+        topic_hint=topic_hint,
         knowledge_point_block=_render_knowledge_point_block(knowledge_point),
         evidence_block=_render_evidence_block(items),
         blocked_block=_render_blocked_block(blocked_question),
