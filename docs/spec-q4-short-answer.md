@@ -53,26 +53,35 @@ QUIZ_TYPES_RESERVED = ("short_answer",)   ← api 与 service 各一份
 ALTER TABLE quizzes
   ADD COLUMN IF NOT EXISTS quiz_type varchar(20);
 
--- 回填：按套卡允许的题型 + slot 轮转推导（与 worker 当初分配的规则一致）
-UPDATE quizzes q
-   SET quiz_type = s.quiz_types[(q.slot % jsonb_array_length(s.quiz_types::jsonb))::int]
-  FROM quiz_sets s
- WHERE q.set_id = s.id
-   AND q.quiz_type IS NULL
-   AND q.slot IS NOT NULL
-   AND s.quiz_types IS NOT NULL
-   AND jsonb_array_length(s.quiz_types::jsonb) > 0;
-
--- 兜底：推不出来的老行按有没有选项判
+-- 回填只用「有没有选项」，**不许用 slot % len(quiz_types)**
 UPDATE quizzes
    SET quiz_type = CASE WHEN options IS NOT NULL AND jsonb_array_length(options) > 0
                         THEN 'single_choice' ELSE 'fill_blank' END
  WHERE quiz_type IS NULL;
+
+-- 回填跑完再加约束（顺序反了会 23502）
+ALTER TABLE quizzes ALTER COLUMN quiz_type SET NOT NULL;
 ```
 
-最后加 `NOT NULL` 前必须两条 UPDATE 都跑完，否则 `23502`。可重复执行（`IF NOT EXISTS` + 只补 NULL）。
+**为什么不能用 `slot % len(quiz_types)` 回填（这是本单最容易写错的一处）**：
+
+```
+022 之前没有 quiz_types 列，题型是模型自己挑的
+022 给老套卡补的 DEFAULT ["single_choice","fill_blank"] 是「两种都允许」的意思
+                                    ↑ 不是「按 slot 轮转」
+于是：slot=1 的那道题如果模型出成了选择题（options 有值）
+      按 1 % 2 = 1 会写成 fill_blank —— 数据直接错
+```
+
+**老行只有两种可能性**（`short_answer` 历史上不存在）：有 options 的是选择、没有的是填空。**`options` 有无就是无损且唯一正确的判据。**
+
+另外 `quiz_types` 是 JSONB，`s.quiz_types[idx]` 这种方括号下标返回带双引号的 jsonb，写进 `varchar(20)` 会变成 `"single_choice"`（带引号）；要用 `->>`。但既然这条回填整个删掉，这个坑不用踩。
+
+可重复执行（`IF NOT EXISTS` + 只补 NULL）。
 
 `models.py` 同步加 `quiz_type = Column(String(20), nullable=False)`。
+
+**同时要改 `models.py:426` 那条注释**——它现在写着「题型不落列、从 options 有无就能推出来，落一列就是第二份真相」。Q4 之后这句话是假的（`fill_blank` 和 `short_answer` 都是 `options IS NULL`），不改的话以后有人会照着它把列删回去。
 
 **为什么不在读时推导**：`slot % len(quiz_types)` 依赖"这套的题型列表从没改过"。`duplicate`（重练）会照抄两者，目前成立；但这是隐式耦合，加一列显式写死更稳，而且界面要靠它渲染输入控件。
 
@@ -110,14 +119,28 @@ UPDATE quizzes
 
 ## 4. 判卷
 
-### 4.1 什么时候判
+### 4.1 什么时候判，以及事务边界
 
 ```
 选择题 / 填空题 → 不变（normalize_answer 文本比较，同步，judge_status='done'）
-简答题         → 调模型（见 §4.2），同步，预算 10s
+简答题         → 调模型（见 §4.2），预算 10s
 ```
 
 **判断依据用 `quizzes.quiz_type`，不再猜 `options` 是否为空。**
+
+### 4.1b 判卷调用必须在事务外（两个短事务）
+
+```
+事务 1：写 user_quiz_history 行，judge_status='pending'、is_correct=NULL → 提交
+事务外：调模型（最长 10s，全程不持有连接/事务）
+事务 2：UPDATE ... SET is_correct=..., judge_reason=..., judge_status='done'
+        WHERE id=:id AND judge_status='pending'
+        （结果与完成标记同一个事务——契约 3）
+```
+
+**不能把模型调用包在事务里**：10s 全程占一条连接 + 一个事务，并发一上来就吃光连接池。这是 R1 拆掉的那个坑。
+
+**这个结构让"以后改异步"变成一行改动**：`await judge(...)` 换成 `create_task(judge(...))`，其余不变。所以同步不是死路。
 
 ### 4.2 判卷 prompt（要点覆盖式）
 
@@ -139,6 +162,10 @@ UPDATE quizzes
 3. 学生答了错误的内容：即使覆盖了部分要点，也判 incorrect
 4. 只说"对的"/"同上"这类空话、没有实质内容 → incorrect
 5. 不要因为篇幅短就判错；要点覆盖就行
+
+【两个例子】
+- 学生答案：「产生式右部两个候选中，FIRST 集有交集」→ correct（覆盖「公共左因子」要点）
+- 学生答案：「不会」/「对的」/「上面说过了」→ incorrect（无实质内容）
 
 只输出 JSON，不要解释：
 {"verdict":"correct|partial|incorrect",
@@ -170,8 +197,18 @@ verdict = "incorrect"  → is_correct = false
 **`failed` 的行不计入统计**（`WHERE judge_status='done'` 已经这么写了，不用改）。
 
 **重判入口**：`POST /api/quiz-sets/{set_id}/quizzes/{quiz_id}/regrade`
-- 只对 `judge_status IN ('failed', 'pending')` 的行有效
-- 幂等靠 `UPDATE ... WHERE id=:id AND judge_status IN ('failed','pending')`，`rowcount=0` 就返回 409「已经在判/已判完」
+
+**必须 claim-first，不能"先调模型再改状态"**：
+
+```
+① UPDATE ... SET judge_status='pending'
+     WHERE id=:id AND judge_status IN ('failed','pending')
+   rowcount = 0 → 立即 409「已判完或正在判」，**不调模型**
+② 拿到 claim 才调模型（10s）
+③ 第二事务回写结果
+```
+
+反例：如果先调模型再 UPDATE，两个并发重判会**各调一次模型**（双倍成本），409 还要等 10s 才返回。
 
 ### 4.5 提交响应要能表达"待判"
 
@@ -184,14 +221,24 @@ verdict = "incorrect"  → is_correct = false
 
 ---
 
-## 5. 统计口径（不改，但要写清楚）
+## 5. 统计口径（SQL 不改，但界面必须标「N 题未判」）
 
 ```
 所有正确率统计只认 judge_status = 'done' 的行
 failed / pending 不计入分母
 ```
 
-这一条早就在 SQL 里了（`quiz_set_service.py:1282`、`quiz_submission_service.py:240`）。**Q4 不改它**，但验收要钉一条：判卷失败之后，套卡的正确率分母不变。
+这条 SQL 早就在了（`quiz_set_service.py:1282`、`quiz_submission_service.py:240`），**Q4 不动它**。
+
+**但有个会误导用户的后果必须处理**：
+
+```
+答了 5 题、3 题判卷失败
+界面显示「正确率 2/2 = 100%」
+用户读到的却是「我答了 5 题，全对」
+```
+
+→ 所有显示聚合正确率的地方（套卡列表、套卡详情、知识点掌握度）都要加**「N 题未判」**，或者把分母显式写成「已判题数」。**这是必改项，不是可选项。**
 
 ---
 
@@ -231,18 +278,20 @@ failed            → 灰色「判卷失败」+「重判」按钮
 | 1 | 建卡允许简答 | `quiz_types=["single_choice","short_answer"]` → 成功，不再 400 |
 | 2 | 题型写进库 | 出的题 `quiz_type` 非空，且与 `slot % len(allowed)` 一致 |
 | 3 | 迁移 030 幂等 | 连跑两次无报错；老行全部有 `quiz_type`；`NOT NULL` 生效 |
-| 4 | 迁移回填正确 | 造一套 `quiz_types=["single_choice","fill_blank"]`、slot 0/1/2 → 得到 选/填/选 |
+| 4 | **回填按 options 判，不按 slot** | 造一条「022 前风格」的老行：`options` 有值、`slot=1`、套卡 `quiz_types=["single_choice","fill_blank"]` → 回填后 `quiz_type='single_choice'`（按 slot%len 会错成 `fill_blank`） |
 | 5 | 简答生成 | 简答题 `options IS NULL`、`correct_answer` 是**多行要点式**（含换行） |
 | 6 | 简答判对 | 答案覆盖全部要点 → `is_correct=true`、`judge_status='done'` |
 | 7 | 简答判错 | 答案含错误内容 → `false` |
 | 8 | 部分正确 | 覆盖一半 → `is_correct=false`、`judge_reason` 含「部分正确」与缺失要点 |
 | 9 | 空话判错 | 答「对的」→ `false` |
-| 10 | 判卷失败 | 模型抛异常 → `judge_status='failed'`、`is_correct IS NULL`、提交仍返回 200 |
+| 10 | 判卷失败 | 模型抛异常 / **超时** / **429** → `judge_status='failed'`、`is_correct IS NULL`、提交仍返回 200 |
 | 11 | 坏 JSON 重试 | 第一次返回非 JSON、第二次正常 → `done`，模型被调 2 次 |
-| 12 | 重判幂等 | 对 `failed` 行重判成功；对 `done` 行重判 → 409 |
+| 12a | 重判幂等 | 对 `failed` 行重判成功；对 `done` 行重判 → 409 |
+| 12b | **并发重判** | 两个请求同时重判同一行 → 只有一个拿到 claim、**模型只被调 1 次**，另一个立即 409 |
+| 16 | **聚合标未判** | 5 答 3 failed → 界面显示「正确率 2/2」时同时显示「3 题未判」 |
 | 13 | 统计分母 | 一题 done + 一题 failed → 套卡正确率分母 = 1（不是 2） |
 | 14 | 选择/填空不回归 | 文本比较口径一字未变，`quiz_type` 正确 |
-| 15 | 不回归 | 全量测试全绿 |
+| 15 | **判卷在事务外** | 判卷期间另一条连接能读到 `judge_status='pending'` 的行（不被长事务挡住） |
 
 ---
 
@@ -256,6 +305,8 @@ failed            → 灰色「判卷失败」+「重判」按钮
 | 同步判卷拖慢提交 | 预算 10s；超时落 `failed`，用户点重判。**不做异步**（见 §0.1） |
 | 成本 | 每道简答题一次调用。一套 10 题全是简答 = 10 次。接受，不做上限 |
 | 判卷结果不可复现 | 同一答案两次判可能不同。**接受**，`failed` 可重判 |
+| **`partial` 与全错在 Q3 的 `weak` 里同权** | `is_correct=false` 让「命中 2/3」和「写不出」算一样弱。今天没有消费者，属未来能力损失。**在 Q3 的 `compute_weak` 上方写一条注释**，别让下一单当 bug 来修 |
+| 判卷宽松 | LLM 判卷的固有毛病；prompt 给了一正一反两个 few-shot |
 
 ---
 
