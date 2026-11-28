@@ -52,6 +52,7 @@ export interface Message {
   /**
    * 这条**提问**提交时的检索范围（`file_ids`）。undefined = 没有限定。
    * 存下来只为一件事：重新生成要沿用当时那份范围，不能悄悄退回「全部」。
+   * 刷新之后这份值来自后端（`ChatHistoryMessage.file_ids`），不再依赖内存。
    */
   fileIds?: string[]
 }
@@ -73,6 +74,12 @@ export interface ChatHistoryMessage {
    * 这一列是后加的：不映射的话历史对话永远看不到「工具：…」那一行。
    */
   selected_tools?: string[] | null
+  /**
+   * 这条**提问**当时的检索范围（`messages.file_ids`，迁移 031）。
+   * null = 全部资料（老数据没有「范围」这个概念，同义）。不映射的话刷新之后
+   * 「重新生成」就没有范围可带，会悄悄退回「全部资料」。
+   */
+  file_ids?: string[] | null
 }
 
 /** POST /notebooks/{id}/chat/stream 请求体（归属人由后端从 JWT 取） */

@@ -227,6 +227,9 @@ class ChatRepository:
         哪些切片、经过哪些阶段、选了哪些工具」，而喂模型的那一侧只取 content，
         多带几个字段不影响 prompt。
 
+        `file_ids`（迁移 031）：这条**提问**当时只在哪些资料里检索。`NULL` = 全部。
+        历史面板不渲染它，但「刷新后重新生成」全靠它还原范围。
+
         status / error_code（migration 008）：这条消息的终态与失败原因码。
         **这里一条都不滤**——历史面板要看到失败的半截回答，重新生成要靠
         「库里最后一条 user / assistant」定位；「哪条能喂回模型」是
@@ -238,7 +241,7 @@ class ChatRepository:
                 await session.execute(
                     text(
                         "SELECT role, content, sources, stages, selected_tools, "
-                        "status, error_code, created_at FROM messages "
+                        "file_ids, status, error_code, created_at FROM messages "
                         "WHERE notebook_id = :nid ORDER BY created_at, id"
                     ),
                     {"nid": nid},
@@ -282,6 +285,9 @@ class ChatRepository:
                 "sources": row["sources"],
                 "stages": row["stages"],
                 "selected_tools": row["selected_tools"],
+                # 「全部」在库里只有 NULL 一种写法；空数组若混进来，读侧一并折成
+                # NULL，免得下游要判两遍（`[]` 被误读成「什么都不查」最坏）
+                "file_ids": row["file_ids"] or None,
                 "status": row["status"],
                 "error_code": row["error_code"],
                 "created_at": row["created_at"],
@@ -295,6 +301,7 @@ class ChatRepository:
         notebook_id: str,
         answer: str,
         user_message: str | None = None,
+        user_file_ids: list[str] | None = None,
         sources: list[dict] | None = None,
         stages: list[str] | None = None,
         selected_tools: list[str] | None = None,
@@ -323,6 +330,11 @@ class ChatRepository:
           失败轮由服务层传 failed + 错误码，正文是 ≤200 字失败说明。形状与成功轮
           完全一致——失败也走这一个方法、这一个事务，不许另写一条 SQL 路径。
 
+        `user_file_ids`（迁移 031）：这一轮的检索范围，落在**提问行**上。
+        `None` 就是 SQL 的 NULL = 全部资料（省略 / 空数组在服务层已折成 None，
+        见 _resolve_file_scope）。重新生成不新增提问，但它可能换了范围——那就把
+        库里那条提问的范围改成这一轮的，否则刷新之后「以库为准」会退回旧值。
+
         提问行永远是 ok：失败的是回答，不是提问。它不显式写 status，靠列默认值
         落成 'ok'（migration 008 的 DEFAULT）。
 
@@ -339,20 +351,44 @@ class ChatRepository:
         assistant_at = now + timedelta(microseconds=1)
 
         async with self._session() as session:
-            # 用户消息：sources / stages / selected_tools 对本行无意义，明确写 NULL
+            # 用户消息：sources / stages / selected_tools 对本行无意义，明确写 NULL；
+            # file_ids 是这一行**唯一**有意义的上下文列（迁移 031）
             if user_message is not None:
                 await session.execute(
                     text(
                         "INSERT INTO messages "
                         "(id, notebook_id, role, content, sources, stages, "
-                        "selected_tools, created_at) "
-                        "VALUES (:id, :nid, 'user', :content, NULL, NULL, NULL, :now)"
+                        "selected_tools, file_ids, created_at) "
+                        "VALUES (:id, :nid, 'user', :content, NULL, NULL, NULL, "
+                        "CAST(:file_ids AS jsonb), :now)"
                     ),
                     {
                         "id": uuid.uuid4(),
                         "nid": nid,
                         "content": user_message,
+                        # None 直接进 CAST 就是 NULL：不写 `[]`，「全部」只有一种写法
+                        "file_ids": (
+                            _json(user_file_ids) if user_file_ids is not None else None
+                        ),
                         "now": now,
+                    },
+                )
+            else:
+                # 重新生成：不新增提问，但这一轮用的范围要落到**库里那条提问**上。
+                # 用户改了勾选再重跑时，库里那份范围跟着走，刷新后才不会退回旧值。
+                await session.execute(
+                    text(
+                        "UPDATE messages SET file_ids = CAST(:file_ids AS jsonb) "
+                        "WHERE id = ("
+                        "SELECT id FROM messages WHERE notebook_id = :nid "
+                        "AND role = 'user' "
+                        "ORDER BY created_at DESC, id DESC LIMIT 1)"
+                    ),
+                    {
+                        "nid": nid,
+                        "file_ids": (
+                            _json(user_file_ids) if user_file_ids is not None else None
+                        ),
                     },
                 )
             if replace_last_assistant:
@@ -588,6 +624,9 @@ async def load_history(
             "sources": row.get("sources"),
             "stages": row.get("stages"),
             "selected_tools": row.get("selected_tools"),
+            # 这条提问当时的检索范围（迁移 031）。null = 全部资料。
+            # 前端「重新生成」只认它：刷新之后内存里没有别的痕迹可依据。
+            "file_ids": row.get("file_ids") or None,
             # 终态：前端要区分「完整回答 / 失败 / 被中断」。缺值按 ok 兜底，
             # 与 select_for_model 的兜底同一口径（内存替身没有这一列）。
             "status": row.get("status") or MESSAGE_STATUS_OK,
@@ -817,6 +856,9 @@ async def stream_events(
             "notebook_id": prepared.notebook_id,
             # 重新生成不新增提问：提问已经在库里，再写一条历史就重复了
             "user_message": None if turn.regenerate else turn.message,
+            # 这一轮的检索范围落在提问行上（迁移 031）。刷新之后「重新生成」
+            # 就靠它还原范围，不再退回「全部资料」
+            "user_file_ids": prepared.file_ids,
             "replace_last_assistant": prepared.replace_last_assistant,
         }
 

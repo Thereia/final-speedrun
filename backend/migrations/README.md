@@ -34,6 +34,7 @@
 | 027 | **破坏性**，幂等 | 删 `file_knowledge_points` / `file_knowledge_extractions`（`DROP TABLE IF EXISTS`，可重复执行）。**已在共享库执行（2026-11-27）**，删前均为 0 行；两个旧 ORM 类同批从 `storage/models.py` 删除。在「026 没跑」的库上直接 `RuntimeError`，不删任何东西 |
 | 028–029 | 幂等 | 题库：建 `exam_bank*` 五张表；`quizzes` 删掉试卷来源的两个指针列（`exam_question_id` / `exam_sub_question_id`），试卷题改为挂在知识点上当参考题 |
 | 030 | 幂等，**含一条回填 UPDATE** | 题型落列：`quizzes.quiz_type`（`varchar(20)`，加列 → 按「有没有 `options`」回填 `single_choice` / `fill_blank` → 装 NOT NULL，**没有 DEFAULT**）。**已在共享库执行（2026-11-28）**：24 行回填，15 选择 / 9 填空；同一份数据按 `slot % len(quiz_types)` 会写错 12 行 |
+| 031 | 幂等，**含一条删列** | 检索范围落库 + 删死字段：`messages` 加 `file_ids jsonb`（可空，`NULL` = 全部资料，**不回填老行**）；`user_quiz_history` 删 `judge_confidence`（024 建的死字段，代码里从没读写过；`judge_status` / `judge_reason` 不动）。**已在共享库执行（2026-11-28）**：加列 1、删列 1，第二次跑两件都是 no-op |
 
 ## 011 之后不要重跑 006/007/008
 

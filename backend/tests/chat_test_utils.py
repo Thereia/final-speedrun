@@ -353,6 +353,7 @@ class InMemoryChatRepository:
         notebook_id,
         answer,
         user_message=None,
+        user_file_ids=None,
         sources=None,
         stages=None,
         selected_tools=None,
@@ -365,6 +366,9 @@ class InMemoryChatRepository:
         user_message=None = 本轮不新增提问；replace_last_assistant=True = 先删掉
         末尾那条 assistant 再写新的（重新生成）。status / error_code 是回答行的
         终态：失败轮同样走这一个方法（正文是失败说明，不是半截回答）。
+
+        `user_file_ids` 落在提问行上（迁移 031）：None = 全部资料。重新生成不新增
+        提问，但把库里那条提问的范围改成这一轮的（与真实仓储的 UPDATE 一致）。
         """
         now = self._tick()
         self.rows(notebook_id)
@@ -386,11 +390,25 @@ class InMemoryChatRepository:
                     "sources": None,
                     "stages": None,
                     "selected_tools": None,
+                    # 「全部」只有 None 一种写法（真实仓储写的是 SQL NULL）
+                    "file_ids": list(user_file_ids) if user_file_ids else None,
                     # 提问行永远是 ok：失败的是回答，不是提问（与真实仓储的列默认值一致）
                     "status": "ok",
                     "error_code": None,
                 }
             )
+        else:
+            # 重新生成：不新增提问，但这一轮的范围要落到库里那条提问上
+            last_user = next(
+                (
+                    row
+                    for row in reversed(self.messages[notebook_id])
+                    if row["role"] == "user"
+                ),
+                None,
+            )
+            if last_user is not None:
+                last_user["file_ids"] = list(user_file_ids) if user_file_ids else None
         self.messages[notebook_id].append(
             {
                 "role": "assistant",

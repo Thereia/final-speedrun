@@ -101,6 +101,9 @@ class MessageItem(BaseModel):
     stages: list[str] | None = None
     # 本轮选中的工具名。Pydantic 不加字段会静默丢掉——历史会话的工具列表因此一直丢。
     selected_tools: list[str] | None = None
+    # 这条**提问**当时的检索范围（迁移 031）：null = 全部资料。前端「重新生成」
+    # 只认它——刷新之后内存里没有别的痕迹可以还原范围。
+    file_ids: list[str] | None = None
     # 这条消息的终态（ADR-002 §二.3）：ok / failed / interrupted。旧前端忽略新字段
     # 即可照常渲染；带默认值是为了历史 JSON 里没有它时仍 200 而不是 422。
     status: str = "ok"

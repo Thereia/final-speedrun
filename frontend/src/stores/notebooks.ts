@@ -274,6 +274,9 @@ export const useNotebooksStore = defineStore('notebooks', () => {
       stages: item.stages ?? undefined,
       // 旧消息没有这一列（null）：空数组与 undefined 都不渲染「工具」那一行
       selected_tools: item.selected_tools?.length ? item.selected_tools : undefined,
+      // 这条提问当时的检索范围：库里 NULL / 空数组都是「全部」→ undefined，
+      // 与 `requestFileIds()` 的语义（undefined = 不限定）只留一种写法
+      fileIds: item.file_ids?.length ? item.file_ids : undefined,
       timestamp: item.created_at,
     }))
   }

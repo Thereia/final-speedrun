@@ -56,6 +56,7 @@ class TurnStore(Protocol):
         notebook_id: str,
         answer: str,
         user_message: str | None = None,
+        user_file_ids: list[str] | None = None,
         sources: list[dict] | None = None,
         stages: list[str] | None = None,
         selected_tools: list[str] | None = None,
@@ -67,6 +68,8 @@ class TurnStore(Protocol):
 
         失败与成功必须同一形态（同一个事务写完提问 + 回答），否则「重试替换该行」
         与「历史里看到失败行」两件事都失去依据。
+
+        `user_file_ids` 是这一轮的检索范围（None = 全部资料），落在提问行上。
         """
         ...
 

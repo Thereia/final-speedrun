@@ -325,6 +325,10 @@ class Message(Base):
     # 本轮选中的工具名（如 ["knowledge_explainer", "quiz_generator"]）。
     # 原先只出现在 done 帧里，历史会话回看时工具列表会丢。只对 assistant 行有意义。
     selected_tools = Column(JSONB)
+    # 这条**提问**当时只在哪些资料里检索（迁移 031）。NULL = 全部资料
+    # （老数据没有「范围」这个概念，与省略/空数组同义）；数组 = 当时的范围。
+    # 不落库的话，刷新页面后「重新生成」会退回全部资料——用户问的还是同一句话。
+    file_ids = Column(JSONB)
     # 这条消息的终态：ok / failed / interrupted。默认 'ok'：整轮一次写入的旧数据
     # 与现有写路径都不显式写它，靠列默认值落成完成态（migration 008）。
     status = Column(
@@ -734,7 +738,6 @@ class UserQuizHistory(Base):
         String(10), nullable=False, default="done", server_default="done"
     )
     judge_reason = Column(Text, nullable=True)  # 判卷理由
-    judge_confidence = Column(SmallInteger, nullable=True)  # 0-100，判卷自报把握
     # 时间数据
     time_spent_seconds = Column(Integer, nullable=False)
     attempt_number = Column(Integer, nullable=False)  # 第 1、2、3... 次做
