@@ -1,6 +1,6 @@
 # 当前状态（唯一事实源）
 
-> 最后更新：2026-11-28（同一天四单：① 问答范围落库——迁移 031 给 `messages` 加 `file_ids`、删 `user_quiz_history.judge_confidence`（均已在共享库执行）+ 刷新后「重新生成」沿用库里那份范围；② 填空题接入判卷——`needs_judge = quiz_type != single_choice`，判卷 prompt 覆盖两题型并写入数值规则；③ 判完才给什么（Q5b）——迁移 032 把三档落成 `user_quiz_history.judge_verdict`，四个出口按 verdict 分叉（判对 / partial 不给参考答案），「数值核对」行只在判错时拼，选择题改比 `option_index`，生成侧判据从「互子串」收紧到「normalize 全等」；④ 判卷异步化（Q5c）——提交落 `pending` 即返回、后台任务判完写库，详情两个投影（卡片任意状态 / 统计只认已判），`judging` 与 `unjudged` 拆开，关停 drain 排在 `close_db()` 之前，前端三态面板 + 轮询。基线 539 / 394 / 前端 445）。
+> 最后更新：2026-11-28（同一天四单：① 问答范围落库——迁移 031 给 `messages` 加 `file_ids`、删 `user_quiz_history.judge_confidence`（均已在共享库执行）+ 刷新后「重新生成」沿用库里那份范围；② 填空题接入判卷——`needs_judge = quiz_type != single_choice`，判卷 prompt 覆盖两题型并写入数值规则；③ 判完才给什么（Q5b）——迁移 032 把三档落成 `user_quiz_history.judge_verdict`，四个出口按 verdict 分叉（判对 / partial 不给参考答案），「数值核对」行只在判错时拼，选择题改比 `option_index`，生成侧判据从「互子串」收紧到「normalize 全等」；④ 判卷异步化（Q5c）——提交落 `pending` 即返回、后台任务判完写库，详情两个投影（卡片任意状态 / 统计只认已判），`judging` 与 `unjudged` 拆开，关停 drain 排在 `close_db()` 之前，前端三态面板 + 轮询。基线 541 / 394 / 前端 445）。
 > 本文只写「现在是什么样」；历史过程见 git 提交。
 
 ## 一句话
@@ -55,7 +55,7 @@
 
 ## 数字
 
-- 后端：默认 `pytest` **539 passed / ~18s**；`-m integration` **394 passed / ~138s**（全绿；Q5b 那批见 `test_q5b_*.py`，Q5c 异步判卷 18 条见 `test_q5c_async_judge.py`）
+- 后端：默认 `pytest` **541 passed / ~18s**；`-m integration` **394 passed / ~138s**（全绿；Q5b 那批见 `test_q5b_*.py`，Q5c 异步判卷 18 条见 `test_q5c_async_judge.py`）
 - 共享库（`192.168.153.129/final_speedrun`）：027 已执行（2026-11-27），`file_knowledge_points` / `file_knowledge_extractions` 已不存在，删前各 0 行，导出在 `backend/.backups/027/`。三张新表与 `quiz_set_knowledge_points.point_id` 都在，重启时的 `create_all` 不会再建出旧表（`models.py` 里已经没有那两个类）
 - 共享库：**030 已执行（2026-11-28）**，`quizzes.quiz_type` 现在 `varchar(20) NOT NULL`、无默认值。回填 24 行（15 `single_choice` / 9 `fill_blank`，与「有没有 options」逐行一致），第二次跑 `backfilled=0`。**同一份数据按 `slot % len(quiz_types)` 回填会写错 12 行**（`docs/q4-red-evidence.md` §迁移）。任何直接 `INSERT INTO quizzes` 的代码都必须显式写这一列，否则撞 NOT NULL。回退方法：`ALTER TABLE quizzes ALTER COLUMN quiz_type DROP NOT NULL`（再 `DROP COLUMN`）；否则旧代码（不含这一列的 INSERT）插不进题
 - 共享库：**031 已执行（2026-11-28）**，`messages.file_ids` 现在在（`jsonb`，可空，老行全 `NULL`，**不回填**）；`user_quiz_history.judge_confidence` 已删（删前 36 行、该列非空 0 行）。第二次跑报告 `column_added=false` / `judge_confidence_dropped=false`。回退方法：`ALTER TABLE messages DROP COLUMN file_ids` + `ALTER TABLE user_quiz_history ADD COLUMN judge_confidence smallint`（老代码不认这两个变化，回退不影响运行）

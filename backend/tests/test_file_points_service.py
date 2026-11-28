@@ -1232,6 +1232,42 @@ def test_spread_gives_second_points_when_there_is_room():
 
 
 @pytest.mark.unit
+def test_batch_limit_counts_answered_fragments_not_batch_chunks():
+    """上限的分子是「模型答到的片段数」，不是「本批块数」。
+
+    10 块的批里模型只答了 3 个片段、每片段 4 条候选 → 上限按 **3** 算（2×3=6），
+    不是按 10 算（2×10=20）。按块数算会让「只答了 3 个片段却留 20 个点」成立，
+    每片段 6.7 个，与 prompt 的「每片段最多 2 个」直接冲突。
+
+    这条钉的是实现与注释的分叉：注释曾经写「本批实际片段数」，读起来像块数。
+    """
+    chunks = [_chunk(index, page=index + 1) for index in range(10)]
+    # 只答 3 个片段（fragment 1..3），每片段 4 条候选
+    payload = _payload(
+        *[(fragment, f"考点{fragment}-{slot}") for fragment in (1, 2, 3) for slot in range(4)]
+    )
+
+    points = module._normalize_file_points(payload, chunks)
+
+    assert len(points) == 6, "按答到的 3 个片段算，不是按 10 块算"
+    # 每片段各留 2 条（轮流取），证实「每片段 2 个」这条约束真的生效
+    assert [point["point"] for point in points] == [
+        "考点1-0", "考点2-0", "考点3-0", "考点1-1", "考点2-1", "考点3-1",
+    ]
+
+
+@pytest.mark.unit
+def test_single_fragment_batch_caps_at_two():
+    """单片段批的上限是 2（不是旧的 6）——这是本改动唯一会让点数下降的形状。"""
+    chunks = [_chunk(0, page=1)]
+    payload = _payload(*[(1, f"考点{slot}") for slot in range(4)])
+
+    points = module._normalize_file_points(payload, chunks)
+
+    assert len(points) == 2
+
+
+@pytest.mark.unit
 def test_points_per_file_cap_is_forty():
     """每文件上限 40 是常量，且小于「10 批 × 每批上限」的理论上限（多出来的只是行数）。"""
     assert POINTS_PER_FILE == 40
