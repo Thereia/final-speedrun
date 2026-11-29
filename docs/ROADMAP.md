@@ -33,6 +33,7 @@
 | **债务：同名点跨文件会合并** | ⏳ 设计如此 | 同一概念在两份资料里名字不同 → 变成两个点；名字相同 → 合成一个点，于是「每份文件都有题」可能被打翻（主证据块落在哪份文件由 uuid 排序决定） |
 | **债务：`_support_evidence` / `_plan_quiz_sources` 只服务降级路径** | ⏳ 保留 | 删掉就得连「按套抽样提炼」整段一起删（约 400 行 + 20 条用例），而那是 gave_up/扫描件唯一兜底 |
 | **债务：028 的迁移测试会把 029 删的列加回来** | ⏳ 已知 | 全量跑一次 integration，共享库就回到「028 与 029 之间」的中间态；已在 028 用例末尾 `DROP COLUMN IF EXISTS` 还原，但根因是「迁移测试会重放历史迁移」，下次加迁移要留意 |
+| **债务：`docs/简历故事.md` 已过时** | ⏳ 待重写 | 只提交过一次（2026-11-25），写的是**链路重设**那一场，之后 S/P/Q 三线全没进去。过时之处已核：① 它说「重构 `compose_chain` 的 DAG」，该函数全仓库零引用；② 它说「取消 2000 字截断」，实际 `tools/learning_tools.py:141` 仍是 `content[:2000]`；③ 它说工具在 `agent/nodes.py`，已拆到 `tools/learning_tools.py`；④ 它说验证在 `test_integration.py`，测试已按 unit/integration 分层，那个文件名的语义变了。**别当档案修，要重写**：技术主张已经从「我优化了一条链路」变成「我让模型的输出可交付（快 / 忠实 / 一致）」，开篇、证据、面试追问都不一样。可留的硬资产：起点叙事（等 30 秒 + 丢细节）、六个真实用例的表、五条追问。**改前不要直接引用里面的函数名** |
 | **债务：知识点清单每次打开都排一次分类任务** | ⏳ 待判断 | 早退是两条查询、很快，但面板被反复打开会一直 `create_task`；要不要加「本进程刚排过」的节流留给下一单 |
 | **环境债：VM 时钟漂移** | ⏳ 需在 guest 里修 | 共享库所在 Ubuntu 的 `.vmx` 原为 `tools.syncTime = "FALSE"`，VM 关机期间钟不走（实测落后宿主 37882 秒）；guest 里 open-vm-tools 未运行（`vmrun checkToolsState` 返回 unknown），改 `TRUE` 后不生效。修法：guest 里装/起 open-vm-tools，或跑一次 `ntpdate`。已改 `TRUE` 并备份 `.vmx.bak-timesync`。影响：所有「DB 钟 ↔ 宿主钟」混比的断言都会假红（`test_notebook_archive` 曾因此长期红，已改成比宿主钟） |
 | **问答按资料限定** | ✅ 完成 | `ChatRequest.file_ids` 贯通到 `AgentState`，预检索 / 补搜 / `list_exam_files` 三处同一范围；越权在 `prepare` 开流前 404；前端 `FileScopePicker` 替掉静态标签。**范围落库见上一节「问答范围落库」**（迁移 031，刷新后不再退回「全部」） |
