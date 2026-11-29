@@ -90,7 +90,7 @@ os-ch4-deadlock.pdf       1     1        1         2      6       2       2     
 
 3. 「16 个候选只留 6 个」的是这两份之一吗？
 
-   是 `os-ch3-scheduling.docx`。依据 `docs/q5-real-verify.txt` 第 13 行（上传
+   是 `os-ch3-scheduling.docx`。依据 `docs/archive/reports/q5-real-verify.txt` 第 13 行（上传
    os-ch3-scheduling.docx → 8 块）与第 186 行（returned=16 / points=6）。本次重跑
    拿到同样的 8 块、同样的 returned=16、旧口径同样 6 条，与该记录逐项对上。
 

@@ -1,6 +1,6 @@
 """Q5b：填空/简答「判完才给什么」——四个出口的同一张表。
 
-施工单 `docs/spec-q5b-judge-display.md` §1.1 那张表是全部断言来源：
+施工单 `docs/archive/spec-q5b-judge-display.md` §1.1 那张表是全部断言来源：
 
 | 题型 / 结论 | `correct_answer` | `explanation` | `judge_verdict` |
 |---|---|---|---|

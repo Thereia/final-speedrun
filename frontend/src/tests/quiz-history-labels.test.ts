@@ -113,7 +113,7 @@ describe('我的做题：未判的题数', () => {
 })
 
 /**
- * Q5b（`docs/spec-q5b-judge-display.md` §1.2 第三个出口）：历史列表按 verdict 分叉。
+ * Q5b（`docs/archive/spec-q5b-judge-display.md` §1.2 第三个出口）：历史列表按 verdict 分叉。
  *
  * 判对的填空 / 简答 `correct_answer` 是 `null`，表里那一块「标准答案」整块不出现；
  * partial 显示成黄色「小错」，不是红色的「错」。

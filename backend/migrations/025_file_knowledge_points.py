@@ -17,7 +17,7 @@
 Q2 之前知识点是**出题时按套提炼**的（`quiz_set_knowledge_points`），后果有三条：
 同一份课件每套题重算一次（每次都烧模型调用）、只基于每文件 5 段抽样（57 页的课件
 是 5/58 块）、用户看不到清单。改成文件级之后这三件事一起解决，代价是「第一次用到
-这份资料的那套题变慢」，写在 `docs/plan-q-side.md` §2.1。
+这份资料的那套题变慢」，写在 `docs/archive/plan-q-side.md` §2.1。
 
 **不删也不改 `quiz_set_knowledge_points`**：出题时把文件级的点**复制**进去，
 `quizzes.knowledge_point_id` 的外键与下游所有 JOIN 一行不动。

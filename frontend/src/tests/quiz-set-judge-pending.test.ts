@@ -4,7 +4,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 
 /**
- * Q5c（`docs/spec-q5c-async-judge.md` §6.5）：前端四条验收 #18–#21。
+ * Q5c（`docs/archive/spec-q5c-async-judge.md` §6.5）：前端四条验收 #18–#21。
  *
  * 这一批冲的是「面板不会换」——v1 最大的洞。组件只在 setup 读一次
  * `latest_attempt`，父页 `:key="question.id"` 在作答前后不变，所以 attempt 变了

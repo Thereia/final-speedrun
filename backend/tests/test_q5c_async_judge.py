@@ -1,4 +1,4 @@
-"""Q5c：判卷异步化 —— 施工单 `docs/spec-q5c-async-judge.md` §6 的验收。
+"""Q5c：判卷异步化 —— 施工单 `docs/archive/spec-q5c-async-judge.md` §6 的验收。
 
 本文件是那一节 24 条里**后端**的部分（#1–#17、#22），编号与施工单逐条对应。前端的
 #18–#21 在 `frontend/src/tests/quiz-set-judge-pending.test.ts`，#23 是三套测试全量，

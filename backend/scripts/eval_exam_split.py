@@ -19,7 +19,7 @@ CI 里切题一律打桩（`tests/exam_test_support`），因为真调用 30s+/�
 cd backend
 # 智谱官方端点（默认，配 .env 里的 ZHIPU_API_KEY）
 .venv/Scripts/python.exe scripts/eval_exam_split.py --limit 2 \
-    --model glm-4v-flash --out ../docs/p2-exam-split-eval.md
+    --model glm-4v-flash --out ../docs/archive/p2-exam-split-eval.md
 
 # 其它 OpenAI 兼容端点
 .venv/Scripts/python.exe scripts/eval_exam_split.py --limit 1 \

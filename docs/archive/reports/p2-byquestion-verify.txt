@@ -374,7 +374,7 @@ CHAT_SESSION_HEADER=x-opencode-session
 
 $ cd E:\code\final-speedrun && git status --porcelain
 $ cd E:\code\final-speedrun && git diff --stat
-    （两条都是空输出；`docs/p2-byquestion-verify.txt` 是本轮唯一新增文件）
+    （两条都是空输出；`docs/archive/reports/p2-byquestion-verify.txt` 是本轮唯一新增文件）
 
 清理：测试账号走真接口注销（DELETE /api/auth/account → 204，再登录 401）。
     p2bq 前缀残留：users 0 / notebooks 0 / files 0

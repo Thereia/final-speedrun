@@ -1,5 +1,0 @@
-E:\code\final-speedrun\.agents\worktrees\q1\backend\tests\test_client_structure.py:57: # 改前的难度校验就是这样）由 S4 拦：那种写法必须先 import policy，而 S4 盯的就是
-E:\code\final-speedrun\.agents\worktrees\q1\backend\tests\test_quiz_materials.py:229: """替掉难度校验的 ChatClient：只实现 text()，一律回 medium（不联网）。"""
-E:\code\final-speedrun\.agents\worktrees\q1\backend\tests\test_quiz_outside_tx.py:142: """难度校验替身：只实现 text()，一律判 medium（不联网）。"""
-E:\code\final-speedrun\.agents\worktrees\q1\backend\tests\test_upstream_policy.py:26: 两族各造一遍是刻意的：难度校验从智谱 SDK 换到 ChatClient（openai SDK）之后，
-E:\code\final-speedrun\.agents\worktrees\q1\backend\config.py:106: 用例是难度校验：它打智谱官方端点 + `glm-4`，而 `get_chat_client()` 指向的

@@ -987,7 +987,7 @@ quizzes 29（4+5 张卡里的 12+17 行）、exam_questions 1（4c 的合成行�
   $ git diff --stat            → 空
   $ git diff --cached --stat   → 空
   $ git rev-parse HEAD         → 3ef90be218ac5e6951c6903d0a742a207c4493af
-本次唯一写进仓库的文件就是这个 docs/p2-regression-verify.txt；临时脚本全部在 %TEMP%：
+本次唯一写进仓库的文件就是这个 docs/archive/reports/p2-regression-verify.txt；临时脚本全部在 %TEMP%：
   p2_stub_entry.py    （ASGI 入口：只替换 get_chat_client）
   p2_verify_flow.py   （五项验证的驱动）
   p2_cleanup.py       （注销账号并核对）
