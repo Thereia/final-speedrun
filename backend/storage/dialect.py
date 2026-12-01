@@ -123,14 +123,25 @@ def any_list(column: str, param: str, cast: str | None = None, dialect: str | No
 def any_param(values: Sequence[Any], dialect: str | None = None) -> Any:
     """``any_list`` 的配套参数值：PG 要 list，SQLite 要 JSON 文本。
 
-    SQLite 分支把 UUID 转成 32 位十六进制：``Uuid`` 列在 SQLite 上落的就是
-    ``CHAR(32)``，喂带横线的字符串会静默匹配 0 行（不报错，最难查）。
+    SQLite 分支把 UUID 统一成 32 位十六进制：``Uuid`` 列在 SQLite 上落的就是
+    ``CHAR(32)``。传进来的可能是 ``uuid.UUID``、带横线的字符串或已经不带横线的
+    字符串（调用方来源不同），三种都要归一，否则会静默匹配 0 行。
     """
     if _resolve(dialect) == SQLITE:
-        return json.dumps(
-            [v.hex if isinstance(v, uuid.UUID) else v for v in values]
-        )
+        return json.dumps([_sqlite_scalar(v) for v in values])
     return list(values)
+
+
+def _sqlite_scalar(value: Any) -> Any:
+    """单个值的 SQLite 形态：UUID / 像 UUID 的字符串 → 32 位十六进制。"""
+    if isinstance(value, uuid.UUID):
+        return value.hex
+    if isinstance(value, str):
+        try:
+            return uuid.UUID(value).hex
+        except ValueError:
+            return value
+    return value
 
 
 def uuid_param(value: uuid.UUID | str, dialect: str | None = None) -> Any:

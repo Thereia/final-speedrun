@@ -48,6 +48,8 @@ structlog>=24.4.0
 prometheus-client>=0.21.0
 
 # Utilities
+# 本地向量检索（storage/vector_store.LocalVectorStore 算余弦）
+numpy>=1.26
 pydantic>=2.9.0
 pydantic-settings>=2.6.0
 python-dotenv>=1.0.0

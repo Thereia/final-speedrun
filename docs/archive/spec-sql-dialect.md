@@ -71,7 +71,7 @@ B 留作例外：只有整条语句的**形状**都不同（行锁、advisory lo
 
 ### 已知缺口（不假装已经完成）
 
-1. **向量语义检索仍只有 PG**：`PgVectorStore` 的 `<=>` 没有 SQLite 实现，本地形态的问答检索还不能用。按定案这是单独一单（Python 余弦）。
+1. ~~**向量语义检索仍只有 PG**~~ **已补（同日）**：`storage/vector_store.py` 加 `LocalVectorStore`，SQLite 上把候选读出来用 numpy 算余弦；`build_vector_store()` 按当前库二选一，`PgVectorStore` 一行未改。对照实测：同一批 2048 维向量、同一个查询，两边取回的顺序与分数逐条相同（1.0 / 0.9939 / 0.8 / 0.0）。
 2. **模块级 SQL 在 import 时渲染方言**：`knowledge_point` / `file` / `quiz_attempt` / `exam` 的 SQL 常量是模块级 f-string，进程里只渲染一次。单进程没问题；要写「同一进程内切方言」的测试得先固定方言再 import。改成惰性函数是后续清理项。
 3. **布尔表达式列的返回类型**：SQLite 的 `EXISTS` / 比较返回 0/1，PG 返回 bool。读侧按真值使用，未做统一。
 4. **`CAST(uuid AS text)` 的文本形态**：SQLite 是 32 位十六进制、PG 带横线。`uuid_text` 只用在 quiz_set 仓库的 RETURNING 上，其余仓库还没铺开。

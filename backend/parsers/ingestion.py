@@ -7,7 +7,7 @@ from parsers.base import ParsedDocument
 from storage.database import get_session
 from storage.file_repository import FileRepository
 from storage.models import Chunk, DocumentFile, PageImage
-from storage.vector_store import PgVectorStore, VectorStore
+from storage.vector_store import VectorStore, build_vector_store
 from services.file_store import FILE_STORE_DIR, write_page_images
 from domain import FILE_CATEGORY_EXAM, FILE_CATEGORY_MATERIAL
 from dataclasses import dataclass
@@ -67,7 +67,7 @@ class FileIngestionService:
         self._files = FileRepository()
         # 检索 SQL 在 storage/vector_store.py；这里只保留 embedding 与入库。
         # 默认实现与原来一样用同一个 session_factory，现有测试注入的库照旧生效。
-        self.vector_store = vector_store or PgVectorStore(session_factory=session_factory)
+        self.vector_store = vector_store or build_vector_store(session_factory)
         self._parsers = {
             "pdf": PDFParser(),
             "docx": DocxParser(),
