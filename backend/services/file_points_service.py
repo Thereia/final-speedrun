@@ -897,10 +897,12 @@ class FilePointsService:
         而 Python 的 `strip()` 才算得出「整块都是空白」。两边各判一次就会不一致，
         不一致的表现是：扫描件被判成「有文字」，白烧一次模型调用。
 
-        P1 起「同一件事还有第二个读者」——`storage` 里 `chunk_fingerprint` 的那条
-        `regexp_replace(content, '^\\s+|\\s+$', '', 'g') <> ''`。两条判据必须等价
-        （PG 的 `\\s` 与 Python `strip()` 的空白集合一致），所以那一条也写在注释里
-        交叉指过来：谁要改其中一条，另一条必须跟着改。
+        P1 起「同一件事还有第二个读者」——`storage/knowledge_point_repository.py` 里
+        `CHUNK_FINGERPRINT_SQL` 用的 `dialect.has_text("c.content")`，渲染出来是
+        `trim(content, <空白集合>) <> ''`，空白集合是 `dialect.trim_chars` 那一份
+        （ASCII 六个：空格 / \\t / \\n / \\r / \\f / \\v）。两条判据必须等价（真库
+        1752 块上实测一致；只有「整块全是全角空格」这种构造输入会分叉），所以那
+        一条也写在注释里交叉指过来：谁要改其中一条，另一条必须跟着改。
         """
         async with self._session() as session:
             rows = await self._repo.list_chunks(session, file_id)

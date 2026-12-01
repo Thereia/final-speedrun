@@ -1,7 +1,7 @@
 import asyncio
 import contextlib
 
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from contextlib import asynccontextmanager
 from config import get_settings
@@ -11,15 +11,48 @@ import structlog
 logger = structlog.get_logger()
 settings = get_settings()
 
+
+def _is_sqlite(url: str) -> bool:
+    """同一份代码支持两种库，唯一的分辨点就是 URL 的 scheme。"""
+    return url.startswith("sqlite")
+
+
+IS_SQLITE = _is_sqlite(settings.database_url)
+
 # 异步引擎
 # echo 由 DB_ECHO 单独控制（默认关）：打印出来的 SQL 会带上向量参数，
 # 开发环境按 APP_ENV 自动开 echo 时，一条 SELECT 就能刷掉几十 KB 日志。
-engine = create_async_engine(
-    settings.database_url,
-    pool_size=settings.database_pool_size,
-    max_overflow=settings.database_max_overflow,
-    echo=settings.db_echo,
-)
+#
+# 连接参数的差异只在这一处：PostgreSQL 要连接池上限；SQLite 单文件，连接是
+# 线程绑定的，要放开 check_same_thread（aiosqlite 在自己的线程里跑）。
+_engine_kwargs: dict = {"echo": settings.db_echo}
+if IS_SQLITE:
+    _engine_kwargs["connect_args"] = {"check_same_thread": False}
+else:
+    _engine_kwargs["pool_size"] = settings.database_pool_size
+    _engine_kwargs["max_overflow"] = settings.database_max_overflow
+
+engine = create_async_engine(settings.database_url, **_engine_kwargs)
+
+if IS_SQLITE:
+
+    from storage.sqlite_bind import install as _install_sqlite_bind
+
+    _install_sqlite_bind(engine)
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _sqlite_pragmas(dbapi_connection, _record) -> None:
+        """每个连接都要重新设一遍，PRAGMA 是连接级的。
+
+        - ``foreign_keys=ON``：删除笔记本靠 CASCADE，SQLite 默认是关的；
+        - ``journal_mode=WAL``：读写不互相堵；
+        - ``busy_timeout=5000``：写冲突等 5 秒再报错，而不是立刻 database is locked。
+        """
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=5000")
+        cursor.close()
 
 # 会话工厂
 async_session_maker = async_sessionmaker(
@@ -75,15 +108,17 @@ async def init_db():
     串行化：事务级 advisory lock，提交时自动释放，进程崩了也不留死锁。
     """
     async with engine.begin() as conn:
-        # 必须最先抢锁：锁要覆盖下面「建扩展 + 检查 + 建表」整个窗口
-        await conn.execute(
-            text("SELECT pg_advisory_xact_lock(:key)"), {"key": _SCHEMA_LOCK_KEY}
-        )
-        # 创建 pgvector 扩展
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        if not IS_SQLITE:
+            # 必须最先抢锁：锁要覆盖下面「建扩展 + 检查 + 建表」整个窗口
+            await conn.execute(
+                text("SELECT pg_advisory_xact_lock(:key)"), {"key": _SCHEMA_LOCK_KEY}
+            )
+            # 创建 pgvector 扩展
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+        # SQLite 没有扩展与 advisory lock：单写者，create_all 本身就是串行的
         # 创建所有表
         await conn.run_sync(Base.metadata.create_all)
-        logger.info("database_initialized")
+        logger.info("database_initialized", dialect="sqlite" if IS_SQLITE else "postgresql")
 
 
 async def close_db():

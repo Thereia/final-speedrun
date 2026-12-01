@@ -13,10 +13,11 @@
 开事务就做不到这一点。
 
 方言：类型强转走 ``storage.dialect``（``CAST(... AS ...)`` 与 ``::`` 是同一件事），
-本模块不手写 ``::``。剩下的 PG 专有构造（``pg_advisory_xact_lock`` / ``hashtext`` /
-``jsonb_build_array`` 与 ``@>`` / ``regexp_replace`` / ``DISTINCT ON`` /
-``FILTER (WHERE ...)`` / ``JOIN LATERAL``）没有方言分支可用——两种库上都只有一种写法，
-SQLite 侧本来就跑不了这几条，加一层空转的片段只会让「它到底等不等价」更难判断。
+本模块不手写 ``::``；UUID 参数走 ``uuid_param`` / ``any_param``，SQLite 侧落 32 位
+十六进制。PG 专有构造全部收进片段：事务级 advisory lock、JSON 数组的「判存在 /
+追加」、首尾空白判据。语句形状上的两处（``DISTINCT ON`` 与 ``JOIN LATERAL``）改成了
+窗口函数 / CTE，两种库同一份文本。
+``FILTER (WHERE ...)`` 两种库都认，不动。
 """
 
 from __future__ import annotations
@@ -41,28 +42,35 @@ from storage import dialect
 # `shared` 的子查询问的是「本笔记本的**别的文件**里还有没有这个点的证据」：它不改变
 # 这一行属于谁，只回答「答这题需要另一份资料吗」。
 CONTRIBUTIONS_SQL = """
-    SELECT DISTINCT ON (p.id)
-           p.id            AS point_id,
-           p.name          AS point,
-           p.point_key     AS point_key,
-           c.id            AS chunk_id,
-           c.chunk_index   AS chunk_index,
-           c.heading_path  AS heading_path,
-           c.page_number   AS page_number,
-           c.section_idx   AS section_idx,
-           EXISTS (
-               SELECT 1
-                 FROM knowledge_point_evidence other_e
-                 JOIN chunks other_c ON other_c.id = other_e.chunk_id
-                WHERE other_e.point_id = p.id
-                  AND other_c.file_id <> :file_id
-           )               AS shared
-      FROM notebook_knowledge_points p
-      JOIN knowledge_point_evidence e ON e.point_id = p.id
-      JOIN chunks c ON c.id = e.chunk_id
-     WHERE p.notebook_id = :notebook_id
-       AND c.file_id = :file_id
-     ORDER BY p.id, c.chunk_index, c.id
+    SELECT point_id, point, point_key, chunk_id, chunk_index,
+           heading_path, page_number, section_idx, shared
+      FROM (
+        SELECT p.id            AS point_id,
+               p.name          AS point,
+               p.point_key     AS point_key,
+               c.id            AS chunk_id,
+               c.chunk_index   AS chunk_index,
+               c.heading_path  AS heading_path,
+               c.page_number   AS page_number,
+               c.section_idx   AS section_idx,
+               EXISTS (
+                   SELECT 1
+                     FROM knowledge_point_evidence other_e
+                     JOIN chunks other_c ON other_c.id = other_e.chunk_id
+                    WHERE other_e.point_id = p.id
+                      AND other_c.file_id <> :file_id
+               )               AS shared,
+               ROW_NUMBER() OVER (
+                   PARTITION BY p.id ORDER BY c.chunk_index, c.id
+               )               AS rn
+          FROM notebook_knowledge_points p
+          JOIN knowledge_point_evidence e ON e.point_id = p.id
+          JOIN chunks c ON c.id = e.chunk_id
+         WHERE p.notebook_id = :notebook_id
+           AND c.file_id = :file_id
+      ) picked
+     WHERE rn = 1
+     ORDER BY point_id, chunk_index, chunk_id
 """
 
 # 一份文件的内容块，按文档序。`content IS NOT NULL` 只排掉空列：
@@ -166,6 +174,19 @@ POINT_CANDIDATES_SQL = f"""
           LEFT JOIN sets_ordered so ON so.id = q.set_id
          WHERE k.point_id IS NOT NULL
          GROUP BY k.point_id
+    ),
+    ev AS (
+        SELECT e.point_id AS point_id,
+               c.file_id   AS file_id,
+               c.section_idx AS section_idx,
+               c.page_number AS page_number,
+               c.heading_path AS heading_path,
+               ROW_NUMBER() OVER (
+                   PARTITION BY e.point_id ORDER BY c.chunk_index, c.id
+               ) AS rn
+          FROM knowledge_point_evidence e
+          JOIN chunks c ON c.id = e.chunk_id
+         WHERE {dialect.any_list("c.file_id", ":file_ids", cast="uuid")}
     )
     SELECT {dialect.cast("nkp.id", "text")}       AS point_id,
            nkp.name                              AS name,
@@ -180,15 +201,7 @@ POINT_CANDIDATES_SQL = f"""
       FROM notebook_knowledge_points nkp
       LEFT JOIN recent r ON r.point_id = nkp.id
       LEFT JOIN used   u ON u.point_id = nkp.id
-      JOIN LATERAL (
-            SELECT c.file_id, c.section_idx, c.page_number, c.heading_path
-              FROM knowledge_point_evidence e
-              JOIN chunks c ON c.id = e.chunk_id
-             WHERE e.point_id = nkp.id
-               AND {dialect.any_list("c.file_id", ":file_ids", cast="uuid")}
-             ORDER BY c.chunk_index, c.id
-             LIMIT 1
-           ) ev ON true
+      JOIN ev ON ev.point_id = nkp.id AND ev.rn = 1
      WHERE nkp.notebook_id = :notebook_id
 """
 
@@ -222,9 +235,17 @@ POINT_EVIDENCE_SQL = f"""
 
 # 「这一块有文字」的判据。`btrim()` 只去空格，`"\n\t"` 这种整块空白的正文它算
 # 「有内容」；`strip()` 才算得出「整块都是空白」。两侧各判一次就会不一致，不一致的
-# 表现是「扫描件被判成有文字，白烧一次模型调用」。所以这里用 `regexp_replace` 的
-# `\s` —— 与 Python `str.strip()` 的空白集合（空格 / \t / \n / \r / \f / \v）一致。
-_HAS_TEXT_SQL = r"regexp_replace(c.content, '^\s+|\s+$', '', 'g') <> ''"
+# 表现是「扫描件被判成有文字，白烧一次模型调用」。
+#
+# 用 `trim(x, <空白集合>)` 而不是正则：SQLite 没有 `regexp_replace`。空白集合是
+# `dialect.trim_chars`（Python `str.strip()` 的**ASCII** 那部分：空格 / \t / \n / \r /
+# \f / \v）。它与 `services/file_points_service._load_chunks` 的 `content.strip()`
+# 是**同一个判据**：那条也写着交叉引用，改一边必须改另一边。
+#
+# 实测：真库 1752 块上老 `regexp_replace` 与新 `trim` 逐块判据一致。唯一的差在
+# U+3000（全角空格）——老判据的 `\s` 认它、这套显式 ASCII 集合不认，而库里没有
+# 「整块只有全角空格」的块（构造输入才有差异，见 `dialect.trim_chars`）。
+_HAS_TEXT_SQL = dialect.has_text("c.content")
 
 # 没有任何块 / 文件行不存在时的指纹。**恒定值**：0 块的文件，无论什么时候看都是
 # 这个串，所以「0 块」这件事本身可以被指纹表达出来。
@@ -261,7 +282,9 @@ async def chunk_fingerprint(session, file_id: uuid.UUID) -> str:
     可比较的事实，不是异常。
     """
     row = (
-        await session.execute(text(CHUNK_FINGERPRINT_SQL), {"file_id": file_id})
+        await session.execute(
+            text(CHUNK_FINGERPRINT_SQL), {"file_id": dialect.uuid_param(file_id)}
+        )
     ).mappings().first()
     if row is None:
         return FINGERPRINT_EMPTY
@@ -278,19 +301,31 @@ async def chunk_fingerprint(session, file_id: uuid.UUID) -> str:
 
 # 按笔记本串行化写入。事务级锁（`_xact`）随提交/回滚自动释放，进程崩了也不留死锁；
 # `hashtext` 的碰撞只是让两本笔记本多排一次队，不影响正确性。
-ADVISORY_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext(:key))"
+#
+# PG 是 `pg_advisory_xact_lock(hashtext(:key))`；SQLite 返回 `SELECT 1`（单写者，
+# 靠事务串行，不需要跨进程锁，见 `dialect.advisory_xact_lock`）。语句本身两边形状不同，
+# 所以整条住在片段里；`exam_repository` 按文件的锁也 import 这一个常量，不抄第二份。
+ADVISORY_LOCK_SQL = dialect.advisory_xact_lock()
 
 # 换证据：只删「本笔记本 + 本文件」自己的证据行。
 #
 # **不能**写成 `WHERE chunk_id IN (SELECT id FROM chunks WHERE file_id = :f)`：
 # 一份文件可以被两本笔记本引用、chunks 是共用的，按 chunk_id 无差别删会把另一个
 # 笔记本的点挖空，随后那次 GC 把它们全删掉。加 `point_id` 的归属条件才只动自己。
+#
+# 原来写的是 `DELETE ... USING notebook_knowledge_points p`：SQLite 没有 `USING`，
+# 改成等价的 `point_id IN (SELECT p.id ...)`——`point_id` 非空且有外键，两种写法删的
+# 是同一批行（PG 上逐行比对过，见施工记录）。
 REPLACE_EVIDENCE_SQL = """
-    DELETE FROM knowledge_point_evidence e
-     USING notebook_knowledge_points p
-     WHERE e.point_id = p.id
-       AND p.notebook_id = :notebook_id
-       AND e.chunk_id IN (SELECT id FROM chunks WHERE file_id = :file_id)
+    DELETE FROM knowledge_point_evidence
+     WHERE point_id IN (
+               SELECT p.id
+                 FROM notebook_knowledge_points p
+                WHERE p.notebook_id = :notebook_id
+           )
+       AND chunk_id IN (
+               SELECT c.id FROM chunks c WHERE c.file_id = :file_id
+           )
 """
 
 # 写点：INSERT 侧 `aliases` 传 `'[]'`（**不能传 NULL**：`jsonb || NULL` 返回 NULL，
@@ -300,20 +335,30 @@ REPLACE_EVIDENCE_SQL = """
 # 那一版永远是空操作（INSERT 侧是 `[]`）；若改成把「本次 name」塞进 aliases 再并，
 # 同一写法在两份课件各出现一次（最常见的合并场景）就会把主名记成假别名。
 #
-# 多一个 `aliases @> jsonb_build_array(EXCLUDED.name)` 的判断：同一对被合并的写法
-# 在第二次提炼时会再进来一遍，没有它 aliases 会每次重提都长一格（S4 重切、失败重试
-# 都会重提）。它只是「不重复追加」，不改变主名与别名的语义。
+# 多一个「aliases 里已经有 EXCLUDED.name」的判断：同一对被合并的写法在第二次提炼时会再
+# 进来一遍，没有它 aliases 会每次重提都长一格（S4 重切、失败重试都会重提）。它只是
+# 「不重复追加」，不改变主名与别名的语义。
+#
+# 两处方言差异走片段（`@>` 判存在、`|| jsonb_build_array` 追加）。**语句不加
+# `AS nkp` 别名**：SQLite 不支持 `INSERT INTO t AS alias`；DO UPDATE 里引用「既有行」
+# 改用完整表名 `notebook_knowledge_points`，两种库都认。
+_POINT_ALIASES = "notebook_knowledge_points.aliases"
+_ALIASES_ALREADY_THERE = dialect.json_array_contains(_POINT_ALIASES, "EXCLUDED.name")
+_ALIASES_APPEND = dialect.json_array_append(_POINT_ALIASES, "EXCLUDED.name")
+
 UPSERT_POINT_SQL = f"""
-    INSERT INTO notebook_knowledge_points AS nkp
+    INSERT INTO notebook_knowledge_points
         (id, notebook_id, point_key, name, aliases, created_at)
     VALUES
         (:id, :notebook_id, :point_key, :name,
          {dialect.cast("'[]'", "json")}, :created_at)
     ON CONFLICT (notebook_id, point_key) DO UPDATE SET
         aliases = CASE
-            WHEN nkp.name = EXCLUDED.name THEN nkp.aliases
-            WHEN nkp.aliases @> jsonb_build_array(EXCLUDED.name) THEN nkp.aliases
-            ELSE nkp.aliases || jsonb_build_array(EXCLUDED.name)
+            WHEN notebook_knowledge_points.name = EXCLUDED.name
+                THEN notebook_knowledge_points.aliases
+            WHEN {_ALIASES_ALREADY_THERE}
+                THEN notebook_knowledge_points.aliases
+            ELSE {_ALIASES_APPEND}
         END
     RETURNING id, name
 """
@@ -329,8 +374,11 @@ ADD_EVIDENCE_SQL = """
 # 必须和写证据在同一个事务、同一把 advisory lock 之内：另一个文件的提炼若正处在
 # 「点已插入、证据还没写」的中间态，这条 DELETE 会把它刚建的点删掉（READ COMMITTED
 # 看不到未提交的行）。锁把这一段串起来之后，这条 SQL 只可能看到完整的结果。
+#
+# `AS p` 的 `AS` 不能省：SQLite 的 DELETE 只认带 `AS` 的目标表别名（`DELETE FROM t p`
+# 在那边是语法错），PG 两种写法都收。
 GC_ORPHAN_POINTS_SQL = """
-    DELETE FROM notebook_knowledge_points p
+    DELETE FROM notebook_knowledge_points AS p
      WHERE p.notebook_id = :notebook_id
        AND NOT EXISTS (
            SELECT 1 FROM knowledge_point_evidence e WHERE e.point_id = p.id
@@ -443,7 +491,10 @@ class KnowledgePointRepository:
         rows = (
             await session.execute(
                 text(CONTRIBUTIONS_SQL),
-                {"notebook_id": notebook_id, "file_id": file_id},
+                {
+                    "notebook_id": dialect.uuid_param(notebook_id),
+                    "file_id": dialect.uuid_param(file_id),
+                },
             )
         ).mappings().all()
         return [dict(row) for row in rows]
@@ -451,7 +502,9 @@ class KnowledgePointRepository:
     async def list_chunks(self, session, file_id: uuid.UUID) -> list[dict]:
         """这份文件的内容块（按文档序，未过滤纯空白块——那一步在 service 里）。"""
         rows = (
-            await session.execute(text(CHUNKS_SQL), {"file_id": file_id})
+            await session.execute(
+                text(CHUNKS_SQL), {"file_id": dialect.uuid_param(file_id)}
+            )
         ).mappings().all()
         return [dict(row) for row in rows]
 
@@ -467,7 +520,10 @@ class KnowledgePointRepository:
         row = (
             await session.execute(
                 text(STATE_SQL),
-                {"notebook_id": notebook_id, "file_id": file_id},
+                {
+                    "notebook_id": dialect.uuid_param(notebook_id),
+                    "file_id": dialect.uuid_param(file_id),
+                },
             )
         ).mappings().first()
         return dict(row) if row is not None else None
@@ -479,7 +535,10 @@ class KnowledgePointRepository:
         rows = (
             await session.execute(
                 text(POINT_IDS_SQL),
-                {"notebook_id": notebook_id, "file_id": file_id},
+                {
+                    "notebook_id": dialect.uuid_param(notebook_id),
+                    "file_id": dialect.uuid_param(file_id),
+                },
             )
         ).all()
         return [str(row[0]) for row in rows]
@@ -506,10 +565,10 @@ class KnowledgePointRepository:
                 await session.execute(
                     text(POINT_CANDIDATES_SQL),
                     {
-                        "notebook_id": notebook_id,
+                        "notebook_id": dialect.uuid_param(notebook_id),
                         "user_id": user_id,
                         "file_ids": dialect.any_param(list(file_ids)),
-                        "set_id": set_id,
+                        "set_id": dialect.uuid_param(set_id),
                         "window": int(weakness_window),
                     },
                 )
@@ -539,7 +598,7 @@ class KnowledgePointRepository:
                     {
                         "point_ids": dialect.any_param(list(point_ids)),
                         "file_ids": dialect.any_param(list(file_ids)),
-                        "notebook_id": notebook_id,
+                        "notebook_id": dialect.uuid_param(notebook_id),
                     },
                 )
             )
@@ -560,7 +619,10 @@ class KnowledgePointRepository:
         """删掉这份文件在这本笔记本里已有的证据（别的笔记本、别的文件都不动）。"""
         await session.execute(
             text(REPLACE_EVIDENCE_SQL),
-            {"notebook_id": notebook_id, "file_id": file_id},
+            {
+                "notebook_id": dialect.uuid_param(notebook_id),
+                "file_id": dialect.uuid_param(file_id),
+            },
         )
 
     async def upsert_point(
@@ -582,8 +644,8 @@ class KnowledgePointRepository:
             await session.execute(
                 text(UPSERT_POINT_SQL),
                 {
-                    "id": point_id,
-                    "notebook_id": notebook_id,
+                    "id": dialect.uuid_param(point_id),
+                    "notebook_id": dialect.uuid_param(notebook_id),
                     "point_key": point_key,
                     "name": name,
                     "created_at": created_at,
@@ -605,9 +667,9 @@ class KnowledgePointRepository:
         await session.execute(
             text(ADD_EVIDENCE_SQL),
             {
-                "id": evidence_id,
-                "point_id": point_id,
-                "chunk_id": chunk_id,
+                "id": dialect.uuid_param(evidence_id),
+                "point_id": dialect.uuid_param(point_id),
+                "chunk_id": dialect.uuid_param(chunk_id),
                 "created_at": created_at,
             },
         )
@@ -615,7 +677,8 @@ class KnowledgePointRepository:
     async def gc_orphan_points(self, session, notebook_id: uuid.UUID) -> None:
         """回收本笔记本里一条证据都没有的点（必须在写证据的同一事务里）。"""
         await session.execute(
-            text(GC_ORPHAN_POINTS_SQL), {"notebook_id": notebook_id}
+            text(GC_ORPHAN_POINTS_SQL),
+            {"notebook_id": dialect.uuid_param(notebook_id)},
         )
 
     async def record_success(
@@ -635,8 +698,8 @@ class KnowledgePointRepository:
         await session.execute(
             text(RECORD_SUCCESS_SQL),
             {
-                "notebook_id": notebook_id,
-                "file_id": file_id,
+                "notebook_id": dialect.uuid_param(notebook_id),
+                "file_id": dialect.uuid_param(file_id),
                 "status": status,
                 "extracted_at": extracted_at,
                 "batch_total": batch_total,
@@ -663,8 +726,8 @@ class KnowledgePointRepository:
         await session.execute(
             text(OVERWRITE_STATE_SQL),
             {
-                "notebook_id": notebook_id,
-                "file_id": file_id,
+                "notebook_id": dialect.uuid_param(notebook_id),
+                "file_id": dialect.uuid_param(file_id),
                 "status": status,
                 "batch_total": batch_total,
                 "batch_done": batch_done,
@@ -697,8 +760,8 @@ class KnowledgePointRepository:
         await session.execute(
             text(RECORD_FAILURE_SQL),
             {
-                "notebook_id": notebook_id,
-                "file_id": file_id,
+                "notebook_id": dialect.uuid_param(notebook_id),
+                "file_id": dialect.uuid_param(file_id),
                 "status": status,
                 "batch_total": batch_total,
                 "batch_done": batch_done,
@@ -711,15 +774,18 @@ class KnowledgePointRepository:
             text(GAVE_UP_WHEN_EXHAUSTED_SQL),
             {
                 "gave_up": gave_up_status,
-                "notebook_id": notebook_id,
-                "file_id": file_id,
+                "notebook_id": dialect.uuid_param(notebook_id),
+                "file_id": dialect.uuid_param(file_id),
                 "max_retries": max_retries,
             },
         )
         final = (
             await session.execute(
                 text(CURRENT_STATUS_SQL),
-                {"notebook_id": notebook_id, "file_id": file_id},
+                {
+                    "notebook_id": dialect.uuid_param(notebook_id),
+                    "file_id": dialect.uuid_param(file_id),
+                },
             )
         ).scalar()
         return str(final)
@@ -739,8 +805,8 @@ class KnowledgePointRepository:
             text(MARK_GAVE_UP_SQL),
             {
                 "gave_up": gave_up_status,
-                "notebook_id": notebook_id,
-                "file_id": file_id,
+                "notebook_id": dialect.uuid_param(notebook_id),
+                "file_id": dialect.uuid_param(file_id),
                 "fingerprint": fingerprint,
                 "error": error,
             },

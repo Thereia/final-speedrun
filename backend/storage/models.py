@@ -13,13 +13,44 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID, JSONB
+from sqlalchemy import JSON, Uuid
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import declarative_base
-from pgvector.sqlalchemy import Vector
+from sqlalchemy.types import TypeDecorator
 from datetime import datetime, timezone
 import uuid
 
 Base = declarative_base()
+
+
+# ---------------------------------------------------------------------------
+# 跨方言类型（唯一出处）
+#
+# PostgreSQL 是线上形态，SQLite 是本地形态。这三样在两者上 DDL 不同，放在这里
+# 一处声明，模型文件里只写别名：
+# - ``UuidCol``：PG 落 uuid，SQLite 落 CHAR(32)（32 位十六进制，无横线）
+# - ``JSONCol``：PG 落 jsonb，SQLite 落 JSON 文本
+# - ``EmbeddingVector``：PG 落 vector(2048)，SQLite 落 JSON 文本（本地检索走 Python 余弦）
+#
+# 参数层面的规范化不在这里：那是 ``storage/dialect.py`` 的事（uuid 一律 hex、
+# 时间一律 UTC 带微秒），模型只负责列的形状。
+# ---------------------------------------------------------------------------
+UuidCol = Uuid()
+JSONCol = JSON().with_variant(JSONB(), "postgresql")
+
+
+class EmbeddingVector(TypeDecorator):
+    """2048 维向量列：PG 用 pgvector，SQLite 存 JSON 文本。"""
+
+    impl = JSON
+    cache_ok = True
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql":
+            from pgvector.sqlalchemy import Vector
+
+            return dialect.type_descriptor(Vector(2048))
+        return dialect.type_descriptor(JSON())
 
 
 def _utcnow_aware() -> datetime:
@@ -31,7 +62,7 @@ class User(Base):
     """账号表（密码只存 bcrypt 哈希）"""
     __tablename__ = "users"
     
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     username = Column(String(100), nullable=False, unique=True, index=True)
     hashed_password = Column(String(255), nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
@@ -76,11 +107,11 @@ class PreferenceReviewState(Base):
         primary_key=True,
     )
     notebook_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebooks.id", ondelete="CASCADE"),
         primary_key=True,
     )
-    reviewed_through_message_id = Column(UUID(as_uuid=True), nullable=False)
+    reviewed_through_message_id = Column(UuidCol, nullable=False)
     reviewed_through_created_at = Column(DateTime(timezone=True), nullable=False)
     updated_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
@@ -105,7 +136,7 @@ class Notebook(Base):
     """笔记本：文档与会话的归属容器，也是对话本身（两者已合并）"""
     __tablename__ = "notebooks"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     user_id = Column(String(255), nullable=False)  # JWT 里的 username
     title = Column(String(200), nullable=False)
     # 是否置顶。列表排序口径见 services/notebook_service.py：
@@ -135,7 +166,7 @@ class DocumentFile(Base):
     """
     __tablename__ = "files"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     user_id = Column(String(255), nullable=False)
     sha256 = Column(String(64), nullable=False)
     original_filename = Column(String(500), nullable=False)
@@ -198,15 +229,15 @@ class Chunk(Base):
     """
     __tablename__ = "chunks"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     file_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("files.id", ondelete="CASCADE"),
         nullable=False,
     )
     chunk_index = Column(Integer, nullable=False)
     content = Column(Text, nullable=False)
-    embedding = Column(Vector(2048))  # 智谱 embedding-3 维度
+    embedding = Column(EmbeddingVector)  # 智谱 embedding-3 维度
     page_number = Column(Integer)
     # 这一块属于文件的第几节（0 起，按文档顺序）。NULL = 老数据或该格式没有结构。
     section_idx = Column(Integer)
@@ -234,7 +265,7 @@ class PageImage(Base):
     __tablename__ = "page_images"
 
     file_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("files.id", ondelete="CASCADE"),
         primary_key=True,
     )
@@ -266,14 +297,14 @@ class NotebookFile(Base):
     """
     __tablename__ = "notebook_files"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     notebook_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebooks.id", ondelete="CASCADE"),
         nullable=False,
     )
     file_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("files.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -310,25 +341,25 @@ class Message(Base):
     """
     __tablename__ = "messages"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     notebook_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebooks.id", ondelete="CASCADE"),
         nullable=False,
     )
     role = Column(String(20), nullable=False)
     content = Column(Text, nullable=False)
-    sources = Column(JSONB)
+    sources = Column(JSONCol)
     # 本轮经过的处理阶段（中文文案，按到达顺序）。只对 assistant 行有意义。
     # 不持久化的话，点开历史会话就看不到「本轮流程」——它原先只活在前端内存里。
-    stages = Column(JSONB)
+    stages = Column(JSONCol)
     # 本轮选中的工具名（如 ["knowledge_explainer", "quiz_generator"]）。
     # 原先只出现在 done 帧里，历史会话回看时工具列表会丢。只对 assistant 行有意义。
-    selected_tools = Column(JSONB)
+    selected_tools = Column(JSONCol)
     # 这条**提问**当时只在哪些资料里检索（迁移 031）。NULL = 全部资料
     # （老数据没有「范围」这个概念，与省略/空数组同义）；数组 = 当时的范围。
     # 不落库的话，刷新页面后「重新生成」会退回全部资料——用户问的还是同一句话。
-    file_ids = Column(JSONB)
+    file_ids = Column(JSONCol)
     # 这条消息的终态：ok / failed / interrupted。默认 'ok'：整轮一次写入的旧数据
     # 与现有写路径都不显式写它，靠列默认值落成完成态（migration 008）。
     status = Column(
@@ -360,13 +391,13 @@ class GenerationRun(Base):
     """
     __tablename__ = "generation_runs"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     notebook_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebooks.id", ondelete="CASCADE"),
         nullable=False,
     )
-    message_id = Column(UUID(as_uuid=True), unique=True)
+    message_id = Column(UuidCol, unique=True)
     status = Column(String(16), nullable=False)  # completed / failed
     error_code = Column(String(32))
     # 同一提问重试多次时递增（口径见 agent-plan-v1 §5-1）
@@ -382,7 +413,7 @@ class GenerationRun(Base):
         DateTime,
         nullable=False,
         default=datetime.utcnow,
-        server_default=text("now()"),
+        server_default=text("CURRENT_TIMESTAMP"),
     )
 
 
@@ -409,9 +440,9 @@ class QuizSet(Base):
 
     __tablename__ = "quiz_sets"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     notebook_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebooks.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -422,7 +453,7 @@ class QuizSet(Base):
     # 这次出题勾选了哪几份文件（进队列时定下，worker 靠它决定抽样范围）。
     # NULL = 没走「按资料出题」（老套卡、直接建卡的调用方）；空数组没有意义，
     # 接口层已经把它解成「全部已启用课件」或 400，不会写出 []。
-    source_file_ids = Column(JSONB)
+    source_file_ids = Column(JSONCol)
     # 用户给的出题方向（如「第 3 章 LR 分析」）。生成在另一个进程里跑，必须落库
     topic = Column(String(200))
     # 这套**允许**哪些题型（`single_choice` / `fill_blank` / `short_answer`）。
@@ -432,7 +463,7 @@ class QuizSet(Base):
     # `server_default` 与迁移 022 的 DEFAULT 逐字一致：走迁移的老库拿库级默认，
     # 走 `create_all` 的新库拿这里的 server_default，两条路径必须给出同一个值。
     quiz_types = Column(
-        JSONB, nullable=False, server_default=text("""'["single_choice","fill_blank"]'::jsonb""")
+        JSONCol, nullable=False, server_default=text("""'["single_choice","fill_blank"]'""")
     )
     # 本次出题的目标难度；归档集为 NULL（旧数据没有统一目标难度，不编造）。
     # Q1 起生成链路不再写它（新行恒 NULL），列留着只是因为它装着历史套卡的记录。
@@ -493,9 +524,9 @@ class Quiz(Base):
 
     __tablename__ = "quizzes"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     set_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("quiz_sets.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -516,23 +547,23 @@ class Quiz(Base):
     #
     # 没有 DEFAULT 是有意的：漏写这一列应该当场撞 NOT NULL，而不是静默记成选择题。
     quiz_type = Column(String(20), nullable=False)
-    options = Column(JSONB)
+    options = Column(JSONCol)
     difficulty = Column(String(10))
     # 模型给的解析（为什么这是正确答案）。只在**已作答**时对外返回：解析会说答案，
     # 作答前给就等于泄题（与 `correct_answer` 同一口径）。
     explanation = Column(Text)
     # 出题依据的材料片段（可空），两个数组按下标一一对应；凭常识出的题是 NULL
-    source_chunk_ids = Column(JSONB)
-    source_pages = Column(JSONB)
+    source_chunk_ids = Column(JSONCol)
+    source_pages = Column(JSONCol)
     # 这一题出自哪份文件、考的是哪个知识点。知识点行按套卡存
     # （quiz_set_knowledge_points），文件或知识点被删时只丢指向，题目留下。
     source_file_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("files.id", ondelete="SET NULL"),
         nullable=True,
     )
     knowledge_point_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("quiz_set_knowledge_points.id", ondelete="SET NULL"),
         nullable=True,
     )
@@ -568,14 +599,14 @@ class QuizSetKnowledgePoint(Base):
 
     __tablename__ = "quiz_set_knowledge_points"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     set_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("quiz_sets.id", ondelete="CASCADE"),
         nullable=False,
     )
     file_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("files.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -596,7 +627,7 @@ class QuizSetKnowledgePoint(Base):
     # 被这里挡住，一次删文件就变成 500。SET NULL 之后行的冗余列还在，详情页照旧
     # 显示章节与页码，丢的只是那条「指向哪一行」的指针。
     point_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebook_knowledge_points.id", ondelete="SET NULL"),
         nullable=True,
     )
@@ -618,9 +649,9 @@ class MaterialQuiz(Base):
     """
     __tablename__ = "material_quiz"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     notebook_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebooks.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -628,15 +659,15 @@ class MaterialQuiz(Base):
     question = Column(Text, nullable=False)
     correct_answer = Column(Text, nullable=False)
     # 选择题时是 ["A", "B", "C", "D"]；填空题时可为 NULL
-    options = Column(JSONB)
+    options = Column(JSONCol)
     difficulty = Column(
         String(10),
         nullable=True,
     )  # easy / medium / hard；生成时填充
     # 出题依据的材料片段（可空），两个数组按下标一一对应。凭常识出的题就是
     # NULL——空数组会被误读成「查过，没查到」。历史库由 migrations/015 补列。
-    source_chunk_ids = Column(JSONB)
-    source_pages = Column(JSONB)
+    source_chunk_ids = Column(JSONCol)
+    source_pages = Column(JSONCol)
     created_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
     )
@@ -654,21 +685,21 @@ class PastExamQuiz(Base):
     """往年试卷题库（**016 起只读**，保留理由同 MaterialQuiz）。"""
     __tablename__ = "past_exam_quiz"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     notebook_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebooks.id", ondelete="CASCADE"),
         nullable=False,
     )
     user_id = Column(String(255), nullable=False)
     question = Column(Text, nullable=False)
     correct_answer = Column(Text, nullable=False)
-    options = Column(JSONB)
+    options = Column(JSONCol)
     difficulty = Column(String(10), nullable=True)
     exam_name = Column(String(255))  # e.g. "2023年数据库系统原理期末"
     # 出处两列与 material_quiz 同义（见上）
-    source_chunk_ids = Column(JSONB)
-    source_pages = Column(JSONB)
+    source_chunk_ids = Column(JSONCol)
+    source_pages = Column(JSONCol)
     created_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
     )
@@ -695,32 +726,32 @@ class UserQuizHistory(Base):
     """
     __tablename__ = "user_quiz_history"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     # 新结构：题目与套卡的单一指向
     quiz_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("quizzes.id", ondelete="CASCADE"),
         nullable=True,
     )
     set_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("quiz_sets.id", ondelete="CASCADE"),
         nullable=True,
     )
     # 旧结构：016 保留不删，017 才删
     material_quiz_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("material_quiz.id", ondelete="CASCADE"),
         nullable=True,
     )
     past_exam_quiz_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("past_exam_quiz.id", ondelete="CASCADE"),
         nullable=True,
     )
     user_id = Column(String(255), nullable=False)
     notebook_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebooks.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -793,9 +824,9 @@ class QuizGenerationJob(Base):
     """
     __tablename__ = "quiz_generation_job"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     notebook_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebooks.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -805,7 +836,7 @@ class QuizGenerationJob(Base):
         nullable=False,
     )  # pending / in_progress / completed / failed
     # 请求体：{ count, difficulty, quiz_type }
-    request_body = Column(JSONB, nullable=False)
+    request_body = Column(JSONCol, nullable=False)
     total_requested = Column(Integer, nullable=False)
     total_generated = Column(Integer, nullable=False, default=0, server_default=text("0"))
     total_failed = Column(Integer, nullable=False, default=0, server_default=text("0"))
@@ -814,7 +845,7 @@ class QuizGenerationJob(Base):
     # 进度接口要列出「这个任务出了哪几道」只能靠这里记一份；新建库由 create_all 建，
     # 已有库由 migrations/014_quiz_job_links.py 补列。
     quiz_ids = Column(
-        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+        JSONCol, nullable=False, default=list, server_default=text("'[]'")
     )
     created_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
@@ -856,9 +887,9 @@ class NotebookKnowledgePoint(Base):
 
     __tablename__ = "notebook_knowledge_points"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     notebook_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebooks.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -869,7 +900,7 @@ class NotebookKnowledgePoint(Base):
     # 被合并掉的其它写法。**NOT NULL 且默认 '[]'**：`jsonb || NULL` 返回 NULL，
     # 一旦允许 NULL，任何一次「合并」都会撞 NOT NULL 而不是留下别名
     aliases = Column(
-        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+        JSONCol, nullable=False, default=list, server_default=text("'[]'")
     )
     created_at = Column(
         DateTime(timezone=True), nullable=False, default=_utcnow_aware
@@ -904,21 +935,21 @@ class KnowledgePointEvidence(Base):
 
     __tablename__ = "knowledge_point_evidence"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     point_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebook_knowledge_points.id", ondelete="CASCADE"),
         nullable=False,
     )
     chunk_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("chunks.id", ondelete="CASCADE"),
         nullable=True,
     )
     # 试卷证据：这道题在考这个点。重切删旧题时级联删掉映射行——这正是「重切必须
     # 同事务删 exam_classifications」那条约束存在的理由
     exam_question_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("exam_questions.id", ondelete="CASCADE"),
         nullable=True,
     )
@@ -962,9 +993,9 @@ class ExamQuestion(Base):
 
     __tablename__ = "exam_questions"
 
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    id = Column(UuidCol, primary_key=True, default=uuid.uuid4)
     file_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("files.id", ondelete="CASCADE"),
         nullable=False,
     )
@@ -1009,7 +1040,7 @@ class ExamPageExtraction(Base):
     __tablename__ = "exam_page_extractions"
 
     file_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("files.id", ondelete="CASCADE"),
         primary_key=True,
     )
@@ -1017,7 +1048,7 @@ class ExamPageExtraction(Base):
     status = Column(String(16), nullable=False)
     # questions / answers / mixed / other：整卷「全是答案页」时据此降级
     page_role = Column(String(16))
-    questions = Column(JSONB)
+    questions = Column(JSONCol)
     retry_count = Column(
         SmallInteger, nullable=False, default=0, server_default=text("0")
     )
@@ -1042,12 +1073,12 @@ class ExamClassification(Base):
     __tablename__ = "exam_classifications"
 
     notebook_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebooks.id", ondelete="CASCADE"),
         primary_key=True,
     )
     file_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("files.id", ondelete="CASCADE"),
         primary_key=True,
     )
@@ -1076,12 +1107,12 @@ class NotebookKnowledgeExtraction(Base):
     __tablename__ = "notebook_knowledge_extractions"
 
     notebook_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("notebooks.id", ondelete="CASCADE"),
         primary_key=True,
     )
     file_id = Column(
-        UUID(as_uuid=True),
+        UuidCol,
         ForeignKey("files.id", ondelete="CASCADE"),
         primary_key=True,
     )

@@ -20,11 +20,10 @@
 「多久算滞留」是判卷策略，住在 ``services/judge_scheduler.py`` 的
 ``JUDGE_STALE_SECONDS``。**本模块里没有第二个 60**，调用方传多少就是多少。
 
-剩下几处 PG 专有构造没有方言分支可用：``GROUPING SETS`` / ``GROUPING(...)``（历史统计
-一条 SQL 出「整体 + 按难度」两个分组级）、``COUNT(*) FILTER (WHERE ...)``、
-``DISTINCT ON``（未判数只看每题最后一次）。这些在 SQLite 上没有等价写法，本文件本来
-也跑不了那三条；加一层空转的片段只会让「到底等不等价」更难判断（同
-``storage/quiz_set_repository.py`` 与 ``storage/knowledge_point_repository.py`` 的口径）。
+剩下几处 PG 专有构造已经改写成两种库都认的写法，没有留分支：
+``GROUPING SETS ((), (difficulty))`` 拆成两段 ``UNION ALL``（``is_total`` 区分整体那
+行），``DISTINCT ON`` 换成 ``ROW_NUMBER()`` 子查询。``COUNT(*) FILTER (WHERE ...)``、
+窗口函数、``NULLS LAST`` 两边都支持，不动。
 """
 
 from __future__ import annotations
@@ -60,7 +59,7 @@ def _history_scope(
     params: dict = {"user_id": user_id}
     if notebook_id:
         scope_sql += " AND h.notebook_id = :notebook_id"
-        params["notebook_id"] = notebook_id
+        params["notebook_id"] = dialect.uuid_param(notebook_id)
 
     if difficulty:
         scope_sql += " AND q.difficulty = :difficulty"
@@ -80,7 +79,7 @@ def _quiz_scope(
     params: dict = {"user_id": user_id}
     if notebook_id:
         where_sql += " AND s.notebook_id = :notebook_id"
-        params["notebook_id"] = notebook_id
+        params["notebook_id"] = dialect.uuid_param(notebook_id)
     if difficulty:
         where_sql += " AND q.difficulty = :difficulty"
         params["difficulty"] = difficulty
@@ -122,7 +121,10 @@ class QuizAttemptRepository:
                     WHERE user_id = :user_id AND quiz_id = :quiz_id
                     """
                 ),
-                {"user_id": user_id, "quiz_id": quiz_id},
+                {
+                    "user_id": user_id,
+                    "quiz_id": dialect.uuid_param(quiz_id),
+                },
             )
         ).scalar()
         return int(value) + 1
@@ -165,7 +167,7 @@ class QuizAttemptRepository:
                     ),
                     {
                         "user_id": user_id,
-                        "quiz_id": quiz_id,
+                        "quiz_id": dialect.uuid_param(quiz_id),
                         **stale_params(stale_seconds),
                     },
                 )
@@ -185,7 +187,7 @@ class QuizAttemptRepository:
         value = (
             await session.execute(
                 text("SELECT user_answer FROM user_quiz_history WHERE id = :id"),
-                {"id": history_id},
+                {"id": dialect.uuid_param(history_id)},
             )
         ).scalar()
         return value or ""
@@ -204,13 +206,19 @@ class QuizAttemptRepository:
 
         - 「每题只认最后一次」= 窗口函数里 ``rn = 1``，只写一次。同一道题做 3 次，
           分母仍是 1 道题。
-        - ``GROUPING SETS ((), (difficulty))``：``()`` 出整体那行（空输入也出一行，
-          COUNT 全 0），``(difficulty)`` 出每个难度一行。``GROUPING(difficulty)`` 用来
-          区分整体那行——难度本身可能为 NULL，不能靠「difficulty 是 NULL」判断。
+        - 两个分组级写成两段 ``UNION ALL``（原来是 ``GROUPING SETS ((), (difficulty))``，
+          PG 专有）：第一段不带 ``GROUP BY``，出整体那行（空输入也出一行，COUNT 全 0），
+          ``is_total`` 写死 1；第二段 ``GROUP BY difficulty``，``is_total`` 写死 0。
+          ``is_total`` 这个长度固定的常量列就是原来 ``GROUPING(difficulty)`` 的用处——
+          难度本身可能为 NULL，不能靠「difficulty 是 NULL」区分整体行，所以不能只按
+          ``difficulty`` 去重（那会把 NULL 难度那一组和整体行合并掉）。
         - ``COUNT(*)`` 是记录条数（``total_attempts``，也是分页 total），
           ``COUNT(*) FILTER (WHERE rn = 1)`` 才是题的条数（``unique_quizzes``）。
         - ``ORDER BY`` 里 ``created_at`` 相同时用 ``attempt_number`` 兜底，保证取到的
           是确定的最后一条。
+        - ``difficulty NULLS LAST`` 是显式写出来的：PG 的 ``ORDER BY ... ASC`` 默认就是
+          NULLS LAST，SQLite 默认是 NULLS FIRST。不写这一句，同一个库在两种引擎上会
+          把「难度为 NULL 的那一组」排到不同位置——结果是同一批行、不同顺序。
 
         整体那行（``is_total`` 为真）恒存在，调用方可以直接取；其余行按难度。
         """
@@ -238,14 +246,22 @@ class QuizAttemptRepository:
                         + """
                         )
                         SELECT
-                            CASE WHEN GROUPING(difficulty) = 1 THEN NULL ELSE difficulty END AS difficulty,
-                            GROUPING(difficulty) AS is_total,
+                            NULL AS difficulty,
+                            1 AS is_total,
                             COUNT(*) FILTER (WHERE rn = 1) AS unique_quizzes,
                             COUNT(*) FILTER (WHERE rn = 1 AND is_correct) AS correct,
                             COUNT(*) AS total_attempts
                         FROM ranked
-                        GROUP BY GROUPING SETS ((), (difficulty))
-                        ORDER BY is_total DESC, difficulty
+                        UNION ALL
+                        SELECT
+                            difficulty,
+                            0 AS is_total,
+                            COUNT(*) FILTER (WHERE rn = 1) AS unique_quizzes,
+                            COUNT(*) FILTER (WHERE rn = 1 AND is_correct) AS correct,
+                            COUNT(*) AS total_attempts
+                        FROM ranked
+                        GROUP BY difficulty
+                        ORDER BY is_total DESC, difficulty NULLS LAST
                         """
                     ),
                     params,
@@ -269,8 +285,11 @@ class QuizAttemptRepository:
         它回答的是「还有几题没有结论」，与正确率的分子分母无关：界面必须显示，否则
         用户会在「答了 5 题、3 题判卷失败」时只看到「正确率 2/2」，读成「我全对」。
 
-        ``DISTINCT ON (h.quiz_id)`` 只留每题最后一次：一道题答了三次、最后两次失败，
-        它仍是**一题**没有结论，不是两题。
+        ``ROW_NUMBER() ... WHERE rn = 1``（原来是 PG 专有的 ``DISTINCT ON (h.quiz_id)``）
+        只留每题最后一次：一道题答了三次、最后两次失败，它仍是**一题**没有结论，不是
+        两题。排序键末位的 ``h.id`` 只是把并列时的取行顺序定下来：``attempt_number``
+        在 ``(user_id, quiz_id)`` 上唯一（``uq_user_quiz_history_quiz_attempt``），并列
+        本来不会发生，所以它不改变取到哪一行。
         """
         scope_sql, params = _history_scope(user_id, notebook_id, difficulty)
         value = (
@@ -279,7 +298,11 @@ class QuizAttemptRepository:
                     """
                     SELECT count(*)
                       FROM (
-                        SELECT DISTINCT ON (h.quiz_id) h.judge_status
+                        SELECT h.judge_status,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY h.quiz_id
+                                   ORDER BY h.created_at DESC, h.attempt_number DESC, h.id
+                               ) AS rn
                           FROM user_quiz_history h
                           JOIN quizzes q ON h.quiz_id = q.id
                           JOIN quiz_sets s ON q.set_id = s.id
@@ -287,9 +310,9 @@ class QuizAttemptRepository:
                         """
                     + scope_sql
                     + """
-                         ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
                       ) latest
-                     WHERE latest.judge_status <> 'done'
+                     WHERE latest.rn = 1
+                       AND latest.judge_status <> 'done'
                     """
                 ),
                 params,
@@ -395,7 +418,7 @@ class QuizAttemptRepository:
                         FROM quizzes q
                         JOIN quiz_sets s ON q.set_id = s.id
                         {where_sql}
-                        ORDER BY q.difficulty, q.id
+                        ORDER BY q.difficulty NULLS LAST, q.id
                         LIMIT :limit OFFSET :offset
                         """
                     ),
@@ -469,7 +492,7 @@ class QuizAttemptRepository:
                 """
             ),
             {
-                "id": history_id,
+                "id": dialect.uuid_param(history_id),
                 "is_correct": is_correct,
                 "reason": judge_reason,
                 "status": judge_status,
@@ -515,6 +538,9 @@ class QuizAttemptRepository:
                             AND created_at <= {stale_before_sql()}))
                 """
             ),
-            {"id": history_id, **stale_params(stale_seconds)},
+            {
+                "id": dialect.uuid_param(history_id),
+                **stale_params(stale_seconds),
+            },
         )
         return (result.rowcount or 0) > 0

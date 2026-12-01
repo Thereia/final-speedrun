@@ -35,6 +35,18 @@ from storage.models import Quiz
 from storage.queries import stale_before_sql, stale_params
 
 
+def _row(row) -> dict:
+    """原始 SQL 读回来的行：id 统一成带横线的字符串（见 dialect.uuid_text）。
+
+    PG 的 uuid 列回来是 UUID 对象、SQLite 的 CHAR(32) 回来是十六进制串；对外只给
+    一个形状，服务层的字符串比较才两边都成立。
+    """
+    data = dict(row)
+    if "id" in data:
+        data["id"] = dialect.uuid_text(data["id"])
+    return data
+
+
 def _uuids(values: Sequence[str]) -> list[uuid.UUID]:
     """租约 SQL 的 id 数组参数：asyncpg 要 uuid 对象，不能给它字符串数组。"""
     return [v if isinstance(v, uuid.UUID) else uuid.UUID(str(v)) for v in values]
@@ -113,32 +125,33 @@ class QuizSetRepository:
     async def free_slots(self, session, set_id: uuid.UUID) -> list[int]:
         """这套还空着的逻辑位置（`0 … requested_count-1` 里没有题目行的那些）。
 
-        `generate_series` 是 PG 专有（见文件头）：空位是「位置的补集」，用一条 SQL 出
-        一个集合，比 Python 里拉全表再求差更省也更不容易漏。
+        空位是「位置的补集」：先读上界，再读已有位置，在 Python 里求差。原来用
+        `generate_series` + `CROSS JOIN LATERAL` 一条 SQL 出集合，那是 PG 专有；
+        现在两条只读查询，同一个事务内执行。
+
+        读与写之间的并发不改语义：真正占位的是 `insert_slot` 的
+        ``ON CONFLICT (set_id, slot) DO NOTHING``，这里多算出一个已被占的位置只会
+        让那一次插入返回 0 行（那一位算完成），不会多出题。
         """
-        rows = (
-            (
+        head = (
+            await session.execute(
+                text("SELECT requested_count FROM quiz_sets WHERE id = :set_id"),
+                {"set_id": set_id},
+            )
+        ).first()
+        if head is None:
+            return []
+        total = int(head[0])
+        used = {
+            int(row[0])
+            for row in (
                 await session.execute(
-                    text(
-                        """
-                        SELECT gs AS slot
-                          FROM quiz_sets s
-                          CROSS JOIN LATERAL generate_series(0, s.requested_count - 1) AS gs
-                         WHERE s.id = :set_id
-                           AND NOT EXISTS (
-                                 SELECT 1 FROM quizzes q
-                                  WHERE q.set_id = s.id AND q.slot = gs
-                               )
-                         ORDER BY gs
-                        """
-                    ),
+                    text("SELECT slot FROM quizzes WHERE set_id = :set_id"),
                     {"set_id": set_id},
                 )
-            )
-            .mappings()
-            .all()
-        )
-        return [int(row["slot"]) for row in rows]
+            ).all()
+        }
+        return [slot for slot in range(total) if slot not in used]
 
     async def lease_states(self, session, set_ids: Sequence[str]) -> dict[str, str]:
         """按 id 读回 status：续租没续上的差集要回库确认是「正常收尾」还是「被抢」。
@@ -159,7 +172,7 @@ class QuizSetRepository:
             .mappings()
             .all()
         )
-        return {str(row["id"]): row["status"] for row in rows}
+        return {dialect.uuid_text(row["id"]): row["status"] for row in rows}
 
     async def running_count(self, session, owner: str) -> int:
         """本进程名下还在 running 的卡数（并发上限与停摆观测都看它）。
@@ -201,7 +214,7 @@ class QuizSetRepository:
             .mappings()
             .all()
         )
-        return [dict(row) for row in rows]
+        return [_row(row) for row in rows]
 
     async def set_usage(self, session, set_id: uuid.UUID) -> list[dict]:
         """这张套卡已经出了几题，按 `(点, 文件, 节, 页)` 各一行（套内因子的起点）。
@@ -233,7 +246,7 @@ class QuizSetRepository:
             .mappings()
             .all()
         )
-        return [dict(row) for row in rows]
+        return [_row(row) for row in rows]
 
     async def point_usage(self, session, set_id: uuid.UUID) -> list[dict]:
         """这张套卡每个知识点出了几道题（补缺额重跑时要接着排）。
@@ -259,7 +272,7 @@ class QuizSetRepository:
             .mappings()
             .all()
         )
-        return [dict(row) for row in rows]
+        return [_row(row) for row in rows]
 
     async def questions(self, session, set_id: uuid.UUID) -> list[str]:
         """这套已经落库的题干，按 `(created_at, id)` 升序。
@@ -493,7 +506,7 @@ class QuizSetRepository:
             .mappings()
             .first()
         )
-        return dict(row) if row is not None else None
+        return _row(row) if row is not None else None
 
     async def claim(
         self,
@@ -555,7 +568,7 @@ class QuizSetRepository:
             .mappings()
             .all()
         )
-        return [dict(row) for row in rows]
+        return [_row(row) for row in rows]
 
     async def claim_next(
         self,
@@ -590,7 +603,7 @@ class QuizSetRepository:
                                                         THEN q.auto_retries_used + 1
                                                         ELSE q.auto_retries_used END
                           FROM (
-                                SELECT id FROM quiz_sets
+                                SELECT id AS cid FROM quiz_sets
                                  WHERE {dialect.any_list('status', ':claimable')}
                                    AND COALESCE(manual_next_visible_at, next_visible_at, {dialect.never()}) <= {dialect.sql_now()}
                                    AND (status <> 'failed' OR auto_retries_used < :auto_retry_limit)
@@ -598,8 +611,10 @@ class QuizSetRepository:
                                  LIMIT 1
                                    {dialect.for_update_skip_locked()}
                                ) AS c
-                         WHERE q.id = c.id
-                        RETURNING q.id, q.lease_token
+                         WHERE q.id = c.cid
+                           AND {dialect.any_list('q.status', ':claimable')}
+                           AND (q.status <> 'failed' OR q.auto_retries_used < :auto_retry_limit)
+                        RETURNING id, lease_token
                         """
                     ),
                     {
@@ -613,7 +628,7 @@ class QuizSetRepository:
             .mappings()
             .all()
         )
-        return [dict(row) for row in rows]
+        return [_row(row) for row in rows]
 
     async def renew_leases(
         self,
@@ -656,7 +671,7 @@ class QuizSetRepository:
             .mappings()
             .all()
         )
-        return [str(row["id"]) for row in rows]
+        return [dialect.uuid_text(row["id"]) for row in rows]
 
     async def reclaim_expired(
         self, session, *, lease_seconds: int, limit: int
@@ -704,7 +719,7 @@ class QuizSetRepository:
             .mappings()
             .all()
         )
-        return [dict(row) for row in rows]
+        return [_row(row) for row in rows]
 
     async def finish_satisfied(self, session) -> list[dict]:
         """收尾：租约过期但题已经出够数的 running → completed（先于回收）。
@@ -733,7 +748,7 @@ class QuizSetRepository:
                            AND q.status = 'running'
                            AND COALESCE(q.lease_expires_at, {dialect.never()}) < {dialect.sql_now()}
                            AND s.n >= q.requested_count
-                        RETURNING q.id, s.n
+                        RETURNING id, n
                         """
                     )
                 )
@@ -741,7 +756,7 @@ class QuizSetRepository:
             .mappings()
             .all()
         )
-        return [dict(row) for row in rows]
+        return [_row(row) for row in rows]
 
     async def expire_leases(self, session, owner: str) -> int:
         """把本进程还持有的租约置到过去；返回影响了几行。
@@ -755,7 +770,7 @@ class QuizSetRepository:
                     text(
                         f"""
                         UPDATE quiz_sets
-                           SET lease_expires_at = {dialect.sql_now()} - interval '1 second'
+                           SET lease_expires_at = {dialect.sql_now_minus(1)}
                          WHERE status = 'running'
                            AND owner = :owner
                            AND lease_expires_at > {dialect.sql_now()}
@@ -910,7 +925,7 @@ class QuizSetRepository:
             .mappings()
             .first()
         )
-        return dict(row) if row is not None else None
+        return _row(row) if row is not None else None
 
     async def insert_state(
         self, session, *, set_id: uuid.UUID, slot: int
@@ -948,5 +963,5 @@ class QuizSetRepository:
             .mappings()
             .first()
         )
-        return dict(row) if row is not None else None
+        return _row(row) if row is not None else None
 

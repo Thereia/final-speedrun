@@ -14,12 +14,10 @@ files/chunks → 补 notebook_files 关系 → 顶笔记本时间」三段，删
 （ADR-001），不是存储细节。本模块只提供「删 chunks」「删页图」「删 files 行」这三个
 动作，以及判「还有几个笔记本引用它」的那一次计数。
 
-方言：类型强转（``f.id::text`` / ``CAST(... AS ...)``）与数组参数一律走
-``storage.dialect``（约定见该模块 docstring），本模块不手写 ``::``。剩下的 PG 专有
-构造没有方言片段可用：``sampled_chunks`` 里的 ``DISTINCT ON``、``NULLS LAST``、窗口
-函数与 ``GREATEST``。``DISTINCT ON`` 在 SQLite 上没有对应物，那条语句本来就跑不了
-另一种方言；加一层空转的片段只会让「它到底等不等价」更难判断（同
-``storage/knowledge_point_repository.py`` 的口径）。
+方言：类型强转（``f.id::text`` / ``CAST(... AS ...)``）、UUID 参数、``GREATEST``
+与「每组只留一行」一律走 ``storage.dialect``（约定见该模块 docstring），本模块
+不手写 ``::``，也不手写只有一种库认得的分组取行写法。窗口函数与 ``NULLS LAST``
+两边都支持，不用分支。
 """
 
 from __future__ import annotations
@@ -86,7 +84,10 @@ class FileRepository:
                     "JOIN notebook_files nf ON nf.file_id = f.id "
                     "WHERE nf.notebook_id = :notebook_id AND f.id = :file_id"
                 ),
-                {"notebook_id": notebook_id, "file_id": file_id},
+                {
+                    "notebook_id": dialect.uuid_param(notebook_id),
+                    "file_id": dialect.uuid_param(file_id),
+                },
             )
         ).mappings().first()
         return dict(row) if row is not None else None
@@ -108,7 +109,10 @@ class FileRepository:
                     "JOIN notebook_files nf ON nf.file_id = f.id "
                     "WHERE nf.notebook_id = :notebook_id AND f.id = :file_id"
                 ),
-                {"notebook_id": notebook_id, "file_id": file_id},
+                {
+                    "notebook_id": dialect.uuid_param(notebook_id),
+                    "file_id": dialect.uuid_param(file_id),
+                },
             )
         ).mappings().first()
         return dict(row) if row is not None else None
@@ -125,7 +129,10 @@ class FileRepository:
                     "JOIN notebook_files nf ON nf.file_id = f.id "
                     "WHERE nf.notebook_id = :notebook_id AND f.id = :file_id"
                 ),
-                {"notebook_id": notebook_id, "file_id": file_id},
+                {
+                    "notebook_id": dialect.uuid_param(notebook_id),
+                    "file_id": dialect.uuid_param(file_id),
+                },
             )
         ).first()
         return row is not None
@@ -143,7 +150,7 @@ class FileRepository:
                     "FROM page_images WHERE file_id = :file_id "
                     "GROUP BY page_number ORDER BY page_number"
                 ),
-                {"file_id": file_id},
+                {"file_id": dialect.uuid_param(file_id)},
             )
         ).mappings().all()
         return [dict(row) for row in rows]
@@ -157,7 +164,7 @@ class FileRepository:
         value = (
             await session.execute(
                 text("SELECT COUNT(*) FROM notebook_files WHERE file_id = :file_id"),
-                {"file_id": file_id},
+                {"file_id": dialect.uuid_param(file_id)},
             )
         ).scalar_one()
         return int(value)
@@ -217,7 +224,7 @@ class FileRepository:
                     """
                 ),
                 {
-                    "notebook_id": notebook_id,
+                    "notebook_id": dialect.uuid_param(notebook_id),
                     "user_id": user_id,
                     "category": category,
                     "need_embedding": need_embedding,
@@ -246,14 +253,26 @@ class FileRepository:
         同一笔记本、同一用户、只取启用且**已向量化**的片段：与检索端口同一口径。没向量
         的块进来只会让选点与证据都指向一段查不到的材料。
 
-        `DISTINCT ON (file_id, segment)` 是 PG 专有（见文件头）：每层只留一行，`ORDER BY`
-        的其余三列决定留哪一行，所以它们是这条语句的一部分，不能省。
+        每个 `(file_id, segment)` 只留一行，`ORDER BY` 的其余几列决定留哪一行，所以它们
+        是这条语句的一部分，不能省。取行写法两种库不同（PG 的 `DISTINCT ON` / SQLite 的
+        窗口序号），那段由 `dialect.pick_one_per` 给，两个分支返回的列与顺序一致。
+        `chunk_id` 写在排序键最后一位：并列时取哪一行本来没有定义，而同一个文件里一块
+        切片只出现一次（`notebook_files` 对 `(notebook_id, file_id)` 唯一），补上它只让
+        顺序确定，不改取到哪一行。
         """
         segments_cast = dialect.cast(":segments", "int")
         by_page = dialect.cast(
             f"(s.page_number - s.min_page) * {segments_cast}", "numeric"
         )
         by_index = dialect.cast(f"(s.rn - 1) * {segments_cast}", "numeric")
+        page_span = dialect.greatest("s.max_page - s.min_page + 1", "1")
+        chunk_span = dialect.greatest("s.total", "1")
+        pick = dialect.pick_one_per(
+            "bucketed",
+            "chunk_id, file_id, doc_title, page_number, chunk_index, content",
+            "file_id, segment",
+            "page_number NULLS LAST, chunk_index, chunk_id",
+        )
         rows = (
             (
                 await session.execute(
@@ -294,24 +313,21 @@ class FileRepository:
                                      WHEN s.page_number IS NOT NULL THEN
                                        floor(
                                            {by_page}
-                                           / GREATEST(s.max_page - s.min_page + 1, 1)
+                                           / {page_span}
                                        )
                                      ELSE
                                        floor(
                                            {by_index}
-                                           / GREATEST(s.total, 1)
+                                           / {chunk_span}
                                        )
                                    END AS segment
                             FROM spread s
                         )
-                        SELECT DISTINCT ON (file_id, segment)
-                               chunk_id, file_id, doc_title, page_number, chunk_index, content
-                        FROM bucketed
-                        ORDER BY file_id, segment, page_number NULLS LAST, chunk_index
+                        {pick}
                         """
                     ),
                     {
-                        "notebook_id": notebook_id,
+                        "notebook_id": dialect.uuid_param(notebook_id),
                         "user_id": user_id,
                         "file_ids": dialect.any_param(list(file_ids)),
                         "segments": int(segments),
@@ -344,6 +360,9 @@ class FileRepository:
         「什么时候加进这本笔记本的」不因为重传而变。
 
         主键在这里现生成：它是存储细节，与冲突时被丢弃的那份 id 一样没人该关心。
+
+        `now` 原样落库（调用方给的是 naive UTC）：`added_at` 是 ``timestamp``，PG 上
+        喂带时区的值反而要让驱动替它做一次解释，那会改动这一列现在的写法。
         """
         await session.execute(
             text(
@@ -354,9 +373,9 @@ class FileRepository:
                 "DO UPDATE SET display_name = EXCLUDED.display_name"
             ),
             {
-                "id": uuid.uuid4(),
-                "notebook_id": notebook_id,
-                "file_id": file_id,
+                "id": dialect.uuid_param(uuid.uuid4()),
+                "notebook_id": dialect.uuid_param(notebook_id),
+                "file_id": dialect.uuid_param(file_id),
                 "display_name": display_name,
                 "now": now,
             },
@@ -376,7 +395,11 @@ class FileRepository:
                 "UPDATE notebook_files SET is_enabled = :enabled "
                 "WHERE notebook_id = :notebook_id AND file_id = :file_id"
             ),
-            {"enabled": enabled, "notebook_id": notebook_id, "file_id": file_id},
+            {
+                "enabled": enabled,
+                "notebook_id": dialect.uuid_param(notebook_id),
+                "file_id": dialect.uuid_param(file_id),
+            },
         )
         return result.rowcount
 
@@ -393,7 +416,10 @@ class FileRepository:
                 "DELETE FROM notebook_files "
                 "WHERE notebook_id = :notebook_id AND file_id = :file_id"
             ),
-            {"notebook_id": notebook_id, "file_id": file_id},
+            {
+                "notebook_id": dialect.uuid_param(notebook_id),
+                "file_id": dialect.uuid_param(file_id),
+            },
         )
         return result.rowcount
 
@@ -404,7 +430,8 @@ class FileRepository:
         （历史库未必有）。
         """
         await session.execute(
-            text("DELETE FROM chunks WHERE file_id = :file_id"), {"file_id": file_id}
+            text("DELETE FROM chunks WHERE file_id = :file_id"),
+            {"file_id": dialect.uuid_param(file_id)},
         )
 
     async def delete_page_images(self, session, file_id: uuid.UUID) -> None:
@@ -416,7 +443,7 @@ class FileRepository:
         """
         await session.execute(
             text("DELETE FROM page_images WHERE file_id = :file_id"),
-            {"file_id": file_id},
+            {"file_id": dialect.uuid_param(file_id)},
         )
 
     async def delete_file(
@@ -438,7 +465,7 @@ class FileRepository:
                     "WHERE id = :file_id AND user_id = :user_id "
                     "RETURNING file_path"
                 ),
-                {"file_id": file_id, "user_id": user_id},
+                {"file_id": dialect.uuid_param(file_id), "user_id": user_id},
             )
         ).first()
         if row is None:
