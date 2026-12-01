@@ -72,6 +72,7 @@ from services.quiz_judge_service import (
     judge_answer,
     judge_verdict_to_result,
 )
+from services.time_text import to_iso
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet, UserQuizHistory
 from storage.quiz_attempt_repository import QuizAttemptRepository
@@ -745,7 +746,7 @@ class QuizSubmissionService:
                     ),
                     "time_spent_seconds": row["time_spent_seconds"],
                     "attempt_number": row["attempt_number"],
-                    "created_at": row["created_at"].isoformat() if row["created_at"] else None,
+                    "created_at": to_iso(row["created_at"]),
                     "notebook_id": str(row["notebook_id"]) if row["notebook_id"] else None,
                 }
                 for row in rows

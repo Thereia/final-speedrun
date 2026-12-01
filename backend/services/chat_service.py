@@ -78,6 +78,7 @@ from exceptions import NotFoundException, ValidationError
 from preferences.scheduler import preference_scheduler
 from preferences.store import PreferenceStore
 from services.notebook_service import NotebookService, notebook_service
+from services.time_text import to_iso
 from storage.database import get_session
 from storage.message_repository import MessageRepository
 from storage.models import (
@@ -459,18 +460,9 @@ def select_for_model(history: Iterable[dict]) -> list[dict]:
     ]
 
 
-def _iso(value: datetime | None) -> str | None:
-    """把库里的时间序列化成带时区的 ISO 8601。
-
-    库里存的是 naive UTC（`datetime.utcnow()`）。直接 `.isoformat()` 会得到
-    `2026-11-17T14:33:00`——没有时区信息，前端 `new Date()` 会按**本地**解析，
-    于是笔记本列表与历史消息统一差 8 小时。补上 UTC 标记后前端才能正确换算。
-    """
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.isoformat()
+def _iso(value) -> str | None:
+    """把库里的时间序列化成带时区的 ISO 8601（SQLite 回来是文本，交给 to_iso）。"""
+    return to_iso(value)
 
 
 # --------------------------------------------------------------------------

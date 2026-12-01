@@ -15,8 +15,10 @@ from pathlib import Path
 
 import structlog
 
+from domain import uuid_text
 from exceptions import NotFoundException, ValidationError
 from services.file_store import FILE_STORE_DIR, delete_orphaned_file, remove_file_artifacts
+from services.time_text import to_iso
 from storage.database import get_session
 from storage.notebook_repository import NotebookRepository
 
@@ -62,8 +64,9 @@ class NotebookService:
             raise NotFoundException(message) from None
 
     @staticmethod
-    def _iso(value: datetime | None) -> str | None:
-        return value.isoformat() if value is not None else None
+    def _iso(value) -> str | None:
+        # SQLite 的 text() 查询回来是文本，PG 是 datetime，出口统一（见 services/time_text.py）
+        return to_iso(value)
 
     @staticmethod
     def _summary(row) -> dict:
@@ -72,7 +75,7 @@ class NotebookService:
         两个计数由 SQL 的相关子查询给出，所以这里只做字段搬运与布尔化。
         """
         return {
-            "notebook_id": str(row["id"]),
+            "notebook_id": uuid_text(row["id"]),
             "title": row["title"],
             "created_at": NotebookService._iso(row["created_at"]),
             "updated_at": NotebookService._iso(row["updated_at"]),
@@ -102,7 +105,7 @@ class NotebookService:
         if row is None:
             raise NotFoundException("笔记本不存在")
         return {
-            "notebook_id": str(row["id"]),
+            "notebook_id": uuid_text(row["id"]),
             "user_id": row["user_id"],
             "title": row["title"],
             "created_at": self._iso(row["created_at"]),
@@ -179,7 +182,7 @@ class NotebookService:
             "is_archived": notebook["is_archived"],
             "files": [
                 {
-                    "file_id": str(row["file_id"]),
+                    "file_id": uuid_text(row["file_id"]),
                     "title": row["title"],
                     "doc_type": row["doc_type"],
                     "category": row["category"],

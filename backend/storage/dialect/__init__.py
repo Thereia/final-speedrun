@@ -18,6 +18,7 @@ import uuid
 from typing import Any
 
 from config import get_settings
+from domain import uuid_text  # noqa: F401  与 service 共用同一份实现
 
 POSTGRES = "postgresql"
 SQLITE = "sqlite"
@@ -39,14 +40,3 @@ else:
 def current_dialect() -> str:
     """当前进程用的是哪种方言（启动时定好，之后不变）。"""
     return IMPL
-
-
-def uuid_text(value: Any) -> Any:
-    """把 RETURNING / 原始 SQL 读回来的 id 规范成带横线的字符串。
-
-    与方言无关，所以只写这一份：PG 的 uuid 列回来是 ``uuid.UUID``，SQLite 的
-    ``CHAR(32)`` 回来是 32 位十六进制，对外都转成同一个形状。None 原样透传。
-    """
-    if value is None:
-        return None
-    return str(uuid.UUID(str(value)))

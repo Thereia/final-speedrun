@@ -9,6 +9,22 @@ MESSAGE_STATUS_OK = "ok"
 MESSAGE_STATUS_FAILED = "failed"
 MESSAGE_STATUS_INTERRUPTED = "interrupted"
 
+
+def uuid_text(value):
+    """把各种来源的 id 规范成带横线的字符串。
+
+    PostgreSQL 的 uuid 列回来是 ``uuid.UUID``；SQLite 的 ``CHAR(32)`` 回来是
+    32 位十六进制文本。对外只给一种形状，比较和返回前端才不会一边命中一边不命中。
+    ``None`` 原样透传。放这里而不是 storage：service 也要用，而 service 不许依赖
+    存储适配层。
+    """
+    import uuid as _uuid
+
+    if value is None:
+        return None
+    return str(_uuid.UUID(str(value)))
+
+
 # 文件用途：课件走向量检索；试卷/作业只存原文，由 read_document 工具读取
 FILE_CATEGORY_MATERIAL = "material"
 FILE_CATEGORY_EXAM = "exam"
