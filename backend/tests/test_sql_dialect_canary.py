@@ -33,33 +33,34 @@ CLAIMABLE = [PENDING, "failed"]
 
 
 @pytest_asyncio.fixture
-async def sqlite_session(monkeypatch):
-    """内存 SQLite + 把方言固定成 sqlite。"""
-    monkeypatch.setattr(dialect, "current_dialect", lambda: dialect.SQLITE)
+async def sqlite_session():
+    """内存 SQLite + 把方言固定成 sqlite（导入时选择，测试里靠 reload）。"""
+    from dialect_test_utils import sqlite_dialect
 
-    engine = create_async_engine(
-        "sqlite+aiosqlite://",
-        poolclass=StaticPool,
-        connect_args={"check_same_thread": False},
-    )
+    with sqlite_dialect():
+        engine = create_async_engine(
+            "sqlite+aiosqlite://",
+            poolclass=StaticPool,
+            connect_args={"check_same_thread": False},
+        )
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def _fk(dbapi_connection, _record):
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
+        @event.listens_for(engine.sync_engine, "connect")
+        def _fk(dbapi_connection, _record):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
 
-    from storage.sqlite_bind import install as install_sqlite_bind
+        from storage.sqlite_bind import install as install_sqlite_bind
 
-    install_sqlite_bind(engine)
+        install_sqlite_bind(engine)
 
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
 
-    maker = async_sessionmaker(engine, expire_on_commit=False)
-    async with maker() as session:
-        yield session
-    await engine.dispose()
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        async with maker() as session:
+            yield session
+        await engine.dispose()
 
 
 async def _seed_set(session, *, requested: int = 2, status: str = PENDING) -> QuizSet:

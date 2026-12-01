@@ -23,8 +23,18 @@ from storage.vector_store import LocalVectorStore, PgVectorStore, build_vector_s
 
 
 @pytest_asyncio.fixture
-async def sqlite_factory(monkeypatch):
-    monkeypatch.setattr(dialect, "current_dialect", lambda: dialect.SQLITE)
+async def sqlite_factory():
+    from dialect_test_utils import sqlite_dialect
+
+    with sqlite_dialect():
+        engine, factory = await _make_factory()
+        try:
+            yield factory
+        finally:
+            await engine.dispose()
+
+
+async def _make_factory():
     engine = create_async_engine(
         "sqlite+aiosqlite://",
         poolclass=StaticPool,
@@ -58,8 +68,7 @@ async def sqlite_factory(monkeypatch):
                 await session.rollback()
                 raise
 
-    yield factory
-    await engine.dispose()
+    return engine, factory
 
 
 async def _seed(factory, *, enabled: bool = True) -> tuple[str, str, dict]:

@@ -63,7 +63,7 @@ B 留作例外：只有整条语句的**形状**都不同（行锁、advisory lo
 | 模型 | `Uuid` / `JSON().with_variant(JSONB)` / 自定义 `EmbeddingVector`（PG vector(2048)、SQLite JSON）；DDL 默认值去掉 `::jsonb`，`now()` 改 `CURRENT_TIMESTAMP` |
 | 引擎 | `storage/database.py` 按 URL scheme 分叉：SQLite 加 `check_same_thread=False` 与 `PRAGMA foreign_keys/WAL/busy_timeout`；`init_db` 跳过 advisory lock 与 `CREATE EXTENSION` |
 | 绑定 | 新增 `storage/sqlite_bind.py`：连接级 `before_execute` 事件只对 `TextClause` 做 UUID→hex、datetime→UTC 字符串；9 个仓库的 `uuid_param` 是同一决定的第二处实现（幂等，保留作显式意图） |
-| 方言片段 | 新增 `uuid_param` / `dt_param` / `uuid_text` / `greatest` / `sql_now_minus` / `pick_one_per` / JSON 数组判存与追加 / `has_text` / advisory lock / 空位等 |
+| 方言片段 | `storage/dialect/` 是包：`postgres.py` 与 `sqlite.py` 各一份同名实现，`__init__.py` 在**导入时**看一次 `DATABASE_URL` 选一份，运行期零判断。两份同名同签名由 `tests/test_dialect_fragments.py` 守着（SQLite 那份用 `sqlite3` 真执行）。新增 `uuid_param` / `dt_param` / `uuid_text` / `greatest` / `sql_now_minus` / `pick_one_per` / JSON 数组判存与追加 / `has_text` / advisory lock / 空位等 |
 | SQL 改写 | `DISTINCT ON` 9 处 → 窗口函数（`sampled_chunks` 走 `pick_one_per` 片段对）；`GROUPING SETS` → `UNION ALL`；`generate_series`+`LATERAL` → Python 补集；`JOIN LATERAL` → CTE + `ROW_NUMBER`；`jsonb @>`/`||` → `json_each`/`json_insert`；`regexp_replace` → `trim`；`GREATEST` → `MAX`；`DELETE … USING` → 子查询；`INSERT … AS alias` 去掉别名 |
 | 并发 | `claim_next` 外层补了 `status`/`auto_retries_used` 守卫（SQLite 没有 SKIP LOCKED 时的第二道闸）；`RETURNING` 去掉表别名并把子查询列改名 `cid`，避免 PG 的列歧义 |
 | 验证 | 默认 **555 passed**（551 + 4 条 SQLite canary）；integration **394 passed**。SQLite canary 覆盖建表、空位补集、认领→续租→回收、撞槽判定 |
