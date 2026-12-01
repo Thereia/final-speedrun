@@ -180,9 +180,14 @@ async def test_disabled_file_is_invisible(sqlite_factory):
     assert await store.search([1.0, 0.0, 0.0], notebook_id, "local") == []
 
 
-def test_factory_picks_by_dialect(monkeypatch):
-    monkeypatch.setattr(dialect, "current_dialect", lambda: dialect.SQLITE)
-    assert isinstance(build_vector_store(), LocalVectorStore)
+def test_factory_picks_by_dialect():
+    from dialect_test_utils import sqlite_dialect
 
-    monkeypatch.setattr(dialect, "current_dialect", lambda: dialect.POSTGRES)
-    assert isinstance(build_vector_store(), PgVectorStore)
+    with sqlite_dialect():
+        import storage.vector_store as module
+
+        assert isinstance(module.build_vector_store(), module.LocalVectorStore)
+
+    import storage.vector_store as module
+
+    assert isinstance(module.build_vector_store(), module.PgVectorStore)
