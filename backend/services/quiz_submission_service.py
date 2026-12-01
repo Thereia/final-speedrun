@@ -31,11 +31,13 @@
 
 ## 关键设计
 
+0. SQL 全在 `storage/quiz_attempt_repository.py`；这份文件只做判卷状态机判定、事务
+   编排、日志、错误映射与对外形状
 1. attempt_number 由后端自动计算（不由前端传入）
 2. 统计口径按「每题的最后一次尝试」（按 quiz_id 取 rn=1 的那条，分母是题数；
    total_attempts 仍是记录条数）。整体与按难度是同一条 SQL 的两个分组级，
-   口径只写一处，就是下面那条 SQL（B 阶段的题目集规格已随 016 迁移一并废弃，
-   指针不再保留；要改口径只改这一处）
+   口径只写一处，就是 `storage/quiz_attempt_repository.history_stats` 那条 SQL
+   （B 阶段的题目集规格已随 016 迁移一并废弃，指针不再保留；要改口径只改这一处）
 3. 权限检查：/user/quiz-history 只返回当前用户的记录，忽略查询参数中的 user_id
 4. `quiz_type` 参数保留作兼容：题型不再由「落在哪张表」决定，而是套卡的 `source`
 """
@@ -47,7 +49,6 @@ from datetime import datetime, timezone
 from functools import partial
 
 import structlog
-from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from exceptions import (
@@ -73,6 +74,7 @@ from services.quiz_judge_service import (
 )
 from storage.database import get_session
 from storage.models import Notebook, Quiz, QuizSet, UserQuizHistory
+from storage.quiz_attempt_repository import QuizAttemptRepository
 
 logger = structlog.get_logger()
 
@@ -114,8 +116,16 @@ def _regradable(judge_status: str, judge_verdict: str | None) -> bool:
 class QuizSubmissionService:
     """题目提交与历史查询的用例编排。"""
 
-    def __init__(self, session_factory=get_session) -> None:
+    def __init__(
+        self,
+        session_factory=get_session,
+        *,
+        repository: QuizAttemptRepository | None = None,
+    ) -> None:
         self._session = session_factory
+        # SQL 在 storage/quiz_attempt_repository.py；这里只做判卷状态机判定、事务编排、
+        # 日志与对外形状。
+        self._repository = repository or QuizAttemptRepository()
 
     async def submit_answer(
         self,
@@ -193,18 +203,9 @@ class QuizSubmissionService:
             if str(quiz_set.notebook_id) != str(notebook_id):
                 raise NotFoundException(f"题目不存在：{quiz_id}")
 
-            attempt_number = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT COALESCE(MAX(attempt_number), 0)
-                        FROM user_quiz_history
-                        WHERE user_id = :user_id AND quiz_id = :quiz_id
-                        """
-                    ),
-                    {"user_id": user_id, "quiz_id": quiz.id},
-                )
-            ).scalar() + 1
+            attempt_number = await self._repository.next_attempt_number(
+                session, user_id=user_id, quiz_id=quiz.id
+            )
 
             # 判卷依据是**这一题实际出的题型**（`quizzes.quiz_type`，迁移 030），
             # 不再猜 options：填空与简答的 options 都是 NULL。
@@ -383,7 +384,8 @@ class QuizSubmissionService:
 
         施工单 §2.4 的契约 3/4：结果与完成标记在**同一个事务**里写，且 `WHERE id=:id
         AND judge_status='pending'` 是持有条件——`rowcount=0` 说明这一行已经被别人
-        改成终态（或已被重判接手），那就停手，不覆盖别人的结论。
+        改成终态（或已被重判接手），那就停手，不覆盖别人的结论。语句本身在
+        `storage/quiz_attempt_repository.store_judge_result`。
         """
         try:
             verdict = await judge_answer(
@@ -420,28 +422,15 @@ class QuizSubmissionService:
             )
 
         async with self._session() as session:
-            result = await session.execute(
-                text(
-                    """
-                    UPDATE user_quiz_history
-                       SET is_correct = :is_correct,
-                           judge_reason = :reason,
-                           judge_status = :status,
-                           judge_verdict = :verdict
-                     WHERE id = :id
-                       AND judge_status = 'pending'
-                    """
-                ),
-                {
-                    "id": history_id,
-                    "is_correct": is_correct,
-                    "reason": reason,
-                    "status": status,
-                    "verdict": judge_verdict,
-                },
+            stored = await self._repository.store_judge_result(
+                session,
+                history_id=history_id,
+                is_correct=is_correct,
+                judge_reason=reason,
+                judge_status=status,
+                judge_verdict=judge_verdict,
             )
             await session.commit()
-            stored = (result.rowcount or 0) > 0
 
         if not stored:
             # 持有条件没成立：这一行已经不是 pending（别人先写了终态、或用户重答了
@@ -520,27 +509,12 @@ class QuizSubmissionService:
             if quiz.quiz_type == SINGLE_CHOICE:
                 raise ConflictError("选择题有标准答案，是当场判的，不需要重判")
 
-            latest = (
-                await session.execute(
-                    text(
-                        f"""
-                        SELECT id, judge_status, judge_verdict,
-                               (judge_status = 'failed'
-                                OR (judge_status = 'pending'
-                                    AND created_at <= {judge_scheduler.STALE_BEFORE_SQL})) AS stale
-                          FROM user_quiz_history
-                         WHERE user_id = :user_id AND quiz_id = :quiz_id
-                         ORDER BY created_at DESC, attempt_number DESC
-                         LIMIT 1
-                        """
-                    ),
-                    {
-                        "user_id": user_id,
-                        "quiz_id": quiz.id,
-                        **judge_scheduler.JUDGE_STALE_PARAMS,
-                    },
-                )
-            ).mappings().first()
+            latest = await self._repository.latest_judge_state(
+                session,
+                user_id=user_id,
+                quiz_id=quiz.id,
+                stale_seconds=judge_scheduler.JUDGE_STALE_SECONDS,
+            )
             if latest is None:
                 raise NotFoundException("这道题还没有作答记录，没有可重判的判卷")
 
@@ -560,12 +534,9 @@ class QuizSubmissionService:
 
             # 学生答案以**那条记录**为准（用户可能已经改过题目？题不可改，但仍以
             # 记录为准：判卷的对象是那一次作答，不是当前题目）
-            user_answer = (
-                await session.execute(
-                    text("SELECT user_answer FROM user_quiz_history WHERE id = :id"),
-                    {"id": history_id},
-                )
-            ).scalar() or ""
+            user_answer = await self._repository.attempt_answer(
+                session, history_id=history_id
+            )
 
         # ---- 占在途位：**这一步才是并发互斥**（见 docstring）-----------------
         if not judge_scheduler.try_claim(history_id):
@@ -617,31 +588,18 @@ class QuizSubmissionService:
 
         `judge_verdict` 同时清空：这次重判还没出结论，旧档位留着会让读侧在
         `pending` 期间依据一个已经作废的判断决定「给不给答案」。
+
+        语句与三个可写档位的判据在 `storage/quiz_attempt_repository.claim_for_regrade`；
+        这里只掌握事务（提交）与在途位的释放。
         """
         async with self._session() as session:
-            result = await session.execute(
-                text(
-                    f"""
-                    UPDATE user_quiz_history
-                       SET judge_status = 'pending',
-                           judge_reason = NULL,
-                           judge_verdict = NULL
-                     WHERE id = :id
-                       AND (judge_status = 'failed'
-                            OR judge_verdict = 'partial'
-                            OR (judge_status = 'pending'
-                                AND created_at <= {judge_scheduler.STALE_BEFORE_SQL}))
-                    """
-                ),
-                {
-                    "id": history_id,
-                    # 滞留门槛与详情 / 重判准入是同一个常量、同一个 DB 时钟
-                    # （`judge_stale_seconds`），不在 SQL 里另写一个「60 秒」
-                    **judge_scheduler.JUDGE_STALE_PARAMS,
-                },
+            claimed = await self._repository.claim_for_regrade(
+                session,
+                history_id=history_id,
+                stale_seconds=judge_scheduler.JUDGE_STALE_SECONDS,
             )
             await session.commit()
-            return (result.rowcount or 0) > 0
+            return claimed
 
     async def get_user_quiz_history(
         self,
@@ -702,97 +660,25 @@ class QuizSubmissionService:
         async with self._session() as session:
             limit = min(limit, 100)
 
-            # 统计（含按难度）和列表必须用同一组筛选条件，否则「按难度筛」时
-            # 卡片和列表会对不上；所以筛选片段只拼一次，两处共用同一份 params。
+            # 统计、未判数、列表三处共用**同一份范围筛选**（笔记本 / 难度；片段与口径
+            # 都在 `storage/quiz_attempt_repository.py`）：这里只把筛选参数传下去，不再
+            # 自己拼 WHERE——拼成两份，「按难度筛」时卡片和列表就会对不上。
             #
-            # 「已判」口径（024）拼进同一片段：`pending` / `failed` 的行既不是正确率的
-            # 分子也不是分母——一次作答在判出结果之前没有「做对没做对」这件事。列表与
-            # 分页 total 也走这一份，否则 total_attempts 会比列表长，前端按它翻页会翻空。
-            #
-            # 但「未判几题」是另一个问题，用**不带已判过滤**的 scope_sql 单独数（Q4）：
-            # 不数它，界面会在「答了 5 题、3 题判卷失败」时只写「正确率 2/2」，用户读成
-            # 「我全对」。两段筛选刻意分开写：往 filter_sql 里拼一个反条件会把它写坏。
-            scope_sql = ""
-            params = {"user_id": user_id}
-            if notebook_id:
-                scope_sql += " AND h.notebook_id = :notebook_id"
-                params["notebook_id"] = uuid.UUID(notebook_id)
+            # 「未判几题」是另一个问题（Q4）：它是同一份范围筛选下**不带「已判」过滤**
+            # 的那一份，所以是单独一个方法。不数它，界面会在「答了 5 题、3 题判卷失败」
+            # 时只写「正确率 2/2」，用户读成「我全对」。两段筛选在仓库里刻意分开写，这里
+            # 也分两个方法取。
+            notebook_uuid = uuid.UUID(notebook_id) if notebook_id else None
 
-            if difficulty:
-                scope_sql += " AND q.difficulty = :difficulty"
-                params["difficulty"] = difficulty
-
-            filter_sql = " AND h.judge_status = 'done'" + scope_sql
-
-            # 所有查询都从 history 起手 JOIN quizzes / quiz_sets：
-            # 题型与题目内容在合表之后只有这一个来源
-            base_query = """
-                SELECT
-                    h.id,
-                    h.quiz_id::text as quiz_id,
-                    CASE WHEN s.source = 'past_exam' THEN 'past_exam_quiz'
-                         ELSE 'material_quiz' END as quiz_type,
-                    q.question,
-                    q.difficulty,
-                    -- 这一列决定「给不给参考答案」：选择题永远给，其余只有判错才给。
-                    -- 别名不能叫 quiz_type：上面那个 CASE 已经占了同一个名字（旧接口的
-                    -- 题型名），同名会让 mappings 取到后一个，把 `type` 变成 fill_blank。
-                    q.quiz_type AS quiz_kind,
-                    h.is_correct,
-                    h.judge_verdict,
-                    h.user_answer,
-                    h.correct_answer,
-                    h.time_spent_seconds,
-                    h.attempt_number,
-                    h.created_at,
-                    h.notebook_id
-                FROM user_quiz_history h
-                JOIN quizzes q ON h.quiz_id = q.id
-                JOIN quiz_sets s ON q.set_id = s.id
-                WHERE h.user_id = :user_id
-            """ + filter_sql
-
-            # 1. 统计只发这一条 SQL：「整体」和「按难度」是同一次聚合的两个分组级，
-            #    「每题只认最后一次」（rn = 1）的口径在窗口函数里只写一次。
-            #    GROUPING SETS 的 () 出整体那行（空输入也出一行，COUNT 全 0），
-            #    (difficulty) 出每个难度一行；GROUPING(difficulty) 用来区分整体
-            #    那行——难度本身可能为 NULL，不能靠「difficulty 是 NULL」判断。
-            #    COUNT(*) 是记录条数（total_attempts，也是分页 total），
-            #    rn = 1 的那些才是题的条数（unique_quizzes，同一题做 3 次只算 1 道）。
-            #    ORDER BY 里 created_at 相同时用 attempt_number 兜底，保证取到的
-            #    是确定的最后一条。
-            stats_query = (
-                """
-                WITH ranked AS (
-                    SELECT
-                        q.difficulty AS difficulty,
-                        h.is_correct,
-                        ROW_NUMBER() OVER (
-                            PARTITION BY h.quiz_id
-                            ORDER BY h.created_at DESC, h.attempt_number DESC
-                        ) AS rn
-                    FROM user_quiz_history h
-                    JOIN quizzes q ON h.quiz_id = q.id
-                    JOIN quiz_sets s ON q.set_id = s.id
-                    WHERE h.user_id = :user_id
-                """
-                + filter_sql
-                + """
-                )
-                SELECT
-                    CASE WHEN GROUPING(difficulty) = 1 THEN NULL ELSE difficulty END AS difficulty,
-                    GROUPING(difficulty) AS is_total,
-                    COUNT(*) FILTER (WHERE rn = 1) AS unique_quizzes,
-                    COUNT(*) FILTER (WHERE rn = 1 AND is_correct) AS correct,
-                    COUNT(*) AS total_attempts
-                FROM ranked
-                GROUP BY GROUPING SETS ((), (difficulty))
-                ORDER BY is_total DESC, difficulty
-                """
+            # 1. 统计只发一条 SQL：「整体」和「按难度」是同一次聚合的两个分组级，
+            #    「每题只认最后一次」（rn = 1）的口径在窗口函数里只写一次
+            #    （`history_stats` 的 docstring 里有完整口径）。
+            summary_rows = await self._repository.history_stats(
+                session,
+                user_id=user_id,
+                notebook_id=notebook_uuid,
+                difficulty=difficulty,
             )
-            summary_rows = (
-                await session.execute(text(stats_query), params)
-            ).mappings().fetchall()
 
             # 2. 整体那行：分母是题数，不是记录数
             overall = next(row for row in summary_rows if row["is_total"])
@@ -821,40 +707,24 @@ class QuizSubmissionService:
 
             # 3b. 未判的题数（Q4）：只看**最后一作答**判没判出来，与分子分母无关。
             #     它回答的是「还有几题没有结论」，界面必须显示，否则正确率会读成
-            #     「我全对」（施工单 §5）。
-            unjudged_quizzes = int(
-                (
-                    await session.execute(
-                        text(
-                            """
-                            SELECT count(*)
-                              FROM (
-                                SELECT DISTINCT ON (h.quiz_id) h.judge_status
-                                  FROM user_quiz_history h
-                                  JOIN quizzes q ON h.quiz_id = q.id
-                                  JOIN quiz_sets s ON q.set_id = s.id
-                                 WHERE h.user_id = :user_id
-                                """
-                            + scope_sql
-                            + """
-                                 ORDER BY h.quiz_id, h.created_at DESC, h.attempt_number DESC
-                              ) latest
-                             WHERE latest.judge_status <> 'done'
-                            """
-                        ),
-                        params,
-                    )
-                ).scalar()
-                or 0
+            #     「我全对」（施工单 §5）。`DISTINCT ON` 只留每题最后一次的口径在
+            #     `unjudged_count` 那条 SQL 里。
+            unjudged_quizzes = await self._repository.unjudged_count(
+                session,
+                user_id=user_id,
+                notebook_id=notebook_uuid,
+                difficulty=difficulty,
             )
 
             # 4. 获取完整历史列表（所有尝试，按时间 DESC）
-            base_query += " ORDER BY h.created_at DESC LIMIT :limit OFFSET :offset"
-            params["limit"] = limit
-            params["offset"] = offset
-
-            result = await session.execute(text(base_query), params)
-            rows = result.mappings().fetchall()
+            rows = await self._repository.history_page(
+                session,
+                user_id=user_id,
+                notebook_id=notebook_uuid,
+                difficulty=difficulty,
+                limit=limit,
+                offset=offset,
+            )
 
             history = [
                 {
@@ -944,35 +814,17 @@ class QuizSubmissionService:
                     # 用项目统一的 PermissionException：越权时不能 500
                     raise PermissionException(f"无权访问笔记本 {notebook_id}")
 
-            # 两张旧表的 UNION 已经不存在：一张 quizzes 按套卡归属筛选就够
-            where_sql = "WHERE s.user_id = :user_id"
-            params: dict = {"user_id": user_id}
-            if notebook_id:
-                where_sql += " AND s.notebook_id = :notebook_id"
-                params["notebook_id"] = uuid.UUID(notebook_id)
-            if difficulty:
-                where_sql += " AND q.difficulty = :difficulty"
-                params["difficulty"] = difficulty
-
-            combined_query = f"""
-                SELECT
-                    q.id,
-                    q.question,
-                    q.difficulty,
-                    CASE WHEN s.source = 'past_exam' THEN 'past_exam_quiz'
-                         ELSE 'material_quiz' END as quiz_type,
-                    q.options
-                FROM quizzes q
-                JOIN quiz_sets s ON q.set_id = s.id
-                {where_sql}
-                ORDER BY q.difficulty, q.id
-                LIMIT :limit OFFSET :offset
-            """
-            rows = (
-                await session.execute(
-                    text(combined_query), {**params, "limit": limit, "offset": offset}
-                )
-            ).mappings().fetchall()
+            # 两张旧表的 UNION 已经不存在：一张 quizzes 按套卡归属筛选就够。
+            # 列表与总数共用仓库里同一份筛选（`_quiz_scope`），两条语句的口径不会分叉。
+            notebook_uuid = uuid.UUID(notebook_id) if notebook_id else None
+            rows = await self._repository.quizzes_page(
+                session,
+                user_id=user_id,
+                difficulty=difficulty,
+                notebook_id=notebook_uuid,
+                limit=limit,
+                offset=offset,
+            )
 
             quizzes = [
                 {
@@ -986,15 +838,12 @@ class QuizSubmissionService:
             ]
 
             # 计算总数（用于分页）
-            count_query = f"""
-                SELECT COUNT(*) as total
-                FROM quizzes q
-                JOIN quiz_sets s ON q.set_id = s.id
-                {where_sql}
-            """
-            total = (
-                await session.execute(text(count_query), params)
-            ).scalar() or 0
+            total = await self._repository.count_quizzes(
+                session,
+                user_id=user_id,
+                difficulty=difficulty,
+                notebook_id=notebook_uuid,
+            )
 
             return {
                 "quizzes": quizzes,

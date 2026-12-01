@@ -127,6 +127,7 @@ from services.quiz_set_service import (
     quiz_set_service,
 )
 from storage.database import get_session
+from storage.quiz_set_repository import QuizSetRepository
 
 logger = structlog.get_logger()
 
@@ -221,6 +222,7 @@ class QuizGenerationWorker:
         poll_interval: float = 5,
         lease_seconds: int = LEASE_SECONDS,
         max_concurrency: int = QUIZ_WORKER_MAX_CONCURRENCY,
+        repository: QuizSetRepository | None = None,
     ) -> None:
         """
         Args:
@@ -230,9 +232,12 @@ class QuizGenerationWorker:
             poll_interval: 轮询间隔（秒）
             lease_seconds: 租约秒数；心跳与收敛周期都由它推导
             max_concurrency: 本进程同时跑几张卡
+            repository: 套卡仓库（SQL 在 ``storage/quiz_set_repository.py``）
         """
         self._session = session_factory
         self._sets = sets or quiz_set_service
+        # 只为一处读（`_asked_questions`）：worker 要的是题干列表，服务层没有这个入口
+        self._repository = repository or QuizSetRepository()
         self._generation = generation or quiz_generation_service
         self.poll_interval = poll_interval
         self.lease_seconds = lease_seconds
@@ -564,19 +569,10 @@ class QuizGenerationWorker:
 
     async def _asked_questions(self, set_id: str) -> list[str]:
         """这套已经出过的题干（补缺额时也要带上，否则补出来的可能是重复题）。"""
-        from sqlalchemy import text
-
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT question FROM quizzes WHERE set_id = :set_id "
-                        "ORDER BY created_at, id"
-                    ),
-                    {"set_id": uuid.UUID(str(set_id))},
-                )
-            ).scalars().all()
-        return [row for row in rows if row]
+            return await self._repository.questions(
+                session, uuid.UUID(str(set_id))
+            )
 
     async def _fail_quietly(self, set_id: str, token: int, error: object) -> None:
         """兜底：把还在 running 的套卡按**产物行数**落成终态。失败也不抛，worker 不能因此停摆。

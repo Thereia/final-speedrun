@@ -61,10 +61,10 @@ import uuid
 from datetime import datetime, timezone
 
 import structlog
-from sqlalchemy import text
 
 from services import exam_vision
 from storage.database import get_session
+from storage.exam_repository import ExamRepository
 
 logger = structlog.get_logger()
 
@@ -364,6 +364,8 @@ class ExamSplitService:
 
     def __init__(self, session_factory=get_session, *, renderer=None) -> None:
         self._session = session_factory
+        # SQL 在 storage/exam_repository.py；这里只做预算、逐页编排、状态机与日志。
+        self._repo = ExamRepository()
         # 可注入：测试把「渲图」换成读一份 fixture PNG，于是整条链（调用/解析/合并/
         # 落库）都是真的，只有模型和像素来源是替身
         self._renderer = renderer or PdfPageRenderer()
@@ -620,38 +622,16 @@ class ExamSplitService:
     ) -> None:
         """**一个事务**写这一页。写完就提交，被杀时已完成的页不会丢。"""
         async with self._session() as session:
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO exam_page_extractions
-                        (file_id, page_number, status, page_role, questions,
-                         retry_count, extracted_at, error_message)
-                    VALUES (:file_id, :page_number, :status, :page_role,
-                            CAST(:questions AS jsonb), :retry_count, :extracted_at,
-                            :error_message)
-                    ON CONFLICT (file_id, page_number) DO UPDATE SET
-                        status = EXCLUDED.status,
-                        page_role = EXCLUDED.page_role,
-                        questions = EXCLUDED.questions,
-                        retry_count = EXCLUDED.retry_count,
-                        extracted_at = EXCLUDED.extracted_at,
-                        error_message = EXCLUDED.error_message
-                    """
-                ),
-                {
-                    "file_id": file_id,
-                    "page_number": int(page_number),
-                    "status": status,
-                    "page_role": page_role,
-                    "questions": (
-                        None
-                        if questions is None
-                        else json.dumps(questions, ensure_ascii=False)
-                    ),
-                    "retry_count": int(retry_count),
-                    "extracted_at": datetime.now(timezone.utc),
-                    "error_message": error,
-                },
+            await self._repo.save_page_extraction(
+                session,
+                file_id=file_id,
+                page_number=page_number,
+                status=status,
+                page_role=page_role,
+                questions=questions,
+                retry_count=retry_count,
+                extracted_at=datetime.now(timezone.utc),
+                error_message=error,
             )
             await session.commit()
 
@@ -680,21 +660,8 @@ class ExamSplitService:
             写进去的布局；还没到最终时返回 None 且什么都不写。
         """
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT page_number, status, page_role, retry_count, questions
-                          FROM exam_page_extractions
-                         WHERE file_id = :file_id
-                         ORDER BY page_number
-                        """
-                    ),
-                    {"file_id": file_id},
-                )
-            ).mappings().all()
+            pages = await self._repo.page_extractions(session, file_id)
 
-            pages = [dict(row) for row in rows]
             have = {int(page["page_number"]) for page in pages}
             missing = [
                 number for number in range(1, expected_pages + 1) if number not in have
@@ -765,55 +732,10 @@ class ExamSplitService:
         这把锁**不是租约**：它只覆盖写库这几毫秒（模型调用早在事务外跑完了），
         用来让两个执行者的「删 + 插」不交错，不是用来表达「谁在负责这份卷」。
         """
-        await session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-            {"key": str(file_id)},
-        )
-        await self._replace_questions(session, file_id, rows)
-        await session.execute(
-            text("DELETE FROM exam_classifications WHERE file_id = :file_id"),
-            {"file_id": file_id},
-        )
-        await session.execute(
-            text("UPDATE files SET exam_layout = :layout WHERE id = :file_id"),
-            {"layout": layout, "file_id": file_id},
-        )
-
-    async def _replace_questions(self, session, file_id: uuid.UUID, rows: list[dict]):
-        """删该卷旧题再插新题（同一事务）。重切幂等靠的就是这一删。"""
-        await session.execute(
-            text("DELETE FROM exam_questions WHERE file_id = :file_id"),
-            {"file_id": file_id},
-        )
-        if not rows:
-            return
-        now = datetime.now(timezone.utc)
-        await session.execute(
-            text(
-                """
-                INSERT INTO exam_questions
-                    (id, file_id, number, label, sub_number, stem, answer,
-                     page_from, page_to, created_at)
-                VALUES (:id, :file_id, :number, :label, :sub_number, :stem, :answer,
-                        :page_from, :page_to, :created_at)
-                """
-            ),
-            [
-                {
-                    "id": uuid.uuid4(),
-                    "file_id": file_id,
-                    "number": row["number"],
-                    "label": row["label"],
-                    "sub_number": row["sub_number"],
-                    "stem": row["stem"],
-                    "answer": row["answer"],
-                    "page_from": row["page_from"],
-                    "page_to": row["page_to"],
-                    "created_at": now,
-                }
-                for row in rows
-            ],
-        )
+        await self._repo.lock(session, file_id)
+        await self._repo.replace_questions(session, file_id, rows)
+        await self._repo.forget_classifications(session, file_id)
+        await self._repo.set_layout(session, file_id, layout)
 
     # ------------------------------------------------------------------
     # 读
@@ -821,29 +743,12 @@ class ExamSplitService:
 
     async def _load_file(self, file_id: uuid.UUID) -> dict | None:
         async with self._session() as session:
-            row = (
-                await session.execute(
-                    text(
-                        "SELECT id, file_path, doc_type, exam_layout FROM files "
-                        "WHERE id = :file_id"
-                    ),
-                    {"file_id": file_id},
-                )
-            ).mappings().first()
-        return dict(row) if row else None
+            return await self._repo.file(session, file_id)
 
     async def _load_pages(self, file_id: uuid.UUID) -> dict[int, dict]:
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT page_number, status, page_role, retry_count, questions "
-                        "FROM exam_page_extractions WHERE file_id = :file_id"
-                    ),
-                    {"file_id": file_id},
-                )
-            ).mappings().all()
-        return {int(row["page_number"]): dict(row) for row in rows}
+            rows = await self._repo.page_extractions(session, file_id)
+        return {int(row["page_number"]): row for row in rows}
 
     async def _layouts(self, file_ids: list[str]) -> dict[str, str | None]:
         """这批文件的布局（不在库里的文件不出现在结果里）。"""
@@ -851,22 +756,11 @@ class ExamSplitService:
         if not ids:
             return {}
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT id, exam_layout FROM files WHERE id = ANY(:ids)"
-                    ),
-                    {"ids": ids},
-                )
-            ).all()
-        return {str(row[0]): row[1] for row in rows}
+            return await self._repo.layouts(session, ids)
 
     async def _write_layout(self, file_id: uuid.UUID, layout: str) -> None:
         async with self._session() as session:
-            await session.execute(
-                text("UPDATE files SET exam_layout = :layout WHERE id = :file_id"),
-                {"layout": layout, "file_id": file_id},
-            )
+            await self._repo.set_layout(session, file_id, layout)
             await session.commit()
 
 

@@ -17,7 +17,6 @@ from datetime import datetime
 from pathlib import Path
 
 import structlog
-from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from exceptions import NotFoundException, ValidationError
@@ -33,8 +32,8 @@ from services.file_store import (
 )
 from services.notebook_service import NotebookService, notebook_service
 from storage.database import get_session
-from storage.notebook_repository import TOUCH_NOTEBOOK_SQL
-from storage.queries import chunk_count_sql
+from storage.file_repository import FileRepository
+from storage.notebook_repository import NotebookRepository
 
 logger = structlog.get_logger()
 
@@ -69,6 +68,11 @@ class FileService:
         self.notebook_service = notebook_service or NotebookService()
         self.ingestion_service = ingestion_service or FileIngestionService()
         self._session = session_factory
+        # SQL 在 storage/file_repository.py（files / notebook_files / chunks / 页图）与
+        # storage/notebook_repository.py（notebooks 的 updated_at）；这里只做校验、
+        # 事务编排、日志、错误映射与磁盘操作。
+        self.repository = FileRepository()
+        self.notebook_repository = NotebookRepository()
         # 文件级知识点的只读视图。用**注入的** session 工厂建，与
         # `QuizGenerationService` 同一处理：换工厂时缓存层要跟着换
         self._file_points = FilePointsService(session_factory=session_factory)
@@ -208,14 +212,10 @@ class FileService:
             raise NotFoundException("文件不在该笔记本中")
 
         async with self._session() as session:
-            result = await session.execute(
-                text(
-                    "UPDATE notebook_files SET is_enabled = :enabled "
-                    "WHERE notebook_id = :notebook_id AND file_id = :file_id"
-                ),
-                {"enabled": enabled, "notebook_id": nid, "file_id": fid},
+            updated = await self.repository.set_enabled(
+                session, notebook_id=nid, file_id=fid, enabled=enabled
             )
-            if result.rowcount == 0:
+            if updated == 0:
                 raise NotFoundException("文件不在该笔记本中")
 
     async def remove(self, *, notebook_id: str, user_id: str, file_id: str) -> None:
@@ -232,16 +232,10 @@ class FileService:
         orphan_path: str | None = None
         relation_deleted = False
         async with self._session() as session:
-            removed = (
-                await session.execute(
-                    text(
-                        "DELETE FROM notebook_files "
-                        "WHERE notebook_id = :notebook_id AND file_id = :file_id"
-                    ),
-                    {"notebook_id": nid, "file_id": fid},
-                )
+            removed = await self.repository.detach(
+                session, notebook_id=nid, file_id=fid
             )
-            relation_deleted = removed.rowcount > 0
+            relation_deleted = removed > 0
 
             if relation_deleted:
                 # 引用归零才删 chunks 与 files 行；落盘路径等事务提交后再删
@@ -249,10 +243,8 @@ class FileService:
                     session, file_id=fid, user_id=user_id
                 )
 
-                await session.execute(
-                    text(TOUCH_NOTEBOOK_SQL),
-                    {"now": datetime.utcnow(), "notebook_id": nid},
-                )
+                # 与删除同一个事务：列表排序键看的是 updated_at
+                await self.notebook_repository.touch(session, nid, datetime.utcnow())
 
         # 业务异常放在事务结束之后抛：get_session 会把 session 内的任何异常
         # 记成 database_session_error，404 不该被当成数据库故障刷日志。
@@ -297,39 +289,23 @@ class FileService:
             raise NotFoundException("文件不存在")
 
         async with self._session() as session:
-            row = (
-                await session.execute(
-                    text(
-                        "SELECT f.image_extraction_version "
-                        "FROM files f "
-                        "JOIN notebook_files nf ON nf.file_id = f.id "
-                        "WHERE nf.notebook_id = :notebook_id AND f.id = :file_id"
-                    ),
-                    {"notebook_id": nid, "file_id": fid},
-                )
-            ).first()
+            row = await self.repository.page_scan_state(
+                session, notebook_id=nid, file_id=fid
+            )
 
             if row is None:
                 raise NotFoundException("文件不存在")
-            if row[0] is None:
+            if row["image_extraction_version"] is None:
                 # 文件在，只是没抽过图（S2 之前入库的老文件）
                 return {"scanned": False, "pages": []}
 
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT page_number, count(*) AS image_count "
-                        "FROM page_images WHERE file_id = :file_id "
-                        "GROUP BY page_number ORDER BY page_number"
-                    ),
-                    {"file_id": fid},
-                )
-            ).all()
+            rows = await self.repository.image_counts_by_page(session, fid)
 
         return {
             "scanned": True,
             "pages": [
-                {"page_number": page[0], "count": page[1]} for page in rows
+                {"page_number": page["page_number"], "count": page["image_count"]}
+                for page in rows
             ],
         }
 
@@ -366,18 +342,10 @@ class FileService:
             raise NotFoundException("文件不存在")
 
         async with self._session() as session:
-            row = (
-                await session.execute(
-                    text(
-                        "SELECT 1 "
-                        "FROM files f "
-                        "JOIN notebook_files nf ON nf.file_id = f.id "
-                        "WHERE nf.notebook_id = :notebook_id AND f.id = :file_id"
-                    ),
-                    {"notebook_id": nid, "file_id": fid},
-                )
-            ).first()
-        if row is None:
+            found = await self.repository.belongs_to_notebook(
+                session, notebook_id=nid, file_id=fid
+            )
+        if not found:
             raise NotFoundException("文件不存在")
 
         # 后台排一次分类（不 await）：参考题是这里才需要的，所以触发点也只能在这里
@@ -415,17 +383,9 @@ class FileService:
             raise NotFoundException("文件不存在")
 
         async with self._session() as session:
-            row = (
-                await session.execute(
-                    text(
-                        "SELECT f.original_filename, f.file_path, f.doc_type "
-                        "FROM files f "
-                        "JOIN notebook_files nf ON nf.file_id = f.id "
-                        "WHERE nf.notebook_id = :notebook_id AND f.id = :file_id"
-                    ),
-                    {"notebook_id": nid, "file_id": fid},
-                )
-            ).mappings().first()
+            row = await self.repository.notebook_file(
+                session, notebook_id=nid, file_id=fid
+            )
 
         if row is None or not row["file_path"]:
             raise NotFoundException("文件不存在")
@@ -458,49 +418,28 @@ class FileService:
     async def _find_file(
         self, user_id: str, sha256: str, category: str
     ) -> dict | None:
+        """去重判定（SQL 见 storage/file_repository.py 的 `find_by_content`）。"""
         async with self._session() as session:
-            row = (
-                await session.execute(
-                    text(
-                        f"SELECT f.id, {chunk_count_sql('f.id')} "
-                        "FROM files f "
-                        "WHERE f.user_id = :user_id AND f.sha256 = :sha256 "
-                        "AND f.category = :category"
-                    ),
-                    {"user_id": user_id, "sha256": sha256, "category": category},
-                )
-            ).mappings().first()
-
-        if row is None:
-            return None
-        return {"file_id": row["id"], "chunk_count": row["chunk_count"]}
+            return await self.repository.find_by_content(
+                session, user_id=user_id, sha256=sha256, category=category
+            )
 
     async def _attach_file(
         self, notebook_id: str, file_id: uuid.UUID, display_name: str
     ) -> None:
         async with self._session() as session:
-            await session.execute(
-                text(
-                    "INSERT INTO notebook_files "
-                    "(id, notebook_id, file_id, display_name, added_at) "
-                    "VALUES (:id, :notebook_id, :file_id, :display_name, :now) "
-                    "ON CONFLICT (notebook_id, file_id) "
-                    "DO UPDATE SET display_name = EXCLUDED.display_name"
-                ),
-                {
-                    "id": uuid.uuid4(),
-                    "notebook_id": uuid.UUID(notebook_id),
-                    "file_id": file_id,
-                    "display_name": display_name,
-                    "now": datetime.utcnow(),
-                },
+            await self.repository.attach(
+                session,
+                notebook_id=uuid.UUID(notebook_id),
+                file_id=file_id,
+                display_name=display_name,
+                now=datetime.utcnow(),
             )
 
     async def _touch_notebook(self, notebook_id: str) -> None:
         async with self._session() as session:
-            await session.execute(
-                text(TOUCH_NOTEBOOK_SQL),
-                {"now": datetime.utcnow(), "notebook_id": uuid.UUID(notebook_id)},
+            await self.notebook_repository.touch(
+                session, uuid.UUID(notebook_id), datetime.utcnow()
             )
 
     def _remove_stored_file(self, file_path: str | Path | None) -> None:
@@ -530,6 +469,9 @@ file_service = FileService(notebook_service=notebook_service)
 # 上传中途的文件不能被误删，所以只清「超过这个时间还没入库」的
 ORPHAN_MIN_AGE_SECONDS = 3600
 
+# 清扫是模块级函数（启动时调用），没有 service 实例可用；仓库无状态，这里一个够用
+_files = FileRepository()
+
 
 async def sweep_orphan_files(
     *, min_age_seconds: int = ORPHAN_MIN_AGE_SECONDS, file_store_dir: Path | str | None = None
@@ -557,12 +499,7 @@ async def sweep_orphan_files(
         return 0
 
     async with get_session() as session:
-        known = {
-            row[0]
-            for row in (
-                await session.execute(text("SELECT id FROM files"))
-            ).all()
-        }
+        known = await _files.all_file_ids(session)
 
     now = time.time()
     removed = 0

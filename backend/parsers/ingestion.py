@@ -5,6 +5,7 @@ from parsers.txt_parser import TxtParser
 from parsers.embedding import EmbeddingService
 from parsers.base import ParsedDocument
 from storage.database import get_session
+from storage.file_repository import FileRepository
 from storage.models import Chunk, DocumentFile, PageImage
 from storage.vector_store import PgVectorStore, VectorStore
 from services.file_store import FILE_STORE_DIR, write_page_images
@@ -16,7 +17,6 @@ import asyncio
 import time
 import uuid
 import structlog
-from sqlalchemy import text
 
 from exceptions import UpstreamError, ValidationError
 
@@ -63,6 +63,8 @@ class FileIngestionService:
     ):
         self.embedding_service = embedding_service or EmbeddingService()
         self._session = session_factory
+        # 页图行的语句在 storage/file_repository.py；files / chunks 走 ORM（见 ingest）
+        self._files = FileRepository()
         # 检索 SQL 在 storage/vector_store.py；这里只保留 embedding 与入库。
         # 默认实现与原来一样用同一个 session_factory，现有测试注入的库照旧生效。
         self.vector_store = vector_store or PgVectorStore(session_factory=session_factory)
@@ -175,10 +177,7 @@ class FileIngestionService:
             await session.flush()
             # 页图按 file_id 幂等：S4 重切会在同一个 file_id 上再走一遍 ingest，
             # 先把旧行删干净再写，否则张数会翻倍（目录同理，在写盘那一步清了）
-            await session.execute(
-                text("DELETE FROM page_images WHERE file_id = :file_id"),
-                {"file_id": file_id},
-            )
+            await self._files.delete_page_images(session, file_id)
             for image in parsed.images:
                 session.add(
                     PageImage(

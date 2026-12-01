@@ -217,6 +217,21 @@ class NotebookRepository:
         ).mappings().first()
         return dict(row) if row is not None else None
 
+    async def touch(self, session, notebook_id: uuid.UUID, now: datetime) -> None:
+        """把 `updated_at` 顶到 `now`（上传/移除文件后推进列表排序）。
+
+        时间由调用方传入，同 `create` / `update`：`updated_at` 与 `last_message_at`
+        进同一个排序键（`LIST_ORDER`），两者必须由同一台主机的 Python 写。
+
+        调用方是 `services/file_service.py`，它自己的事务里执行（见
+        `TOUCH_NOTEBOOK_SQL` 的注释）；笔记本行不在时不报错——并发删除下「没顶到」
+        与「本来就没有」对调用方是一回事。
+        """
+        await session.execute(
+            text(TOUCH_NOTEBOOK_SQL),
+            {"now": now, "notebook_id": notebook_id},
+        )
+
     async def file_ids(self, session, notebook_id: uuid.UUID) -> list[Any]:
         """笔记本引用的全部 file_id（去重）。"""
         return list(

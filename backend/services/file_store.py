@@ -15,10 +15,15 @@ from pathlib import Path
 from typing import Iterable
 
 import structlog
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from storage.file_repository import FileRepository
+
 logger = structlog.get_logger()
+
+# 引用计数与级联删的语句在 storage/file_repository.py；这个模块只保留「归零才删」
+# 这条策略与磁盘删除。
+_repository = FileRepository()
 
 # 新模型的文件落盘目录（相对 backend 工作目录）。
 FILE_STORE_DIR = Path("./uploads/files")
@@ -124,35 +129,16 @@ async def delete_orphaned_file(
     """引用归零则删该文件的 chunks 与 files 行，返回 (是否删了 files 行, file_path)。
 
     调用方必须先删掉自己的 notebook_files 关系：「最后一个引用」按当前库状态判定。
+
+    顺序是策略，留在这里而不是仓库里：先判计数（非零就什么都不动）、再删切片、
+    再删页图行、最后删 files 行（`RETURNING` 带回落盘路径）。SQL 本身在
+    ``storage/file_repository.py``。
     """
-    remaining = (
-        await session.execute(
-            text("SELECT COUNT(*) FROM notebook_files WHERE file_id = :file_id"),
-            {"file_id": file_id},
-        )
-    ).scalar_one()
-    if remaining:
+    if await _repository.reference_count(session, file_id):
         return False, None
 
-    # 显式删 chunks：不依赖数据库外键是否带 ON DELETE CASCADE
-    await session.execute(
-        text("DELETE FROM chunks WHERE file_id = :file_id"), {"file_id": file_id}
-    )
-    # 页图同理：外键虽然带 CASCADE，但历史库的 DDL 未必有；图的**文件**由调用方
-    # 在事务提交后用 remove_file_artifacts 删（路径只有它知道根目录）
-    await session.execute(
-        text("DELETE FROM page_images WHERE file_id = :file_id"), {"file_id": file_id}
-    )
-    deleted = (
-        await session.execute(
-            text(
-                "DELETE FROM files "
-                "WHERE id = :file_id AND user_id = :user_id "
-                "RETURNING file_path"
-            ),
-            {"file_id": file_id, "user_id": user_id},
-        )
-    ).first()
-    if deleted is None:
-        return False, None
-    return True, deleted[0]
+    await _repository.delete_chunks(session, file_id)
+    # 页图的**文件**由调用方在事务提交后用 remove_file_artifacts 删（路径只有它
+    # 知道根目录）；这里删的是行。
+    await _repository.delete_page_images(session, file_id)
+    return await _repository.delete_file(session, file_id=file_id, user_id=user_id)

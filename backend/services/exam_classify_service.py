@@ -55,10 +55,10 @@ import uuid
 from datetime import datetime, timezone
 
 import structlog
-from sqlalchemy import text
 
 from config import get_chat_client
 from storage.database import get_session
+from storage.exam_repository import ExamRepository
 
 logger = structlog.get_logger()
 
@@ -191,6 +191,8 @@ class ExamClassifyService:
 
     def __init__(self, session_factory=get_session) -> None:
         self._session = session_factory
+        # SQL 在 storage/exam_repository.py；这里只做闭集选择、指纹判定、事务编排与日志。
+        self._repo = ExamRepository()
 
     async def ensure_classified(
         self, *, notebook_id: str, file_ids: list[str], deadline_at: float
@@ -245,23 +247,7 @@ class ExamClassifyService:
         if nid is None:
             return []
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT f.id::text AS file_id
-                          FROM files f
-                          JOIN notebook_files nf ON nf.file_id = f.id
-                         WHERE nf.notebook_id = :notebook_id
-                           AND f.category = 'exam'
-                           AND f.exam_layout = 'by_question'
-                         ORDER BY f.original_filename, f.id
-                        """
-                    ),
-                    {"notebook_id": nid},
-                )
-            ).scalars().all()
-        return [row for row in rows if row]
+            return await self._repo.exam_files(session, nid)
 
     async def has_points(self, notebook_id: str) -> bool:
         """这本笔记本提炼过知识点没有。没有就不必分类：没有任何东西可对齐。
@@ -272,17 +258,7 @@ class ExamClassifyService:
         if nid is None:
             return False
         async with self._session() as session:
-            return bool(
-                (
-                    await session.execute(
-                        text(
-                            "SELECT 1 FROM notebook_knowledge_points"
-                            " WHERE notebook_id = :notebook_id LIMIT 1"
-                        ),
-                        {"notebook_id": nid},
-                    )
-                ).first()
-            )
+            return await self._repo.has_points(session, nid)
 
     # ------------------------------------------------------------------
     # 单卷
@@ -417,80 +393,34 @@ class ExamClassifyService:
         count, latest = await self._question_stats(file_id)
         questions_fp = questions_fingerprint(count, latest)
         now = datetime.now(timezone.utc)
+        # 模型的 mapping → 要写的 (点, 题) 对。`_normalized_mapping` 已经挡过不存在的
+        # 编号，这里再挡一次：`links` 每一对都会变成一行外键，漏一个就是 23503。
+        links: list[tuple[uuid.UUID, uuid.UUID]] = []
+        for key, numbers in mapping.items():
+            question = by_key.get(key)
+            if question is None:
+                continue
+            for number in numbers:
+                point = points.get(number)
+                if point is None:
+                    continue
+                links.append((point["id"], question["id"]))
 
         async with self._session() as session:
-            await session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-                {"key": str(notebook_id)},
+            await self._repo.lock(session, notebook_id)
+            await self._repo.forget_question_links(
+                session, notebook_id=notebook_id, file_id=file_id
             )
-            await session.execute(
-                text(
-                    """
-                    DELETE FROM knowledge_point_evidence
-                     WHERE exam_question_id IN (
-                               SELECT id FROM exam_questions WHERE file_id = :file_id
-                           )
-                       AND point_id IN (
-                               SELECT id FROM notebook_knowledge_points
-                                WHERE notebook_id = :notebook_id
-                           )
-                    """
-                ),
-                {"file_id": file_id, "notebook_id": notebook_id},
-            )
-
-            for key, numbers in mapping.items():
-                question = by_key.get(key)
-                if question is None:
-                    continue
-                for number in numbers:
-                    point = points.get(number)
-                    if point is None:
-                        continue
-                    await session.execute(
-                        text(
-                            """
-                            INSERT INTO knowledge_point_evidence
-                                (id, point_id, chunk_id, exam_question_id, created_at)
-                            VALUES (:id, :point_id, NULL, :question_id, :created_at)
-                            ON CONFLICT (point_id, exam_question_id) DO NOTHING
-                            """
-                        ),
-                        {
-                            "id": uuid.uuid4(),
-                            "point_id": point["id"],
-                            "question_id": question["id"],
-                            "created_at": now,
-                        },
-                    )
-
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO exam_classifications
-                        (notebook_id, file_id, points_fingerprint,
-                         questions_fingerprint, classified_at, classified_count,
-                         unclassified_count)
-                    VALUES (:notebook_id, :file_id, :points_fingerprint,
-                            :questions_fingerprint, :classified_at,
-                            :classified_count, :unclassified_count)
-                    ON CONFLICT (notebook_id, file_id) DO UPDATE SET
-                        points_fingerprint = EXCLUDED.points_fingerprint,
-                        questions_fingerprint = EXCLUDED.questions_fingerprint,
-                        classified_at = EXCLUDED.classified_at,
-                        classified_count = EXCLUDED.classified_count,
-                        unclassified_count = EXCLUDED.unclassified_count
-                    """
-                ),
-                {
-                    "notebook_id": notebook_id,
-                    "file_id": file_id,
-                    "points_fingerprint": points_fp,
-                    "questions_fingerprint": questions_fp,
-                    "classified_at": now,
-                    "classified_count": int(classified),
-                    "unclassified_count": int(unclassified),
-                },
+            await self._repo.add_question_links(session, links=links, created_at=now)
+            await self._repo.save_classification(
+                session,
+                notebook_id=notebook_id,
+                file_id=file_id,
+                points_fingerprint=points_fp,
+                questions_fingerprint=questions_fp,
+                classified_at=now,
+                classified_count=classified,
+                unclassified_count=unclassified,
             )
             await session.commit()
 
@@ -514,18 +444,7 @@ class ExamClassifyService:
         换回真正的 id。
         """
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT id, name FROM notebook_knowledge_points
-                         WHERE notebook_id = :notebook_id
-                         ORDER BY created_at, id
-                        """
-                    ),
-                    {"notebook_id": notebook_id},
-                )
-            ).mappings().all()
+            rows = await self._repo.points(session, notebook_id)
         return {
             index: {"id": row["id"], "name": row["name"]}
             for index, row in enumerate(rows, start=1)
@@ -536,26 +455,9 @@ class ExamClassifyService:
     ) -> list[str]:
         """哪些卷需要（重新）分类：没有令牌，或两个指纹有一个对不上。"""
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT f.id::text AS file_id,
-                               f.exam_layout AS exam_layout,
-                               c.points_fingerprint AS points_fingerprint,
-                               c.questions_fingerprint AS questions_fingerprint
-                          FROM files f
-                          LEFT JOIN exam_classifications c
-                            ON c.file_id = f.id AND c.notebook_id = :notebook_id
-                         WHERE f.id = ANY(CAST(:file_ids AS uuid[]))
-                        """
-                    ),
-                    {
-                        "notebook_id": notebook_id,
-                        "file_ids": list(file_ids),
-                    },
-                )
-            ).mappings().all()
+            rows = await self._repo.classification_states(
+                session, notebook_id=notebook_id, file_ids=file_ids
+            )
 
         pending: list[str] = []
         for row in rows:
@@ -574,34 +476,11 @@ class ExamClassifyService:
 
     async def _questions(self, file_id: uuid.UUID) -> list[dict]:
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT id, number, sub_number, stem, page_from
-                          FROM exam_questions WHERE file_id = :file_id
-                         ORDER BY number, sub_number
-                        """
-                    ),
-                    {"file_id": file_id},
-                )
-            ).mappings().all()
-        return [dict(row) for row in rows]
+            return await self._repo.questions(session, file_id)
 
     async def _question_stats(self, file_id: uuid.UUID) -> tuple[int, object]:
         async with self._session() as session:
-            row = (
-                await session.execute(
-                    text(
-                        "SELECT count(*) AS count, max(created_at) AS latest "
-                        "FROM exam_questions WHERE file_id = :file_id"
-                    ),
-                    {"file_id": file_id},
-                )
-            ).mappings().first()
-        if row is None:
-            return 0, None
-        return int(row["count"] or 0), row["latest"]
+            return await self._repo.question_stats(session, file_id)
 
 
 def _uuid_or_none(value: object) -> uuid.UUID | None:

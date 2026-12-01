@@ -39,6 +39,20 @@ prompt 末尾要求只返回 JSON（§4）。两者都由快照测试钉住。
 **撞槽**（这一位已被占，返回 `None`，视为完成）、**丢租约**（抛 `LeaseLost`，整批
 立刻停）。`generate_quiz_with_verification()` 自己把 `LeaseLost` 原样抛出去，不让它
 被「生成失败重试三次」那条路吞掉。
+
+## SQL 在哪
+
+本文件**一行 SQL 文本都没有**（`tests/test_storage_sql_structure.py` 钉这条）：
+
+| 读/写什么 | 出处 |
+|---|---|
+| 可出题的文件、分层抽样 | `storage/file_repository.py` |
+| 选点候选、证据块 | `storage/knowledge_point_repository.py` |
+| 套卡知识点行、三类用量计数、产物行插入及其判定 | `storage/quiz_set_repository.py` |
+| 「学生最近在学什么」 | `storage/message_repository.py` |
+
+事务边界仍在这里（`async with self._session()`）：仓库方法只收 session，不 open、不
+commit，因为「读一次 → 条件写 → 读回来」必须是同一个事务。
 """
 
 from __future__ import annotations
@@ -51,7 +65,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import structlog
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from config import get_chat_client
 from domain import FILE_CATEGORY_MATERIAL
@@ -67,7 +81,11 @@ from services import point_selection
 from services.answer_text import normalize_answer, normalize_question
 from services.quiz_set_service import LeaseLost
 from storage.database import get_session
+from storage.file_repository import FileRepository
+from storage.knowledge_point_repository import KnowledgePointRepository
+from storage.message_repository import MessageRepository
 from storage.models import Notebook, Quiz, QuizSet, QuizSetKnowledgePoint
+from storage.quiz_set_repository import QuizSetRepository
 
 logger = structlog.get_logger()
 
@@ -940,6 +958,15 @@ class QuizGenerationService:
 
     def __init__(self, session_factory=get_session) -> None:
         self._session = session_factory
+        # SQL 全在 storage 的四个仓库里，本类只做选点、编排、prompt、错误映射与形状：
+        #   quiz_sets / quizzes / quiz_set_knowledge_points → QuizSetRepository
+        #   notebook_knowledge_points / knowledge_point_evidence → KnowledgePointRepository
+        #   files / chunks / notebook_files → FileRepository
+        #   messages（最近在学什么） → MessageRepository
+        self._quiz_sets = QuizSetRepository()
+        self._points = KnowledgePointRepository()
+        self._files = FileRepository()
+        self._messages = MessageRepository()
         # 文件级知识点的读写走**同一个** session 工厂：测试、定制部署换掉工厂时，
         # 缓存层必须跟着换。用模块级单例会让测试连到全局引擎（连接绑在别的
         # event loop 上，报 "another operation is in progress"），那不是测试的毛病。
@@ -1059,7 +1086,7 @@ class QuizGenerationService:
             if notebook.user_id != user_id:
                 raise PermissionException(f"无权访问笔记本 {notebook_id}")
 
-            allowed = await self._allowed_file_ids(
+            allowed = await self._files.quiz_source_file_ids(
                 session,
                 notebook_id=nid,
                 user_id=user_id,
@@ -1086,48 +1113,6 @@ class QuizGenerationService:
 
         return wanted
 
-    async def _allowed_file_ids(
-        self,
-        session,
-        *,
-        notebook_id: uuid.UUID,
-        user_id: str,
-        category: str,
-        need_embedding: bool,
-    ) -> list[str]:
-        """这本笔记本里「可以用来出题」的文件 id（一条 SQL，按展示名排序）。"""
-        rows = (
-            await session.execute(
-                text(
-                    """
-                    SELECT f.id::text AS file_id
-                    FROM notebook_files nf
-                    JOIN files f ON f.id = nf.file_id
-                    JOIN notebooks n ON n.id = nf.notebook_id AND n.user_id = :user_id
-                    WHERE nf.notebook_id = :notebook_id
-                      AND nf.is_enabled
-                      AND f.user_id = :user_id
-                      AND f.category = :category
-                      AND (
-                            CAST(:need_embedding AS boolean) = false
-                         OR EXISTS (
-                                SELECT 1 FROM chunks c
-                                WHERE c.file_id = f.id AND c.embedding IS NOT NULL
-                            )
-                      )
-                    ORDER BY COALESCE(nf.display_name, f.original_filename)
-                    """
-                ),
-                {
-                    "notebook_id": notebook_id,
-                    "user_id": user_id,
-                    "category": category,
-                    "need_embedding": need_embedding,
-                },
-            )
-        ).scalars().all()
-        return [str(row) for row in rows]
-
     # ------------------------------------------------------------------
     # 2. 抽样（按页码分层）
     # ------------------------------------------------------------------
@@ -1151,70 +1136,14 @@ class QuizGenerationService:
 
         同一笔记本、同一用户、只取启用且已向量化的片段——与检索端口同一口径。
         """
-        sql = """
-            WITH mine AS (
-                SELECT c.id AS chunk_id,
-                       c.file_id,
-                       c.chunk_index,
-                       c.page_number,
-                       c.content,
-                       COALESCE(nf.display_name, f.original_filename) AS doc_title
-                FROM chunks c
-                JOIN files f ON f.id = c.file_id
-                JOIN notebook_files nf ON nf.file_id = c.file_id
-                     AND nf.notebook_id = :notebook_id
-                JOIN notebooks n ON n.id = nf.notebook_id AND n.user_id = :user_id
-                WHERE nf.notebook_id = :notebook_id
-                  AND nf.is_enabled
-                  AND f.user_id = :user_id
-                  AND c.embedding IS NOT NULL
-                  AND c.file_id = ANY(CAST(:file_ids AS uuid[]))
-            ),
-            spread AS (
-                SELECT m.*,
-                       MIN(m.page_number) OVER (PARTITION BY m.file_id) AS min_page,
-                       MAX(m.page_number) OVER (PARTITION BY m.file_id) AS max_page,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY m.file_id
-                           ORDER BY m.page_number NULLS LAST, m.chunk_index
-                       ) AS rn,
-                       COUNT(*) OVER (PARTITION BY m.file_id) AS total
-                FROM mine m
-            ),
-            bucketed AS (
-                SELECT s.*,
-                       CASE
-                         WHEN s.page_number IS NOT NULL THEN
-                           floor(
-                               ((s.page_number - s.min_page) * CAST(:segments AS integer))::numeric
-                               / GREATEST(s.max_page - s.min_page + 1, 1)
-                           )
-                         ELSE
-                           floor(
-                               ((s.rn - 1) * CAST(:segments AS integer))::numeric
-                               / GREATEST(s.total, 1)
-                           )
-                       END AS segment
-                FROM spread s
-            )
-            SELECT DISTINCT ON (file_id, segment)
-                   chunk_id, file_id, doc_title, page_number, chunk_index, content
-            FROM bucketed
-            ORDER BY file_id, segment, page_number NULLS LAST, chunk_index
-        """
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(sql),
-                    {
-                        "notebook_id": uuid.UUID(str(notebook_id)),
-                        "user_id": user_id,
-                        "file_ids": list(file_ids),
-                        "segments": int(segments),
-                    },
-                )
-            ).mappings().all()
-        return [dict(row) for row in rows]
+            return await self._files.sampled_chunks(
+                session,
+                notebook_id=uuid.UUID(str(notebook_id)),
+                user_id=user_id,
+                file_ids=list(file_ids),
+                segments=segments,
+            )
 
     # ------------------------------------------------------------------
     # 2.5 选点（Q3 的选题单位是知识点，不是节）
@@ -1334,107 +1263,26 @@ class QuizGenerationService:
     ) -> list[dict]:
         """选点的候选行：施工单 §2.1 那条 SQL（一条查完，不建表）。
 
-        **两个 CTE 都必须穿过 `quiz_set_knowledge_points`**：`quizzes.knowledge_point_id`
-        指向的是那张表的**行 id**（每套新建一批行），不是笔记本点 id。按
-        `q.knowledge_point_id` 分组会把同一个笔记本点当成「每套一个不同的点」，于是
-        `used_count` 恒为 1、`sets_since_last_use` 恒为 1、与 `nkp.id` 一个都对不上
-        ——全员 `n=0`、`weak=0.5`，选点静默退化成「全都没考过」的随机（**不报错**）。
+        每个候选带四项派生状态（`wrong` / `n` / `sets_since_last_use` / `used_count`）与
+        主证据的 `(file_id, section_idx, page, heading_path)`。这些值的算法、以及两个 CTE
+        为什么必须穿过 `quiz_set_knowledge_points`，全部在
+        `storage/knowledge_point_repository.point_candidates` 的注释里——那是这条 SQL 的
+        唯一出处，改它只需改一处。
 
-        `JOIN LATERAL ... WHERE c.file_id = ANY(:file_ids)` 内连接顺手排掉两类点：
-        「一条证据都没有」与「证据都不在勾选的文件里」。点的文件归属按**证据块**判，
-        这与老 `_section_usage` 按套卡行分组不是一回事（套卡行是复制来的快照）。
-
-        `K = WEAKNESS_WINDOW = 3`：只看最近 3 次作答，所以 `weak ∈ [0.2, 0.8]`。
-
-        **`sets_ordered` 必须排掉当前这一套**（`id <> :set_id`）：套卡行在建卡时就
-        插进去了，算进排名它永远是 `set_index = 1`，于是「上一套考过」变成 2、
-        被读成 `decay(2)=0.8`——`decay(1)=0.5` 永远不会触发，施工单 §1.4 的
-        「刚考过严格排最后」当场失效（`0.8 × 0.8 × 0.909 = 0.582 > 0.5`，刚考过的
-        弱点会压过所有未考点）。排掉之后 `1 = 上一套` 才与施工单的映射一致；
-        `used` 那一段用 LEFT JOIN，让**本套**已有的题照样计进曝光
-        （`MIN(NULL)` 被忽略，套龄只由别的套决定）。
+        **所有约束都是乘性因子，没有硬拦**：分数恒正，所以候选永不为空、`M` 道永远出得满
+        （施工单 §1.4 ②）。
         """
         if not file_ids:
             return []
-        sql = """
-            WITH sets_ordered AS (
-                SELECT id,
-                       ROW_NUMBER() OVER (ORDER BY created_at DESC, id DESC) AS set_index
-                  FROM quiz_sets
-                 WHERE notebook_id = :notebook_id
-                   AND id <> :set_id
-            ),
-            attempts AS (
-                SELECT k.point_id AS point_id,
-                       h.is_correct,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY k.point_id
-                           ORDER BY h.created_at DESC, h.attempt_number DESC
-                       ) AS rn
-                  FROM user_quiz_history h
-                  JOIN quizzes q ON q.id = h.quiz_id
-                  JOIN quiz_set_knowledge_points k ON k.id = q.knowledge_point_id
-                 WHERE h.user_id = :user_id
-                   AND h.notebook_id = :notebook_id
-                   AND h.judge_status = 'done'
-                   AND k.point_id IS NOT NULL
-            ),
-            recent AS (
-                SELECT point_id,
-                       SUM(CASE WHEN NOT is_correct THEN 1 ELSE 0 END) AS wrong,
-                       COUNT(*) AS n
-                  FROM attempts
-                 WHERE rn <= :window
-                 GROUP BY point_id
-            ),
-            used AS (
-                SELECT k.point_id AS point_id,
-                       MIN(so.set_index) AS sets_since_last_use,
-                       COUNT(*)          AS used_count
-                  FROM quizzes q
-                  JOIN quiz_set_knowledge_points k ON k.id = q.knowledge_point_id
-                  LEFT JOIN sets_ordered so ON so.id = q.set_id
-                 WHERE k.point_id IS NOT NULL
-                 GROUP BY k.point_id
-            )
-            SELECT nkp.id::text                          AS point_id,
-                   nkp.name                              AS name,
-                   COALESCE(r.wrong, 0)                  AS wrong,
-                   COALESCE(r.n, 0)                      AS n,
-                   COALESCE(u.sets_since_last_use, 0)    AS sets_since_last_use,
-                   COALESCE(u.used_count, 0)             AS used_count,
-                   ev.file_id::text                      AS file_id,
-                   ev.section_idx                        AS section_idx,
-                   ev.page_number                        AS page,
-                   ev.heading_path                       AS heading_path
-              FROM notebook_knowledge_points nkp
-              LEFT JOIN recent r ON r.point_id = nkp.id
-              LEFT JOIN used   u ON u.point_id = nkp.id
-              JOIN LATERAL (
-                    SELECT c.file_id, c.section_idx, c.page_number, c.heading_path
-                      FROM knowledge_point_evidence e
-                      JOIN chunks c ON c.id = e.chunk_id
-                     WHERE e.point_id = nkp.id
-                       AND c.file_id = ANY(CAST(:file_ids AS uuid[]))
-                     ORDER BY c.chunk_index, c.id
-                     LIMIT 1
-                   ) ev ON true
-             WHERE nkp.notebook_id = :notebook_id
-        """
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(sql),
-                    {
-                        "notebook_id": uuid.UUID(str(notebook_id)),
-                        "user_id": user_id,
-                        "file_ids": list(file_ids),
-                        "set_id": uuid.UUID(str(set_id)),
-                        "window": point_selection.WEAKNESS_WINDOW,
-                    },
-                )
-            ).mappings().all()
-        return [dict(row) for row in rows]
+            return await self._points.point_candidates(
+                session,
+                set_id=uuid.UUID(str(set_id)),
+                notebook_id=uuid.UUID(str(notebook_id)),
+                user_id=user_id,
+                file_ids=list(file_ids),
+                weakness_window=point_selection.WEAKNESS_WINDOW,
+            )
 
     async def _set_usage(
         self, set_id: str
@@ -1452,21 +1300,8 @@ class QuizGenerationService:
             sid = uuid.UUID(str(set_id))
         except (ValueError, AttributeError, TypeError):
             return {}, {}, {}
-        sql = """
-            SELECT kp.point_id::text AS point_id,
-                   kp.file_id::text  AS file_id,
-                   kp.section_idx    AS section_idx,
-                   kp.page           AS page,
-                   COUNT(*)          AS used
-              FROM quizzes q
-              JOIN quiz_set_knowledge_points kp ON kp.id = q.knowledge_point_id
-             WHERE q.set_id = :set_id
-             GROUP BY kp.point_id, kp.file_id, kp.section_idx, kp.page
-        """
         async with self._session() as session:
-            rows = (
-                await session.execute(text(sql), {"set_id": sid})
-            ).mappings().all()
+            rows = await self._quiz_sets.set_usage(session, sid)
 
         points: dict[str, int] = {}
         files: dict[str, int] = {}
@@ -1556,35 +1391,13 @@ class QuizGenerationService:
         """
         if not point_ids or not file_ids:
             return {}
-        sql = """
-            SELECT e.point_id::text AS point_id,
-                   c.id::text       AS chunk_id,
-                   c.file_id::text  AS file_id,
-                   c.page_number    AS page_number,
-                   c.section_idx    AS section_idx,
-                   c.heading_path   AS heading_path,
-                   c.content        AS content,
-                   COALESCE(nf.display_name, f.original_filename) AS doc_title
-              FROM knowledge_point_evidence e
-              JOIN chunks c ON c.id = e.chunk_id
-              JOIN files f ON f.id = c.file_id
-              LEFT JOIN notebook_files nf ON nf.file_id = c.file_id
-                   AND nf.notebook_id = :notebook_id
-             WHERE e.point_id = ANY(CAST(:point_ids AS uuid[]))
-               AND c.file_id = ANY(CAST(:file_ids AS uuid[]))
-             ORDER BY e.point_id, c.chunk_index, c.id
-        """
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(sql),
-                    {
-                        "notebook_id": uuid.UUID(str(notebook_id)),
-                        "point_ids": list(point_ids),
-                        "file_ids": list(file_ids),
-                    },
-                )
-            ).mappings().all()
+            rows = await self._points.point_evidence(
+                session,
+                point_ids=list(point_ids),
+                file_ids=list(file_ids),
+                notebook_id=uuid.UUID(str(notebook_id)),
+            )
 
         evidence: dict[str, list[dict]] = {}
         for row in rows:
@@ -1796,26 +1609,13 @@ class QuizGenerationService:
     async def session_context(self, notebook_id: str) -> str | None:
         """这本笔记本里「学生最近在学什么」（§3.4，新→旧的最近若干条）。"""
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT role, content, selected_tools
-                        FROM messages
-                        WHERE notebook_id = :notebook_id
-                          AND status = :status
-                        ORDER BY created_at DESC, id DESC
-                        LIMIT :limit
-                        """
-                    ),
-                    {
-                        "notebook_id": uuid.UUID(str(notebook_id)),
-                        "status": "ok",
-                        "limit": _CONTEXT_MESSAGES,
-                    },
-                )
-            ).mappings().all()
-        return _pick_session_context([dict(row) for row in rows])
+            rows = await self._messages.recent_turns(
+                session,
+                notebook_id=uuid.UUID(str(notebook_id)),
+                status="ok",
+                limit=_CONTEXT_MESSAGES,
+            )
+        return _pick_session_context(rows)
 
     async def _extract_knowledge_points(
         self,
@@ -1858,19 +1658,7 @@ class QuizGenerationService:
         except (ValueError, AttributeError, TypeError):
             return []
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT id, file_id, page, chapter, point, section_idx, point_id
-                        FROM quiz_set_knowledge_points
-                        WHERE set_id = :set_id
-                        ORDER BY created_at, id
-                        """
-                    ),
-                    {"set_id": sid},
-                )
-            ).mappings().all()
+            rows = await self._quiz_sets.knowledge_points(session, set_id=sid)
         return [
             {
                 "id": str(row["id"]),
@@ -1936,19 +1724,7 @@ class QuizGenerationService:
         except (ValueError, AttributeError, TypeError):
             return {}
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT knowledge_point_id::text AS point_id, COUNT(*) AS total
-                        FROM quizzes
-                        WHERE set_id = :set_id AND knowledge_point_id IS NOT NULL
-                        GROUP BY knowledge_point_id
-                        """
-                    ),
-                    {"set_id": sid},
-                )
-            ).mappings().all()
+            rows = await self._quiz_sets.point_usage(session, sid)
         return {row["point_id"]: int(row["total"]) for row in rows}
 
     # ------------------------------------------------------------------
@@ -2290,55 +2066,12 @@ class QuizGenerationService:
         )
 
         # 一条语句两件事：租约条件（我**现在**还有没有资格为这张卡写产物）与
-        # `ON CONFLICT`（一个位置只有一道题）。分两步就是先查后改，R2 §3.3 已否。
+        # `ON CONFLICT`（一个位置只有一道题）。分两步就是先查后改，R2 §3.3 已否；
+        # 语句本体在 `storage/quiz_set_repository.insert_slot`，租约判据与那边
+        # `claim` / `update` 是同一份写法（`status` / `lease_token` / `lease_expires_at > now()`）。
         #
-        # 租约条件写在 `WHERE` 里、与插入同一条语句；`lease_expires_at > now()` 不写
-        # COALESCE——NULL 与任何值比较都不成立，「没有租约就没有持有者」正是想要的
-        # 语义。`FROM quiz_sets s` 只是普通 SELECT 读快照，不取行锁，不跟认领/心跳抢。
-        #
-        # JSONB 三列必须 `CAST(... AS jsonb)` 且先在 Python 里 `json.dumps`：走 ORM 时
-        # 类型系统代劳，裸 SQL 没人代劳。这是本方法最容易在运行期才炸的一处。
-        insert_sql = text(
-            """
-            INSERT INTO quizzes (
-                id, set_id, slot, question, correct_answer, options, explanation,
-                quiz_type,
-                created_at, updated_at, source_chunk_ids, source_pages,
-                source_file_id, knowledge_point_id
-            )
-            SELECT :id, :set_id, :slot, :question, :correct_answer,
-                   CAST(:options AS jsonb), :explanation,
-                   :quiz_type,
-                   :created_at, :updated_at,
-                   CAST(:source_chunk_ids AS jsonb), CAST(:source_pages AS jsonb),
-                   :source_file_id, :knowledge_point_id
-              FROM quiz_sets s
-             WHERE s.id = :set_id
-               AND s.status = 'running'
-               AND s.lease_token = :lease_token
-               AND s.lease_expires_at > now()
-            ON CONFLICT (set_id, slot) DO NOTHING
-            RETURNING id, slot
-            """
-        )
-        params = {
-            "id": quiz_id,
-            "set_id": set_id,
-            "slot": int(slot),
-            "question": question,
-            "correct_answer": correct_answer,
-            "options": _json_or_none(options),
-            "explanation": explanation,
-            "quiz_type": quiz_type,
-            "created_at": now,
-            "updated_at": now,
-            "source_chunk_ids": _json_or_none(source_ids),
-            "source_pages": _json_or_none(source_pages),
-            "source_file_id": quiz.source_file_id,
-            "knowledge_point_id": quiz.knowledge_point_id,
-            "lease_token": int(lease_token),
-        }
-
+        # 时间由 SQL 求值、不从 Python 传：app 钟与 DB 钟偏差超过一个租约周期时，
+        # 「刚认领的卡被判过期」与「死卡永不过期」两种都会静默发生。
         async with self._session() as session:
             existing = (
                 (
@@ -2356,9 +2089,8 @@ class QuizGenerationService:
                 # 方去重问。它与「撞槽」（返回 None）「丢租约」（抛 LeaseLost）是三件不
                 # 同的事，合并成一个返回值就是把判断藏进调用方的猜。
                 #
-                # 这条 SQL 查重只能按原文相等（加表达式索引不在本单范围），所以真正的
-                # 主判据在内存里（`_duplicate_question`）；这里是竞态兜底，两条路收敛到
-                # 同一个异常。
+                # 这条查重只能按原文相等（加表达式索引不在本单范围），所以真正的主判据在
+                # 内存里（`_duplicate_question`）；这里是竞态兜底，两条路收敛到同一个异常。
                 logger.info(
                     "quiz_duplicate_detected",
                     set_id=str(set_id),
@@ -2370,7 +2102,24 @@ class QuizGenerationService:
                     existing_id=str(existing.id),
                 )
 
-            written = (await session.execute(insert_sql, params)).mappings().first()
+            written = await self._quiz_sets.insert_slot(
+                session,
+                quiz_id=quiz_id,
+                set_id=set_id,
+                slot=slot,
+                lease_token=lease_token,
+                question=question,
+                correct_answer=correct_answer,
+                options=options,
+                quiz_type=quiz_type,
+                explanation=explanation,
+                created_at=now,
+                updated_at=now,
+                source_chunk_ids=source_ids,
+                source_pages=source_pages,
+                source_file_id=quiz.source_file_id,
+                knowledge_point_id=quiz.knowledge_point_id,
+            )
             await session.commit()
 
         if written is not None:
@@ -2394,29 +2143,14 @@ class QuizGenerationService:
 
         顺序不能换：租约已丢 **且** 位置已占时，正确答案是 `LeaseLost`——卡不归我
         了，不该因为「位置被占」而假装完成。
+
+        三个投影（`status` / `lease_token` / `lease_alive` / `slot_taken`）在
+        `storage/quiz_set_repository.insert_state` 一条查完；`lease_alive` 用的是 SQL 的
+        `now()`，与插入那条语句同一个钟。
         """
         async with self._session() as session:
-            row = (
-                (
-                    await session.execute(
-                        text(
-                            """
-                            SELECT s.status,
-                                   s.lease_token,
-                                   s.lease_expires_at > now() AS lease_alive,
-                                   EXISTS (
-                                       SELECT 1 FROM quizzes q
-                                        WHERE q.set_id = s.id AND q.slot = :slot
-                                   ) AS slot_taken
-                              FROM quiz_sets s
-                             WHERE s.id = :set_id
-                            """
-                        ),
-                        {"set_id": set_id, "slot": int(slot)},
-                    )
-                )
-                .mappings()
-                .first()
+            row = await self._quiz_sets.insert_state(
+                session, set_id=set_id, slot=slot
             )
             await session.commit()
 
@@ -2460,18 +2194,6 @@ def _quiz_row(quiz: Quiz) -> dict:
             str(quiz.knowledge_point_id) if quiz.knowledge_point_id else None
         ),
     }
-
-
-def _json_or_none(value: object):
-    """JSONB 列的绑定参数：`None` 原样给 SQL 的 NULL，其余先 `json.dumps`。
-
-    裸 SQL 没有人替我们做类型转换（走 ORM 时由类型系统代劳），所以这里与
-    `CAST(:x AS jsonb)` 是一对，缺一个就在运行期炸在「写题行」这一步上，而那会
-    被 worker 记成「这一题生成失败」。
-    """
-    if value is None:
-        return None
-    return json.dumps(value, ensure_ascii=False)
 
 
 def _optional_uuid(value: object) -> uuid.UUID | None:

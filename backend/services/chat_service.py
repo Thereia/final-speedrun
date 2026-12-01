@@ -55,17 +55,19 @@ storage/models.py 的 MESSAGE_STATUS_*）**不进 prompt**——半截回答会�
 graph / repository / notebook_service / preference_store / scheduler 都由调用方
 传入（默认取进程级单例）。api 层持有它们并把模块级对象传进来，测试替身才能从
 api 那一侧整体换掉。
+
+SQL 一律住在 storage/message_repository.py：本模块的 ChatRepository 只开事务、
+整形参数、记日志，一行 SQL 文本都没有。这条契约由
+tests/test_storage_sql_structure.py 守着，不用谁记得。
 """
 
-import json
 import uuid
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import AsyncIterator, Iterable
 
 import structlog
 from langchain_core.messages import AIMessage, HumanMessage
-from sqlalchemy import text
 
 from agent.failures import ERROR_CODE_CANCELLED, error_code_for, failure_message
 from agent.graph import graph as default_graph
@@ -77,6 +79,7 @@ from preferences.scheduler import preference_scheduler
 from preferences.store import PreferenceStore
 from services.notebook_service import NotebookService, notebook_service
 from storage.database import get_session
+from storage.message_repository import MessageRepository
 from storage.models import (
     MESSAGE_STATUS_FAILED,
     MESSAGE_STATUS_INTERRUPTED,
@@ -146,9 +149,8 @@ class ChatResult:
 
 
 # --------------------------------------------------------------------------
-# 仓储：messages / generation_runs 的读写只此一处
+# 仓储：事务边界与参数整形在这里，SQL 在 storage/message_repository.py
 # --------------------------------------------------------------------------
-
 
 
 def _heal_sources(
@@ -181,89 +183,56 @@ class ChatRepository:
     """消息与生成记录的数据访问。
 
     session_factory 可注入：单测用内存替身，真实链路用 storage.database.get_session。
+
+    SQL 全在 storage/message_repository.py；这里只做三件事：开事务（一个用例一个
+    session，边界由本层掌握）、把字符串参数整形成仓库层要的类型、记日志。
     """
 
     def __init__(self, session_factory=get_session) -> None:
         self._session = session_factory
+        self.messages = MessageRepository()
 
     async def eligible_file_ids(
         self, notebook_id: str, user_id: str, file_ids: list[str]
     ) -> list[str]:
         """这些 id 里「本笔记本、本用户、已启用」的那几份（其余由调用方判 404）。
 
-        归属写在 SQL 里而不是查完再比：`notebook_files JOIN files JOIN notebooks`
-        三处都带 user_id，与检索侧「范围即归属」同一口径。非 UUID 的 id 在 Python
-        里先剔掉——它本来就该是 404，不该让 `CAST(... AS uuid[])` 炸成 500。
+        非 UUID 的 id 在 Python 里先剔掉——它本来就该是 404，不该让 uuid[] 的强转
+        炸成 500。一个都解析不出来时不开事务。
         """
         wanted = [parsed for parsed in map(_as_uuid, file_ids) if parsed is not None]
         if not wanted:
             return []
         async with self._session() as session:
-            result = await session.execute(
-                text(
-                    "SELECT nf.file_id::text AS file_id "
-                    "FROM notebook_files nf "
-                    "JOIN files f ON f.id = nf.file_id "
-                    "JOIN notebooks n ON n.id = nf.notebook_id "
-                    "WHERE nf.notebook_id = :nid "
-                    "  AND n.user_id = :user_id "
-                    "  AND f.user_id = :user_id "
-                    "  AND nf.is_enabled "
-                    "  AND nf.file_id = ANY(CAST(:file_ids AS uuid[]))"
-                ),
-                {
-                    "nid": uuid.UUID(str(notebook_id)),
-                    "user_id": user_id,
-                    "file_ids": wanted,
-                },
+            return await self.messages.eligible_file_ids(
+                session,
+                notebook_id=uuid.UUID(str(notebook_id)),
+                user_id=user_id,
+                file_ids=wanted,
             )
-            rows = result.scalars().all()
-        return [str(row) for row in rows]
 
     async def load_messages(self, notebook_id: str) -> list[dict]:
         """按 created_at 升序取本笔记本的全部消息（截断在内存里做，见 select_recent）。
 
-        一并带出 sources / stages / selected_tools：历史面板要展示「这条回答引用了
-        哪些切片、经过哪些阶段、选了哪些工具」，而喂模型的那一侧只取 content，
-        多带几个字段不影响 prompt。
+        行里字段的出处与语义（sources / stages / selected_tools / file_ids / status /
+        error_code，以及「一条都不滤」这条口径）见 storage/message_repository.py 的
+        load_history。
 
-        `file_ids`（迁移 031）：这条**提问**当时只在哪些资料里检索。`NULL` = 全部。
-        历史面板不渲染它，但「刷新后重新生成」全靠它还原范围。
-
-        status / error_code（migration 008）：这条消息的终态与失败原因码。
-        **这里一条都不滤**——历史面板要看到失败的半截回答，重新生成要靠
-        「库里最后一条 user / assistant」定位；「哪条能喂回模型」是
-        select_for_model 的职责，两件事别混在一起。
+        读的时候顺手修一次历史：旧消息的 `file_id` 要么没有，要么指向后来被删/重传
+        的文件，前端点角标就 404。按 `doc_title == 原文件名` 在**同一个笔记本**里
+        找回；找不回就保留原样，由前端说明。修了几条要记日志——「库里到底有多少旧
+        消息在漂」是能观测的，别让它悄悄漂。
         """
         nid = uuid.UUID(str(notebook_id))
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT role, content, sources, stages, selected_tools, "
-                        "file_ids, status, error_code, created_at FROM messages "
-                        "WHERE notebook_id = :nid ORDER BY created_at, id"
-                    ),
-                    {"nid": nid},
-                )
-            ).mappings().all()
+            rows = await self.messages.load_history(session, nid)
 
             # 历史消息里的 file_id 可能已失效：按文件名在笔记本内重新对齐
             # （消息与笔记本现在是直接父子关系，不用再拐一层查 notebook_id）
             by_name: dict[str, str] = {}
             valid_ids: set[str] = set()
             if any(row["sources"] for row in rows):
-                file_rows = (
-                    await session.execute(
-                        text(
-                            "SELECT f.original_filename AS name, nf.file_id "
-                            "FROM notebook_files nf JOIN files f ON f.id = nf.file_id "
-                            "WHERE nf.notebook_id = :nid ORDER BY nf.added_at"
-                        ),
-                        {"nid": nid},
-                    )
-                ).mappings().all()
-                for file_row in file_rows:
+                for file_row in await self.messages.file_index(session, nid):
                     file_id = str(file_row["file_id"])
                     valid_ids.add(file_id)
                     # 同名文件取最后上传的那份
@@ -338,95 +307,24 @@ class ChatRepository:
         提问行永远是 ok：失败的是回答，不是提问。它不显式写 status，靠列默认值
         落成 'ok'（migration 008 的 DEFAULT）。
 
-        last_message_at 用助手消息的时间：列表排序（is_pinned DESC,
-        COALESCE(last_message_at, updated_at) DESC）要的正是「最后一次对话」。
-        刻意**不动 updated_at**：那是文件/标题的活跃度，聊天不该把它顶起来。
+        SQL 细节（五个写入的顺序、回答行那 1 微秒的时间差、last_message_at 用哪个
+        时间）见 storage/message_repository.py 的 write_turn。
         """
-        nid = uuid.UUID(str(notebook_id))
         now = datetime.utcnow()
-        # 提问与回答必须能排出先后。created_at 的精度只到微秒，同一事务里连续两次
-        # utcnow() 极易拿到同一个值；而 load_messages 按 (created_at, id) 排序，
-        # id 又是随机 UUID —— 时间戳相同时顺序就是随机的，历史里会出现「回答排在
-        # 提问前面」。把助手消息显式设为晚 1 微秒，顺序才钉死。
-        assistant_at = now + timedelta(microseconds=1)
-
         async with self._session() as session:
-            # 用户消息：sources / stages / selected_tools 对本行无意义，明确写 NULL；
-            # file_ids 是这一行**唯一**有意义的上下文列（迁移 031）
-            if user_message is not None:
-                await session.execute(
-                    text(
-                        "INSERT INTO messages "
-                        "(id, notebook_id, role, content, sources, stages, "
-                        "selected_tools, file_ids, created_at) "
-                        "VALUES (:id, :nid, 'user', :content, NULL, NULL, NULL, "
-                        "CAST(:file_ids AS jsonb), :now)"
-                    ),
-                    {
-                        "id": uuid.uuid4(),
-                        "nid": nid,
-                        "content": user_message,
-                        # None 直接进 CAST 就是 NULL：不写 `[]`，「全部」只有一种写法
-                        "file_ids": (
-                            _json(user_file_ids) if user_file_ids is not None else None
-                        ),
-                        "now": now,
-                    },
-                )
-            else:
-                # 重新生成：不新增提问，但这一轮用的范围要落到**库里那条提问**上。
-                # 用户改了勾选再重跑时，库里那份范围跟着走，刷新后才不会退回旧值。
-                await session.execute(
-                    text(
-                        "UPDATE messages SET file_ids = CAST(:file_ids AS jsonb) "
-                        "WHERE id = ("
-                        "SELECT id FROM messages WHERE notebook_id = :nid "
-                        "AND role = 'user' "
-                        "ORDER BY created_at DESC, id DESC LIMIT 1)"
-                    ),
-                    {
-                        "nid": nid,
-                        "file_ids": (
-                            _json(user_file_ids) if user_file_ids is not None else None
-                        ),
-                    },
-                )
-            if replace_last_assistant:
-                await session.execute(
-                    text(
-                        "DELETE FROM messages WHERE id = ("
-                        "SELECT id FROM messages WHERE notebook_id = :nid "
-                        "AND role = 'assistant' "
-                        "ORDER BY created_at DESC, id DESC LIMIT 1)"
-                    ),
-                    {"nid": nid},
-                )
-            await session.execute(
-                text(
-                    "INSERT INTO messages "
-                    "(id, notebook_id, role, content, sources, stages, "
-                    "selected_tools, status, error_code, created_at) "
-                    "VALUES (:id, :nid, 'assistant', :content, "
-                    "CAST(:sources AS jsonb), CAST(:stages AS jsonb), "
-                    "CAST(:selected_tools AS jsonb), :status, :error_code, :now)"
-                ),
-                {
-                    "id": uuid.uuid4(),
-                    "nid": nid,
-                    "content": answer,
-                    "sources": _json(sources) if sources is not None else None,
-                    "stages": _json(stages) if stages is not None else None,
-                    "selected_tools": (
-                        _json(selected_tools) if selected_tools is not None else None
-                    ),
-                    "status": status,
-                    "error_code": error_code,
-                    "now": assistant_at,
-                },
-            )
-            await session.execute(
-                text("UPDATE notebooks SET last_message_at = :now WHERE id = :nid"),
-                {"now": assistant_at, "nid": nid},
+            await self.messages.write_turn(
+                session,
+                notebook_id=uuid.UUID(str(notebook_id)),
+                answer=answer,
+                user_message=user_message,
+                user_file_ids=user_file_ids,
+                sources=sources,
+                stages=stages,
+                selected_tools=selected_tools,
+                replace_last_assistant=replace_last_assistant,
+                status=status,
+                error_code=error_code,
+                now=now,
             )
 
         logger.info("chat_turn_written", notebook_id=str(notebook_id))
@@ -457,45 +355,27 @@ class ChatRepository:
 
         message_id 可空：重新生成失败只写 run、没有对应消息行；成功轮的消息 id 由
         write_turn 内部生成且不回传，这一片先写 NULL（已记为不一致项）。
-
-        notebook_id 有外键（ON DELETE CASCADE）：删笔记本时运行记录跟着走，
-        删除后 generation_runs 归零。
         """
+        now = datetime.utcnow()
         async with self._session() as session:
-            await session.execute(
-                text(
-                    "INSERT INTO generation_runs "
-                    "(id, notebook_id, message_id, status, error_code, "
-                    "attempt_no, step_count, first_token_ms, total_ms, frame_count, "
-                    "created_at) "
-                    "VALUES (:id, :nid, :mid, :status, :error_code, :attempt_no, "
-                    ":step_count, :first_token_ms, :total_ms, :frame_count, :now)"
-                ),
-                {
-                    "id": uuid.uuid4(),
-                    "nid": uuid.UUID(str(notebook_id)),
-                    "mid": uuid.UUID(str(message_id)) if message_id else None,
-                    "status": status,
-                    "error_code": error_code,
-                    "attempt_no": attempt_no,
-                    "step_count": step_count,
-                    "first_token_ms": first_token_ms,
-                    "total_ms": total_ms,
-                    "frame_count": frame_count,
-                    # 显式给 UTC：server_default now() 是服务器时区换算值，混用会差 8 小时
-                    "now": datetime.utcnow(),
-                },
+            await self.messages.record_run(
+                session,
+                notebook_id=uuid.UUID(str(notebook_id)),
+                status=status,
+                error_code=error_code,
+                attempt_no=attempt_no,
+                step_count=step_count,
+                message_id=uuid.UUID(str(message_id)) if message_id else None,
+                first_token_ms=first_token_ms,
+                total_ms=total_ms,
+                frame_count=frame_count,
+                now=now,
             )
         logger.info(
             "generation_run_written",
             notebook_id=str(notebook_id),
             status=status,
         )
-
-
-def _json(value) -> str:
-    """JSONB 列用 CAST(:param AS jsonb) 写入，需要先序列化成字符串。"""
-    return json.dumps(value, ensure_ascii=False)
 
 
 def _as_uuid(value) -> uuid.UUID | None:

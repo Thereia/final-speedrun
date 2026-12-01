@@ -20,46 +20,22 @@
 
 `ROW_NUMBER() OVER (PARTITION BY point_id ...)` + `rn <= 3`：一个点的上限在库里裁，
 不是把该卷所有题都捞回 Python 再切。N 个点仍然只有一条查询。
+
+SQL 在 `storage/exam_repository.py`（`reference_questions`）；这里只做 id 的边界校验、
+按点分组与对外形状。
 """
 
 from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import text
+from storage.exam_repository import ExamRepository
 
 # 每个知识点最多给几道参考题：3 道够说明「这个点考过什么」，再多就把详情页撑长
 REFERENCE_LIMIT = 3
 
-REFERENCE_QUESTIONS_SQL = f"""
-    WITH ranked AS (
-        SELECT e.point_id                  AS point_id,
-               q.number                    AS number,
-               q.sub_number                AS sub_number,
-               q.page_from                 AS page_from,
-               COALESCE(nf.display_name, f.original_filename) AS file_name,
-               ROW_NUMBER() OVER (
-                   PARTITION BY e.point_id
-                   ORDER BY q.number, q.sub_number
-               )                           AS rn
-          FROM knowledge_point_evidence e
-          JOIN exam_questions q ON q.id = e.exam_question_id
-          JOIN files f ON f.id = q.file_id
-          LEFT JOIN notebook_files nf
-            ON nf.file_id = q.file_id
-           AND nf.notebook_id = :notebook_id
-         WHERE e.point_id = ANY(CAST(:point_ids AS uuid[]))
-           AND e.exam_question_id IS NOT NULL
-    )
-    SELECT point_id::text AS point_id,
-           number,
-           sub_number,
-           page_from,
-           file_name
-      FROM ranked
-     WHERE rn <= {REFERENCE_LIMIT}
-     ORDER BY point_id, number, sub_number
-"""
+# 无状态（每条语句都收调用方的 session），一个实例够用
+_repository = ExamRepository()
 
 
 def _uuid_or_none(value: object) -> uuid.UUID | None:
@@ -88,12 +64,9 @@ async def reference_questions(
     if nid is None or not ids:
         return {}
 
-    rows = (
-        await session.execute(
-            text(REFERENCE_QUESTIONS_SQL),
-            {"notebook_id": nid, "point_ids": ids},
-        )
-    ).mappings().all()
+    rows = await _repository.reference_questions(
+        session, notebook_id=nid, point_ids=ids, limit=REFERENCE_LIMIT
+    )
 
     grouped: dict[str, list[dict]] = {}
     for row in rows:

@@ -33,11 +33,11 @@ import uuid
 from datetime import datetime, timezone
 
 import structlog
-from sqlalchemy import text
 
 from preferences.reviewer import PreferenceReviewer
 from preferences.store import PreferenceCursor, PreferenceStore
 from storage.database import get_session
+from storage.message_repository import MessageRepository
 
 logger = structlog.get_logger()
 
@@ -76,33 +76,35 @@ def _budgeted_window(messages: list[dict]) -> list[dict]:
 
 
 class ReviewWindowReader:
-    """读取游标之后的窗口消息（真实 PostgreSQL 实现）。"""
+    """读取游标之后的窗口消息（真实 PostgreSQL 实现）。
 
-    def __init__(self, session_factory=get_session) -> None:
+    SQL 在 ``storage/message_repository.py``（``notebook_messages_for_owner``）；
+    这里只做「游标之后」的过滤与喂给调用方的形状。
+    """
+
+    def __init__(
+        self,
+        session_factory=get_session,
+        *,
+        repository: MessageRepository | None = None,
+    ) -> None:
         self._session = session_factory
+        self._repository = repository or MessageRepository()
 
     async def messages_after(
         self, user_id: str, notebook_id: str, cursor: PreferenceCursor | None
     ) -> list[dict]:
         """游标之后的全部消息，按 (created_at, id) 升序。
 
-        SQL 里同时限定 user_id：范围即归属，不能只靠调用方已经校验过。
+        查询里同时限定 user_id：范围即归属，不能只靠调用方已经校验过。
         游标过滤放在 Python 里做——两列时间类型不同（timestamp vs timestamptz），
         在 SQL 里比较要各自转换，容易写成「差 8 小时」的隐性 bug。
         """
+        notebook = uuid.UUID(str(notebook_id))
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        "SELECT m.id, m.role, m.content, m.created_at "
-                        "FROM messages m "
-                        "JOIN notebooks n ON n.id = m.notebook_id "
-                        "WHERE m.notebook_id = :nid AND n.user_id = :uid "
-                        "ORDER BY m.created_at, m.id"
-                    ),
-                    {"nid": uuid.UUID(str(notebook_id)), "uid": user_id},
-                )
-            ).mappings().all()
+            rows = await self._repository.notebook_messages_for_owner(
+                session, notebook_id=notebook, user_id=user_id
+            )
 
         messages = [
             {

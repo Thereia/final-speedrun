@@ -75,11 +75,15 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import structlog
-from sqlalchemy import text
 
 from exceptions import DeadlineExceeded, UpstreamError, ValidationError
 from services.exam_reference_service import reference_questions
 from storage.database import get_session
+from storage.knowledge_point_repository import (
+    FINGERPRINT_EMPTY,
+    KnowledgePointRepository,
+    chunk_fingerprint,
+)
 
 logger = structlog.get_logger()
 
@@ -457,67 +461,6 @@ def _group_by_point(rows: list[dict]) -> list[PointGroup]:
 
 
 # ----------------------------------------------------------------------
-# SQL：写入那一段（单事务，见模块 docstring 的「幂等」）
-# ----------------------------------------------------------------------
-
-# 换证据：只删「本笔记本 + 本文件」自己的证据行。
-#
-# **不能**写成 `WHERE chunk_id IN (SELECT id FROM chunks WHERE file_id = :f)`：
-# 一份文件可以被两本笔记本引用、chunks 是共用的，按 chunk_id 无差别删会把另一个
-# 笔记本的点挖空，随后那次 GC 把它们全删掉。加 `point_id` 的归属条件才只动自己。
-DELETE_EVIDENCE_SQL = """
-    DELETE FROM knowledge_point_evidence e
-     USING notebook_knowledge_points p
-     WHERE e.point_id = p.id
-       AND p.notebook_id = :notebook_id
-       AND e.chunk_id IN (SELECT id FROM chunks WHERE file_id = :file_id)
-"""
-
-# 写点：INSERT 侧 `aliases` 传 `'[]'`（**不能传 NULL**：`jsonb || NULL` 返回 NULL，
-# 合并的那一支会撞 NOT NULL）。
-#
-# 别名拼的是「本次进入的 name」，且只在它 ≠ 已有 `name` 时追加。`|| EXCLUDED.aliases`
-# 那一版永远是空操作（INSERT 侧是 `[]`）；若改成把「本次 name」塞进 aliases 再并，
-# 同一写法在两份课件各出现一次（最常见的合并场景）就会把主名记成假别名。
-#
-# 多一个 `aliases @> jsonb_build_array(EXCLUDED.name)` 的判断：同一对被合并的写法
-# 在第二次提炼时会再进来一遍，没有它 aliases 会每次重提都长一格（S4 重切、失败重试
-# 都会重提）。它只是「不重复追加」，不改变主名与别名的语义。
-UPSERT_POINT_SQL = """
-    INSERT INTO notebook_knowledge_points AS nkp
-        (id, notebook_id, point_key, name, aliases, created_at)
-    VALUES
-        (:id, :notebook_id, :point_key, :name, '[]'::jsonb, :created_at)
-    ON CONFLICT (notebook_id, point_key) DO UPDATE SET
-        aliases = CASE
-            WHEN nkp.name = EXCLUDED.name THEN nkp.aliases
-            WHEN nkp.aliases @> jsonb_build_array(EXCLUDED.name) THEN nkp.aliases
-            ELSE nkp.aliases || jsonb_build_array(EXCLUDED.name)
-        END
-    RETURNING id, name
-"""
-
-INSERT_EVIDENCE_SQL = """
-    INSERT INTO knowledge_point_evidence (id, point_id, chunk_id, created_at)
-    VALUES (:id, :point_id, :chunk_id, :created_at)
-    ON CONFLICT (point_id, chunk_id) DO NOTHING
-"""
-
-# 共享点的 GC：删掉本笔记本里**一条证据都没有**的点。
-#
-# 必须和写证据在同一个事务、同一把 advisory lock 之内：另一个文件的提炼若正处在
-# 「点已插入、证据还没写」的中间态，这条 DELETE 会把它刚建的点删掉（READ COMMITTED
-# 看不到未提交的行）。锁把这一段串起来之后，这条 SQL 只可能看到完整的结果。
-GC_POINTS_SQL = """
-    DELETE FROM notebook_knowledge_points p
-     WHERE p.notebook_id = :notebook_id
-       AND NOT EXISTS (
-           SELECT 1 FROM knowledge_point_evidence e WHERE e.point_id = p.id
-       )
-"""
-
-
-# ----------------------------------------------------------------------
 # 服务
 # ----------------------------------------------------------------------
 
@@ -527,6 +470,8 @@ class FilePointsService:
 
     def __init__(self, session_factory=get_session) -> None:
         self._session = session_factory
+        # SQL 在 storage/knowledge_point_repository.py；这里只做分批、编排、状态机与日志。
+        self._repo = KnowledgePointRepository()
 
     # -- 对外 ---------------------------------------------------------
 
@@ -651,37 +596,9 @@ class FilePointsService:
             return []
 
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT DISTINCT ON (p.id)
-                               p.id            AS point_id,
-                               p.name          AS point,
-                               p.point_key     AS point_key,
-                               c.id            AS chunk_id,
-                               c.chunk_index   AS chunk_index,
-                               c.heading_path  AS heading_path,
-                               c.page_number   AS page_number,
-                               c.section_idx   AS section_idx,
-                               EXISTS (
-                                   SELECT 1
-                                     FROM knowledge_point_evidence other_e
-                                     JOIN chunks other_c ON other_c.id = other_e.chunk_id
-                                    WHERE other_e.point_id = p.id
-                                      AND other_c.file_id <> :file_id
-                               )               AS shared
-                          FROM notebook_knowledge_points p
-                          JOIN knowledge_point_evidence e ON e.point_id = p.id
-                          JOIN chunks c ON c.id = e.chunk_id
-                         WHERE p.notebook_id = :notebook_id
-                           AND c.file_id = :file_id
-                         ORDER BY p.id, c.chunk_index, c.id
-                        """
-                    ),
-                    {"notebook_id": nid, "file_id": fid},
-                )
-            ).mappings().all()
+            rows = await self._repo.list_contributions(
+                session, notebook_id=nid, file_id=fid
+            )
 
         rows = sorted(rows, key=lambda row: (row["chunk_index"], row["point"]))
         return [
@@ -980,30 +897,14 @@ class FilePointsService:
         而 Python 的 `strip()` 才算得出「整块都是空白」。两边各判一次就会不一致，
         不一致的表现是：扫描件被判成「有文字」，白烧一次模型调用。
 
-        P1 起「同一件事还有第二个读者」——`_chunk_fingerprint` 里那条
+        P1 起「同一件事还有第二个读者」——`storage` 里 `chunk_fingerprint` 的那条
         `regexp_replace(content, '^\\s+|\\s+$', '', 'g') <> ''`。两条判据必须等价
         （PG 的 `\\s` 与 Python `strip()` 的空白集合一致），所以那一条也写在注释里
         交叉指过来：谁要改其中一条，另一条必须跟着改。
         """
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT c.id, c.file_id, c.chunk_index, c.content,
-                               c.page_number, c.section_idx, c.heading_path,
-                               f.original_filename AS doc_title
-                        FROM chunks c
-                        JOIN files f ON f.id = c.file_id
-                        WHERE c.file_id = :file_id
-                          AND c.content IS NOT NULL
-                        ORDER BY c.chunk_index, c.id
-                        """
-                    ),
-                    {"file_id": file_id},
-                )
-            ).mappings().all()
-        return [dict(row) for row in rows if (row["content"] or "").strip()]
+            rows = await self._repo.list_chunks(session, file_id)
+        return [row for row in rows if (row["content"] or "").strip()]
 
     async def _fingerprint(self, file_id: uuid.UUID) -> str:
         """当前分块指纹（口径在模块级的 `_chunk_fingerprint`，这里只借一个会话）。
@@ -1023,21 +924,9 @@ class FilePointsService:
         「读指纹」分成两次查库会让中间那一刻的重切插进来，得到一对不匹配的值。
         """
         async with self._session() as session:
-            row = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT status, extracted_at, batch_total, batch_done,
-                               truncated, retry_count, chunks_fingerprint,
-                               error_message
-                        FROM notebook_knowledge_extractions
-                        WHERE notebook_id = :notebook_id AND file_id = :file_id
-                        """
-                    ),
-                    {"notebook_id": notebook_id, "file_id": file_id},
-                )
-            ).mappings().first()
-        return dict(row) if row is not None else None
+            return await self._repo.get_extraction_state(
+                session, notebook_id=notebook_id, file_id=file_id
+            )
 
     async def _load_point_ids(
         self, notebook_id: uuid.UUID, file_id: uuid.UUID
@@ -1048,25 +937,9 @@ class FilePointsService:
         贡献的同名点不会出现在这里——这正是「文件只是证据来源」的意思。
         """
         async with self._session() as session:
-            rows = (
-                await session.execute(
-                    text(
-                        """
-                        SELECT p.id::text       AS point_id,
-                               MIN(c.chunk_index) AS first_index
-                          FROM notebook_knowledge_points p
-                          JOIN knowledge_point_evidence e ON e.point_id = p.id
-                          JOIN chunks c ON c.id = e.chunk_id
-                         WHERE p.notebook_id = :notebook_id
-                           AND c.file_id = :file_id
-                         GROUP BY p.id, p.name
-                         ORDER BY first_index, p.name
-                        """
-                    ),
-                    {"notebook_id": notebook_id, "file_id": file_id},
-                )
-            ).all()
-        return [str(row[0]) for row in rows]
+            return await self._repo.list_contributed_point_ids(
+                session, notebook_id=notebook_id, file_id=file_id
+            )
 
     async def _store(
         self,
@@ -1100,13 +973,9 @@ class FilePointsService:
         groups = _group_by_point(rows)
 
         async with self._session() as session:
-            await session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-                {"key": str(notebook_id)},
-            )
-            await session.execute(
-                text(DELETE_EVIDENCE_SQL),
-                {"notebook_id": notebook_id, "file_id": file_id},
+            await self._repo.lock_notebook(session, notebook_id)
+            await self._repo.replace_evidence(
+                session, notebook_id=notebook_id, file_id=file_id
             )
 
             point_ids: dict[str, uuid.UUID] = {}
@@ -1115,18 +984,14 @@ class FilePointsService:
                 # 之后每次撞同一行、`EXCLUDED.name` 是不同的写法 → 进 aliases。
                 # 只跑主名的话，同一次提炼里的第二种拼法会静默消失，aliases 永远是空。
                 for name in group.names:
-                    existing = (
-                        await session.execute(
-                            text(UPSERT_POINT_SQL),
-                            {
-                                "id": uuid.uuid4(),
-                                "notebook_id": notebook_id,
-                                "point_key": group.point_key,
-                                "name": name,
-                                "created_at": now,
-                            },
-                        )
-                    ).mappings().first()
+                    existing = await self._repo.upsert_point(
+                        session,
+                        point_id=uuid.uuid4(),
+                        notebook_id=notebook_id,
+                        point_key=group.point_key,
+                        name=name,
+                        created_at=now,
+                    )
                     point_ids[group.point_key] = existing["id"]
                     if existing["name"] != name:
                         # 施工单 §7.1 的「留痕」：合并被接受，但必须能在日志里查到
@@ -1142,51 +1007,26 @@ class FilePointsService:
 
             for group in groups:
                 for chunk_id in group.chunk_ids:
-                    await session.execute(
-                        text(INSERT_EVIDENCE_SQL),
-                        {
-                            "id": uuid.uuid4(),
-                            "point_id": point_ids[group.point_key],
-                            "chunk_id": chunk_id,
-                            "created_at": now,
-                        },
+                    await self._repo.add_evidence(
+                        session,
+                        evidence_id=uuid.uuid4(),
+                        point_id=point_ids[group.point_key],
+                        chunk_id=chunk_id,
+                        created_at=now,
                     )
 
-            await session.execute(
-                text(GC_POINTS_SQL), {"notebook_id": notebook_id}
-            )
+            await self._repo.gc_orphan_points(session, notebook_id)
 
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO notebook_knowledge_extractions
-                        (notebook_id, file_id, status, extracted_at, batch_total,
-                         batch_done, truncated, retry_count, chunks_fingerprint,
-                         error_message)
-                    VALUES
-                        (:notebook_id, :file_id, :status, :extracted_at, :batch_total,
-                         :batch_done, :truncated, 0, :fingerprint, NULL)
-                    ON CONFLICT (notebook_id, file_id) DO UPDATE SET
-                        status = EXCLUDED.status,
-                        extracted_at = EXCLUDED.extracted_at,
-                        batch_total = EXCLUDED.batch_total,
-                        batch_done = EXCLUDED.batch_done,
-                        truncated = EXCLUDED.truncated,
-                        retry_count = 0,
-                        chunks_fingerprint = EXCLUDED.chunks_fingerprint,
-                        error_message = NULL
-                    """
-                ),
-                {
-                    "notebook_id": notebook_id,
-                    "file_id": file_id,
-                    "status": STATUS_OK,
-                    "extracted_at": now,
-                    "batch_total": plan.total,
-                    "batch_done": done,
-                    "truncated": plan.truncated,
-                    "fingerprint": fingerprint,
-                },
+            await self._repo.record_success(
+                session,
+                notebook_id=notebook_id,
+                file_id=file_id,
+                status=STATUS_OK,
+                extracted_at=now,
+                batch_total=plan.total,
+                batch_done=done,
+                truncated=plan.truncated,
+                fingerprint=fingerprint,
             )
             await session.commit()
 
@@ -1210,36 +1050,16 @@ class FilePointsService:
         「文件变了」→ 每读必重提，而且不报错：表现只是「怎么又慢了一次」。
         """
         async with self._session() as session:
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO notebook_knowledge_extractions
-                        (notebook_id, file_id, status, extracted_at, batch_total,
-                         batch_done, truncated, retry_count, chunks_fingerprint,
-                         error_message)
-                    VALUES
-                        (:notebook_id, :file_id, :status, NULL, :batch_total,
-                         :batch_done, :truncated, 0, :fingerprint, :error_message)
-                    ON CONFLICT (notebook_id, file_id) DO UPDATE SET
-                        status = EXCLUDED.status,
-                        extracted_at = NULL,
-                        batch_total = EXCLUDED.batch_total,
-                        batch_done = EXCLUDED.batch_done,
-                        truncated = EXCLUDED.truncated,
-                        chunks_fingerprint = EXCLUDED.chunks_fingerprint,
-                        error_message = EXCLUDED.error_message
-                    """
-                ),
-                {
-                    "notebook_id": notebook_id,
-                    "file_id": file_id,
-                    "status": status,
-                    "batch_total": batch_total,
-                    "batch_done": batch_done,
-                    "truncated": truncated,
-                    "fingerprint": fingerprint,
-                    "error_message": error,
-                },
+            await self._repo.overwrite_state(
+                session,
+                notebook_id=notebook_id,
+                file_id=file_id,
+                status=status,
+                batch_total=batch_total,
+                batch_done=batch_done,
+                truncated=truncated,
+                fingerprint=fingerprint,
+                error_message=error,
             )
             await session.commit()
 
@@ -1259,17 +1079,26 @@ class FilePointsService:
         **不把「不可重试」编码进 `error_message`**：那是自由文本，用它表达状态，下一
         次判断只能靠字符串匹配，文案一改就静默改变行为。状态由 `status` 说，
         次数由 `retry_count` 说。
+
+        `retry_count + 1` 与 `>= MAX_RETRIES` 的判断是仓库层同一个事务里的两条语句：
+        不会出现「算的时候是 1、写的时候是 2」这种两处各算一遍的漂移。
         """
-        return await self._bump_retry(
-            file_id,
-            notebook_id,
-            status=STATUS_FAILED,
-            error=error,
-            batch_total=batch_total,
-            batch_done=batch_done,
-            truncated=truncated,
-            fingerprint=fingerprint,
-        )
+        async with self._session() as session:
+            final = await self._repo.record_failure(
+                session,
+                notebook_id=notebook_id,
+                file_id=file_id,
+                status=STATUS_FAILED,
+                error_message=error,
+                batch_total=batch_total,
+                batch_done=batch_done,
+                truncated=truncated,
+                fingerprint=fingerprint,
+                gave_up_status=STATUS_GAVE_UP,
+                max_retries=MAX_RETRIES,
+            )
+            await session.commit()
+        return final
 
     async def _record_empty(
         self,
@@ -1300,85 +1129,6 @@ class FilePointsService:
             error="模型没有提炼出任何知识点",
         )
 
-    async def _bump_retry(
-        self,
-        file_id: uuid.UUID,
-        notebook_id: uuid.UUID,
-        *,
-        status: str,
-        error: str | None,
-        batch_total: int,
-        batch_done: int,
-        truncated: bool,
-        fingerprint: str | None,
-    ) -> str:
-        """失败与空清单共用的那一步：次数 +1，然后按次数决定要不要转 `gave_up`。
-
-        两条语句在同一个事务里：`retry_count + 1` 与 `>= MAX_RETRIES` 的判断放在同一
-        处（SQL），不会出现「算的时候是 1、写的时候是 2」这种两处各算一遍的漂移。
-        """
-        async with self._session() as session:
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO notebook_knowledge_extractions
-                        (notebook_id, file_id, status, extracted_at, batch_total,
-                         batch_done, truncated, retry_count, chunks_fingerprint,
-                         error_message)
-                    VALUES
-                        (:notebook_id, :file_id, :status, NULL, :batch_total,
-                         :batch_done, :truncated, 1, :fingerprint, :error_message)
-                    ON CONFLICT (notebook_id, file_id) DO UPDATE SET
-                        status = EXCLUDED.status,
-                        extracted_at = NULL,
-                        batch_total = EXCLUDED.batch_total,
-                        batch_done = EXCLUDED.batch_done,
-                        truncated = EXCLUDED.truncated,
-                        retry_count = notebook_knowledge_extractions.retry_count + 1,
-                        chunks_fingerprint = EXCLUDED.chunks_fingerprint,
-                        error_message = EXCLUDED.error_message
-                    """
-                ),
-                {
-                    "notebook_id": notebook_id,
-                    "file_id": file_id,
-                    "status": status,
-                    "batch_total": batch_total,
-                    "batch_done": batch_done,
-                    "truncated": truncated,
-                    "fingerprint": fingerprint,
-                    "error_message": error,
-                },
-            )
-            await session.execute(
-                text(
-                    """
-                    UPDATE notebook_knowledge_extractions
-                       SET status = :gave_up
-                     WHERE notebook_id = :notebook_id
-                       AND file_id = :file_id
-                       AND retry_count >= :max_retries
-                    """
-                ),
-                {
-                    "gave_up": STATUS_GAVE_UP,
-                    "notebook_id": notebook_id,
-                    "file_id": file_id,
-                    "max_retries": MAX_RETRIES,
-                },
-            )
-            final = (
-                await session.execute(
-                    text(
-                        "SELECT status FROM notebook_knowledge_extractions"
-                        " WHERE notebook_id = :notebook_id AND file_id = :file_id"
-                    ),
-                    {"notebook_id": notebook_id, "file_id": file_id},
-                )
-            ).scalar()
-            await session.commit()
-        return str(final)
-
     async def _mark_gave_up(
         self,
         file_id: uuid.UUID,
@@ -1389,26 +1139,13 @@ class FilePointsService:
     ) -> None:
         """把已经用尽次数的行补齐终态（幂等：重复调用写同一个值）。"""
         async with self._session() as session:
-            await session.execute(
-                text(
-                    """
-                    UPDATE notebook_knowledge_extractions
-                       SET status = :gave_up,
-                           extracted_at = NULL,
-                           chunks_fingerprint = COALESCE(
-                               chunks_fingerprint, :fingerprint
-                           ),
-                           error_message = COALESCE(error_message, :error)
-                     WHERE notebook_id = :notebook_id AND file_id = :file_id
-                    """
-                ),
-                {
-                    "gave_up": STATUS_GAVE_UP,
-                    "notebook_id": notebook_id,
-                    "file_id": file_id,
-                    "fingerprint": fingerprint,
-                    "error": error,
-                },
+            await self._repo.mark_gave_up(
+                session,
+                notebook_id=notebook_id,
+                file_id=file_id,
+                gave_up_status=STATUS_GAVE_UP,
+                error=error,
+                fingerprint=fingerprint,
             )
             await session.commit()
 
@@ -1424,29 +1161,11 @@ def _uuid_or_none(value: object) -> uuid.UUID | None:
 # ----------------------------------------------------------------------
 # 分块指纹：写侧、读侧、迁移脚本**共用这一个函数**
 # ----------------------------------------------------------------------
-
-# 「这一块有文字」的判据。`btrim()` 只去空格，`"\n\t"` 这种整块空白的正文它算
-# 「有内容」；`strip()` 才算得出「整块都是空白」。两侧各判一次就会不一致，不一致的
-# 表现是「扫描件被判成有文字，白烧一次模型调用」。所以这里用 `regexp_replace` 的
-# `\s` —— 与 Python `str.strip()` 的空白集合（空格 / \t / \n / \r / \f / \v）一致。
-_HAS_TEXT_SQL = r"regexp_replace(c.content, '^\s+|\s+$', '', 'g') <> ''"
-
-# 没有任何块 / 文件行不存在时的指纹。**恒定值**：0 块的文件，无论什么时候看都是
-# 这个串，所以「0 块」这件事本身可以被指纹表达出来（见 `_extract` 的 0 块分支）。
-FINGERPRINT_EMPTY = "0:0:-1"
-
-CHUNK_FINGERPRINT_SQL = f"""
-    SELECT coalesce(f.chunker_version, 0)                       AS version,
-           count(c.id) FILTER (WHERE {_HAS_TEXT_SQL})           AS n,
-           coalesce(
-               max(c.chunk_index) FILTER (WHERE {_HAS_TEXT_SQL}),
-               -1
-           )                                                    AS max_idx
-      FROM files f
-      LEFT JOIN chunks c ON c.file_id = f.id
-     WHERE f.id = :file_id
-     GROUP BY f.chunker_version
-"""
+#
+# 口径与 SQL 在 `storage/knowledge_point_repository.py`（`chunk_fingerprint` +
+# `CHUNK_FINGERPRINT_SQL`）。这里留一个名字，是因为 `migrations/026` 与四个测试文件
+# 按 `services.file_points_service._chunk_fingerprint` 取指纹：改名等于多开一个入口，
+# 而「写侧读侧必须拿到同一个串」这条约定经不起两个入口。
 
 
 async def _chunk_fingerprint(session, file_id: object) -> str:
@@ -1465,18 +1184,13 @@ async def _chunk_fingerprint(session, file_id: object) -> str:
     代价是每读一次要扫全文。
 
     文件行不存在时返回 `FINGERPRINT_EMPTY`（与「0 块」同一个串）：调用方拿到的
-    是一份可比较的事实，不是异常。
+    是一份可比较的事实，不是异常。`file_id` 不是合法 UUID 时同义——字符串解析是这一层
+    （边界）的事，仓库只收 UUID。
     """
     fid = _uuid_or_none(file_id)
     if fid is None:
         return FINGERPRINT_EMPTY
-    row = (
-        await session.execute(text(CHUNK_FINGERPRINT_SQL), {"file_id": fid})
-    ).mappings().first()
-    if row is None:
-        return FINGERPRINT_EMPTY
-    max_idx = row["max_idx"]
-    return f"{int(row['version'] or 0)}:{int(row['n'] or 0)}:{int(max_idx if max_idx is not None else -1)}"
+    return await chunk_fingerprint(session, fid)
 
 
 # 单例：与 `quiz_generation_service` / `file_service` 同一写法，调用方不用自己 new

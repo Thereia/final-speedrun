@@ -53,20 +53,20 @@ JUDGE_FAILED = "failed"
 # 所以正常情况下不会把「正在判」误判成「卡住了」。
 JUDGE_STALE_SECONDS = 60
 
-# 「早于这一刻 = 滞留」的 SQL 表达式，三处查询共用（详情 / 重判准入 / claim CAS），
-# 参数由 `JUDGE_STALE_PARAMS` 传，参数名固定 `judge_stale_seconds`。
+# 「早于这一刻 = 滞留」的 SQL 表达式在 `storage/queries.py`（`stale_before_sql` /
+# `stale_params`）：详情 / 重判准入 / claim CAS 三处共用一份，而它是 SQL，必须住在
+# 仓库层（`storage` 不许反向 import `services`）。这个 60 秒是判卷策略，所以留在
+# 本模块，由调用方传给仓库。
 #
 # **必须用 DB 时钟（now()）**：拿应用进程的 `datetime.now()` 去比库里的 `created_at`
 # 是两台机器的时钟相减。这台开发机上实测过应用与 VM 里的 PG 差 10 小时——那样一比，
 # 刚写进去的 pending 一行出生就算「滞留」，界面上每次提交都喊「判卷卡住了」。数据库
 # 自己的 `now()` 与那一行是同一个时钟，永远自洽。
 #
-# 滞留的**策略**也一样只有一份（写在这里，三个 SQL 都按它）：
+# 滞留的**策略**也一样只有一份：
 # - `done`：有结论了，永远不滞留；
 # - `failed`：判卷已经失败退出，没有人在接着判它 —— 天然滞留（界面给「重判」）；
 # - `pending`：只有早于这一刻才算滞留，刚提交的一定是正在飞。
-STALE_BEFORE_SQL = "now() - make_interval(secs => :judge_stale_seconds)"
-JUDGE_STALE_PARAMS = {"judge_stale_seconds": JUDGE_STALE_SECONDS}
 
 # 在途判卷的 history_id（str）。互斥物就是这个集合，见模块头的第 1 条。
 _inflight: set[str] = set()

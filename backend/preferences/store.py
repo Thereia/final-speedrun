@@ -7,9 +7,13 @@
 2. ``commit`` 在**一个事务**里写文档 + 推进游标，任一失败（含乐观锁冲突）
    整份不落。冲突返回 False 而不是抛异常：调用方按「这次没写进去」处理，
    游标不动，下一轮还会再复盘同一段。
-3. 乐观锁是 ``UPDATE ... WHERE version = :expected``。version 在事务内读取，
-   另一个写入方在这两步之间提交时，UPDATE 会重新判断版本而命中 0 行——这正是
-   我们要的「后写者输」，而不是用行锁把对方挡住。
+3. 乐观锁是 ``UPDATE ... WHERE version = :expected``，住在本类的仓库
+   （``storage/preference_repository.py``）：version 在事务内读取，另一个写入方
+   在这两步之间提交时，UPDATE 会重新判断版本而命中 0 行——这正是我们要的
+   「后写者输」，而不是用行锁把对方挡住。
+
+SQL 一行都不在这里：语句全在 ``storage/preference_repository.py``，本类只管缓存、
+事务边界与日志。
 """
 
 from __future__ import annotations
@@ -19,12 +23,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 import structlog
-from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from cache.keys import PREFS_KEY, PREFS_TTL
 from storage.cache import Cache, RedisCache
 from storage.database import get_session
+from storage.preference_repository import PreferenceRepository
 
 logger = structlog.get_logger()
 
@@ -51,13 +55,22 @@ def _aware_utc(value: datetime) -> datetime:
 class PreferenceStore:
     """偏好全文的读写。
 
-    ``session_factory`` / ``cache`` 都可注入：真实链路用 ``storage.database``
-    与 ``RedisCache``，测试用同一个 session 工厂（真实 PG）与内存缓存。
+    ``session_factory`` / ``cache`` / ``repository`` 都可注入：真实链路用
+    ``storage.database`` 与 ``RedisCache``，测试用同一个 session 工厂（真实 PG）
+    与内存缓存。
     """
 
-    def __init__(self, session_factory=get_session, cache: Cache | None = None) -> None:
+    def __init__(
+        self,
+        session_factory=get_session,
+        cache: Cache | None = None,
+        *,
+        repository: PreferenceRepository | None = None,
+    ) -> None:
         self._session = session_factory
         self._cache = cache if cache is not None else RedisCache()
+        # SQL 在 storage/preference_repository.py；这里只做缓存、事务边界与日志
+        self._repository = repository or PreferenceRepository()
 
     # ------------------------------------------------------------------
     # 读
@@ -82,14 +95,7 @@ class PreferenceStore:
 
     async def _load_from_db(self, user_id: str) -> str:
         async with self._session() as session:
-            content = (
-                await session.execute(
-                    text(
-                        "SELECT content FROM preference_docs WHERE user_id = :uid"
-                    ),
-                    {"uid": user_id},
-                )
-            ).scalar()
+            content = await self._repository.document_content(session, user_id)
         return content or ""
 
     async def _fill_cache(self, key: str, content: str, user_id: str) -> None:
@@ -103,17 +109,11 @@ class PreferenceStore:
 
     async def cursor(self, user_id: str, notebook_id: str) -> PreferenceCursor | None:
         """本笔记本的复盘游标；从没复盘过时返回 None。"""
+        notebook = uuid.UUID(str(notebook_id))
         async with self._session() as session:
-            row = (
-                await session.execute(
-                    text(
-                        "SELECT reviewed_through_message_id, "
-                        "reviewed_through_created_at FROM preference_review_state "
-                        "WHERE user_id = :uid AND notebook_id = :nid"
-                    ),
-                    {"uid": user_id, "nid": uuid.UUID(str(notebook_id))},
-                )
-            ).mappings().first()
+            row = await self._repository.review_cursor(
+                session, user_id=user_id, notebook_id=notebook
+            )
 
         if row is None:
             return None
@@ -136,9 +136,9 @@ class PreferenceStore:
     ) -> bool:
         """一个事务内写全文 + 推进游标；乐观锁冲突返回 False 且什么也不写。
 
-        先读 version 再条件 UPDATE：两次读之间若有别的写入方提交，UPDATE 命中
-        0 行，整个事务按「没提交」返回。缓存只在成功之后更新——冲突时缓存里
-        仍是库里的旧值，不会短暂撒谎。
+        读 version 与条件 UPDATE 由仓库在同一次调用里做（两次读之间若有别的写入方
+        提交，UPDATE 命中 0 行，整个事务按「没提交」返回）。缓存只在成功之后更新——
+        冲突时缓存里仍是库里的旧值，不会短暂撒谎。
         """
         now = datetime.now(timezone.utc)
         message_id = uuid.UUID(str(through_message_id))
@@ -147,65 +147,14 @@ class PreferenceStore:
 
         try:
             async with self._session() as session:
-                version = (
-                    await session.execute(
-                        text(
-                            "SELECT version FROM preference_docs WHERE user_id = :uid"
-                        ),
-                        {"uid": user_id},
-                    )
-                ).scalar()
-
-                if version is None:
-                    # 首次写入：并发插入由主键唯一约束兜底（下面捕获 IntegrityError）
-                    await session.execute(
-                        text(
-                            "INSERT INTO preference_docs "
-                            "(user_id, content, version, updated_at) "
-                            "VALUES (:uid, :content, 1, :now)"
-                        ),
-                        {"uid": user_id, "content": content, "now": now},
-                    )
-                else:
-                    updated = await session.execute(
-                        text(
-                            "UPDATE preference_docs "
-                            "SET content = :content, version = version + 1, "
-                            "updated_at = :now "
-                            "WHERE user_id = :uid AND version = :expected"
-                        ),
-                        {
-                            "uid": user_id,
-                            "content": content,
-                            "now": now,
-                            "expected": version,
-                        },
-                    )
-                    if updated.rowcount != 1:
-                        # 冲突：退出上下文时事务照常提交，但没有任何改动落库；
-                        # 游标也一行没动，下一轮复盘从同一位置重来。
-                        return False
-
-                await session.execute(
-                    text(
-                        "INSERT INTO preference_review_state "
-                        "(user_id, notebook_id, reviewed_through_message_id, "
-                        "reviewed_through_created_at, updated_at) "
-                        "VALUES (:uid, :nid, :mid, :at, :now) "
-                        "ON CONFLICT (user_id, notebook_id) DO UPDATE SET "
-                        "reviewed_through_message_id = "
-                        "EXCLUDED.reviewed_through_message_id, "
-                        "reviewed_through_created_at = "
-                        "EXCLUDED.reviewed_through_created_at, "
-                        "updated_at = EXCLUDED.updated_at"
-                    ),
-                    {
-                        "uid": user_id,
-                        "nid": notebook,
-                        "mid": message_id,
-                        "at": reviewed_at,
-                        "now": now,
-                    },
+                saved = await self._repository.write_document_and_cursor(
+                    session,
+                    user_id=user_id,
+                    notebook_id=notebook,
+                    content=content,
+                    message_id=message_id,
+                    reviewed_at=reviewed_at,
+                    updated_at=now,
                 )
         except IntegrityError as exc:
             # 首次写入撞并发：另一个进程已经建好文档，本次整份放弃
@@ -215,6 +164,11 @@ class PreferenceStore:
                 notebook_id=str(notebook_id),
                 error=str(exc),
             )
+            return False
+
+        if not saved:
+            # 冲突：事务照常提交，但没有任何改动落库；
+            # 游标也一行没动，下一轮复盘从同一位置重来。
             return False
 
         await self._fill_cache(PREFS_KEY.format(user_id=user_id), content, user_id)
