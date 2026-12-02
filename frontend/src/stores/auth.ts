@@ -30,7 +30,39 @@ export const useAuthStore = defineStore('auth', () => {
    */
   const notice = ref('')
 
-  const isLoggedIn = computed<boolean>(() => !!accessToken.value)
+  /**
+   * 本地形态：后端不要求登录（单用户）。
+   *
+   * 由 `/api/runtime` 决定，不在前端复制判断逻辑——形态的判据是后端的库类型，
+   * 前端拿不到，复制一份两份迟早不同步。
+   */
+  const localMode = ref(false)
+  /** `/api/runtime` 是否已经问过。没问完之前不画登录页，避免闪一下。 */
+  const isReady = ref(false)
+
+  const isLoggedIn = computed<boolean>(() => localMode.value || !!accessToken.value)
+
+  /**
+   * 启动时问一次后端的运行形态。
+   *
+   * 失败按「要登录」处理（fail closed）：连不上后端时显示登录页，
+   * 好过把一个可能属于别人的工作区直接打开。
+   */
+  async function loadRuntime(): Promise<void> {
+    try {
+      const res = await apiClient.get<{ auth_enabled: boolean; username: string | null }>(
+        '/runtime',
+      )
+      localMode.value = !res.data.auth_enabled
+      if (localMode.value && res.data.username) {
+        username.value = res.data.username
+      }
+    } catch {
+      localMode.value = false
+    } finally {
+      isReady.value = true
+    }
+  }
 
   function persistTokens(tokens: TokenResponse, name: string): void {
     accessToken.value = tokens.access_token
@@ -110,6 +142,9 @@ export const useAuthStore = defineStore('auth', () => {
     username,
     notice,
     isLoggedIn,
+    localMode,
+    isReady,
+    loadRuntime,
     login,
     register,
     changePassword,

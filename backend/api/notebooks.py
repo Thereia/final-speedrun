@@ -8,7 +8,7 @@ services/notebook_service.py；与文件相关的两个端点（上传 / 移除�
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, model_validator
 
-from auth.dependencies import get_current_user
+from auth.gate import get_current_user
 from preferences.scheduler import preference_scheduler as scheduler
 from services.notebook_service import notebook_service
 

@@ -39,7 +39,7 @@ import structlog
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
-from auth.dependencies import get_current_user
+from auth.gate import get_current_user
 from services.quiz_generation_service import quiz_generation_service
 from services.quiz_set_service import ensure_source_allowed, quiz_set_service
 from services.quiz_submission_service import quiz_submission_service

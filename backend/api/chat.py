@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 
 from agent import events
 from agent.failures import error_code_for, failure_message
-from auth.dependencies import get_current_user
+from auth.gate import get_current_user
 from exceptions import DeadlineExceeded, UpstreamError
 from services.chat_service import (
     ChatTurn,

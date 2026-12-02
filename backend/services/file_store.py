@@ -25,8 +25,14 @@ logger = structlog.get_logger()
 # 这条策略与磁盘删除。
 _repository = FileRepository()
 
-# 新模型的文件落盘目录（相对 backend 工作目录）。
-FILE_STORE_DIR = Path("./uploads/files")
+# 文件落盘目录（相对 backend 工作目录）。
+#
+# 本地形态用**另一个目录**：SQLite 库与共享 PostgreSQL 各自一份，谁也不把对方的文件
+# 当成孤儿。踩过的坑（2026-12-02）：本地库是空的，而目录还是原来那份，启动清扫按
+# 「库里没有这一行 = 孤儿」把共享库引用的 43 个原文件全删了。库和目录必须成对。
+from config import is_local_mode  # noqa: E402  放在常量前，避免循环导入
+
+FILE_STORE_DIR = Path("./uploads/local/files") if is_local_mode() else Path("./uploads/files")
 
 # 页图的子目录名（在 file_store_dir 之下，与原文同级）
 PAGE_IMAGE_SUBDIR = "pages"

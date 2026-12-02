@@ -23,7 +23,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
-from auth.dependencies import get_current_user
+from auth.gate import get_current_user
 from exceptions import (
     BadRequestError,
     NotFoundException,

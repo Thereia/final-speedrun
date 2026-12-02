@@ -502,6 +502,21 @@ async def sweep_orphan_files(
         known = await _files.all_file_ids(session)
 
     now = time.time()
+
+    # 库里一行 files 都没有、磁盘上却有东西：这不是「全是孤儿」，而是**库和目录不是
+    # 一对**（换了库/连错了库/本地库还是空的）。这时清扫必须停手。
+    #
+    # 踩过的坑（2026-12-02）：本地形态用空 SQLite 起服务，目录却还是共享 PostgreSQL
+    # 那份，启动清扫把 43 个原文件连同页图目录一起删了。判据只有「这一行在不在本库」，
+    # 它不知道别的库还引用着这些文件。
+    if not known and any(store.iterdir()):
+        logger.warning(
+            "orphan_file_sweep_skipped_empty_db",
+            store=str(store),
+            reason="库里没有任何 files 行，磁盘却有文件；库和目录可能不是一对",
+        )
+        return 0
+
     removed = 0
     for path in store.iterdir():
         if path.is_dir():

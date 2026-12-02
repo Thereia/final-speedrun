@@ -10,7 +10,7 @@ from fastapi import APIRouter, Depends, File, Form, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from auth.dependencies import get_current_user
+from auth.gate import get_current_user
 from services.file_service import file_service
 
 router = APIRouter(prefix="/notebooks", tags=["files"])

@@ -98,6 +98,18 @@ def get_settings() -> Settings:
     return Settings()
 
 
+def is_local_mode() -> bool:
+    """本地化形态：库是 SQLite，缓存走进程内。
+
+    这是「本地 / 线上」的**唯一开关**，与 ``storage.dialect`` 用的是同一个信号
+    （``DATABASE_URL`` 的 scheme）。再开一个 ``APP_MODE`` 只会让两处慢慢不同步。
+
+    本地形态下不要求登录：单用户，``auth.dependencies`` 那套 JWT 仍然在（线上用），
+    但入口换成 ``auth.gate``，它按这里的结果二选一。
+    """
+    return get_settings().database_url.startswith("sqlite")
+
+
 def create_chat_client(
     *,
     base_url: str | None = None,

@@ -1,10 +1,16 @@
 <script setup lang="ts">
-import { watch } from 'vue'
+import { onMounted, watch } from 'vue'
 import LoginPage from './views/LoginPage.vue'
 import { useAuthStore } from './stores/auth'
 import { ACTIVE_NOTEBOOK_KEY } from './stores/notebooks'
 
 const auth = useAuthStore()
+
+// 先问后端「这里要不要登录」：本地形态不要求登录，直接进工作台。
+// 问完之前两样都不画，避免登录页闪一下又跳走。
+onMounted(() => {
+  void auth.loadRuntime()
+})
 
 /**
  * 登出时清掉工作区相关的本地状态。
@@ -29,6 +35,6 @@ watch(
 </script>
 
 <template>
-  <LoginPage v-if="!auth.isLoggedIn" />
-  <router-view v-else />
+  <router-view v-if="auth.isLoggedIn" />
+  <LoginPage v-else-if="auth.isReady" />
 </template>
