@@ -115,10 +115,35 @@ def ensure_env() -> None:
     say("已生成 backend/.env（SQLite + 内存缓存，随机 SECRET_KEY）")
 
 
-def ensure_frontend(rebuild: bool) -> bool:
-    """前端产物不存在就构建。返回是否可用。"""
-    if DIST_INDEX.exists() and not rebuild:
+def frontend_is_stale() -> bool:
+    """产物比源码旧吗。
+
+    只看「产物在不在」是不够的：开发机上 `backend/frontend/dist` 可能是几天前的
+    一次构建，源码改过之后它还在，于是本地启动会**端着旧界面**跑——曾经就这样
+    让「本地免登录」看起来没生效（dist 是 11-28 的，源码是 12-02 的）。
+    """
+    if not DIST_INDEX.exists():
         return True
+    built = DIST_INDEX.stat().st_mtime
+    candidates = [
+        FRONTEND / "index.html",
+        FRONTEND / "vite.config.ts",
+        FRONTEND / "package.json",
+    ]
+    src = FRONTEND / "src"
+    if src.is_dir():
+        candidates.extend(src.rglob("*"))
+    return any(path.is_file() and path.stat().st_mtime > built for path in candidates)
+
+
+def ensure_frontend(rebuild: bool) -> bool:
+    """前端产物缺失或比源码旧就构建。返回是否可用。"""
+    if not rebuild and not frontend_is_stale():
+        return True
+    if rebuild:
+        say("按要求重建前端")
+    elif DIST_INDEX.exists():
+        say("前端产物比源码旧，重新构建")
 
     pnpm = shutil.which("pnpm")
     if pnpm is None:
