@@ -37,6 +37,7 @@ cd frontend && BASE_URL=http://localhost:5173 node e2e/quiz-history-verify.mjs
 - Playwright 的 `page.route` 若用 glob `**/api/**`，会连 Vite 的 `/src/api/*.ts` 模块一起拦掉，页面白屏；用 `(url) => url.pathname.startsWith('/api/')` 这种谓词。
 - 本机没有 Chrome，浏览器用例用 Playwright 自带 chromium（`chromium.launch()`，不要 `channel: 'chrome'`）。
 - 服务单例在测试里必须换成测试 `session_factory`（见 `tests/notebook_test_utils.py` 的 `make_client`），否则连全局引擎那条连接绑在别的 event loop 上，报 `Event loop is closed`。
+- **`.gitignore` 只保护路径，保护不了你粘进文档的副本**。2026-11-28 一次「验证报告」把 `Select-String backend\.env` 的输出贴进了 `docs/`，`.env` 明明被 ignore，key 却跟着公开仓库走了四天。现在有提交前扫描（`.githooks/pre-commit` → `backend/scripts/check_secrets.py`）拦这一类；克隆后先跑一次 `git config core.hooksPath .githooks`。
 
 ## 长任务契约（新代码必须满足）
 

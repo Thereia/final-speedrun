@@ -1,0 +1,29 @@
+#!/bin/sh
+# 提交前扫一遍暂存内容，发现疑似真实密钥就拦下。
+#
+# 为什么装在这里：`.gitignore` 只保护文件路径，保护不了「有人把 .env 的内容粘进
+# 一篇 doc」这种情形。2026-11-28 的事故就是这么漏的。
+#
+# 启用方式（一次即可）：
+#     git config core.hooksPath .githooks
+#
+# 想临时跳过：`git commit --no-verify`（别习惯性使用）。
+
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT" || exit 0
+
+# 找一个能跑的 python：优先项目 venv，其次 PATH 上的
+if [ -x "backend/.venv/Scripts/python.exe" ]; then
+    PY="backend/.venv/Scripts/python.exe"
+elif [ -x "backend/.venv/bin/python" ]; then
+    PY="backend/.venv/bin/python"
+elif command -v python >/dev/null 2>&1; then
+    PY=python
+elif command -v python3 >/dev/null 2>&1; then
+    PY=python3
+else
+    echo "check-secrets: 找不到 python，跳过扫描" >&2
+    exit 0
+fi
+
+exec "$PY" "$ROOT/backend/scripts/check_secrets.py"
