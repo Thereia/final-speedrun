@@ -105,7 +105,40 @@ pnpm dev          # http://localhost:5173，/api 代理到 8000
 
 生产构建：`pnpm build` 产物写到 `backend/frontend/dist`（已 gitignore）。后端设 `SERVE_FRONTEND=true` 时由 FastAPI 同源托管。
 
-### 一键起前后端（不用 IDE）
+## 本地一键启动（不装 PostgreSQL / Redis）
+
+给别人用、或者只是想先跑起来看看，用这个。只用 SQLite + 进程内缓存，一个进程、一个端口。
+
+```bash
+python scripts/local.py            # 或双击根目录的 start-local.cmd
+```
+
+第一次运行会自己做完这些：建虚拟环境、装依赖、生成 `backend/.env`、构建前端。
+起来之后浏览器会自动打开 <http://127.0.0.1:8000>。
+
+**模型 key 不用配在文件里。** 启动后点右上角头像 →「模型设置」，填两组：
+
+| 分组 | 填什么 | 缺了会怎样 |
+|---|---|---|
+| 大模型 | 接口地址 / 模型名 / API Key | 问不了问题 |
+| 向量化 | 智谱 API Key | 课件传上去也检索不到 |
+
+两组都是打**不同的服务**，所以分开填；只填一半时界面顶部会一直提示。
+填完存进数据库（`app_settings` 表），下次启动自动生效。
+
+常用参数：
+
+```bash
+python scripts/local.py --port 9000          # 换端口
+python scripts/local.py --no-browser         # 不自动开浏览器
+python scripts/local.py --rebuild-frontend   # 强制重新构建前端
+```
+
+不想用这个脚本也可以完全手搓，见下面「快速开始」。
+
+编辑代码要热更新的话仍用 `start-dev.cmd`（Vite + uvicorn 两个进程）。
+
+### 一键起前后端（开发用，两个进程）
 
 两个服务就是两个普通进程，和 IDE 无关；IDE 只是帮你敲上面的命令。依赖装过一次之后，任选一种：
 

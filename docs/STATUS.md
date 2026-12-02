@@ -13,6 +13,8 @@
 |---|---|
 | 界面 | 单页三栏：左栏笔记本列表 + 产物占位；右栏资料按课件/试卷分组（两组都可勾选启停、不显示切片数）、点角标开原文；左右栏可拖拽调宽并记忆；冷白/墨夜/纸墨单击循环切换；顶栏不再有笔记本下拉；没有独立引导页 |
 | 后端分层 | 三个端口：`VectorStore`（pgvector SQL）、`NotebookRepository`（笔记本 SQL）、`Cache`（偏好缓存，get/set/delete）；service 不再直接写检索/笔记本 SQL |
+| SQL 全部在 `storage/` | 业务层（`services/` `workers/` `parsers/` `preferences/`）**零 SQL 字符串**，由 `tests/test_storage_sql_structure.py` 扫 AST 守着；9 个仓库（`quiz_set` / `quiz_attempt` / `knowledge_point` / `exam` / `file` / `message` / `preference` / `user` / `notebook`）方法首参 `session`、调用方管事务 |
+| SQL 双方言 | 同一份 SQL 文本两种库都能跑：模型三类型可移植（`Uuid` / `JSON` variant / `EmbeddingVector`），引擎按 `DATABASE_URL` scheme 分叉（SQLite 带 PRAGMA），PG 专有构造收进 `storage/dialect.py`，UUID/时间参数在连接级规范化（`storage/sqlite_bind.py`）。`DISTINCT ON`、`GROUPING SETS`、`LATERAL`、`generate_series`、`jsonb @>`、`regexp_replace`、`GREATEST`、`DELETE … USING` 已改写。SQLite canary 4 条（建表 / 空位 / 认领续租回收 / 撞槽）。**尚未完成**：向量语义检索的 Python 余弦实现（`<=>` 仍是 PG 专有），Redis 与用户系统未去 |
 | 数据模型 | **一个笔记本 = 一段对话**：没有 conversations 表；messages / generation_runs 直接挂 notebook_id（CASCADE）；左栏只有会话（=笔记本） |
 | 资料入库 | 课件：PDF/DOCX → 切块（400/120/0 + 句末对齐）→ embedding-3 → pgvector；试卷/作业：PDF 按页、DOCX 整份，**不向量化** |
 | PDF 结构 | 三档来源：结构树（`tree`）→ 书签（`toc`）→ 无（`none`），闸门沿用 S1（标题 <3 条 / 单条 >80 字 / 同名 ≥60% / 覆盖率 <50%）+ PDF 侧「标题去空白后 ≥2 字」。**节只给块贴标签**：边界是页，块仍逐页切、不跨节、不跨页，30 份真实语料 **1845 块逐块零差异**（块数 / content / page_number 全等）。`files.structure_source` 实测 tree 18 条 / toc 1 条 / none 11 条；PDF 的 `chunker_version` 写 3（DOCX/MD/TXT 仍是 2），老 PDF 不回填，读侧 `section_idx IS NULL` 退回按页 |
@@ -30,7 +32,7 @@
 | 事件 | SSE 每帧 `seq`，`done` 带 `last_seq`；新增 `tool_call` / `tool_result`；前端校验完整性 |
 | 长任务兜底（R 线） | R1（外部调用出事务 + `UpstreamError` 503 / `DeadlineExceeded` 504）、R1.5（策略下沉进客户端：`deadline_at` 必填 + AST 白名单挡绕过，`backend/tests/test_client_structure.py` S1–S6）、R2（租约 + 收敛，`kill -9` 后 67 秒自动恢复）、R3（`quizzes.slot` 唯一约束 + 计数改推导，迁移 020 已落地）、R4（优雅关停：取消时按产物行数写终态、`asyncio.shield` 挡第二次取消、`shutdown()` 等 10 秒为上限、`scripts/dev.ps1` 给 15 秒进程级宽限期）均已合并 |
 | 学习模式 | A 深度理解 / B 考试专注 / C 日常解释；**目前只改变回答结构**，检索与工具相同 |
-| 偏好 | 每 6 个用户回合后台复盘一次；整份 Markdown 存 `preference_docs`（乐观锁 + 游标同事务）；每轮冻结注入 system；无 API/UI，纠错只靠对话；每本复盘游标在 `preference_review_state` |
+| 偏好 | 每 6 个用户回合后台复盘一次；整份 Markdown 存 `preference_docs`（乐观锁 + 游标同事务）；每轮冻结注入 system；无 API/UI，纠错只靠对话；每本复盘游标在 `preference_review_state`。**只记用户显式说过的长期偏好**（照 Hermes 口径，禁止从话题/语气/一次性请求推断），带原话引用；跨会话四组盲评对照见下「数字」 |
 | 题目集 | **产物只有一个实体：试题集（`quiz_sets`）**。题库合并成一张 `quizzes`（`set_id` 必填，带可空 `source_chunk_ids` / `source_pages`）；做题走 `POST /api/notebooks/{id}/quizzes/{qid}/submit?quiz_type=`，提交后才回标准答案；`attempt_number` 后端自增；`GET /api/user/quiz-history` 全局统计（正确率按**每题最后一次尝试**，`?user_id=` 被忽略防越权） |
 | 试题集状态机 | `pending → running → completed / partial / failed`。`running` 带 60s 租约：心跳 15s 由**独立全局循环**续（与 LLM 调用解耦，单步卡多久都不会被误判），收敛 30s 一轮，把租约过期的卡先**收尾**（题已够数 → completed）再**回收**（→ pending 带 30/60/90s 退避；第 3 次回收判 `interrupted`）；`failed / partial / interrupted` 都能被用户重试，用户点「补全」会把回收计数归零。**三态判定按产物行数**：`COUNT(quizzes)==requested`→completed、`0<x<requested`→partial、`0`→failed（`generated_count` 只是缓存，终态那一次刷成真值）。`status` 只有四条带守卫的写入 SQL（`transition` / `claim` / `reclaim_expired` / `finish_satisfied`），持有者的每一次计数/终态写都带租约令牌 |
 | 试题集幂等 | 每道题占一个**逻辑位置** `quizzes.slot`（`0 … requested_count-1`）+ `UNIQUE(set_id, slot)`。「还缺几道」= 空位的补集（`free_slots`），不由任何计数列算，所以重试、补缺额、连点、杀进程都收敛到同一终态且不会多出题（行数上界 `<= requested_count`）。产物行写入带租约条件：**撞槽**返回 `None`（这一位算完成）、**丢租约**抛 `LeaseLost` 立刻停手。`failed_count` 只数「这一次跑失败了几道」，认领时归零 |
@@ -60,7 +62,7 @@
 - 共享库：**030 已执行（2026-11-28）**，`quizzes.quiz_type` 现在 `varchar(20) NOT NULL`、无默认值。回填 24 行（15 `single_choice` / 9 `fill_blank`，与「有没有 options」逐行一致），第二次跑 `backfilled=0`。**同一份数据按 `slot % len(quiz_types)` 回填会写错 12 行**（`docs/archive/reports/q4-red-evidence.md` §迁移）。任何直接 `INSERT INTO quizzes` 的代码都必须显式写这一列，否则撞 NOT NULL。回退方法：`ALTER TABLE quizzes ALTER COLUMN quiz_type DROP NOT NULL`（再 `DROP COLUMN`）；否则旧代码（不含这一列的 INSERT）插不进题
 - 共享库：**031 已执行（2026-11-28）**，`messages.file_ids` 现在在（`jsonb`，可空，老行全 `NULL`，**不回填**）；`user_quiz_history.judge_confidence` 已删（删前 36 行、该列非空 0 行）。第二次跑报告 `column_added=false` / `judge_confidence_dropped=false`。回退方法：`ALTER TABLE messages DROP COLUMN file_ids` + `ALTER TABLE user_quiz_history ADD COLUMN judge_confidence smallint`（老代码不认这两个变化，回退不影响运行）
 - 共享库：**032 已执行（2026-11-28）**，`user_quiz_history.judge_verdict` 现在在（`varchar(16)`，可空，**`NULL` = 这一行还没判出结论**，不给默认值）。回填 37 行（20 `correct` / 17 `incorrect`，只从 `is_correct` 推；`is_correct IS NULL` 的行留 `NULL`），第二次跑 `backfilled=0`。**代价写在这里**：这一列上线之前判成 `partial` 的老行，回填后是 `incorrect`——它们会显示参考答案。回退方法：`ALTER TABLE user_quiz_history DROP COLUMN judge_verdict`（老代码不认它）
-- 前端：47 文件 / **436 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
+- 前端：48 文件 / **445 条**；`vue-tsc --noEmit` 干净；`pnpm build` 通过
 - 浏览器用例：
   - `frontend/e2e/quiz-history-verify.mjs` 13 项（做题历史页）
   - `frontend/e2e/quiz-sets-verify.mjs` 29 项（试题集，契约 mock 验全部卡片分支 + 刷新后仍是已答）
@@ -74,6 +76,7 @@
   - UI「点生成 × 1 道 easy」：**8.5s** 灰卡 → 完成卡 → 进详情页答题 → 统计变「已做 1 / 0.0%」
   - API `easy × 2`：12.1s 完成 2/2；先错后对 → `attempt_number` 1→2、`accuracy=1.0`
 - 偏好 A/B：见 `experiment-report-preference-ab.md`（GLM-4 评分，3.0 → 9.33；口径是手写对照组，不是端到端系统效果）
+- 偏好四组对照（真链路，2026-11-30，两轮）：见 `archive/reports/preference-persona-eval.txt` 与 `preference-persona-eval-r2.txt`。第二轮 6 人设（2 方向 × 3 人）× 3 问题 × 4 组 = 72 份回答、18 个配对格，30 分制评分：合计 当场 25.22 / 归来 23.00 / 空白 12.72 / 错配 11.22；格子内配对差值 归来−空白 **+10.28**（16/18 正）、归来−错配 **+11.78**（17/18 正），相对提升 **+80.8%**。**适用边界**：复盘只记用户显式说过的长期偏好，隐式请求（"先别甩公式"）不会落库；两条互斥偏好会被原样记下（乙2 的 2 个负差值由此而来）
 - Phase 0 审计复跑：**6/6 通过**，基线 3/6；「材料明写却答没有」0 次（基线 3 次）
 - 首字：**2.9–7.7s**（基线 28.8–40.9s）
 
@@ -88,7 +91,7 @@
 - **问答范围的边界**（2026-11-28，迁移 031 后只剩一条）：① ~~重新生成的范围跨刷新会丢~~ **已修**——范围落在 `messages.file_ids`，刷新后历史接口带回来，重生成用库里那份（见上表「检索范围落库」）；② 选择器只列课件，所以「部分选」时试卷名单也会一起收窄（`list_exam_files` 跟着 `file_ids` 走），这是设计如此：用户说「只在这些资料里问」，就别把别的卷子塞进 prompt
 - 讲解视频（产物区视频条目仍是占位）；Docker/CI；评测固化（P50/P90、失败率）
 - 自适应难度（C²）：按套统计已可用（`stats` 里有 accuracy），选题策略未写
-- 本地化形态（SQLite/去 Redis）；多租户
+- ~~本地化形态（SQLite/去 Redis）~~ **已完成（2026-12-02）**；多租户仍未做（见 ROADMAP「本地化链路」一行）
 
 ## 文档地图
 
@@ -99,13 +102,13 @@
 | `../CONTEXT.md` | 术语表（资料、证据、产物、偏好、笔记本） |
 | `ROADMAP.md` | 唯一待办台账与当前路线 |
 | `prototype/` | 界面静态原型（假数据，不参与构建与测试） |
-| `简历故事.md` | 项目故事、对比数字与面试口径 |
+| `简历故事.md` | 项目故事、证据成色与面试口径（2026-11-29 重写） |
 
 ## 当前路线（2026-11-25 重估完成）
 
 按 `ROADMAP.md` 一、2026-11-25 重新评估结论，共 8–9 天：
 
-1. **A. 整理现有故事**（1.5 天）：文档/可讲形态，把首字快 92%、6/6 的证据固化；
+1. **A. 整理现有故事**（1.5 天）：文档/可讲形态，把首字 29–41s → 3–8s、6/6 的证据固化；
 2. **C. 偏好学习验证**（2 天）：A/B 实验 + 可复现数字；
 3. **C². 自适应难度**（1.5 天）：出题系统感知学习水平；
 4. **B. 题目集功能**（3–4 天）：完整产物管线。
