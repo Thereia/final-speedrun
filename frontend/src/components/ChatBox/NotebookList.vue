@@ -97,7 +97,13 @@ function timeOf(notebook: NotebookSummary): string {
 }
 
 function isRow(notebook: NotebookSummary, mode: RowMode): boolean {
-  return rowMode.value?.id === notebook.notebook_id && rowMode.value.mode === mode
+  // 显式判 null 而不是 `?.id === notebook_id`：两边都可能是 undefined，
+  // `undefined === undefined` 为真，接着读 rowMode.value.mode 就是空指针（整页白屏）。
+  return (
+    rowMode.value !== null &&
+    rowMode.value.id === notebook.notebook_id &&
+    rowMode.value.mode === mode
+  )
 }
 
 function closeRow(): void {
