@@ -748,7 +748,7 @@ class QuizSetRepository:
                            AND q.status = 'running'
                            AND COALESCE(q.lease_expires_at, {dialect.never()}) < {dialect.sql_now()}
                            AND s.n >= q.requested_count
-                        RETURNING id, n
+                        RETURNING id, generated_count
                         """
                     )
                 )

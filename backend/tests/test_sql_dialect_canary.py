@@ -201,3 +201,39 @@ async def test_insert_slot_conflict_is_not_an_error(sqlite_session):
     # SQLite 的布尔表达式回来是 0/1，服务层按真值用，这里也按真值断言
     assert bool(state["slot_taken"]) is True
     assert bool(state["lease_alive"]) is True
+
+
+@pytest.mark.asyncio
+async def test_finish_satisfied_returns_the_finished_set(sqlite_session):
+    """收尾那条 ``UPDATE … FROM`` 在 SQLite 上跑得通。
+
+    这条 SQL 的 ``RETURNING`` 一度写了子查询的列 ``s.n``：PostgreSQL 允许，
+    SQLite 报 ``no such column: n``。所以改成返回被更新的 ``generated_count``
+    （SET 里刚写成 ``s.n``，值相同）。这条用例是那次回归的护栏。
+    """
+    session = sqlite_session
+    quiz_set = await _seed_set(session, requested=1, status=RUNNING)
+
+    # 租约过期 + 题已够数
+    await session.execute(
+        update(QuizSet)
+        .where(QuizSet.id == quiz_set.id)
+        .values(lease_expires_at=None, generated_count=0)
+    )
+    session.add(
+        Quiz(
+            id=uuid.uuid4(),
+            set_id=quiz_set.id,
+            slot=0,
+            question="q",
+            correct_answer="a",
+            quiz_type="single_choice",
+        )
+    )
+    await session.commit()
+
+    repo = QuizSetRepository()
+    finished = await repo.finish_satisfied(session)
+
+    assert [str(row["id"]) for row in finished] == [str(quiz_set.id)]
+    assert int(finished[0]["generated_count"]) == 1
