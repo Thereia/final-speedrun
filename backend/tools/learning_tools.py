@@ -5,7 +5,23 @@ import time
 from langchain_core.tools import tool
 from config import get_chat_client
 
-_llm = get_chat_client()
+
+class _LazyClient:
+    """模块级占位：真正取客户端推迟到调用时。
+
+    不能写成 `_llm = get_chat_client()`：那是**导入时**绑定，界面上改了模型配置、
+    `get_chat_client` 的 lru_cache 被清掉重建之后，这里还捏着旧的那一个。
+
+    保留模块级名字 `_llm` 是为了既有测试可以直接把它替换成假客户端——它们 patch
+    的就是这个名字。`__getattr__` 委托过去，两边都成立。
+    """
+
+    def __getattr__(self, name: str):
+        return getattr(get_chat_client(), name)
+
+
+_llm = _LazyClient()
+
 
 # 一次加工工具的模型调用预算（秒）。外层 `asyncio.wait_for` 是 60s
 # （agent/nodes.py 的 TOOL_TIMEOUT_S）；取 50 是为了让客户端先到点：

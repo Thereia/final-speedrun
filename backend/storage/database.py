@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+from pathlib import Path
 
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
@@ -31,6 +32,27 @@ if IS_SQLITE:
 else:
     _engine_kwargs["pool_size"] = settings.database_pool_size
     _engine_kwargs["max_overflow"] = settings.database_max_overflow
+
+def _ensure_sqlite_dir(url: str) -> None:
+    """SQLite 的父目录要先存在，否则 aiosqlite 报 unable to open database file。
+
+    本地形态第一次启动时这个目录还不存在（仓库里不放数据文件），所以建库前先建目录。
+    内存库（`sqlite+aiosqlite://` 后面没路径）跳过。
+    """
+    prefix = "sqlite+aiosqlite:///"
+    if not url.startswith(prefix):
+        return
+    raw = url[len(prefix):]
+    if not raw or raw.startswith(":memory:") or raw.startswith("file:"):
+        return
+    path = Path(raw)
+    if path.parent and not path.parent.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        logger.info("sqlite_dir_created", path=str(path.parent))
+
+
+if IS_SQLITE:
+    _ensure_sqlite_dir(settings.database_url)
 
 engine = create_async_engine(settings.database_url, **_engine_kwargs)
 

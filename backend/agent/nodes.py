@@ -33,7 +33,22 @@ import structlog
 
 logger = structlog.get_logger()
 
-_llm = get_chat_client()
+
+class _LazyClient:
+    """模块级占位：真正取客户端推迟到调用时。
+
+    不能写成 `_llm = get_chat_client()`：那是**导入时**装配，而「用户还没填 key」
+    正是第一次启动的正常状态——`ChatClient` 构造时 OpenAI SDK 会因为缺凭据直接抛，
+    整个应用连启动都做不到。改成懒取之后，没填 key 也能起服务、能进界面填。
+
+    保留模块级名字 `_llm` 是为了既有测试仍能把它替换成假客户端（它们 patch 这个名字）。
+    """
+
+    def __getattr__(self, name: str):
+        return getattr(get_chat_client(), name)
+
+
+_llm = _LazyClient()
 _ingestion = FileIngestionService()
 
 # 单次流式调用的预算（秒）。整轮总闸仍是 chat_total_timeout_s（240s）。

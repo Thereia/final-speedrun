@@ -1143,3 +1143,23 @@ class NotebookKnowledgeExtraction(Base):
         # 读侧总按「这份文件在这本笔记本里的状态」取；删文件时的级联也走它
         Index("ix_notebook_knowledge_extractions_file", "file_id"),
     )
+
+
+class AppSetting(Base):
+    """运行时可改的配置（界面上填的模型地址 / key），优先级高于 .env。
+
+    为什么是一张表而不是写回 .env：`.env` 是仓库外的本地文件，改它等于让程序
+    去编辑一个它不该管的东西；而且容器里 `/app/.env` 可能只读。表跟着数据走，
+    SQLite 与 PostgreSQL 都是同一条路径。
+
+    **存的是明文。** 本地单人使用接受这一点；代价写在 `docs/STATUS.md`，要搬到
+    别人机器上时先给库文件加密。接口层永远不回显值，只回「配了没有 + 末四位」。
+    """
+
+    __tablename__ = "app_settings"
+
+    # 配置名（`chat_api_key` / `zhipu_api_key` / …）。**不是**任意键值存储：
+    # 允许写哪些名字由 `services/settings_service.py` 的白名单决定。
+    key = Column(String(64), primary_key=True)
+    value = Column(Text, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, nullable=False)

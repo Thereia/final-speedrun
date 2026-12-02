@@ -98,6 +98,51 @@ def get_settings() -> Settings:
     return Settings()
 
 
+# ---------------------------------------------------------------------------
+# 界面上填的模型配置（运行时覆盖层）
+#
+# 优先级：这里（数据库里的 app_settings）> .env > 代码里的默认值。
+#
+# 为什么是一层内存字典而不是每次去查库：`get_chat_client` / `get_zhipu_client`
+# 这些是同步函数，调用点散在同步路径上（工具函数、embedding 的线程池）。启动时
+# 从库里读一次放进内存，保存时再写一次，就把「异步读库」和「同步取配置」解开了。
+#
+# 键名只认这几个，别的写不进来（白名单在 services/settings_service.py）。
+# ---------------------------------------------------------------------------
+MODEL_OVERRIDE_KEYS = (
+    "chat_base_url",
+    "chat_api_key",
+    "chat_model",
+    "chat_vision_model",
+    "zhipu_api_key",
+)
+
+_overrides: dict[str, str] = {}
+
+
+def model_overrides() -> dict[str, str]:
+    """当前生效的覆盖值（只读副本）。"""
+    return dict(_overrides)
+
+
+def set_model_overrides(values: dict[str, str]) -> None:
+    """替换覆盖层并清掉所有缓存，让下一次调用按新值装配客户端。
+
+    必须清缓存：`get_chat_client` 是 `lru_cache` 单例，不清的话界面上填完
+    「看起来保存成功、实际还在用旧的」——与网页搜索设置「改了没保存」是同一类坑。
+    """
+    global _overrides
+    _overrides = {k: v for k, v in values.items() if k in MODEL_OVERRIDE_KEYS and v}
+    for cached in (get_chat_client, get_vision_client):
+        cache_clear = getattr(cached, "cache_clear", None)
+        if cache_clear is not None:
+            cache_clear()
+
+
+def _effective(name: str, fallback: str) -> str:
+    return _overrides.get(name) or fallback
+
+
 def is_local_mode() -> bool:
     """本地化形态：库是 SQLite，缓存走进程内。
 
@@ -141,17 +186,18 @@ def create_chat_client(
             api_key=api_key or s.zhipu_api_key,
             model=model or ZHIPU_DEFAULT_CHAT_MODEL,
         )
-    if s.chat_api_key:
+    api_key = _effective("chat_api_key", s.chat_api_key)
+    if api_key:
         return ChatClient(
-            base_url=s.chat_base_url,
-            api_key=s.chat_api_key,
-            model=s.chat_model,
+            base_url=_effective("chat_base_url", s.chat_base_url),
+            api_key=api_key,
+            model=_effective("chat_model", s.chat_model),
             session_header=s.chat_session_header or None,
             default_headers=s.chat_headers or None,
         )
     return ChatClient(
         base_url=ZHIPU_OPENAI_BASE_URL,
-        api_key=s.zhipu_api_key,
+        api_key=_effective("zhipu_api_key", s.zhipu_api_key),
         model=ZHIPU_DEFAULT_CHAT_MODEL,
     )
 
@@ -183,20 +229,22 @@ def get_vision_client() -> "ChatClient | None":
     from llm.chat import ChatClient
 
     s = get_settings()
-    if not s.chat_vision_model:
+    vision_model = _effective("chat_vision_model", s.chat_vision_model)
+    api_key = _effective("chat_api_key", s.chat_api_key)
+    if not vision_model:
         return None
-    if s.chat_api_key:
+    if api_key:
         return ChatClient(
-            base_url=s.chat_base_url,
-            api_key=s.chat_api_key,
-            model=s.chat_vision_model,
+            base_url=_effective("chat_base_url", s.chat_base_url),
+            api_key=api_key,
+            model=vision_model,
             session_header=s.chat_session_header or None,
             default_headers=s.chat_headers or None,
         )
     return ChatClient(
         base_url=ZHIPU_OPENAI_BASE_URL,
-        api_key=s.zhipu_api_key,
-        model=s.chat_vision_model,
+        api_key=_effective("zhipu_api_key", s.zhipu_api_key),
+        model=vision_model,
     )
 
 
@@ -216,6 +264,6 @@ def create_zhipu_client(timeout: httpx.Timeout | None = None) -> ZhipuAI:
             会长期占住一个线程（见 parsers/embedding.py 的 EMBED_TIMEOUT）。
     """
     return ZhipuAI(
-        api_key=get_settings().zhipu_api_key,
+        api_key=_effective("zhipu_api_key", get_settings().zhipu_api_key),
         http_client=httpx.Client(trust_env=False, timeout=timeout or ZHIPU_TIMEOUT),
     )

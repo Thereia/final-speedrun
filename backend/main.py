@@ -12,6 +12,7 @@ from api.notebooks import router as notebooks_router
 from api.files import router as notebook_files_router
 from api.quizzes import router as quizzes_router
 from api.runtime import router as runtime_router
+from api.settings import router as settings_router
 from auth.gate import AUTH_ENABLED
 from api.quiz_sets import router as quiz_sets_router
 from middleware.error_handler import setup_exception_handlers
@@ -37,6 +38,13 @@ async def lifespan(app: FastAPI):
     logger.info("application_startup")
     await init_db()
     await init_redis()
+    # 界面填过的模型配置在库里，启动时装进内存覆盖层（.env 之上）
+    try:
+        from services.settings_service import load_overrides
+
+        await load_overrides()
+    except Exception as exc:  # 读不到就当没填过，别拖垮启动
+        logger.warning("model_settings_unavailable", error=str(exc))
     # 清理上次上传失败留下的孤儿文件（解析器在失败路径上不释放句柄，删不掉）
     try:
         from services.file_service import sweep_orphan_files
@@ -124,6 +132,7 @@ auth_enabled = AUTH_ENABLED
 if auth_enabled:
     app.include_router(auth_router, prefix="/api")
 app.include_router(runtime_router, prefix="/api")
+app.include_router(settings_router, prefix="/api")
 app.include_router(chat_router, prefix="/api")
 # 笔记本模型（对话也挂在笔记本下：/api/notebooks/{id}/chat[/stream]）
 app.include_router(notebooks_router, prefix="/api")

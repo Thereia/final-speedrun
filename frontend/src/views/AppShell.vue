@@ -7,10 +7,12 @@ import ArtifactRail from '../components/ArtifactRail/index.vue'
 import FilePanel from '../components/FilePanel/index.vue'
 import SourceViewer from '../components/SourceViewer/index.vue'
 import AccountDialog from '../components/ui/AccountDialog.vue'
+import ModelSettingsDialog from '../components/ui/ModelSettingsDialog.vue'
 import { useAuthStore } from '../stores/auth'
 import { useNotebooksStore } from '../stores/notebooks'
 import { usePreviewStore } from '../stores/preview'
 import { themeLabel, useThemeStore } from '../stores/theme'
+import { getModelSettings } from '../api/settings'
 
 /** 一个都没有时自动建的本；「新建笔记本」新建空本用另一个名字 */
 const DEFAULT_NOTEBOOK_TITLE = '我的笔记本'
@@ -40,6 +42,9 @@ const activeNotebookId = computed<string | null>(() => notebooksStore.currentNot
 const sideCollapsed = ref(false)
 const accountMenuOpen = ref(false)
 const isAccountOpen = ref(false)
+const isModelSettingsOpen = ref(false)
+/** 两条链路是否都配齐；没配齐就在顶栏提示一次，别等用户提问才报错 */
+const modelSettingsReady = ref(true)
 const router = useRouter()
 const railWidth = ref(
   readStoredWidth(RAIL_WIDTH_KEY, DEFAULT_RAIL_WIDTH, RAIL_MIN_WIDTH, RAIL_MAX_WIDTH),
@@ -108,6 +113,27 @@ function openAccount(): void {
  * 做题历史是独立的全局页（不属于某个笔记本），
  * 从账户菜单进：它统计的是「这个人」做过什么，不是「这一本」。
  */
+function openModelSettings(): void {
+  accountMenuOpen.value = false
+  isModelSettingsOpen.value = true
+}
+
+/** 关掉设置面板后重读一次状态：用户可能刚把 key 补上，提示条要跟着消失。 */
+function closeModelSettings(): void {
+  isModelSettingsOpen.value = false
+  void refreshModelSettings()
+}
+
+/** 读一次「模型配了没有」。失败按「已就绪」处理，不让一个提示条挡住整个界面。 */
+async function refreshModelSettings(): Promise<void> {
+  try {
+    const view = await getModelSettings()
+    modelSettingsReady.value = view.ready
+  } catch {
+    modelSettingsReady.value = true
+  }
+}
+
 function openQuizHistory(): void {
   accountMenuOpen.value = false
   // 单测里挂 AppShell 时不装路由，router 可能是 undefined；导航是增强不是必需
@@ -225,6 +251,7 @@ function stepWidth(which: 'rail' | 'side', pixels: number): void {
 onUnmounted(endResize)
 
 onMounted(async () => {
+  void refreshModelSettings()
   await notebooksStore.fetchNotebooks()
   const known = notebooksStore.notebooks.map((notebook) => notebook.notebook_id)
   // 刷新后回到同一本；本地记的那本已被删（或不是我的）就清掉指针
@@ -266,6 +293,12 @@ watch(
 
 <template>
   <div class="shell">
+    <div v-if="!modelSettingsReady" class="shell__setup" role="status">
+      <span>还没填模型 key，问答和课件检索都用不了。</span>
+      <button type="button" class="shell__setup-action" @click="openModelSettings">
+        现在去填
+      </button>
+    </div>
     <header class="shell__top">
       <div class="shell__brand">
         <b>Final Speedrun</b>
@@ -305,6 +338,7 @@ watch(
           <template v-if="accountMenuOpen">
             <div class="menu-backdrop" @click="accountMenuOpen = false" />
             <div class="account__menu">
+              <button type="button" class="account__item" @click="openModelSettings">模型设置</button>
               <button type="button" class="account__item" @click="openAccount">账号设置</button>
               <button type="button" class="account__item" @click="openQuizHistory">做题历史</button>
               <button type="button" class="account__item account__item--danger" @click="logout">
@@ -390,6 +424,7 @@ watch(
   </div>
 
   <AccountDialog :open="isAccountOpen" @close="isAccountOpen = false" />
+  <ModelSettingsDialog :open="isModelSettingsOpen" @close="closeModelSettings" />
 </template>
 
 <style scoped>
@@ -443,6 +478,26 @@ watch(
 
 .account {
   position: relative;
+}
+
+.shell__setup {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 16px;
+  border-bottom: 1px solid var(--color-border);
+  background-color: var(--color-accent-soft);
+  color: var(--color-text);
+  font-size: 12.5px;
+}
+
+.shell__setup-action {
+  padding: 3px 10px;
+  border: 1px solid var(--color-accent);
+  border-radius: var(--radius-sm);
+  background-color: var(--color-surface);
+  color: var(--color-link);
+  font-size: 12px;
 }
 
 .account__trigger {
