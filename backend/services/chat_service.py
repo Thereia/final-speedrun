@@ -61,6 +61,7 @@ SQL 一律住在 storage/message_repository.py：本模块的 ChatRepository 只
 tests/test_storage_sql_structure.py 守着，不用谁记得。
 """
 
+import json
 import uuid
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -154,6 +155,24 @@ class ChatResult:
 # --------------------------------------------------------------------------
 
 
+def _as_json_value(value):
+    """把 JSON 列解成 Python 对象。
+
+    走原始 SQL 读回来的是**字符串**：SQLite 没有 jsonb 类型（`CAST(? AS json)`
+    等于原样存文本），asyncpg 的 jsonb 也默认回 str。类型转换器只在 ORM 查询里
+    生效，`text()` 一律绕过。
+
+    不在这里解，`_heal_sources` 就会去 `"..."` 的每个字符上取 `.get`，
+    在本地模式下表现为「只要聊过一轮带 sources 的问答，再打开这个笔记本就 500」。
+    """
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
 def _heal_sources(
     sources: list[dict] | None,
     by_name: dict[str, str],
@@ -241,7 +260,9 @@ class ChatRepository:
 
         healed = []
         for row in rows:
-            sources, fixed = _heal_sources(row["sources"], by_name, valid_ids)
+            sources, fixed = _heal_sources(
+                _as_json_value(row["sources"]), by_name, valid_ids
+            )
             if fixed:
                 logger.info("sources_healed", notebook_id=str(notebook_id), fixed=fixed)
             healed.append({**row, "sources": sources})
@@ -252,9 +273,9 @@ class ChatRepository:
             {
                 "role": row["role"],
                 "content": row["content"],
-                "sources": row["sources"],
-                "stages": row["stages"],
-                "selected_tools": row["selected_tools"],
+                "sources": _as_json_value(row["sources"]),
+                "stages": _as_json_value(row["stages"]),
+                "selected_tools": _as_json_value(row["selected_tools"]),
                 # 「全部」在库里只有 NULL 一种写法；空数组若混进来，读侧一并折成
                 # NULL，免得下游要判两遍（`[]` 被误读成「什么都不查」最坏）
                 "file_ids": row["file_ids"] or None,
