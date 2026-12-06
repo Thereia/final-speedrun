@@ -366,6 +366,11 @@ class ExamSplitService:
         self._session = session_factory
         # SQL 在 storage/exam_repository.py；这里只做预算、逐页编排、状态机与日志。
         self._repo = ExamRepository()
+        # 写 files.exam_layout 走 files 模块的服务：那张表的写入口不在 exam 这边。
+        # 放在构造里 import 而不是模块顶部，避免 files ↔ exam 的顶部成环。
+        from modules.files.service import FileService
+
+        self._files = FileService(session_factory=session_factory)
         # 可注入：测试把「渲图」换成读一份 fixture PNG，于是整条链（调用/解析/合并/
         # 落库）都是真的，只有模型和像素来源是替身
         self._renderer = renderer or PdfPageRenderer()
@@ -735,7 +740,7 @@ class ExamSplitService:
         await self._repo.lock(session, file_id)
         await self._repo.replace_questions(session, file_id, rows)
         await self._repo.forget_classifications(session, file_id)
-        await self._repo.set_layout(session, file_id, layout)
+        await self._files.set_exam_layout(session, file_id, layout)
 
     # ------------------------------------------------------------------
     # 读
@@ -760,7 +765,7 @@ class ExamSplitService:
 
     async def _write_layout(self, file_id: uuid.UUID, layout: str) -> None:
         async with self._session() as session:
-            await self._repo.set_layout(session, file_id, layout)
+            await self._files.set_exam_layout(session, file_id, layout)
             await session.commit()
 
 

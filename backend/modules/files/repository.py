@@ -40,6 +40,16 @@ class FileRepository:
     引用归零才级联、页图行先删再写，这三条是那些用例的正确性依据。
     """
 
+    async def set_exam_layout(self, session, file_id, layout) -> None:
+        """写 `files.exam_layout`：这一列属于 files 表，写入口只能在这里。
+
+        试卷切题（exam 模块）只决定值，落库仍由表的拥有方执行。
+        """
+        await session.execute(
+            text("UPDATE files SET exam_layout = :layout WHERE id = :file_id"),
+            {"layout": layout, "file_id": file_id},
+        )
+
     # ------------------------------------------------------------------
     # 读
     # ------------------------------------------------------------------

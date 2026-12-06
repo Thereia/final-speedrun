@@ -76,13 +76,6 @@ class ExamRepository:
         ).all()
         return {str(row[0]): row[1] for row in rows}
 
-    async def set_layout(self, session, file_id: uuid.UUID, layout: str) -> None:
-        """写 `files.exam_layout`。"""
-        await session.execute(
-            text("UPDATE files SET exam_layout = :layout WHERE id = :file_id"),
-            {"layout": layout, "file_id": file_id},
-        )
-
     # ------------------------------------------------------------------
     # 逐页结果（exam_page_extractions）
     # ------------------------------------------------------------------

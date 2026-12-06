@@ -79,6 +79,10 @@ class FileService:
     # 上传
     # ------------------------------------------------------------------
 
+    async def set_exam_layout(self, session, file_id, layout) -> None:
+        """记录这份卷的版式判定（`files.exam_layout`）。写入口在本模块。"""
+        await self.repository.set_exam_layout(session, file_id, layout)
+
     async def quiz_source_file_ids(self, session, **kwargs):
         """出题侧要的「这些文件里可出题的那几份」。表的读写只在 files 模块内。"""
         return await self.repository.quiz_source_file_ids(session, **kwargs)
