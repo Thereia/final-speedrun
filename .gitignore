@@ -41,3 +41,17 @@ Thumbs.db
 
 # Windows 保留设备名（误用重定向时会生成）
 CON
+
+# 历史施工单 / 设计原型 / 调研 / 个人求职材料：本机保留，不入库
+docs/archive/
+docs/prototype/
+docs/probe/
+docs/research/
+docs/PRODUCT.md
+docs/audit-agent-fallbacks.md
+docs/experiment-report-preference-ab.md
+docs/quiz-gen-from-materials.md
+docs/quiz-set-design.md
+docs/interface-chunks-to-quiz.md
+docs/简历故事.md
+docs/简历素材包.md
