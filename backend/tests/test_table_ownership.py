@@ -1,13 +1,15 @@
-"""表归属：一张表的写入口应当只有一个模块。
+"""表归属：**写入口**只能有一个模块。
 
-模块边界靠两件事成立：**依赖方向**（只能依赖对方的 service，已由
-`test_module_boundaries.py` 守住）和**数据归属**（每张表只有一个模块的仓库层碰它）。
+模块边界要成立，得有两件东西：
 
-后者现在还没做到：13 张表被多个模块的仓库层同时读写。这里先把它**冻住**——
-已有的一对多登记在台账里，**新出现的多归属当场红**。这样改一处少一处，
-不会一边收口一边又长出新的跨模块写。
+1. 依赖方向：跨模块只能依赖对方的 service —— `test_module_boundaries.py` 守住。
+2. 数据归属：一张表的**写**只能来自拥有它的模块 —— 这个文件守住。
 
-归属地图与收口顺序见 `docs/archive/spec-table-ownership.md`。
+为什么只卡写、不卡读：读多表是常态（列表页的一列可能来自三张表），硬拆成多次
+service 调用只会换来 N+1 和支离破碎的事务边界。写入不同——两个模块都能改同一张表，
+就等于这条数据没有主人，改列要同时改两个模块。
+
+台账只许减：新出现一处跨模块写当场红，收口一处就把台账改小。
 """
 
 from __future__ import annotations
@@ -21,68 +23,77 @@ from storage.models import Base
 BACKEND = Path(__file__).resolve().parents[1]
 MODULES = BACKEND / "modules"
 
-TABLE_REF = re.compile(r"\b(?:FROM|INTO|JOIN|UPDATE|DELETE\s+FROM)\s+([a-z_][a-z0-9_]*)\b", re.I)
+WRITE = re.compile(r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+([a-z_][a-z0-9_]*)\b", re.I)
 REAL_TABLES = {table.name for table in Base.metadata.tables.values()}
 
-# 表名 → 当前共有它的模块。只许变短（收口到单模块后删掉这一行）。
-MULTI_OWNED: dict[str, set[str]] = {
-    "chunks": {"files", "notebook"},
-    "exam_classifications": {"exam", "notebook"},
-    "exam_questions": {"exam", "notebook"},
-    "files": {"chat", "exam", "files", "notebook"},
-    "knowledge_point_evidence": {"exam", "files"},
-    "messages": {"chat", "notebook"},
-    "notebook_files": {"chat", "exam", "files", "notebook"},
-    "notebooks": {"chat", "files", "notebook"},
-    "notebook_knowledge_points": {"exam", "files"},
-    "quiz_set_knowledge_points": {"files", "quiz"},
-    "quiz_sets": {"files", "quiz"},
-    "quizzes": {"files", "quiz"},
-    "user_quiz_history": {"files", "quiz"},
+# 表 → 拥有它的模块。读写都以此为归属依据。
+OWNER: dict[str, str] = {
+    "files": "files",
+    "chunks": "files",
+    "page_images": "files",
+    "notebook_knowledge_points": "files",
+    "knowledge_point_evidence": "files",
+    "notebook_knowledge_extractions": "files",
+    "notebooks": "notebook",
+    "notebook_files": "files",
+    "quiz_sets": "quiz",
+    "quizzes": "quiz",
+    "quiz_set_knowledge_points": "quiz",
+    "user_quiz_history": "quiz",
+    "exam_questions": "exam",
+    "exam_classifications": "exam",
+    "exam_page_extractions": "exam",
+    "messages": "chat",
+    "generation_runs": "chat",
+    "users": "auth",
+    "app_settings": "settings",
+}
+
+# 还没收口的跨模块写：(写方模块, 表) → 允许次数。只许减。
+CROSS_WRITE_ALLOWED: dict[tuple[str, str], int] = {
+    ("chat", "notebooks"): 1,  # touch_last_message_at，待挪到 chat 的 service 层
+    ("exam", "knowledge_point_evidence"): 2,  # 试卷分类写课件证据，待走 FilePointsService
 }
 
 
-def _sql_table_refs(path: Path) -> set[str]:
-    """一个仓库文件里，SQL 字符串提到过哪些真实表名。"""
-    found: set[str] = set()
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            for table in TABLE_REF.findall(node.value):
-                if table.lower() in REAL_TABLES:
-                    found.add(table.lower())
+def _writes() -> dict[tuple[str, str], list[str]]:
+    found: dict[tuple[str, str], list[str]] = {}
+    for repo in list(MODULES.glob("*/repository.py")) + list(MODULES.glob("*/*_repository.py")):
+        module = repo.relative_to(MODULES).parts[0]
+        for node in ast.walk(ast.parse(repo.read_text(encoding="utf-8"))):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                continue
+            for table in WRITE.findall(node.value):
+                table = table.lower()
+                if table not in REAL_TABLES:
+                    continue
+                if OWNER.get(table, module) == module:
+                    continue
+                where = repo.relative_to(BACKEND).as_posix()
+                found.setdefault((module, table), []).append(f"{where}:{node.lineno}")
     return found
 
 
-def _owners() -> dict[str, set[str]]:
-    owners: dict[str, set[str]] = {}
-    for repo in list(MODULES.glob("*/repository.py")) + list(MODULES.glob("*/*_repository.py")):
-        module = repo.relative_to(MODULES).parts[0]
-        for table in _sql_table_refs(repo):
-            owners.setdefault(table, set()).add(module)
-    return owners
-
-
-def test_no_new_multi_owned_tables():
-    """新表一出生就该有唯一主人；把新出现的多归属当红。"""
-    owners = _owners()
-    problems = [
-        f"{table}: {','.join(sorted(mods))}"
-        for table, mods in owners.items()
-        if len(mods) > 1 and table not in MULTI_OWNED
-    ]
+def test_cross_module_writes_within_ledger():
+    found = _writes()
+    problems: list[str] = []
+    for edge, hits in sorted(found.items()):
+        allowed = CROSS_WRITE_ALLOWED.get(edge, 0)
+        if len(hits) > allowed:
+            problems.append(
+                f"{edge[0]} 写 {edge[1]}：{len(hits)} 处（允许 {allowed}）：" + ", ".join(hits)
+            )
     assert not problems, (
-        "这些表被多个模块的仓库层同时读写。一张表只能有一个写入口，"
-        "别家要读就走它的 service：\n" + "\n".join(problems)
+        "一张表的写入口只能有一个模块。写方要么改成调拥有方的 service，"
+        "要么把这段逻辑挪进拥有方：\n" + "\n".join(problems)
     )
 
 
 def test_ledger_shrinks_not_grows():
-    """台账里的模块集合只能变小：某一处收口之后要把对应模块删掉。"""
-    owners = _owners()
-    problems: list[str] = []
-    for table, registered in MULTI_OWNED.items():
-        current = owners.get(table, set())
-        if current != registered:
-            problems.append(f"{table}: 台账 {sorted(registered)} / 实际 {sorted(current)}")
-    assert not problems, "台账与实况不一致，收口一处就更新一行：\n" + "\n".join(problems)
+    found = _writes()
+    stale = [
+        edge
+        for edge, allowed in CROSS_WRITE_ALLOWED.items()
+        if len(found.get(edge, [])) < allowed
+    ]
+    assert not stale, f"这些跨模块写已经收口，把台账改小或删掉：{stale}"
