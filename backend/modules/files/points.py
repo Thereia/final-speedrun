@@ -471,6 +471,14 @@ class FilePointsService:
 
     # -- 对外 ---------------------------------------------------------
 
+    async def point_candidates(self, session, **kwargs):
+        """出题选点用的候选投影（薄弱度、套龄、曝光等都在 SQL 里算）。"""
+        return await self._repo.point_candidates(session, **kwargs)
+
+    async def point_evidence(self, session, **kwargs):
+        """某个点在指定文件里的证据块。"""
+        return await self._repo.point_evidence(session, **kwargs)
+
     async def ensure_file_points(
         self, file_id: str, notebook_id: str, *, deadline_at: float
     ) -> tuple[str, list[str]]:

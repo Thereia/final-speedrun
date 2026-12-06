@@ -14,12 +14,9 @@ from pathlib import Path
 BACKEND = Path(__file__).resolve().parents[1]
 MODULES = BACKEND / "modules"
 
-# (源模块, 目标模块) → 当前允许的越界次数。只许改小。
-CROSS_MODULE_REPOSITORY: dict[tuple[str, str], int] = {
-    ("files", "notebook"): 1,
-    ("quiz", "chat"): 1,
-    ("quiz", "files"): 2,
-}
+# (源模块, 目标模块) → 当前允许的越界次数。只许改小；现在是空的——
+# 2026-12-06 把最后 4 处收口之后，跨模块只能依赖对方的 service。
+CROSS_MODULE_REPOSITORY: dict[tuple[str, str], int] = {}
 
 
 def _is_repository(segment: str) -> bool:

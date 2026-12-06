@@ -231,6 +231,12 @@ class ChatRepository:
                 file_ids=wanted,
             )
 
+    async def recent_turns(self, session, *, notebook_id, status, limit):
+        """最近几条消息（出题提炼用它知道「最近在学什么」）。"""
+        return await self.messages.recent_turns(
+            session, notebook_id=notebook_id, status=status, limit=limit
+        )
+
     async def load_messages(self, notebook_id: str) -> list[dict]:
         """按 created_at 升序取本笔记本的全部消息（截断在内存里做，见 select_recent）。
 

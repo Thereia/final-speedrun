@@ -28,7 +28,7 @@ from modules.files.store import FILE_STORE_DIR, PAGE_IMAGE_SUBDIR, delete_orphan
 from modules.notebook.service import NotebookService, notebook_service
 from storage.database import get_session
 from modules.files.repository import FileRepository
-from modules.notebook.repository import NotebookRepository
+from modules.notebook.service import NotebookService
 
 logger = structlog.get_logger()
 
@@ -67,7 +67,6 @@ class FileService:
         # storage/notebook_repository.py（notebooks 的 updated_at）；这里只做校验、
         # 事务编排、日志、错误映射与磁盘操作。
         self.repository = FileRepository()
-        self.notebook_repository = NotebookRepository()
         # 文件级知识点的只读视图。用**注入的** session 工厂建，与
         # `QuizGenerationService` 同一处理：换工厂时缓存层要跟着换
         self._file_points = FilePointsService(session_factory=session_factory)
@@ -79,6 +78,14 @@ class FileService:
     # ------------------------------------------------------------------
     # 上传
     # ------------------------------------------------------------------
+
+    async def quiz_source_file_ids(self, session, **kwargs):
+        """出题侧要的「这些文件里可出题的那几份」。表的读写只在 files 模块内。"""
+        return await self.repository.quiz_source_file_ids(session, **kwargs)
+
+    async def sampled_chunks(self, session, **kwargs):
+        """按节分层抽样片段（出题用它取候选块）。"""
+        return await self.repository.sampled_chunks(session, **kwargs)
 
     async def upload(
         self,
@@ -239,7 +246,7 @@ class FileService:
                 )
 
                 # 与删除同一个事务：列表排序键看的是 updated_at
-                await self.notebook_repository.touch(session, nid, datetime.utcnow())
+                await self.notebook_service.touch(session, nid, datetime.utcnow())
 
         # 业务异常放在事务结束之后抛：get_session 会把 session 内的任何异常
         # 记成 database_session_error，404 不该被当成数据库故障刷日志。
@@ -433,7 +440,7 @@ class FileService:
 
     async def _touch_notebook(self, notebook_id: str) -> None:
         async with self._session() as session:
-            await self.notebook_repository.touch(
+            await self.notebook_service.touch(
                 session, uuid.UUID(notebook_id), datetime.utcnow()
             )
 

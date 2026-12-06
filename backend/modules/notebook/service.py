@@ -47,6 +47,13 @@ class NotebookService:
     # 校验 / 工具
     # ------------------------------------------------------------------
 
+    async def touch(self, session, notebook_id, now) -> None:
+        """更新笔记本的 updated_at。
+
+        别家模块（files）不直接碰 notebooks 表，改走这里——表的写入口只有本模块。
+        """
+        await self.repository.touch(session, notebook_id, now)
+
     @staticmethod
     def _normalize_title(title: str | None) -> str:
         normalized = (title or "").strip()

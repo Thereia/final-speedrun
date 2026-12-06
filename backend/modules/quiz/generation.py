@@ -81,9 +81,6 @@ from modules.quiz import selection as point_selection
 from modules.chat.answer_text import normalize_answer, normalize_question
 from modules.quiz.set_service import LeaseLost
 from storage.database import get_session
-from modules.files.repository import FileRepository
-from modules.files.points_repository import KnowledgePointRepository
-from modules.chat.repository import MessageRepository
 from storage.models import Notebook, Quiz, QuizSet, QuizSetKnowledgePoint
 from modules.quiz.set_repository import QuizSetRepository
 
@@ -963,18 +960,23 @@ class QuizGenerationService:
         #   notebook_knowledge_points / knowledge_point_evidence → KnowledgePointRepository
         #   files / chunks / notebook_files → FileRepository
         #   messages（最近在学什么） → MessageRepository
+        # 跨模块只依赖对方的**服务**，不碰对方的仓库：仓库是各自模块的私有数据入口。
+        # 放在构造里 import 而不是模块顶部：files.points 在调用时反过来用本模块的
+        # prompt，顶部 import 会成环。
+        from modules.chat.service import ChatRepository
+        from modules.files.points import FilePointsService
+        from modules.files.service import FileService
+
         self._quiz_sets = QuizSetRepository()
-        self._points = KnowledgePointRepository()
-        self._files = FileRepository()
-        self._messages = MessageRepository()
+        self._points = FilePointsService(session_factory=session_factory)
+        self._files = FileService(session_factory=session_factory)
+        self._messages = ChatRepository(session_factory=session_factory)
         # 文件级知识点的读写走**同一个** session 工厂：测试、定制部署换掉工厂时，
         # 缓存层必须跟着换。用模块级单例会让测试连到全局引擎（连接绑在别的
         # event loop 上，报 "another operation is in progress"），那不是测试的毛病。
         #
         # import 放在这里而不是模块顶部：`file_points_service` 在**调用时**才反过来
         # 用本模块的 prompt 与 `_ask_json`，所以这里 import 不构成环。
-        from modules.files.points import FilePointsService
-
         from modules.files.points import STATUS_OK as FILE_POINTS_OK
 
         self._file_points = FilePointsService(session_factory=session_factory)
