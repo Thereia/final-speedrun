@@ -30,8 +30,8 @@ from notebook_test_utils import (
     fetch_scalar,
     unique_user,
 )
-from services.notebook_service import NotebookService
-from services.quiz_set_service import QuizSetService
+from modules.notebook.service import NotebookService
+from modules.quiz.set_service import QuizSetService
 
 pytestmark = [
     pytest.mark.integration,

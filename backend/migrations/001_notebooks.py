@@ -38,7 +38,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:  # 允许 `python migrations/001_notebooks.py` 直接跑
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from services.notebook_service import FILE_STORE_DIR  # noqa: E402
+from modules.notebook.service import FILE_STORE_DIR
 from storage.database import get_session  # noqa: E402
 
 logger = structlog.get_logger()

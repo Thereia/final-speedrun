@@ -38,7 +38,7 @@ DENSE_PAGE_TOKENS = 16000
 
 
 async def _notebook(db, user: str, title: str = "P2 缺陷") -> str:
-    from services.notebook_service import NotebookService
+    from modules.notebook.service import NotebookService
 
     return (
         await NotebookService(session_factory=db).create(user_id=user, title=title)
@@ -59,8 +59,8 @@ async def test_dense_page_needs_the_16000_budget(monkeypatch):
     （`finish_reason=length` + 正文 None → 「视觉返回空正文」→ 这一页 failed →
     整卷不落结论，永久退回按页）。所以这条用例的红绿直接钉住常量值。
     """
-    from services import exam_vision
-    from services.exam_split_service import ExamSplitService
+    from modules.exam import vision as exam_vision
+    from modules.exam.split import ExamSplitService
 
     user = unique_user("t_p2fx_dense")
     async with make_db() as db:

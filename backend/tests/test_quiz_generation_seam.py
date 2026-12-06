@@ -32,9 +32,9 @@ from notebook_test_utils import (
     requires_db,
     unique_user,
 )
-from services import quiz_generation_service as module
-from services.notebook_service import NotebookService
-from services.quiz_set_service import QuizSetService
+from modules.quiz import generation as module
+from modules.notebook.service import NotebookService
+from modules.quiz.set_service import QuizSetService
 
 # 「凭常识出题」这条路径的 prompt 快照（无 topic / 知识点 / 材料，题型默认单选）。
 # 逐字抄录当前模板，不做任何「顺手修一下」的改动。

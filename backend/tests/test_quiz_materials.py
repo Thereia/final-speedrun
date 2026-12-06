@@ -33,10 +33,10 @@ from notebook_test_utils import (
     requires_db,
     unique_user,
 )
-from services import quiz_generation_service as module
-from services.notebook_service import NotebookService
-from services.quiz_generation_service import QuizGenerationService
-from services.quiz_set_service import QuizSetService
+from modules.quiz import generation as module
+from modules.notebook.service import NotebookService
+from modules.quiz.generation import QuizGenerationService
+from modules.quiz.set_service import QuizSetService
 from workers.quiz_generation_worker import QuizGenerationWorker
 
 DIM = 2048

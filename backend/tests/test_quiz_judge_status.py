@@ -24,9 +24,9 @@ from notebook_test_utils import (
     fetch_all,
     unique_user,
 )
-from services.notebook_service import NotebookService
-from services.quiz_set_service import QuizSetService
-from services.quiz_submission_service import QuizSubmissionService
+from modules.notebook.service import NotebookService
+from modules.quiz.set_service import QuizSetService
+from modules.quiz.submission import QuizSubmissionService
 
 pytestmark = [
     pytest.mark.integration,

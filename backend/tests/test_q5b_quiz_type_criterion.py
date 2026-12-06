@@ -32,13 +32,10 @@ from notebook_test_utils import (
     fetch_scalar,
     unique_user,
 )
-from services import quiz_generation_service as generation_module
-from services.notebook_service import NotebookService
-from services.quiz_generation_service import (
-    QuizGenerationService,
-    _options_fit_answer,
-)
-from services.quiz_set_service import QuizSetService
+from modules.quiz import generation as generation_module
+from modules.notebook.service import NotebookService
+from modules.quiz.generation import QuizGenerationService, _options_fit_answer
+from modules.quiz.set_service import QuizSetService
 
 pytestmark = [
     pytest.mark.integration,

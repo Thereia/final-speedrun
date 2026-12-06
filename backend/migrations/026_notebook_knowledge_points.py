@@ -71,10 +71,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from services.file_points_service import (  # noqa: E402
-    _chunk_fingerprint,
-    _point_key,
-)
+from modules.files.points import _chunk_fingerprint, _point_key
 from storage.database import get_session  # noqa: E402
 
 logger = structlog.get_logger()

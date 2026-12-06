@@ -29,16 +29,8 @@ from sqlalchemy.exc import IntegrityError
 
 from exceptions import DeadlineExceeded
 from notebook_test_utils import cleanup_user, fetch_all, make_db, requires_db, unique_user
-from services import file_points_service as module
-from services.file_points_service import (
-    MAX_BATCHES,
-    MAX_RETRIES,
-    POINTS_PER_BATCH_MAX,
-    POINTS_PER_FRAGMENT,
-    POINTS_PER_FILE,
-    BatchPlan,
-    FilePointsService,
-)
+from modules.files import points as module
+from modules.files.points import MAX_BATCHES, MAX_RETRIES, POINTS_PER_BATCH_MAX, POINTS_PER_FRAGMENT, POINTS_PER_FILE, BatchPlan, FilePointsService
 
 
 # 不设模块级 pytestmark：这一文件里既有纯函数用例（`unit`），也有要真库的状态机
@@ -178,7 +170,7 @@ def test_normalize_caps_per_batch_not_per_unit():
     2. 批级上限按**片段数**算（`每片段 × 片段数`，再与 `POINTS_PER_BATCH_MAX` 取小）：
        这里是 7 个片段 → 上限 14 > 7，一条都不砍。写死 6 的话会砍掉 1 条。
     """
-    from services.quiz_generation_service import _normalize_points
+    from modules.quiz.generation import _normalize_points
 
     chunks = [_chunk(index, page=7) for index in range(7)]
     payload = _payload(*[(index + 1, f"考点{index}") for index in range(7)])
@@ -353,7 +345,7 @@ def chat(monkeypatch):
     """把出题服务的问答客户端换成替身（`file_points_service` 复用同一条出口）。"""
 
     def _install(script) -> _Chat:
-        from services import quiz_generation_service as quiz_module
+        from modules.quiz import generation as quiz_module
 
         stub = _Chat(script)
         monkeypatch.setattr(quiz_module, "get_chat_client", lambda: stub)
@@ -527,7 +519,7 @@ async def test_two_concurrent_first_extractions_do_not_duplicate_rows(db, monkey
             return super().text_with_finish_reason(messages, **kwargs)
 
     stub = _SlowChat([_points_payload])
-    from services import quiz_generation_service as quiz_module
+    from modules.quiz import generation as quiz_module
 
     # 这条用例自己装替身（不走 `chat` fixture）：它要的是「带延迟」的那一个。
     # 忘了这一句就会打到真网关——测试里永远不许发生。
@@ -1373,7 +1365,7 @@ async def test_each_batch_gets_min_of_overall_and_per_batch_budget(db, chat):
     """
     import time as clock
 
-    from services.file_points_service import BATCH_BUDGET_S
+    from modules.files.points import BATCH_BUDGET_S
 
     user = unique_user("t_q2_fp")
     stub = chat([_points_payload])

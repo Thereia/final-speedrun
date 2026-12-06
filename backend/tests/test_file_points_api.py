@@ -24,7 +24,7 @@ from notebook_test_utils import (
     requires_db,
     unique_user,
 )
-from services import file_points_service as file_points_module
+from modules.files import points as file_points_module
 
 DIM = 2048
 
@@ -43,7 +43,7 @@ async def _client(monkeypatch, db, tmp_path):
 
 
 async def _seed_notebook(db, user: str, title: str = "Q2 清单") -> str:
-    from services.notebook_service import NotebookService
+    from modules.notebook.service import NotebookService
 
     return (
         await NotebookService(session_factory=db).create(user_id=user, title=title)

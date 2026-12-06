@@ -42,8 +42,8 @@ from notebook_test_utils import (
     requires_db,
     unique_user,
 )
-from services.chat_service import ChatRepository
-from services.notebook_service import NotebookService
+from modules.chat.service import ChatRepository
+from modules.notebook.service import NotebookService
 
 from chat_test_utils import FakeReviewScheduler, headers_for, install_api_deps
 
@@ -72,7 +72,7 @@ async def _env(monkeypatch):
         )
         # 笔记本自己的路由持有模块级单例：不换掉它就会用全局引擎（连接绑在别的
         # event loop 上，换用例就 "Event loop is closed"）
-        from api import notebooks as notebooks_module
+        from modules.notebook import api as notebooks_module
 
         monkeypatch.setattr(notebooks_module, "notebook_service", notebooks)
         monkeypatch.setattr(
@@ -455,7 +455,7 @@ async def test_archiving_does_not_change_pinned_order(monkeypatch):
 
 def test_notebook_model_and_api_models_declare_pin_archive_fields():
     """列、读取链路、Pydantic 响应/请求模型三处都要有，漏一处就静默丢字段。"""
-    from api.notebooks import NotebookSummary, NotebookUpdateRequest
+    from modules.notebook.api import NotebookSummary, NotebookUpdateRequest
     from storage.models import Notebook
 
     columns = Notebook.__table__.columns

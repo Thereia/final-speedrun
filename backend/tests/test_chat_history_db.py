@@ -54,8 +54,8 @@ async def test_history_survives_restart_with_new_instances(
     from httpx import ASGITransport, AsyncClient
 
     from parsers.ingestion import FileIngestionService
-    from services.chat_service import ChatRepository
-    from services.notebook_service import NotebookService
+    from modules.chat.service import ChatRepository
+    from modules.notebook.service import NotebookService
 
     llm = FakeLLM()
     ingestion = FakeIngestion()
@@ -143,8 +143,8 @@ async def test_history_survives_restart_with_new_instances(
 @pytest.mark.asyncio
 async def test_write_turn_orders_messages_in_real_db(db, user):
     """真实 PG 上验证：1 微秒的时间差真的落库，两轮写同一批行。"""
-    from services.chat_service import ChatRepository
-    from services.notebook_service import NotebookService
+    from modules.chat.service import ChatRepository
+    from modules.notebook.service import NotebookService
 
     notebooks = NotebookService(session_factory=db)
     notebook = await notebooks.create(user_id=user, title="整轮入库")
@@ -193,7 +193,7 @@ async def test_notebook_pin_and_rename_in_real_db(db, user):
 
     置顶 / 改名现在都落在 notebooks 上（会话层已合并）。
     """
-    from services.notebook_service import NotebookService
+    from modules.notebook.service import NotebookService
 
     notebooks = NotebookService(session_factory=db)
     older = await notebooks.create(user_id=user, title="旧笔记本")
@@ -237,8 +237,8 @@ async def test_delete_notebook_clears_messages_and_runs_in_real_db(db, user):
     """
     from sqlalchemy import text
 
-    from services.chat_service import ChatRepository
-    from services.notebook_service import NotebookService
+    from modules.chat.service import ChatRepository
+    from modules.notebook.service import NotebookService
 
     notebooks = NotebookService(session_factory=db)
     notebook = await notebooks.create(user_id=user, title="要删的笔记本")
@@ -339,8 +339,8 @@ async def test_write_turn_replaces_trailing_assistant_in_real_db(db, user):
     """真实 PG 上验证重新生成那一段 DELETE 子查询：只换末尾回答，提问不动。"""
     from sqlalchemy import text
 
-    from services.chat_service import ChatRepository
-    from services.notebook_service import NotebookService
+    from modules.chat.service import ChatRepository
+    from modules.notebook.service import NotebookService
 
     notebooks = NotebookService(session_factory=db)
     notebook = await notebooks.create(user_id=user, title="重新生成")
@@ -381,7 +381,7 @@ async def test_write_turn_replaces_trailing_assistant_in_real_db(db, user):
 async def test_retrieval_only_hits_current_notebook(monkeypatch, db, user):
     """验收 4：两个笔记本各一个文件，检索互不串。"""
     from parsers.ingestion import FileIngestionService
-    from services.notebook_service import NotebookService
+    from modules.notebook.service import NotebookService
     from storage.models import Chunk, DocumentFile, NotebookFile
 
     notebooks = NotebookService(session_factory=db)
@@ -450,7 +450,7 @@ async def test_retrieval_only_hits_current_notebook(monkeypatch, db, user):
 async def test_retrieval_rejects_foreign_file_even_if_attached(db, user):
     """数据被写坏时也不串本：A 的文件被手工挂进 B 的笔记本，B 检索不到。"""
     from parsers.ingestion import FileIngestionService
-    from services.notebook_service import NotebookService
+    from modules.notebook.service import NotebookService
     from storage.models import Chunk, DocumentFile, NotebookFile
 
     notebooks = NotebookService(session_factory=db)

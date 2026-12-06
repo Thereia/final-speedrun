@@ -51,8 +51,8 @@ from notebook_test_utils import (
     requires_db,
     unique_user,
 )
-from services import file_points_service as file_points_module
-from services.file_points_service import FilePointsService
+from modules.files import points as file_points_module
+from modules.files.points import FilePointsService
 from test_quiz_q1_acceptance import (
     _create_set,
     _notebook,
@@ -128,7 +128,7 @@ class _P1Chat:
 
 @pytest.fixture
 def chat(monkeypatch):
-    from services import quiz_generation_service as quiz_module
+    from modules.quiz import generation as quiz_module
 
     stub = _P1Chat()
     monkeypatch.setattr(quiz_module, "get_chat_client", lambda: stub)
@@ -540,7 +540,7 @@ async def test_acceptance_08_new_rows_make_the_weak_section_first_choice(
                 return json.dumps({"knowledge_points": points}, ensure_ascii=False), "stop"
             return super().text_with_finish_reason(messages, stage=stage, **kwargs)
 
-    from services import quiz_generation_service as quiz_module
+    from modules.quiz import generation as quiz_module
 
     # 同一个替身对象：每次调用都 new 一个的话，批次号每份文件都从 1 开始，
     # 两份文件的点名会撞在一起（同名 = 同一个笔记本点）→ 又只剩 6 个候选
@@ -606,8 +606,8 @@ async def test_acceptance_08_new_rows_make_the_weak_section_first_choice(
                         )
                 await session.commit()
 
-            from services import point_selection
-            from services.quiz_generation_service import QuizGenerationService
+            from modules.quiz import selection as point_selection
+            from modules.quiz.generation import QuizGenerationService
 
             service = QuizGenerationService(session_factory=db)
 

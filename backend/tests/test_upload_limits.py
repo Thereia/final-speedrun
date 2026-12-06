@@ -23,7 +23,7 @@ def test_oversized_message_is_rejected_by_schema():
     """
     from pydantic import ValidationError as PydanticValidationError
 
-    from api.chat import ChatRequest
+    from modules.chat.api import ChatRequest
 
     with pytest.raises(PydanticValidationError):
         ChatRequest(message="啊" * 50_000)
@@ -32,14 +32,14 @@ def test_oversized_message_is_rejected_by_schema():
 def test_empty_message_is_rejected_by_schema():
     from pydantic import ValidationError as PydanticValidationError
 
-    from api.chat import ChatRequest
+    from modules.chat.api import ChatRequest
 
     with pytest.raises(PydanticValidationError):
         ChatRequest(message="")
 
 
 def test_normal_message_passes_schema():
-    from api.chat import ChatRequest
+    from modules.chat.api import ChatRequest
 
     req = ChatRequest(message="时间片轮转的最坏响应时间怎么算？")
     assert req.learning_path == "C"
@@ -47,7 +47,7 @@ def test_normal_message_passes_schema():
 
 def test_oversized_filename_is_rejected_not_500(api_client: TestClient):
     """文件名超过上限要在落盘前挡掉，且是 4xx + 中文文案。"""
-    from services.file_service import MAX_FILENAME_CHARS
+    from modules.files.service import MAX_FILENAME_CHARS
 
     long_name = "a" * (MAX_FILENAME_CHARS + 5) + ".docx"
     resp = api_client.post(

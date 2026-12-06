@@ -64,7 +64,7 @@ def _one_hot(index: int) -> str:
 
 
 async def _notebook(db, user: str, title: str = "Q1 验收") -> str:
-    from services.notebook_service import NotebookService
+    from modules.notebook.service import NotebookService
 
     return (
         await NotebookService(session_factory=db).create(user_id=user, title=title)
@@ -286,7 +286,7 @@ class _Chat:
 @pytest.fixture
 def chat(monkeypatch):
     """把出题服务的问答客户端换成替身（脚本可用 `chat.replace(...)` 换剧本）。"""
-    from services import quiz_generation_service as module
+    from modules.quiz import generation as module
 
     stub = _Chat()
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
@@ -312,7 +312,7 @@ def no_worker(monkeypatch):
 
 
 async def _create_set(db, *, notebook_id, user, file_ids, count, quiz_types=None):
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     return await QuizSetService(session_factory=db).create(
         notebook_id=notebook_id,
@@ -324,8 +324,8 @@ async def _create_set(db, *, notebook_id, user, file_ids, count, quiz_types=None
 
 
 async def _run_worker(db, set_id: str) -> None:
-    from services.quiz_generation_service import QuizGenerationService
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.generation import QuizGenerationService
+    from modules.quiz.set_service import QuizSetService
     from workers.quiz_generation_worker import QuizGenerationWorker
 
     sets = QuizSetService(session_factory=db)
@@ -580,7 +580,7 @@ async def test_quiz_types_rotation(chat):
 def test_quiz_types_empty_is_400():
     """C2：`quiz_types: []` → 400「至少选一种题型」。"""
     from exceptions import BadRequestError
-    from services.quiz_set_service import normalize_quiz_types
+    from modules.quiz.set_service import normalize_quiz_types
 
     with pytest.raises(BadRequestError):
         normalize_quiz_types([])
@@ -592,7 +592,7 @@ def test_short_answer_is_allowed_since_q4():
 
     放行的代价是判卷要改模型判卷——那件事在 Q4 做完，所以这条判定删掉。
     """
-    from services.quiz_set_service import normalize_quiz_types
+    from modules.quiz.set_service import normalize_quiz_types
 
     assert normalize_quiz_types(["single_choice", "short_answer"]) == [
         "single_choice",
@@ -685,7 +685,7 @@ async def test_quiz_types_default_both(chat):
 @pytest.mark.unit
 def test_type_mismatch_degrades():
     """C4：要选择、模型回 options=null → 当填空题存；反过来当选择题存。"""
-    from services.quiz_generation_service import _coerce_quiz_type
+    from modules.quiz.generation import _coerce_quiz_type
 
     want_choice = {"question": "q", "correct_answer": "原子性", "options": None}
     assert _coerce_quiz_type(want_choice, "single_choice")["options"] is None
@@ -884,7 +884,7 @@ async def test_submit_with_prefixed_option_is_correct(no_worker, monkeypatch, tm
 @pytest.mark.unit
 def test_normalize_answer_strips_prefix_only_at_start():
     """G2：行首的 `A)` 剥掉，中缀的 `（A）` 不动。"""
-    from services.answer_text import normalize_answer, strip_option_prefix
+    from modules.chat.answer_text import normalize_answer, strip_option_prefix
 
     assert strip_option_prefix("A) 原子") == "原子"
     assert strip_option_prefix("（A）原子") == "原子"
@@ -987,7 +987,7 @@ async def test_explanation_hidden_until_answered(chat, monkeypatch, tmp_path):
 @pytest.mark.unit
 def test_prompt_requirements_are_judgeable():
     """H3：选择题的 prompt 三条硬要求都在（4 个选项 / 合理干扰项 / 不写前缀）。"""
-    from services.quiz_generation_service import _render_quiz_prompt
+    from modules.quiz.generation import _render_quiz_prompt
 
     prompt = _render_quiz_prompt(
         topic=None,

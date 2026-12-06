@@ -45,11 +45,11 @@ from notebook_test_utils import (
     settle_latest_row,
     unique_user,
 )
-from services import quiz_judge_service as judge_module
-from services.notebook_service import NotebookService
-from services.quiz_generation_service import QuizGenerationService
-from services.quiz_set_service import QuizSetService
-from services.quiz_submission_service import QuizSubmissionService
+from modules.quiz import judge as judge_module
+from modules.notebook.service import NotebookService
+from modules.quiz.generation import QuizGenerationService
+from modules.quiz.set_service import QuizSetService
+from modules.quiz.submission import QuizSubmissionService
 
 pytestmark = [
     pytest.mark.integration,
@@ -244,7 +244,7 @@ async def test_generated_quizzes_record_their_type(db, monkeypatch):
                 "stop",
             )
 
-    from services import quiz_generation_service as generation_module
+    from modules.quiz import generation as generation_module
 
     monkeypatch.setattr(generation_module, "get_chat_client", lambda: _Gen())
     service = QuizGenerationService(session_factory=db)

@@ -51,7 +51,7 @@ async def _fetch_one(db, sql: str, params: dict | None = None):
 
 
 async def _notebook(db, user: str) -> str:
-    from services.notebook_service import NotebookService
+    from modules.notebook.service import NotebookService
 
     return (
         await NotebookService(session_factory=db).create(
@@ -130,7 +130,7 @@ async def test_claim_is_single_winner():
     拿不到就返回」，所以连点两次不会跑出两个生成。它证明不了本次改动，但重构
     时丢了它会回退成「两次都跑」。
     """
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
     from workers.quiz_generation_worker import QuizGenerationWorker
 
     user = unique_user("t_lease_claim")
@@ -189,7 +189,7 @@ async def test_pipeline_crash_is_logged(monkeypatch):
     from workers import quiz_generation_worker as worker_module
     from workers.quiz_generation_worker import QuizGenerationWorker
 
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     user = unique_user("t_lease_crash")
     async with make_db() as db:
@@ -240,7 +240,7 @@ async def test_fill_failures_resets_reclaims():
     不归零的后果：`lease_reclaims=3` 的卡重跑又抖一次 → 回收时 `3+1 >= 3`
     立刻再判死，用户点多少次都在第 0 轮被回收。
     """
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     user = unique_user("t_lease_fill")
     async with make_db() as db:
@@ -293,7 +293,7 @@ async def test_old_holder_writes_are_rejected_after_interrupt():
     第二条断言是关键：只证明「抛了异常」不够，必须证明**库里没变**——否则条件写
     可能只是抛了异常但仍然写进去了。
     """
-    from services.quiz_set_service import LeaseLost, QuizSetService
+    from modules.quiz.set_service import LeaseLost, QuizSetService
 
     user = unique_user("t_lease_old")
     async with make_db() as db:
@@ -377,7 +377,7 @@ async def test_heartbeat_keeps_lease_alive_while_step_hangs():
     """
     from workers.quiz_generation_worker import QuizGenerationWorker
 
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     user = unique_user("t_lease_beat")
     async with make_db() as db:
@@ -421,7 +421,7 @@ async def test_heartbeat_loop_survives_a_db_error(monkeypatch):
     """心跳循环里一次 DB 抖动不能让循环退出：退出等于全部在途租约一起过期。"""
     from workers.quiz_generation_worker import QuizGenerationWorker
 
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     user = unique_user("t_lease_beat_err")
     async with make_db() as db:
@@ -477,7 +477,7 @@ async def test_shutdown_expires_own_leases():
     """
     from workers.quiz_generation_worker import QuizGenerationWorker
 
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     user = unique_user("t_lease_shutdown")
     async with make_db() as db:
@@ -522,7 +522,7 @@ async def test_cap_starved_warns_after_three_rounds(monkeypatch):
     from workers import quiz_generation_worker as worker_module
     from workers.quiz_generation_worker import QuizGenerationWorker
 
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     user = unique_user("t_lease_cap")
     async with make_db() as db:
@@ -593,7 +593,7 @@ async def test_reconcile_reclaims_expired_lease():
     """
     from workers.quiz_generation_worker import QuizGenerationWorker
 
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     user = unique_user("t_lease_reclaim")
     async with make_db() as db:
@@ -630,7 +630,7 @@ async def test_reclaim_limit_marks_interrupted():
     """回收次数到顶 → 判死（带用户看得懂的原因），不再自动重跑。"""
     from workers.quiz_generation_worker import QuizGenerationWorker
 
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     user = unique_user("t_lease_limit")
     async with make_db() as db:
@@ -682,7 +682,7 @@ async def test_reconcile_finishes_satisfied_card():
     """
     from workers.quiz_generation_worker import QuizGenerationWorker
 
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     user = unique_user("t_lease_finish")
     async with make_db() as db:
@@ -738,7 +738,7 @@ async def test_reconcile_finishes_null_lease_card():
     """
     from workers.quiz_generation_worker import QuizGenerationWorker
 
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     user = unique_user("t_lease_null")
     async with make_db() as db:

@@ -40,7 +40,7 @@ from notebook_test_utils import (
     requires_db,
     unique_user,
 )
-from services import file_points_service as file_points_module
+from modules.files import points as file_points_module
 from test_quiz_q1_acceptance import (
     _create_set,
     _notebook,
@@ -119,7 +119,7 @@ class _Chat:
 
 @pytest.fixture
 def chat(monkeypatch):
-    from services import quiz_generation_service as module
+    from modules.quiz import generation as module
 
     stub = _Chat()
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
@@ -463,7 +463,7 @@ async def test_empty_list_falls_back_to_sampling_and_is_not_retried(monkeypatch)
             return _quiz_payload("choice", self.quiz_calls), "stop"
 
     stub = _EmptyChat()
-    from services import quiz_generation_service as module
+    from modules.quiz import generation as module
 
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
 
@@ -608,7 +608,7 @@ async def test_same_concept_from_two_files_merges_with_evidence_from_both(monkey
             return _quiz_payload("choice", self.quiz_calls), "stop"
 
     stub = _NamedChat()
-    from services import quiz_generation_service as module
+    from modules.quiz import generation as module
 
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
 
@@ -630,7 +630,7 @@ async def test_same_concept_from_two_files_merges_with_evidence_from_both(monkey
                 file_ids=[frontend, agent],
                 count=2,
             )
-            from services.quiz_generation_service import QuizGenerationService
+            from modules.quiz.generation import QuizGenerationService
 
             await QuizGenerationService(session_factory=db).prepare_quiz_sources(
                 set_id=created["id"],
@@ -710,7 +710,7 @@ async def test_prepare_without_deadline_still_bounds_extraction(monkeypatch):
             created = await _create_set(
                 db, notebook_id=notebook_id, user=user, file_ids=[file_id], count=1
             )
-            from services.quiz_generation_service import QuizGenerationService
+            from modules.quiz.generation import QuizGenerationService
 
             service = QuizGenerationService(session_factory=db)
             # 换掉服务自己那份缓存层：验的是「它传给缓存层的预算」，不是缓存层的行为
@@ -777,11 +777,11 @@ class _SlowChat:
 @pytest.mark.asyncio
 async def test_five_files_extract_concurrently_capped_at_three(monkeypatch):
     """4：5 份文件首次提炼 → 同时提炼 ≤ 3（全局信号量）且 > 1（不是串行）；一份超时不牵连。"""
-    from services.quiz_generation_service import QuizGenerationService
+    from modules.quiz.generation import QuizGenerationService
 
     user = unique_user("t_q2_conc")
     stub = _SlowChat()
-    from services import quiz_generation_service as module
+    from modules.quiz import generation as module
 
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
 
@@ -839,7 +839,7 @@ async def test_five_files_extract_concurrently_capped_at_three(monkeypatch):
 async def test_one_file_raising_does_not_abort_the_fan_out(monkeypatch):
     """`gather(return_exceptions=True)`：一份文件抛异常，其余清单照样复制进套卡表。"""
     user = unique_user("t_q2_raise")
-    from services import quiz_generation_service as module
+    from modules.quiz import generation as module
 
     monkeypatch.setattr(module, "get_chat_client", lambda: _Chat())
 
@@ -855,7 +855,7 @@ async def test_one_file_raising_does_not_abort_the_fan_out(monkeypatch):
                 db, notebook_id=notebook_id, user=user, file_ids=[str(bad), good], count=2
             )
 
-            from services.quiz_generation_service import QuizGenerationService
+            from modules.quiz.generation import QuizGenerationService
 
             # `bad` 是一个不存在的 file_id：`ensure_file_points` 返回 None，不是抛异常；
             # 这条用例验的是「拿不到就跳过」，所以断言好文件照常被复制

@@ -504,7 +504,7 @@ def install_api_deps(
     scheduler: FakeReviewScheduler | None = None,
 ):
     """把 api/chat.py 层持有的依赖整体换成替身（它按模块级名字取用）。"""
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     preferences = preferences or FakePreferenceStore()
     scheduler = scheduler or FakeReviewScheduler()

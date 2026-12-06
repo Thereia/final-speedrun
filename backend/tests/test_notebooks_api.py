@@ -686,7 +686,7 @@ def test_upload_api_accepts_category_and_model_has_column():
     """上传接口接 category（material/exam）；files 表有对应列。"""
     from fastapi import FastAPI
 
-    from api.files import router as files_router
+    from modules.files.api import router as files_router
     from storage.models import DocumentFile
 
     probe = FastAPI()

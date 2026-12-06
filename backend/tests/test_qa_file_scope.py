@@ -35,8 +35,8 @@ from notebook_test_utils import (
     requires_db,
     unique_user,
 )
-from services.chat_service import ChatRepository, ChatTurn, prepare
-from services.notebook_service import NotebookService
+from modules.chat.service import ChatRepository, ChatTurn, prepare
+from modules.notebook.service import NotebookService
 
 from chat_test_utils import (
     FakeIngestion,
@@ -625,7 +625,7 @@ async def test_resolve_file_scope_does_not_leak_which_id_was_wrong():
     """404 的正文不带 id：回显哪个 id 有问题，接口就成了「这个 id 存不存在」的探测面。"""
     # 局部 import：这个函数是改动引入的，模块级导入会让整个文件在改动之前收集失败，
     # 红→绿就只剩「ImportError」一条证据
-    from services.chat_service import _resolve_file_scope
+    from modules.chat.service import _resolve_file_scope
 
     from exceptions import NotFoundException
 

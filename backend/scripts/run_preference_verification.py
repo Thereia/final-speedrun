@@ -23,8 +23,8 @@ if env_file.exists():
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).parent.parent / "tests"))
 
-from services.chat_service import prepare, stream_events, ChatTurn
-from services.notebook_service import notebook_service
+from modules.chat.service import prepare, stream_events, ChatTurn
+from modules.notebook.service import notebook_service
 from preferences.store import PreferenceStore
 from chat_test_utils import InMemoryChatRepository, FakeNotebookService
 import structlog

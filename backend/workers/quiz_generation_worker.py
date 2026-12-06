@@ -120,14 +120,10 @@ from domain import (
     QUIZ_SET_INTERRUPTED,
     QUIZ_SET_RUNNING,
 )
-from services.quiz_generation_service import quiz_generation_service
-from services.quiz_set_service import (
-    DEFAULT_QUIZ_TYPES,
-    LeaseLost,
-    quiz_set_service,
-)
+from modules.quiz.generation import quiz_generation_service
+from modules.quiz.set_service import DEFAULT_QUIZ_TYPES, LeaseLost, quiz_set_service
 from storage.database import get_session
-from storage.quiz_set_repository import QuizSetRepository
+from modules.quiz.set_repository import QuizSetRepository
 
 logger = structlog.get_logger()
 

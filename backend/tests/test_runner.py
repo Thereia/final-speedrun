@@ -521,7 +521,7 @@ def _param_shape(func) -> list[tuple[str, object, object]]:
 def test_store_port_matches_repository_write_turn_signature():
     """TurnStore 是 ChatRepository.write_turn 的镜像：参数一变就得两边一起改。"""
     from agent.ports import TurnStore
-    from services.chat_service import ChatRepository
+    from modules.chat.service import ChatRepository
 
     assert _param_shape(TurnStore.write_turn) == _param_shape(
         ChatRepository.write_turn
@@ -531,7 +531,7 @@ def test_store_port_matches_repository_write_turn_signature():
 def test_store_port_matches_repository_write_run_signature():
     """运行记录的写入形状同样只有一处定义：端口与真实仓储逐字一致。"""
     from agent.ports import TurnStore
-    from services.chat_service import ChatRepository
+    from modules.chat.service import ChatRepository
 
     assert _param_shape(TurnStore.write_run) == _param_shape(
         ChatRepository.write_run

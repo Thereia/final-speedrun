@@ -32,9 +32,9 @@ from notebook_test_utils import (
     headers_for,
     unique_user,
 )
-from services import quiz_judge_service as judge_module
-from services.notebook_service import NotebookService
-from services.quiz_set_service import QuizSetService
+from modules.quiz import judge as judge_module
+from modules.notebook.service import NotebookService
+from modules.quiz.set_service import QuizSetService
 
 pytestmark = [
     pytest.mark.integration,
@@ -299,7 +299,7 @@ async def test_option_index_override_is_logged(db, monkeypatch, tmp_path):
 
     不记这一条，前端拿旧 options 渲染的 bug（下标与文字对不上）永远查不出来。
     """
-    from services import quiz_submission_service as submission_module
+    from modules.quiz import submission as submission_module
 
     recorder = _RecordingLogger()
     monkeypatch.setattr(submission_module, "logger", recorder)

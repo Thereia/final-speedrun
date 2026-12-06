@@ -88,9 +88,9 @@ class ScriptedChat:
 
 
 async def main() -> int:
-    from services import quiz_generation_service as generation_module
-    from services.quiz_generation_service import QuizGenerationService
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz import generation as generation_module
+    from modules.quiz.generation import QuizGenerationService
+    from modules.quiz.set_service import QuizSetService
     from workers.quiz_generation_worker import QuizGenerationWorker
 
     if not FIXTURE.exists():

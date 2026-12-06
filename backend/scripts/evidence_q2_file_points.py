@@ -31,18 +31,8 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from services.file_points_service import (  # noqa: E402
-    BATCH_CHAR_BUDGET,
-    MAX_BATCHES,
-    POINTS_PER_FILE,
-    _merge_across_batches,
-    _normalize_file_points,
-    _plan_batches,
-)
-from services.quiz_generation_service import (  # noqa: E402
-    SAMPLED_SEGMENTS,
-    _render_extraction_prompt,
-)
+from modules.files.points import BATCH_CHAR_BUDGET, MAX_BATCHES, POINTS_PER_FILE, _merge_across_batches, _normalize_file_points, _plan_batches
+from modules.quiz.generation import SAMPLED_SEGMENTS, _render_extraction_prompt
 from storage.database import get_session  # noqa: E402
 
 # 三份语料按「它是怎么被认出来的」定位，不写死 uuid：换一份库也能跑。

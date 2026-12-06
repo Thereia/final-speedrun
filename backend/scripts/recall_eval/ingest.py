@@ -40,7 +40,7 @@ import _env  # noqa: E402  必须早于 config/storage
 from sqlalchemy import select  # noqa: E402
 
 from parsers.ingestion import FileIngestionService  # noqa: E402
-from services.file_points_service import FilePointsService  # noqa: E402
+from modules.files.points import FilePointsService
 from storage.database import close_db, get_session, init_db  # noqa: E402
 from storage.models import DocumentFile, Notebook, NotebookFile  # noqa: E402
 

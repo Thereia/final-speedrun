@@ -6,15 +6,15 @@ import contextlib
 from config import get_settings
 from storage.database import init_db, close_db
 from storage.redis_client import init_redis, close_redis
-from api.auth import router as auth_router
-from api.chat import router as chat_router
-from api.notebooks import router as notebooks_router
-from api.files import router as notebook_files_router
-from api.quizzes import router as quizzes_router
-from api.runtime import router as runtime_router
-from api.settings import router as settings_router
-from auth.gate import AUTH_ENABLED
-from api.quiz_sets import router as quiz_sets_router
+from modules.auth.api import router as auth_router
+from modules.chat.api import router as chat_router
+from modules.notebook.api import router as notebooks_router
+from modules.files.api import router as notebook_files_router
+from modules.quiz.api_quizzes import router as quizzes_router
+from modules.runtime.api import router as runtime_router
+from modules.settings.api import router as settings_router
+from modules.auth.gate import AUTH_ENABLED
+from modules.quiz.api_sets import router as quiz_sets_router
 from middleware.error_handler import setup_exception_handlers
 from middleware.rate_limit import RateLimitMiddleware
 from middleware.request_id import RequestIDMiddleware
@@ -40,14 +40,14 @@ async def lifespan(app: FastAPI):
     await init_redis()
     # 界面填过的模型配置在库里，启动时装进内存覆盖层（.env 之上）
     try:
-        from services.settings_service import load_overrides
+        from modules.settings.service import load_overrides
 
         await load_overrides()
     except Exception as exc:  # 读不到就当没填过，别拖垮启动
         logger.warning("model_settings_unavailable", error=str(exc))
     # 清理上次上传失败留下的孤儿文件（解析器在失败路径上不释放句柄，删不掉）
     try:
-        from services.file_service import sweep_orphan_files
+        from modules.files.service import sweep_orphan_files
 
         swept = await sweep_orphan_files()
         if swept:
@@ -94,7 +94,7 @@ async def lifespan(app: FastAPI):
     # 在途判卷（Q5c）：取消 + **等到退出**。只 cancel 不 await 的话，任务会带着
     # 未提交事务活到 close_db() 之后，日志里一批「Event loop is closed」。
     # 必须排在这里：上面等完写库、下面才关引擎。
-    from services.judge_scheduler import drain_judge_tasks
+    from modules.quiz.scheduler import drain_judge_tasks
 
     await drain_judge_tasks()
     await close_db()

@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 
 from domain import uuid_text
-from services.time_text import to_iso
+from time_text import to_iso
 
 
 def test_to_iso_keeps_datetime_behavior():

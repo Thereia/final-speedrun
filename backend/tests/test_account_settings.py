@@ -31,7 +31,7 @@ import redis.asyncio as aioredis
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-import api.auth as api_auth
+import modules.auth.api as api_auth
 from cache.keys import (
     DELETED_USER_KEY,
     LOGIN_FAIL_KEY,
@@ -41,8 +41,8 @@ from cache.keys import (
 from config import get_settings
 from main import app
 from middleware import rate_limit as rate_limit_module
-from services.account_service import AccountService
-from services.notebook_service import FILE_STORE_DIR
+from modules.auth.account import AccountService
+from modules.notebook.service import FILE_STORE_DIR
 from storage.models import (
     Chunk,
     DocumentFile,

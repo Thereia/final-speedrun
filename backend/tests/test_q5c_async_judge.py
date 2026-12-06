@@ -40,11 +40,11 @@ from notebook_test_utils import (
     settle_judge,
     unique_user,
 )
-from services import judge_scheduler
-from services import quiz_judge_service as judge_module
-from services.notebook_service import NotebookService
-from services.quiz_set_service import QuizSetService
-from services.quiz_submission_service import QuizSubmissionService
+from modules.quiz import scheduler as judge_scheduler
+from modules.quiz import judge as judge_module
+from modules.notebook.service import NotebookService
+from modules.quiz.set_service import QuizSetService
+from modules.quiz.submission import QuizSubmissionService
 
 pytestmark = [
     pytest.mark.integration,
@@ -413,9 +413,9 @@ async def test_4_non_judge_exception_also_lands_failed(db, monkeypatch):
     async def _explode(**_kwargs):
         raise RuntimeError("判卷链路里的代码 bug")
 
-    monkeypatch.setattr("services.quiz_submission_service.judge_answer", _explode)
+    monkeypatch.setattr("modules.quiz.submission.judge_answer", _explode)
     recorder = _RecordingLogger()
-    monkeypatch.setattr("services.quiz_submission_service.logger", recorder)
+    monkeypatch.setattr("modules.quiz.submission.logger", recorder)
     try:
         await _submit(db, seed, quiz_id)
         await settle_judge()
@@ -442,7 +442,7 @@ async def test_5_holding_condition_does_not_overwrite_a_finished_row(db, monkeyp
     stub = _StubJudge(_BLOCK)
     _use(monkeypatch, stub)
     recorder = _RecordingLogger()
-    monkeypatch.setattr("services.quiz_submission_service.logger", recorder)
+    monkeypatch.setattr("modules.quiz.submission.logger", recorder)
     try:
         await _submit(db, seed, quiz_id)
         assert await asyncio.to_thread(stub.entered.wait, 10)
@@ -695,7 +695,7 @@ async def test_11_answered_means_has_a_conclusion(db):
         }
         async with db() as session:
             quiz = await session.get(Quiz, uuid.UUID(quiz_id))
-            from services.quiz_set_service import _quiz_item
+            from modules.quiz.set_service import _quiz_item
 
             pending_item = _quiz_item(quiz, dict(attempt))
             done_item = _quiz_item(
@@ -826,7 +826,7 @@ async def test_15_serial_double_submit_judges_both_rows(db, monkeypatch):
     stub = _StubJudge(_verdict_json("correct", ["短作业优先"], [], "答到了"))
     _use(monkeypatch, stub)
     recorder = _RecordingLogger()
-    monkeypatch.setattr("services.quiz_submission_service.logger", recorder)
+    monkeypatch.setattr("modules.quiz.submission.logger", recorder)
     try:
         await _submit(db, seed, quiz_id, "短作业优先")
         await settle_judge()

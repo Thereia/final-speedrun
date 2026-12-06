@@ -86,7 +86,7 @@ def unique_user(prefix: str = "t_nb") -> str:
 
 def headers_for(user_id: str = DEFAULT_USER) -> dict[str, str]:
     """签一个真实可用的 Bearer 头（不连库，只依赖 SECRET_KEY）。"""
-    from auth.jwt import create_access_token
+    from modules.auth.jwt import create_access_token
 
     token, _jti = create_access_token(user_id)
     return {"Authorization": f"Bearer {token}"}

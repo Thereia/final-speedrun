@@ -29,7 +29,7 @@ from collections import Counter
 
 import pytest
 
-from services import point_selection as ps
+from modules.quiz import selection as ps
 
 SEED = "q3-acceptance"
 

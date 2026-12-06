@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import text
 
 from notebook_test_utils import cleanup_user, unique_user
-from storage.notebook_repository import NotebookRepository
+from modules.notebook.repository import NotebookRepository
 
 pytestmark = pytest.mark.integration
 

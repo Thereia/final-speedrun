@@ -36,8 +36,8 @@ from domain import (
     QUIZ_SET_RUNNING,
 )
 from exceptions import BadRequestError, NotFoundException, PermissionException
-from services.notebook_service import NotebookService
-from services.quiz_set_service import QuizSetService
+from modules.notebook.service import NotebookService
+from modules.quiz.set_service import QuizSetService
 
 pytestmark = [
     pytest.mark.integration,
@@ -209,7 +209,7 @@ def _forbid_llm(monkeypatch) -> None:
     def _boom(*args, **kwargs):  # noqa: ARG001
         raise AssertionError("这个用例不允许调用 LLM")
 
-    from services import quiz_generation_service as module
+    from modules.quiz import generation as module
 
     monkeypatch.setattr(module, "get_chat_client", _boom)
 

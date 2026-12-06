@@ -223,8 +223,8 @@ async def test_embed_batch_short_return_fails_and_writes_nothing(monkeypatch, tm
     """
     from exceptions import AppException
     from parsers.ingestion import FileIngestionService
-    from services.file_service import FileService
-    from services.notebook_service import NotebookService
+    from modules.files.service import FileService
+    from modules.notebook.service import NotebookService
 
     _patch_backoff(monkeypatch)
     if not DOCX_FIXTURE.exists():  # pragma: no cover - 素材缺失

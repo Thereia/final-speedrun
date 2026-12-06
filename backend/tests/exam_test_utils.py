@@ -169,7 +169,7 @@ def vision_settings(monkeypatch, model: str = "stub-vision", settings_module=Non
     """让 `exam_vision.configured()` 为真，并清掉探测缓存。"""
     import types
 
-    from services import exam_vision
+    from modules.exam import vision as exam_vision
 
     target = settings_module or exam_vision
     monkeypatch.setattr(
@@ -183,7 +183,7 @@ def vision_settings(monkeypatch, model: str = "stub-vision", settings_module=Non
 
 def install_vision(monkeypatch, client: ScriptedVision) -> ScriptedVision:
     """把视觉客户端换成脚本替身（打桩点只有这一个：`exam_vision.get_vision_client`）。"""
-    from services import exam_vision
+    from modules.exam import vision as exam_vision
 
     monkeypatch.setattr(exam_vision, "get_vision_client", lambda: client)
     return client

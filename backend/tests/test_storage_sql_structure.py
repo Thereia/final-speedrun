@@ -21,7 +21,7 @@ from pathlib import Path
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
 # 扫描根目录（相对 backend/）
-SCOPED_DIRS = ("services", "workers", "parsers", "preferences", "api", "tools", "agent")
+SCOPED_DIRS = ("modules", "services", "workers", "parsers", "preferences", "api", "tools", "agent")
 
 # 一条语句至少长这样才算 SQL；避免把 "UPDATE 了状态" 这种散文算进来
 _SQL = re.compile(
@@ -32,6 +32,15 @@ _SQL = re.compile(
 # 欠账台账：文件名 -> 当前允许出现的 SQL 字符串条数。
 # 只许减。搬完一个文件，把那一行删掉；数字变大 = 有人又往 service 里写了 SQL。
 ALLOWED: dict[str, int] = {}
+
+def _is_repository(path: Path) -> bool:
+    """仓库层就是 SQL 该住的地方。
+
+    这些文件原本在 `storage/` 下，按模块纵切之后搬进了 `modules/<域>/repository.py`；
+    规则没变，变的只是路径。
+    """
+    return path.stem == "repository" or path.stem.endswith("_repository")
+
 
 
 def _sql_strings(source: str) -> list[tuple[int, str]]:
@@ -58,7 +67,7 @@ def _scan() -> dict[str, list[tuple[int, str]]]:
         if not directory.exists():
             continue
         for path in sorted(directory.rglob("*.py")):
-            if "__pycache__" in path.parts:
+            if "__pycache__" in path.parts or _is_repository(path):
                 continue
             hits = _sql_strings(path.read_text(encoding="utf-8"))
             if hits:
@@ -110,7 +119,7 @@ def test_dialect_is_only_imported_by_storage():
         if not directory.exists():
             continue
         for path in directory.rglob("*.py"):
-            if "__pycache__" in path.parts:
+            if "__pycache__" in path.parts or _is_repository(path):
                 continue
             source = path.read_text(encoding="utf-8")
             if "storage.dialect" in source or "storage import dialect" in source:

@@ -300,7 +300,7 @@ def test_json_endpoint_returns_notebook_id_and_sources(client, redis, deps):
 
 def test_chat_request_contract_has_no_user_id_or_document_ids():
     """身份一律取 JWT，检索范围一律取笔记本：请求体里不该再有这两个字段。"""
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     fields = chat_module.ChatRequest.model_fields
     assert "user_id" not in fields
@@ -381,7 +381,7 @@ def test_failed_new_question_leaves_a_retryable_failed_answer(
     库里最后一条 user 当提问、`write_turn(replace_last_assistant=True)` 删末尾
     assistant。失败不写的话，用户点重试会把**上一题**再跑一遍，还删掉一条正确回答。
     """
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     notebook_id = deps.notebook()
     monkeypatch.setattr(chat_module, "graph", _FailsAfterFirstFrame())
@@ -447,7 +447,7 @@ def test_failed_new_question_leaves_a_retryable_failed_answer(
 
 def test_failed_answer_text_hides_the_upstream_payload(client, redis, deps, monkeypatch):
     """失败说明是 ≤200 字中文文案，不是网关报文的复读机（agent-plan-v1 §5-2）。"""
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     notebook_id = deps.notebook()
     monkeypatch.setattr(chat_module, "graph", _UpstreamFailingGraph())
@@ -477,7 +477,7 @@ def test_failed_turn_still_reports_the_original_error_when_run_write_fails(
 
     度量表不能把已经定性的失败改成另一个错误——原始异常必须照旧抛到接口层。
     """
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     async def exploding_write_run(**kwargs):
         raise RuntimeError("generation_runs 写挂了")
@@ -504,7 +504,7 @@ def test_failed_turn_still_reports_the_original_error_when_run_write_fails(
 def test_stream_emits_error_frame_instead_of_dropping_connection(
     client, redis, deps, monkeypatch
 ):
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     notebook_id = deps.notebook()
     monkeypatch.setattr(chat_module, "graph", _FailingGraph())
@@ -535,7 +535,7 @@ def test_error_frame_continues_the_sequence(client, redis, deps, monkeypatch):
     没有 done 帧，前端因此判「不完整」；error 帧带序号则保证它不会和已收到的帧
     撞号（撞号会被当成重复帧丢掉，错误文案就看不见了）。
     """
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     notebook_id = deps.notebook()
     monkeypatch.setattr(chat_module, "graph", _FailsAfterFirstFrame())
@@ -561,7 +561,7 @@ def test_json_endpoint_renders_upstream_failure_as_503_without_the_payload(
     状态码更诚实。但正文不能因此变成客户端异常的 detail——policy 会把上游报文
     （`str(exc)[:200]`，经常是整段 JSON）拼进 detail，那是给日志看的。
     """
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
     from exceptions import UpstreamError
 
     class _UpstreamErrorGraph:
@@ -590,7 +590,7 @@ def test_json_endpoint_renders_upstream_failure_as_503_without_the_payload(
 
 def test_json_endpoint_still_reports_500_envelope(client, redis, deps, monkeypatch):
     """一次性 JSON 端点失败：仍是 500 envelope，但失败轮同样留痕（同一条执行路径）。"""
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     notebook_id = deps.notebook()
     monkeypatch.setattr(chat_module, "graph", _FailingGraph())

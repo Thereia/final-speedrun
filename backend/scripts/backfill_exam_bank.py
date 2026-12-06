@@ -56,8 +56,8 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from services import exam_vision  # noqa: E402
-from services.exam_split_service import ExamSplitService  # noqa: E402
+from modules.exam import vision as exam_vision
+from modules.exam.split import ExamSplitService
 from storage.database import get_session  # noqa: E402
 
 logger = structlog.get_logger()

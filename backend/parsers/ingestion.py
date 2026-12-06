@@ -5,10 +5,10 @@ from parsers.txt_parser import TxtParser
 from parsers.embedding import EmbeddingService
 from parsers.base import ParsedDocument
 from storage.database import get_session
-from storage.file_repository import FileRepository
+from modules.files.repository import FileRepository
 from storage.models import Chunk, DocumentFile, PageImage
 from storage.vector_store import VectorStore, build_vector_store
-from services.file_store import FILE_STORE_DIR, write_page_images
+from modules.files.store import FILE_STORE_DIR, write_page_images
 from domain import FILE_CATEGORY_EXAM, FILE_CATEGORY_MATERIAL
 from dataclasses import dataclass
 from pathlib import Path

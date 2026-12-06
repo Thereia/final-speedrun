@@ -37,8 +37,8 @@ from notebook_test_utils import (
     requires_db,
     unique_user,
 )
-from services.chat_service import ChatRepository, ChatTurn, load_history, prepare
-from services.notebook_service import NotebookService
+from modules.chat.service import ChatRepository, ChatTurn, load_history, prepare
+from modules.notebook.service import NotebookService
 
 from chat_test_utils import FakePreferenceStore, headers_for, parse_sse
 from test_chat_stream import Deps

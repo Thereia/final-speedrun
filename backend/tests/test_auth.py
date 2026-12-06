@@ -25,17 +25,10 @@ import pytest
 from jose import JWTError, jwt
 from pydantic import ValidationError
 
-from auth import BLACKLIST_KEY, LOGIN_FAIL_KEY
-from auth.jwt import (
-    ACCESS_TOKEN_EXPIRE_MINUTES,
-    ALGORITHM,
-    REFRESH_TOKEN_EXPIRE_DAYS,
-    create_access_token,
-    create_refresh_token,
-    decode_token,
-    seconds_until_expiry,
-)
-from auth.password import hash_password, verify_password
+from modules.auth import BLACKLIST_KEY
+from modules.auth import LOGIN_FAIL_KEY
+from modules.auth.jwt import ACCESS_TOKEN_EXPIRE_MINUTES, ALGORITHM, REFRESH_TOKEN_EXPIRE_DAYS, create_access_token, create_refresh_token, decode_token, seconds_until_expiry
+from modules.auth.password import hash_password, verify_password
 from config import get_settings
 
 # ---------------------------------------------------------------- JWT 签发
@@ -198,7 +191,7 @@ def test_redis_key_templates_interpolate():
 
 
 def test_register_request_accepts_valid_input():
-    from api.auth import RegisterRequest
+    from modules.auth.api import RegisterRequest
 
     req = RegisterRequest(username="alice_01", password="12345678")
 
@@ -210,14 +203,14 @@ def test_register_request_accepts_valid_input():
     ["ab", "a" * 51, "alice!", "al ice", "张三"],
 )
 def test_register_request_rejects_bad_username(username):
-    from api.auth import RegisterRequest
+    from modules.auth.api import RegisterRequest
 
     with pytest.raises(ValidationError):
         RegisterRequest(username=username, password="12345678")
 
 
 def test_register_request_rejects_short_password():
-    from api.auth import RegisterRequest
+    from modules.auth.api import RegisterRequest
 
     with pytest.raises(ValidationError):
         RegisterRequest(username="alice", password="1234567")
@@ -225,7 +218,7 @@ def test_register_request_rejects_short_password():
 
 def test_register_request_rejects_oversized_password():
     """超过 bcrypt 72 字节的密码在校验层就挡掉（422），不要等到哈希阶段 500。"""
-    from api.auth import RegisterRequest
+    from modules.auth.api import RegisterRequest
 
     with pytest.raises(ValidationError):
         RegisterRequest(username="alice", password="a" * 73)
@@ -233,7 +226,7 @@ def test_register_request_rejects_oversized_password():
 
 def test_login_lockout_constants():
     """登录失败阈值与锁定时长固定为 5 次 / 15 分钟。"""
-    from api.auth import LOCKOUT_SECONDS, MAX_LOGIN_FAIL
+    from modules.auth.api import LOCKOUT_SECONDS, MAX_LOGIN_FAIL
 
     assert MAX_LOGIN_FAIL == 5
     assert LOCKOUT_SECONDS == 15 * 60
@@ -343,7 +336,7 @@ class FakeSession:
 
 
 def _patch(monkeypatch, *, redis: FakeRedis, users: dict[str, FakeUser] | None = None):
-    from api import auth as api_auth
+    from modules.auth import api as api_auth
 
     async def fake_get_redis():
         return redis
@@ -553,7 +546,7 @@ def test_login_rejects_unknown_user_and_counts_failure(monkeypatch):
 
 def test_router_wiring():
     """/auth 路由挂在 /auth 前缀下，logout 返回 204。"""
-    from api.auth import router
+    from modules.auth.api import router
 
     routes = {(route.path, tuple(sorted(route.methods))) for route in router.routes}
 

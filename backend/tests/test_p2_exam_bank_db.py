@@ -66,7 +66,7 @@ TOUCHED_MODELS = (
 
 async def _seed_exam_with_question(db, user: str) -> dict:
     """一本笔记本 + 一份 exam 文件 + 一道题 + 一个笔记本级知识点。"""
-    from services.notebook_service import NotebookService
+    from modules.notebook.service import NotebookService
 
     notebook_id = (
         await NotebookService(session_factory=db).create(user_id=user, title="028")

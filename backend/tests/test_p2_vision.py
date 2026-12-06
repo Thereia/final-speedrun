@@ -18,7 +18,7 @@ import types
 
 import pytest
 
-from services import exam_vision
+from modules.exam import vision as exam_vision
 
 pytestmark = pytest.mark.unit
 

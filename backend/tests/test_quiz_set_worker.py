@@ -39,8 +39,8 @@ from domain import (
     QUIZ_SET_PENDING,
     QUIZ_SET_RUNNING,
 )
-from services.notebook_service import NotebookService
-from services.quiz_set_service import QuizSetService
+from modules.notebook.service import NotebookService
+from modules.quiz.set_service import QuizSetService
 from workers.quiz_generation_worker import QuizGenerationWorker
 
 pytestmark = [

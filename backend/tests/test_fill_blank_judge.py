@@ -41,17 +41,11 @@ from notebook_test_utils import (
     settle_latest_row,
     unique_user,
 )
-from services import quiz_judge_service as judge_module
-from services.notebook_service import NotebookService
-from services.quiz_judge_service import (
-    JudgeVerdict,
-    judge_answer,
-    judge_verdict_to_result,
-    parse_verdict,
-    render_judge_prompt,
-)
-from services.quiz_set_service import QuizSetService
-from services.quiz_submission_service import QuizSubmissionService
+from modules.quiz import judge as judge_module
+from modules.notebook.service import NotebookService
+from modules.quiz.judge import JudgeVerdict, judge_answer, judge_verdict_to_result, parse_verdict, render_judge_prompt
+from modules.quiz.set_service import QuizSetService
+from modules.quiz.submission import QuizSubmissionService
 
 requires_db = pytest.mark.integration(
     pytest.mark.skipif(

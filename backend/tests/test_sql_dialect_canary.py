@@ -25,7 +25,7 @@ from sqlalchemy.pool import StaticPool
 
 from storage import dialect
 from storage.models import Base, Notebook, Quiz, QuizSet
-from storage.quiz_set_repository import QuizSetRepository
+from modules.quiz.set_repository import QuizSetRepository
 
 PENDING = "pending"
 RUNNING = "running"

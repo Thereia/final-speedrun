@@ -10,7 +10,7 @@
 import pytest
 from datetime import datetime, timezone
 
-from services.chat_service import _iso
+from modules.chat.service import _iso
 
 
 def test_naive_utc_gets_timezone_marker():

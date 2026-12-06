@@ -55,7 +55,7 @@ BACKEND_FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
 async def _notebook(db, user: str, title: str = "P2 切题") -> str:
-    from services.notebook_service import NotebookService
+    from modules.notebook.service import NotebookService
 
     return (
         await NotebookService(session_factory=db).create(user_id=user, title=title)
@@ -64,7 +64,7 @@ async def _notebook(db, user: str, title: str = "P2 切题") -> str:
 
 def _service(db, pages: int):
     """一份切题服务：渲图换成 fixture PNG，模型换成脚本替身。"""
-    from services.exam_split_service import ExamSplitService
+    from modules.exam.split import ExamSplitService
 
     return ExamSplitService(session_factory=db, renderer=StubRenderer(pages))
 
@@ -444,7 +444,8 @@ async def test_no_vision_model_means_no_split_and_no_error(monkeypatch):
     """
     import types
 
-    from services import exam_split_service, exam_vision
+    from modules.exam import split as exam_split_service
+    from modules.exam import vision as exam_vision
 
     user = unique_user("t_p2_cut7")
     async with make_db() as db:
@@ -485,7 +486,7 @@ async def test_no_vision_model_means_no_split_and_no_error(monkeypatch):
 @pytest.mark.asyncio
 async def test_background_task_logs_its_exception(monkeypatch):
     """#18：后台切题抛异常 → 日志里有 `exam_split_crashed`（带 exc_info）。"""
-    from services import exam_split_service
+    from modules.exam import split as exam_split_service
 
     user = unique_user("t_p2_cut18")
     async with make_db() as db:
@@ -526,7 +527,7 @@ async def test_done_callback_retrieves_an_escaped_exception(monkeypatch):
     不取的话后台任务只剩 asyncio 的 "Task exception was never retrieved"，排障要的那条
     日志一个字都没有（AGENTS.md 契约 6）。
     """
-    from services import exam_split_service
+    from modules.exam import split as exam_split_service
 
     async def _uncaught() -> None:
         raise RuntimeError("连壳都炸了")
@@ -552,7 +553,7 @@ async def test_done_callback_retrieves_an_escaped_exception(monkeypatch):
 @pytest.mark.asyncio
 async def test_lazy_split_caps_at_two_files(monkeypatch):
     """#20：一次出题遇到 6 份未切的卷 → 只切 2 份，其余留给下次，不超 300s。"""
-    from services.exam_split_service import LAZY_FILES_PER_RUN
+    from modules.exam.split import LAZY_FILES_PER_RUN
 
     user = unique_user("t_p2_cut20")
     async with make_db() as db:
@@ -611,7 +612,7 @@ async def test_upload_schedules_split_only_for_new_exam_files(monkeypatch, tmp_p
       还没切由出题兜底负责
     """
     from notebook_test_utils import make_services
-    from services import file_service as module
+    from modules.files import service as module
 
     user = unique_user("t_p2_uploadsched")
     calls: list[str] = []
@@ -670,7 +671,7 @@ async def test_upload_schedules_split_only_for_new_exam_files(monkeypatch, tmp_p
 
 def test_merge_is_field_level_and_drops_orphan_answers():
     """合并三件事：answer 拼接、page 区间取 min/max、孤儿答案丢弃（不造空壳题）。"""
-    from services.exam_split_service import merge_pages
+    from modules.exam.split import merge_pages
 
     merged = merge_pages(
         [
@@ -704,7 +705,7 @@ def test_merge_is_field_level_and_drops_orphan_answers():
 
 def test_normalize_carries_number_across_pages():
     """规则 2 的服务端兜底：模型没给 number 时沿用上一页最后的 `(number, sub)`。"""
-    from services.exam_split_service import normalize_questions
+    from modules.exam.split import normalize_questions
 
     pieces = normalize_questions(
         {"questions": [{"stem": "接着上一页", "answer": None}]},
@@ -717,7 +718,7 @@ def test_normalize_carries_number_across_pages():
 
 def test_parse_payload_handles_none_and_fences():
     """正文可能是 None（思考烧光预算），不能直接 `.strip()`；```json 围栏要能剥。"""
-    from services.exam_split_service import _parse_payload
+    from modules.exam.split import _parse_payload
 
     with pytest.raises(ValueError, match="空正文"):
         _parse_payload(None)

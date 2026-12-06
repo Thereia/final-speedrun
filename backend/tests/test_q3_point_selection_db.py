@@ -33,7 +33,7 @@ from notebook_test_utils import (
     requires_db,
     unique_user,
 )
-from services import file_points_service as file_points_module
+from modules.files import points as file_points_module
 from test_quiz_q1_acceptance import (
     _Chat,
     _create_set,
@@ -46,7 +46,7 @@ from test_quiz_q1_acceptance import (
 @pytest.fixture
 def chat(monkeypatch):
     """出题替身（只在 #19 那条真出题时用到，一条网络请求都不发）。"""
-    from services import quiz_generation_service as module
+    from modules.quiz import generation as module
 
     stub = _Chat()
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
@@ -141,7 +141,7 @@ async def _mark_extracted(db, *, notebook_id: str, file_id: str, batches: int = 
 
 
 async def _candidates(db, *, set_id: str, notebook_id: str, user: str, file_ids: list[str]):
-    from services.quiz_generation_service import QuizGenerationService
+    from modules.quiz.generation import QuizGenerationService
 
     return await QuizGenerationService(session_factory=db)._point_candidates(
         set_id=set_id,
@@ -394,7 +394,7 @@ async def test_22_exposure_counts_only_questions_that_were_actually_generated(ch
                 f"曝光该只数实际出题的 5 个点：{used_counts}"
             )
             # 三套内因子的计数同理（补缺额时从这里接着排）
-            from services.quiz_generation_service import QuizGenerationService
+            from modules.quiz.generation import QuizGenerationService
 
             point_counts, _file_counts, _section_counts = await QuizGenerationService(
                 session_factory=db
@@ -659,7 +659,7 @@ async def test_rerun_continues_instead_of_filling_the_same_points(db):
             created = await _create_set(
                 db, notebook_id=notebook_id, user=user, file_ids=[file_id], count=3
             )
-            from services.quiz_generation_service import QuizGenerationService
+            from modules.quiz.generation import QuizGenerationService
 
             service = QuizGenerationService(session_factory=db)
             first = await service.prepare_quiz_sources(

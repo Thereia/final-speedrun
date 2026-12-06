@@ -30,7 +30,7 @@ from chat_history_fixtures import (
     deps,
 )
 from chat_test_utils import FIXED_ANSWER, headers_for, parse_sse
-from services import chat_service
+from modules.chat import service as chat_service
 
 
 async def _drain_background() -> None:
@@ -173,7 +173,7 @@ def test_request_uses_truncated_history(api_client, deps, monkeypatch):
     """真打一次请求：漫出预算的历史只把最近 4 条喂进图。"""
     notebook_id = deps.notebook()
     recorder = RecordingGraph()
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     # 铺 10 条长历史（直接写仓储，省掉 10 轮跑图的成本）
     deps.repository.seed_history(
@@ -314,7 +314,7 @@ def test_graph_failure_writes_a_failed_turn_instead_of_nothing(api_client, deps,
     正确回答（原 agent 计划 §1.6（已并入实现））。取消仍然是零残留——见下面两条用例，
     它们的断言一个字都没动：取消走生成器 close，失败走异常分支，两条路天然分流。
     """
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     notebook_id = deps.notebook()
     monkeypatch.setattr(chat_module, "graph", ExplodingGraph())
@@ -587,7 +587,7 @@ def test_failed_regenerate_keeps_the_old_answer_and_only_writes_run(
     覆盖，界面与库就互相打脸（原 agent 计划 §1.3（已并入实现））。所以 regenerate 的
     fail 回调返回 None，执行器只写 run、一次 write_turn 都不调。
     """
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     notebook_id = deps.notebook()
     chat_once(api_client, notebook_id, "第一问")
@@ -635,7 +635,7 @@ def test_retry_after_failure_replaces_the_failed_answer_in_place(
     （就是失败那一问），`write_turn(replace_last_assistant=True)` 删末尾 assistant
     （就是那条 failed 行）。行数多一条或少一条都说明提问来源被写了两处。
     """
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     notebook_id = deps.notebook()
 
@@ -829,7 +829,7 @@ def test_history_endpoint_returns_selected_tools(api_client, deps):
 
 def test_message_model_and_api_item_declare_selected_tools():
     """列、读取链路、Pydantic 响应模型三处都要有，漏一处就静默丢字段。"""
-    from api.chat import MessageItem
+    from modules.chat.api import MessageItem
     from storage.models import Message
 
     assert "selected_tools" in Message.__table__.columns
@@ -915,7 +915,7 @@ def test_preference_load_failure_does_not_break_chat(api_client, deps):
         async def load(self, user_id):
             raise RuntimeError("preference db down")
 
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     chat_module.preferences = _BrokenStore()
     notebook_id = deps.notebook()
@@ -947,7 +947,7 @@ def test_successful_turn_notifies_review_scheduler(api_client, deps):
 
 def test_failed_turn_does_not_notify_review_scheduler(api_client, deps, monkeypatch):
     """失败轮没有「回答落库」，不该触发复盘。"""
-    import api.chat as chat_module
+    import modules.chat.api as chat_module
 
     notebook_id = deps.notebook()
     monkeypatch.setattr(chat_module, "graph", ExplodingGraph())

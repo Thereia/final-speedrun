@@ -37,7 +37,7 @@ import structlog
 from preferences.reviewer import PreferenceReviewer
 from preferences.store import PreferenceCursor, PreferenceStore
 from storage.database import get_session
-from storage.message_repository import MessageRepository
+from modules.chat.repository import MessageRepository
 
 logger = structlog.get_logger()
 

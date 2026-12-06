@@ -13,12 +13,8 @@ from __future__ import annotations
 
 import pytest
 
-from services.quiz_generation_service import (
-    _QUIZ_REQUIREMENTS,
-    _render_quiz_prompt,
-    _settled_quiz_type,
-)
-from services.quiz_set_service import normalize_quiz_types
+from modules.quiz.generation import _QUIZ_REQUIREMENTS, _render_quiz_prompt, _settled_quiz_type
+from modules.quiz.set_service import normalize_quiz_types
 
 # --------------------------------------------------------------------------
 # 1. 题型放行（验收 #1）
@@ -90,7 +86,7 @@ def test_short_answer_requirement_asks_for_bullet_points():
 
 def test_short_answer_example_keeps_escaped_newlines():
     """示例里的要点是 `\\n` 转义，不是真换行——否则模型照着把 JSON 拆行。"""
-    from services.quiz_generation_service import _QUIZ_EXAMPLE_SHORT_ANSWER
+    from modules.quiz.generation import _QUIZ_EXAMPLE_SHORT_ANSWER
 
     assert "\\n" in _QUIZ_EXAMPLE_SHORT_ANSWER
 

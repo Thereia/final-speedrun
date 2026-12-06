@@ -59,7 +59,7 @@ class _SlowVision(ScriptedVision):
 @pytest.mark.asyncio
 async def test_background_split_and_quiz_split_do_not_double_write(monkeypatch):
     """#19：后台切 + 另一路同时切同一卷 → 题集合一致、不撞 UNIQUE。"""
-    from services.exam_split_service import ExamSplitService
+    from modules.exam.split import ExamSplitService
 
     user = unique_user("t_p2_c19")
     async with make_db() as db:
@@ -71,7 +71,7 @@ async def test_background_split_and_quiz_split_do_not_double_write(monkeypatch):
                     {1: questions_only(1), 2: questions_only(2), 3: questions_only(3)}
                 ),
             )
-            from services.notebook_service import NotebookService
+            from modules.notebook.service import NotebookService
 
             notebook_id = (
                 await NotebookService(session_factory=db).create(

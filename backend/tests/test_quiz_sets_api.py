@@ -665,7 +665,7 @@ async def test_fill_failures_accepts_retryable_states_only(
     """partial / failed / interrupted 能补全（前端的「补全」与「重试」都打这里）；
     pending / completed → 400。接口只做受理：返回实体还是原状态，推成 running 靠 worker。
     """
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     user = unique_user("t_qsa_fill")
     async with make_db() as db:
@@ -755,7 +755,7 @@ async def test_duplicate_returns_new_entity_without_llm(
     def _boom(*args, **kwargs):  # noqa: ARG001
         raise AssertionError("重练不允许调用 LLM")
 
-    from services import quiz_generation_service as module
+    from modules.quiz import generation as module
 
     monkeypatch.setattr(module, "get_chat_client", _boom)
 

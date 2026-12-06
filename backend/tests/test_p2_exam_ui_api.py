@@ -26,7 +26,7 @@ pytestmark = pytest.mark.integration
 
 
 async def _notebook(db, user: str) -> str:
-    from services.notebook_service import NotebookService
+    from modules.notebook.service import NotebookService
 
     return (
         await NotebookService(session_factory=db).create(user_id=user, title="P2 界面")
@@ -37,7 +37,7 @@ async def _notebook(db, user: str) -> str:
 @pytest.mark.asyncio
 async def test_notebook_detail_reports_exam_import_state():
     """笔记本详情里的试卷行带着「按题导入 12 题」需要的全部数字。"""
-    from services.notebook_service import NotebookService
+    from modules.notebook.service import NotebookService
 
     user = unique_user("t_p2_ui1")
     async with make_db() as db:
@@ -96,7 +96,7 @@ async def test_past_exam_card_detail_is_readable_without_split_progress():
 
     卡不经过服务层建（那条路已经 400），直接插行——它就是库里那两张卡的样子。
     """
-    from services.quiz_set_service import QuizSetService
+    from modules.quiz.set_service import QuizSetService
 
     user = unique_user("t_p2_ui2")
     async with make_db() as db:

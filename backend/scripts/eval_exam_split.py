@@ -145,7 +145,7 @@ async def _run(pdfs: list[dict], args: argparse.Namespace) -> list[dict]:
     """为每份 PDF 造一条临时 files 行并真跑一次切题。"""
     from sqlalchemy import text
 
-    from services.exam_split_service import ExamSplitService
+    from modules.exam.split import ExamSplitService
     from storage.database import get_session
 
     user_id = f"eval_p2_{uuid.uuid4().hex[:8]}"

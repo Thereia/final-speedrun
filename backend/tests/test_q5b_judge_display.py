@@ -35,9 +35,9 @@ from notebook_test_utils import (
     settle_judge,
     unique_user,
 )
-from services import quiz_judge_service as judge_module
-from services.notebook_service import NotebookService
-from services.quiz_set_service import QuizSetService
+from modules.quiz import judge as judge_module
+from modules.notebook.service import NotebookService
+from modules.quiz.set_service import QuizSetService
 
 pytestmark = [
     pytest.mark.integration,

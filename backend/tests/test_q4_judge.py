@@ -15,13 +15,7 @@ import json
 
 import pytest
 
-from services.quiz_judge_service import (
-    JudgeUnavailable,
-    JudgeVerdict,
-    judge_answer,
-    judge_verdict_to_result,
-    render_judge_prompt,
-)
+from modules.quiz.judge import JudgeUnavailable, JudgeVerdict, judge_answer, judge_verdict_to_result, render_judge_prompt
 
 _REFERENCE = "1. 公共左因子\n2. FIRST 集有交集\n3. 需要提取左因子"
 
@@ -96,7 +90,7 @@ class _StubChat:
 @pytest.mark.asyncio
 async def test_bad_json_is_retried_once(monkeypatch):
     """第一次返回非 JSON、第二次正常 → 判出结论，模型被调 2 次（验收 #11）。"""
-    from services import quiz_judge_service as module
+    from modules.quiz import judge as module
 
     stub = _StubChat(
         [
@@ -122,7 +116,7 @@ async def test_bad_json_is_retried_once(monkeypatch):
 @pytest.mark.asyncio
 async def test_bad_json_twice_is_a_failure(monkeypatch):
     """两次都不是 JSON → 判卷失败（调用方落 `failed`，验收 #10）。"""
-    from services import quiz_judge_service as module
+    from modules.quiz import judge as module
 
     stub = _StubChat(["不是 JSON", "还不是 JSON"])
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
@@ -141,7 +135,7 @@ async def test_bad_json_twice_is_a_failure(monkeypatch):
 async def test_upstream_error_is_a_failure(monkeypatch):
     """上游抛异常（429 / 超时 / 5xx 都收敛成这一个出口）→ 判卷失败，不重试。"""
     from exceptions import UpstreamError
-    from services import quiz_judge_service as module
+    from modules.quiz import judge as module
 
     stub = _StubChat([UpstreamError("上游限流")])
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)
@@ -160,7 +154,7 @@ async def test_upstream_error_is_a_failure(monkeypatch):
 @pytest.mark.asyncio
 async def test_unknown_verdict_is_a_failure(monkeypatch):
     """JSON 合法但 verdict 不在三档里 → 也算坏返回（不能当成 incorrect 混过去）。"""
-    from services import quiz_judge_service as module
+    from modules.quiz import judge as module
 
     stub = _StubChat([json.dumps({"verdict": "maybe", "reason": "说不清"})])
     monkeypatch.setattr(module, "get_chat_client", lambda: stub)

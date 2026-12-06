@@ -37,8 +37,8 @@ if not (BACKEND_ROOT / ".env").exists():
 
 from fastapi.testclient import TestClient
 
-import api.chat as chat_module
-from auth.jwt import create_access_token, create_refresh_token
+import modules.chat.api as chat_module
+from modules.auth.jwt import create_access_token, create_refresh_token
 from cache.keys import BLACKLIST_KEY
 from main import app
 
@@ -301,7 +301,7 @@ class _DetailNotebooks:
 
 def test_notebook_detail_fires_preference_review_after_return(monkeypatch, client, redis, chat_deps):
     """GET 详情返回后 fire-and-forget 叫一声复盘，响应不等它。"""
-    import api.notebooks as notebooks_module
+    import modules.notebook.api as notebooks_module
     from chat_test_utils import FakeReviewScheduler
 
     scheduler = FakeReviewScheduler()

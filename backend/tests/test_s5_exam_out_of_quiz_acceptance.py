@@ -153,7 +153,7 @@ async def _seed_past_exam_card(
 
 async def _await_background_classify() -> None:
     """等懒触发排出去的分类任务跑完（否则断言会跑在它前面）。"""
-    from services import exam_classify_service as module
+    from modules.exam import classify as module
 
     tasks = [task for task in module._BACKGROUND_TASKS if not task.done()]
     if tasks:
@@ -192,7 +192,7 @@ async def _stub_classifier(monkeypatch, calls: list[dict], *, map_first: bool = 
 
     第 1 道题挂上那个点、其余题给空数组：未归类数就是「题数 - 1」，断言好算。
     """
-    from services import exam_classify_service as classify_module
+    from modules.exam import classify as classify_module
 
     async def _ask(self, *, points, questions, deadline_at):  # noqa: ARG001
         calls.append({"points": len(points), "questions": len(questions)})
@@ -231,7 +231,7 @@ def _stub_judge_correct(monkeypatch) -> None:
                 "stop",
             )
 
-    from services import quiz_judge_service as judge_module
+    from modules.quiz import judge as judge_module
 
     monkeypatch.setattr(judge_module, "get_chat_client", lambda: _Judge())
 

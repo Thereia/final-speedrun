@@ -10,7 +10,7 @@
 
 from __future__ import annotations
 
-from services.chat_service import _as_json_value, _heal_sources
+from modules.chat.service import _as_json_value, _heal_sources
 
 
 def test_json_string_becomes_list():

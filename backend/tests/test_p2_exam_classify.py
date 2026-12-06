@@ -103,7 +103,7 @@ class ScriptedClassifier:
 @pytest.fixture
 def classifier(monkeypatch):
     """打桩点只有一处：分类服务模块里的 `get_chat_client`。"""
-    from services import exam_classify_service as module
+    from modules.exam import classify as module
 
     def _install(client: ScriptedClassifier) -> ScriptedClassifier:
         monkeypatch.setattr(module, "get_chat_client", lambda: client)
@@ -113,7 +113,7 @@ def classifier(monkeypatch):
 
 
 async def _notebook(db, user: str, title: str = "P2 分类") -> str:
-    from services.notebook_service import NotebookService
+    from modules.notebook.service import NotebookService
 
     return (
         await NotebookService(session_factory=db).create(user_id=user, title=title)
@@ -121,7 +121,7 @@ async def _notebook(db, user: str, title: str = "P2 分类") -> str:
 
 
 def _service(db):
-    from services.exam_classify_service import ExamClassifyService
+    from modules.exam.classify import ExamClassifyService
 
     return ExamClassifyService(session_factory=db)
 
@@ -472,7 +472,7 @@ async def test_bad_json_retries_once_then_gives_up(classifier):
 
 def test_unknown_points_and_numbers_are_dropped():
     """模型编出来的题号/点号必须挡掉：写进去就是一条指向空气的外键。"""
-    from services.exam_classify_service import _normalized_mapping
+    from modules.exam.classify import _normalized_mapping
 
     payload = {
         "mapping": [
@@ -491,10 +491,7 @@ def test_unknown_points_and_numbers_are_dropped():
 
 def test_fingerprints_track_set_and_question_changes():
     """两个指纹各自盯一件事：点**集合**（不是个数）与题集（count + max(created_at)）。"""
-    from services.exam_classify_service import (
-        points_fingerprint,
-        questions_fingerprint,
-    )
+    from modules.exam.classify import points_fingerprint, questions_fingerprint
 
     assert points_fingerprint(["a", "b"]) == points_fingerprint(["b", "a"])
     assert points_fingerprint(["a", "b"]) != points_fingerprint(["a", "c"])

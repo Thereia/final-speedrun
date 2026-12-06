@@ -9,9 +9,9 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from config import set_model_overrides
-from services import settings_service
+from modules.settings import service as settings_service
 from storage.models import Base
-from storage.setting_repository import SettingRepository
+from modules.settings.repository import SettingRepository
 
 
 @pytest_asyncio.fixture

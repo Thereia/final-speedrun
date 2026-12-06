@@ -68,7 +68,7 @@ async def settle_judge() -> None:
 
     用例要断言「判卷还没落地」的形状（pending 可见、任务在飞）时**不要**调它。
     """
-    from services.judge_scheduler import wait_judge_tasks
+    from modules.quiz.scheduler import wait_judge_tasks
 
     remaining = await wait_judge_tasks()
     assert remaining == 0, f"还有 {remaining} 个判卷任务没结束（桩卡住了？）"
@@ -164,18 +164,18 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
     别的 event loop 上，换用例就 "Event loop is closed"。
     """
     from parsers.ingestion import FileIngestionService
-    from services.chat_service import ChatRepository
-    from services.file_service import FileService
-    from services.notebook_service import NotebookService
-    from services.quiz_generation_service import QuizGenerationService
-    from services.quiz_set_service import QuizSetService
-    from services.quiz_submission_service import QuizSubmissionService
+    from modules.chat.service import ChatRepository
+    from modules.files.service import FileService
+    from modules.notebook.service import NotebookService
+    from modules.quiz.generation import QuizGenerationService
+    from modules.quiz.set_service import QuizSetService
+    from modules.quiz.submission import QuizSubmissionService
 
-    from api import chat as chat_module
-    from api import files as files_module
-    from api import notebooks as notebooks_module
-    from api import quiz_sets as quiz_sets_module
-    from api import quizzes as quizzes_module
+    from modules.chat import api as chat_module
+    from modules.files import api as files_module
+    from modules.notebook import api as notebooks_module
+    from modules.quiz import api_sets as quiz_sets_module
+    from modules.quiz import api_quizzes as quizzes_module
     from main import app
 
     stub = stub or StubEmbedding()
@@ -249,8 +249,8 @@ async def make_client(monkeypatch, session_factory, file_store_dir, stub=None):
 async def make_services(monkeypatch, session_factory, file_store_dir, stub=None):
     """不经过 HTTP 的纯服务夹具（dedup / 引用计数测试更直接）。"""
     from parsers.ingestion import FileIngestionService
-    from services.file_service import FileService
-    from services.notebook_service import NotebookService
+    from modules.files.service import FileService
+    from modules.notebook.service import NotebookService
 
     stub = stub or StubEmbedding()
     notebook_service = NotebookService(

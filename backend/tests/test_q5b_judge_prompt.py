@@ -14,12 +14,7 @@ from __future__ import annotations
 
 import json
 
-from services.quiz_judge_service import (
-    JudgeVerdict,
-    judge_verdict_to_result,
-    parse_verdict,
-    render_judge_prompt,
-)
+from modules.quiz.judge import JudgeVerdict, judge_verdict_to_result, parse_verdict, render_judge_prompt
 
 
 def _verdict(verdict: str, *, covered=(), missing=(), reason="说明", user_value=None, reference_value=None):

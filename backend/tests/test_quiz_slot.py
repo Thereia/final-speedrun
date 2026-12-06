@@ -33,9 +33,9 @@ from notebook_test_utils import (
     requires_db,
     unique_user,
 )
-from services.notebook_service import NotebookService
-from services.quiz_generation_service import QuizGenerationService
-from services.quiz_set_service import LeaseLost, QuizSetService
+from modules.notebook.service import NotebookService
+from modules.quiz.generation import QuizGenerationService
+from modules.quiz.set_service import LeaseLost, QuizSetService
 from workers.quiz_generation_worker import QuizGenerationWorker
 
 pytestmark = [

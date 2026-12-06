@@ -46,7 +46,7 @@ from notebook_test_utils import (
     requires_db,
     unique_user,
 )
-from services import chat_service
+from modules.chat import service as chat_service
 
 
 # --------------------------------------------------------------------------
@@ -210,7 +210,7 @@ def test_generation_run_model_matches_migration_columns():
 
 def test_message_item_defaults_to_ok():
     """历史接口的模型：不带终态字段时默认 ok / None（旧前端旧数据都不 422）。"""
-    from api.chat import MessageItem
+    from modules.chat.api import MessageItem
 
     item = MessageItem(role="assistant", content="答一句")
     assert item.status == "ok"
@@ -344,8 +344,8 @@ async def test_migration_008_is_idempotent(monkeypatch, db):
 @pytest.mark.asyncio
 async def test_load_messages_returns_status_from_real_db(db, user):
     """真实库读路径：新写入的行靠列默认值落成 status='ok'，error_code 为 NULL。"""
-    from services.chat_service import ChatRepository
-    from services.notebook_service import NotebookService
+    from modules.chat.service import ChatRepository
+    from modules.notebook.service import NotebookService
 
     notebooks = NotebookService(session_factory=db)
     repo = ChatRepository(session_factory=db)
@@ -376,8 +376,8 @@ async def test_write_turn_persists_failed_status_and_error_code(db, user):
     失败写库必须与成功写库同一形态——一个事务写完提问 + 回答。这一条验的是 SQL
     列与参数（内存替身测不到），形状错了会在「历史里看到失败行」时才暴露。
     """
-    from services.chat_service import ChatRepository
-    from services.notebook_service import NotebookService
+    from modules.chat.service import ChatRepository
+    from modules.notebook.service import NotebookService
 
     notebooks = NotebookService(session_factory=db)
     repo = ChatRepository(session_factory=db)
@@ -414,8 +414,8 @@ async def test_write_run_inserts_one_completed_row(db, user):
     所以这里不断言它们。message_id 可空：write_turn 不回传消息 id，两个写入
     方法本切片不建立关联（记为不一致项）。
     """
-    from services.chat_service import ChatRepository
-    from services.notebook_service import NotebookService
+    from modules.chat.service import ChatRepository
+    from modules.notebook.service import NotebookService
 
     notebooks = NotebookService(session_factory=db)
     repo = ChatRepository(session_factory=db)
@@ -475,8 +475,8 @@ async def test_history_endpoint_exposes_status_from_real_db(monkeypatch, db):
     from chat_test_utils import install_api_deps
     from main import app
     from notebook_test_utils import FakeRedis
-    from services.chat_service import ChatRepository
-    from services.notebook_service import NotebookService
+    from modules.chat.service import ChatRepository
+    from modules.notebook.service import NotebookService
     from storage import redis_client as redis_module
 
     user = unique_user("t_gen_runs")
@@ -552,7 +552,7 @@ async def test_regenerate_history_also_skips_failed_rows():
     末尾的 failed 行仍然要能被替换（replace_last=True）：它是用户点重试时要
     顶掉的那一条；但历史（它之前的部分）里的失败行不能喂回模型。
     """
-    from services.chat_service import _regenerate_context
+    from modules.chat.service import _regenerate_context
 
     class Repo:
         async def load_messages(self, notebook_id):

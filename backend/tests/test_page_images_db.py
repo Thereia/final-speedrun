@@ -214,7 +214,7 @@ async def test_reingest_same_file_id_is_idempotent(monkeypatch, tmp_path):
 def test_write_page_images_clears_stale_files(tmp_path):
     """先写 2 张、再写 1 张：目录里只剩 1 个文件（S4 重抽后张数变少也不能留旧图）。"""
     from parsers.pdf_images import PageImage
-    from services.file_store import page_image_dir, write_page_images
+    from modules.files.store import page_image_dir, write_page_images
 
     store = tmp_path / "store"
     file_id = uuid.uuid4()
@@ -375,7 +375,7 @@ async def test_account_deletion_clears_page_image_rows_and_dirs(monkeypatch, tmp
                     "file_id"
                 ]
 
-                from services.account_service import AccountService
+                from modules.auth.account import AccountService
 
                 paths = await AccountService(session_factory=db).delete_account(
                     username=user
@@ -415,7 +415,7 @@ async def test_sweep_removes_orphan_page_image_dirs(monkeypatch, tmp_path):
                 manual = store / "pages" / "手工放的"
                 manual.mkdir(parents=True)
 
-                from services import file_service as service_module
+                from modules.files import service as service_module
 
                 monkeypatch.setattr(service_module, "get_session", db)
                 removed = await service_module.sweep_orphan_files(
@@ -441,7 +441,7 @@ async def test_sweep_removes_orphan_pdf_next_to_page_dirs(monkeypatch, tmp_path)
     orphan_pdf.write_bytes(b"%PDF-1.4")
     async with make_db() as db:
         try:
-            from services import file_service as service_module
+            from modules.files import service as service_module
 
             monkeypatch.setattr(service_module, "get_session", db)
             removed = await service_module.sweep_orphan_files(
