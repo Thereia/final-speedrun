@@ -5,7 +5,6 @@ import { mount } from '@vue/test-utils'
 import type { Component } from 'vue'
 
 import MessageList from '../components/ChatBox/MessageList.vue'
-import SourceList from '../components/ChatBox/SourceList.vue'
 import ChatBox from '../components/ChatBox/index.vue'
 import { useNotebooksStore } from '../stores/notebooks'
 import type { ChatSource, Message } from '../types'
@@ -42,61 +41,15 @@ function mountWithStore(
   return { wrapper: mount(component, { global: { plugins: [pinia] } }), store }
 }
 
-describe('检索到的相关片段渲染', () => {
+describe('来源片段不再以面板形式渲染', () => {
   beforeEach(() => {
     localStorage.clear()
   })
 
-  it('默认折叠，标题带条数；每项只有「序号 + 文件名 + 相似度」一行摘要', () => {
-    const wrapper = mount(SourceList, { props: { sources: SOURCES } })
-
-    const container = wrapper.get('.sources')
-    expect(container.element.tagName).toBe('DETAILS')
-    expect(container.attributes('open')).toBeUndefined()
-    expect(wrapper.get('.sources__summary').text()).toBe('检索到的相关片段（2）')
-
-    const items = wrapper.findAll('.source')
-    expect(items).toHaveLength(2)
-    expect(items[0]?.get('.source__title').text()).toBe('线性代数.pdf')
-    // 序号就是第几片；「第 N 片」这种逐项重复的标签不再出现
-    expect(items[0]?.get('.source__index').text()).toBe('1')
-    expect(items[1]?.get('.source__index').text()).toBe('2')
-    // 相似度只留数字，含义放 title / aria-label
-    expect(items[0]?.get('.source__score').text()).toBe('82.3%')
-    expect(items[0]?.get('.source__score').attributes('aria-label')).toContain('相似度')
-  })
-
-  it('摘要截断到 80 字左右，长内容点整行展开原文', () => {
-    const wrapper = mount(SourceList, { props: { sources: SOURCES } })
-
-    const excerpt = wrapper.findAll('.source__excerpt')[0]?.text() ?? ''
-    expect(excerpt.endsWith('…')).toBe(true)
-    expect(excerpt.length).toBeLessThanOrEqual(81)
-
-    // 只有被截断的那项才可展开，且展开入口就是这一行本身
-    const rows = wrapper.findAll('.source__details')
-    expect(rows).toHaveLength(1)
-    expect(rows[0]?.get('.source__content').text()).toBe(LONG_CONTENT)
-    // 短内容不截断，也不出现可展开的行
-    expect(wrapper.findAll('.source__excerpt')[1]?.text()).toBe('秩的几何意义')
-    expect(wrapper.text()).not.toContain('展开原文')
-  })
-
-  it('没有来源时不渲染空区域', () => {
-    const wrapper = mount(SourceList, { props: { sources: [] } })
-    expect(wrapper.find('.sources').exists()).toBe(false)
-  })
-
-  it('标题诚实说明这只是检索命中的片段，不暗示回答引用过', () => {
-    const wrapper = mount(SourceList, { props: { sources: SOURCES } })
-
-    const summary = wrapper.get('.sources__summary').text()
-    expect(summary).toBe('检索到的相关片段（2）')
-    // 「参考来源」会让人以为答案引用了这些内容，而答案其实由模型基于工具输出生成
-    expect(summary).not.toContain('参考来源')
-  })
-
-  it('assistant 消息不再展开「检索到的相关片段」面板（引用以正文编号为准）', () => {
+  // 片段面板（原 SourceList 组件）已从对话页移除：引用改成正文里的 [n] 编号链接，
+  // 点击后按编号定位原文。这里钉住「面板不会被重新加回来」——它曾经显示一个
+  // 相似度百分比，而混合检索的排序由融合决定，那个数字与顺序不再等价。
+  it('assistant 消息不展开「检索到的相关片段」面板（引用以正文编号为准）', () => {
     const { wrapper } = mountWithStore(MessageList, (store) => {
       store.messages = [
         makeMessage({ role: 'user', content: '矩阵的秩怎么求？' }),
