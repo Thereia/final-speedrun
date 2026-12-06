@@ -1,6 +1,7 @@
 # 当前状态（唯一事实源）
 
 > 最后更新：2026-11-28（同一天四单：① 问答范围落库——迁移 031 给 `messages` 加 `file_ids`、删 `user_quiz_history.judge_confidence`（均已在共享库执行）+ 刷新后「重新生成」沿用库里那份范围；② 填空题接入判卷——`needs_judge = quiz_type != single_choice`，判卷 prompt 覆盖两题型并写入数值规则；③ 判完才给什么（Q5b）——迁移 032 把三档落成 `user_quiz_history.judge_verdict`，四个出口按 verdict 分叉（判对 / partial 不给参考答案），「数值核对」行只在判错时拼，选择题改比 `option_index`，生成侧判据从「互子串」收紧到「normalize 全等」；④ 判卷异步化（Q5c）——提交落 `pending` 即返回、后台任务判完写库，详情两个投影（卡片任意状态 / 统计只认已判），`judging` 与 `unjudged` 拆开，关停 drain 排在 `close_db()` 之前，前端三态面板 + 轮询。基线 541 / 394 / 前端 445）。
+> 2026-12-06 补：**后端目录按模块纵切** —— `modules/<域>/{api,service,repository}.py`，替代原来 api/services/storage 三层横切。测试基线不变（593 / 395 / 445）。
 > 2026-12-04 补②：**本地模式历史 500** —— `messages.sources` 走原始 SQL 读回是 JSON 字符串，`_heal_sources` 当列表遍历，聊过一轮带 sources 的问答后再打开笔记本就 500。修法：读历史时统一 `json.loads`（`sources` / `stages` / `selected_tools` 一并），坏 JSON 原样返回不让整段历史挂掉。
 > 2026-12-04 补：**混合检索**（问答预检索与补搜那条链路）——向量腿 + 关键词腿（内存 BM25，中文按字符二元组）
 > 用 RRF 融合，`query_text` 为 None 时行为与改造前逐字一致。评测集 438 个知识点上 Hit@5 43.4% → **65.1%**
