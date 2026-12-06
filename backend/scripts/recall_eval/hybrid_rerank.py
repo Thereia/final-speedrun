@@ -1,21 +1,3 @@
-"""RECALL EVAL 步骤 6：双路召回 + 重排，测最终形态。
-
-用法（cwd 必须是 backend）：
-
-    .venv/Scripts/python.exe scripts/recall_eval/hybrid_rerank.py
-    .venv/Scripts/python.exe scripts/recall_eval/hybrid_rerank.py --rerank llm --chat-model glm-4-flash
-    .venv/Scripts/python.exe scripts/recall_eval/hybrid_rerank.py --rerank none   # 只出候选，不重排
-
-链路：向量 top-N + BM25 top-N → RRF 融合 → 取前 `--candidates` 条 → 重排 → 前 5。
-
-**和被比较的那几组口径一致**：相同的 438 个知识点、相同的 teaching 语料、相同的判分方式。
-所以产物可以直接喂给 `compare.py`，与
-`eval_recall_name_teaching.json`（纯向量）和 `eval_recall_rerank_teaching.json`（向量+重排）配对。
-
-**已知的方法学缺陷**：重排模型（LLM）即使 temperature=0 也不是完全确定的，所以
-「向量+重排 → 双路+重排」这个配对里混入了重排采样噪声。要彻底消掉得给重排结果做缓存
-（按 query + 候选列表哈希），这次没做，写在这里免得以后把噪声当信号。
-"""
 
 from __future__ import annotations
 

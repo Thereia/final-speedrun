@@ -1,4 +1,3 @@
-"""验收证据：代码围栏里的 `#` 不被当标题（反例断言）。只打印，不写文件。"""
 import re
 import sys
 from pathlib import Path

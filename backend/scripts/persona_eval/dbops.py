@@ -1,7 +1,3 @@
-"""直连共享库与 Redis 的小工具：读写偏好文档、清缓存。
-
-只在实验脚本里用；服务端代码不调它。
-"""
 
 from __future__ import annotations
 
@@ -46,7 +42,6 @@ async def read_doc(user_id: str) -> tuple[str, int]:
 
 
 async def write_doc(user_id: str, content: str) -> None:
-    """整份覆盖并把 version +1（乐观锁语义与服务端一致）。"""
     c = await _conn()
     try:
         await c.execute(
@@ -66,7 +61,6 @@ async def write_doc(user_id: str, content: str) -> None:
 
 
 async def reset_doc(user_id: str) -> None:
-    """回到「从没复盘过」：删行 + 删游标。"""
     c = await _conn()
     try:
         await c.execute("DELETE FROM preference_docs WHERE user_id=$1", user_id)

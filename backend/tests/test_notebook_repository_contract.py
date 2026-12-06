@@ -1,7 +1,3 @@
-"""NotebookRepository 契约测试：真实 PostgreSQL。
-
-只守两件对外承诺：列表排序口径、按归属取不到时返回 None（而不是抛错）。
-"""
 
 import uuid
 from datetime import datetime, timedelta
@@ -86,13 +82,8 @@ async def test_list_for_user_sorts_pinned_then_recent_activity(db):
                 title=None,
                 is_pinned=True,
                 is_archived=None,
-                # 时间由调用方给（主机钟），与 create 用同一个 base：
-                # 这条用例验排序，时间戳只要在同一把尺子上就行
                 now=base,
             )
-            # 最近活动只看 last_message_at；没聊过才回落 updated_at。
-            # 置顶那条刻意设成活动最旧：去掉 is_pinned DESC 后它必然掉到最后，
-            # 排序用例不会因为「置顶恰好也是最新」而假绿。
             await session.execute(
                 text(
                     "UPDATE notebooks SET last_message_at = :t WHERE id = :id"
@@ -175,7 +166,6 @@ async def test_list_files_sorts_by_added_at_not_insert_order(db):
                 filename="early.docx",
                 created_at=base,
             )
-            # 先挂晚的、再挂早的：去掉 ORDER BY nf.added_at 会按插入顺序返回 late, early
             await _attach_file(
                 session, notebook_id=notebook_id, file_id=late_file, added_at=base
             )

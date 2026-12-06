@@ -1,7 +1,3 @@
-"""偏好实验的接口客户端：注册、建笔记本、上传课件、提问。
-
-只走公开 HTTP 接口，不改服务端代码。用到 httpx（项目依赖里已有）。
-"""
 
 from __future__ import annotations
 
@@ -23,7 +19,6 @@ class Client:
         else:
             self._login(username, password)
 
-    # --- 鉴权 ---------------------------------------------------------
     def _register(self, username: str, password: str) -> None:
         r = self.http.post(
             "/api/auth/register", json={"username": username, "password": password}
@@ -44,7 +39,6 @@ class Client:
     def _take(self, body: dict) -> None:
         self.http.headers["Authorization"] = f"Bearer {body['access_token']}"
 
-    # --- 笔记本 -------------------------------------------------------
     def create_notebook(self, title: str) -> str:
         r = self.http.post("/api/notebooks", json={"title": title})
         r.raise_for_status()
@@ -60,9 +54,7 @@ class Client:
         r.raise_for_status()
         return r.json()
 
-    # --- 提问 ---------------------------------------------------------
     def ask(self, notebook_id: str, message: str, *, retries: int = 3) -> dict:
-        """非流式提问。429 与 5xx 退避重试，其余直接抛。"""
         for attempt in range(retries + 1):
             r = self.http.post(
                 f"/api/notebooks/{notebook_id}/chat", json={"message": message}

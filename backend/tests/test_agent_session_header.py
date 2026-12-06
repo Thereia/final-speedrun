@@ -1,11 +1,3 @@
-"""Agent 节点把 state["notebook_id"] 传到出网请求的会话头。
-
-接缝同样在网络层：把节点内部的 ChatClient 换成真实实例 + MockTransport，
-断言节点执行后 provider 实际收到的头。不 mock 节点逻辑本身。
-
-注：execute_tools / compose_response 现在是异步节点（并发跑工具、逐块出字），
-所以直接调节点时用 asyncio.run 跑它；send 出去的网络请求不变，断言也不变。
-"""
 import pytest
 import asyncio
 import json
@@ -37,7 +29,6 @@ def _completion(content: str) -> dict:
 
 
 def _sse_body(content: str) -> bytes:
-    """一段流式响应体：一个正文分片 + 一个 choices 为空的 usage 分片。"""
     frames = [
         {
             "id": "chatcmpl-test",
@@ -62,7 +53,6 @@ def _sse_body(content: str) -> bytes:
 
 
 def _reply(payload: bytes, content: str) -> httpx.Response:
-    """按请求体决定回一次性 JSON 还是流式体——节点现在两种都可能发。"""
     body = json.loads(payload)
     if body.get("stream"):
         return httpx.Response(
@@ -85,7 +75,6 @@ def _install_client(monkeypatch, reply: str = '{"knowledge_points": ["进程调�
         session_header=HEADER,
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
-    # 节点与工具各自持有模块级 client，两处都要换掉才测得全
     monkeypatch.setattr(nodes_mod, "_llm", client)
     monkeypatch.setattr(learning_tools, "_llm", client)
     return seen
@@ -97,11 +86,6 @@ class _Msg:
 
 
 def _state(notebook_id: str) -> dict:
-    """节点直调用时的最小状态。
-
-    会话层已合并进笔记本：notebook_id 同时是 provider 侧按对话区分的请求头
-    取值，角色与改造前的 session_id / conversation_id 相同。
-    """
     return {
         "user_id": "alice",
         "notebook_id": notebook_id,
@@ -120,7 +104,6 @@ def _state(notebook_id: str) -> dict:
 
 
 def test_compose_forwards_notebook_id(monkeypatch):
-    """生成节点拿到的 state['notebook_id'] 必须真的出现在发给 provider 的头上。"""
     seen = _install_client(monkeypatch)
     state = _state("sess-NODE-1")
     state["retrieved_context"] = [
@@ -133,7 +116,6 @@ def test_compose_forwards_notebook_id(monkeypatch):
 
 
 def test_two_notebooks_never_share_a_header(monkeypatch):
-    """同一份代码跑两个笔记本，出网头必须跟着 state 走，不能粘住上一个。"""
     seen = _install_client(monkeypatch)
     for notebook_id in ("sess-NODE-1", "sess-NODE-2"):
         state = _state(notebook_id)
@@ -146,11 +128,6 @@ def test_two_notebooks_never_share_a_header(monkeypatch):
 
 
 def test_compose_response_uses_openai_message_roles(monkeypatch):
-    """历史消息的 role 必须是 user/assistant。
-
-    LangChain 的 m.type 是 "human"/"ai"，直接透给 OpenAI 兼容端点会被拒：
-    DeepSeek 返回 400 "chat message role `human` is not supported"。
-    """
     roles: list[list[str]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -186,11 +163,9 @@ def test_compose_response_uses_openai_message_roles(monkeypatch):
     assert not illegal, f"出现了 OpenAI 协议不接受的 role：{illegal}（完整 roles={roles[0]}）"
 
 
-# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
 pytestmark = pytest.mark.unit
 
 def _capture_client(monkeypatch, reply: str = "回答正文"):
-    """拦截发给 provider 的请求体，供断言 prompt 内容。"""
     captured: dict = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -208,7 +183,6 @@ def _capture_client(monkeypatch, reply: str = "回答正文"):
 
 
 def test_compose_feeds_numbered_evidence_not_tool_outputs(monkeypatch):
-    """写回答的 prompt 必须带编号原文；工具复述不得再充当事实来源。"""
     captured = _capture_client(monkeypatch)
     state = _state("conv-1")
     state["retrieved_context"] = [
@@ -227,7 +201,6 @@ def test_compose_feeds_numbered_evidence_not_tool_outputs(monkeypatch):
 
 
 def test_compose_with_no_evidence_says_so(monkeypatch):
-    """零命中时 prompt 明确写「没有检索到任何片段」，且仍要求只用资料作答。"""
     captured = _capture_client(monkeypatch)
     state = _state("conv-1")
     state["retrieved_context"] = []
@@ -239,7 +212,6 @@ def test_compose_with_no_evidence_says_so(monkeypatch):
     assert "资料里没有找到相关内容" in prompt
 
 def test_compose_prompt_follows_mode_and_hides_internals(monkeypatch):
-    """考试专注必须压成考点结构；提示词不得让模型讲切片/检索过程，也要放过问候。"""
     captured = _capture_client(monkeypatch)
     state = _state("conv-mode")
     state["learning_path"] = "B"
@@ -256,7 +228,6 @@ def test_compose_prompt_follows_mode_and_hides_internals(monkeypatch):
     assert "问候" in prompt
 
 def test_compose_injects_preference_snapshot_as_system_message(monkeypatch):
-    """偏好为空时不注入 system；有快照时作为 system 消息放在最前，且带边界说明。"""
     captured = _capture_client(monkeypatch)
     state = _state("conv-fmt")
     state["retrieved_context"] = [

@@ -1,23 +1,3 @@
-"""验证一个假设：知识点提炼时把英文原词一起存下来，能不能修掉「中文问英文材料」那块短板。
-
-用法（cwd 必须是 backend）：
-
-    .venv/Scripts/python.exe scripts/recall_eval/term_expand.py                # 生成术语 + 评测
-    .venv/Scripts/python.exe scripts/recall_eval/term_expand.py --skip-generate # 复用已存术语
-
-**为什么怀疑这里**：438 个知识点里有 112 个是「中文点名 + 英文材料」，那一桶
-纯向量 0.152、纯 BM25 0.089、双路 0.188——是所有组合里最差的。根因不在检索，
-在**提炼阶段丢信息**：课件原文是 `Bounded-Buffer Problem`，提炼出来的知识点只留了
-「有界缓冲区」，英文原词被扔了，于是字面匹配彻底失效。
-
-**验证分两步，第二步才是检索**：
-
-1. 让模型给每个中文知识点补一个英文术语，先看这个术语**能不能在它的 gold 块里字面找到**。
-   找不到就说明"补术语"这条路根本走不通，不用往下测检索。
-2. 用「中文名 + 英文术语」当查询，跑 BM25 与双路，和现在的单语查询比。
-
-术语生成按批做（一批 25 个），不逐条调用——300 多个点逐条跑既慢又没必要。
-"""
 
 from __future__ import annotations
 
@@ -116,7 +96,6 @@ async def main() -> int:
         TERMS_PATH.write_text(json.dumps(terms, ensure_ascii=False, indent=2), encoding="utf-8")
         print(f"[terms] 生成 {len(terms)} 条，写到 {TERMS_PATH}")
 
-    # 第一步：补出来的英文术语，能不能在 gold 块里字面找到
     found = 0
     tested = 0
     for entry in points.values():
@@ -133,7 +112,6 @@ async def main() -> int:
         f"—— 对照：中文名本身能字面找到的是 44%"
     )
 
-    # 第二步：用「中文名 + 英文术语」当查询，重跑 BM25 与双路
     async with get_session() as session:
         rows = (
             await session.execute(

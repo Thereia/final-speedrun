@@ -1,20 +1,3 @@
-"""笔记本级知识点这一层（`services/file_points_service.py`）的行为。
-
-分两组：
-
-- **纯函数**（分批 / 归一化 / 跨批合并 / 按点收敛）：不连库、不连模型。这一组钉的是
-  几条「改一行就静默变坏」的规则——上限按批不按单元、切点落在节边界、跨节同名在
-  这一层各留一条（合并发生在落库那一层）。
-- **替身模型 + 真库**：`ensure_file_points` 的状态机（ok / empty / failed /
-  gave_up / no_text_layer）与落库幂等。模型全部在进程里替掉，一条网络请求都不发。
-
-P1 起知识点是**笔记本级**的（`notebook_knowledge_points` + `knowledge_point_evidence`），
-所以造数要建一本笔记本并把文件挂上去（`notebook_files`）：没有那行关系，一份文件
-在 026 搬家时就不知道该展开到哪本笔记本。
-
-编号与施工单 §6 对应：这里覆盖 3（幂等）、6（扫描件）、7（兜底 gave_up）、
-7b（有文字但 0 点）、7c（ok 但 0 行的残留）。
-"""
 
 from __future__ import annotations
 
@@ -33,13 +16,8 @@ from modules.files import points as module
 from modules.files.points import MAX_BATCHES, MAX_RETRIES, POINTS_PER_BATCH_MAX, POINTS_PER_FRAGMENT, POINTS_PER_FILE, BatchPlan, FilePointsService
 
 
-# 不设模块级 pytestmark：这一文件里既有纯函数用例（`unit`），也有要真库的状态机
-# 用例（`@requires_db` → `integration`）。模块级标一个会在另一组上多打一个假标签。
 
 
-# ==========================================================================
-# 造数：块与变量向量
-# ==========================================================================
 
 DIM = 2048
 
@@ -52,7 +30,6 @@ def _one_hot(index: int) -> str:
 
 def _chunk(index: int, *, content: str | None = None, page=None, section=None,
            heading=None, file_id: str = "00000000-0000-0000-0000-000000000001") -> dict:
-    """一条 `chunks` 行在服务里的形状（键名与 `_load_chunks` 的 SELECT 一致）。"""
     return {
         "id": uuid.uuid4(),
         "file_id": file_id,
@@ -65,9 +42,6 @@ def _chunk(index: int, *, content: str | None = None, page=None, section=None,
     }
 
 
-# ==========================================================================
-# 1. 分批：切点、上限、截断
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -93,7 +67,6 @@ def test_batches_merge_adjacent_sections_up_to_char_budget():
 
     assert isinstance(plan, BatchPlan)
     assert [len(batch) for _, batch in plan.batches] == [6, 6, 3]
-    # 每批里的节号必须连续且不重复：切点落在节边界
     for _, batch in plan.batches:
         sections = [chunk["section_idx"] for chunk in batch]
         assert sections == sorted(sections)
@@ -109,7 +82,6 @@ def test_batches_without_sections_accumulate_by_chunk_order():
     plan = module._plan_batches(chunks)
 
     assert [len(batch) for _, batch in plan.batches] == [4, 2]
-    # 批内块序 = 文档序，且批与批首尾相接（没有块被跳过或重复）
     flat = [chunk["chunk_index"] for _, batch in plan.batches for chunk in batch]
     assert flat == list(range(6))
 
@@ -117,14 +89,12 @@ def test_batches_without_sections_accumulate_by_chunk_order():
 @pytest.mark.unit
 def test_batches_truncate_at_ten_and_say_so():
     """超过 10 批截断，并置 `truncated=True`（前端要如实显示「仅前 10 批」）。"""
-    # 48 块 × 1000 字、预算 4000 → 12 批：刚好越过上限 2 批
     chunks = [_chunk(index, content="字" * 1000) for index in range(48)]
 
     plan = module._plan_batches(chunks)
 
     assert plan.total == MAX_BATCHES
     assert plan.truncated is True
-    # 截断的是**后面的**批：前 10 批仍然是文档开头那些块
     assert plan.batches[0][1][0]["chunk_index"] == 0
 
 
@@ -145,9 +115,6 @@ def test_empty_file_plans_zero_batches():
     assert module._plan_batches([]).truncated is False
 
 
-# ==========================================================================
-# 2. 归一化：上限按批算（这条是评审定死的那一条）
-# ==========================================================================
 
 
 def _payload(*points: tuple[int, str], chapter: str | None = None) -> dict:
@@ -179,7 +146,6 @@ def test_normalize_caps_per_batch_not_per_unit():
 
     assert len(points) == len(chunks)
     assert [point["point"] for point in points] == [f"考点{index}" for index in range(7)]
-    # 同样这 7 个点交给按单元封顶的老函数，只会留 2 个——差距正是这条规则的理由
     assert len(_normalize_points(payload, chunks)) == 2
 
 
@@ -238,9 +204,6 @@ def test_point_key_normalizes_width_case_and_punctuation():
     assert module._point_key("  死锁 的 四个必要条件 ") == "死锁的四个必要条件"
 
 
-# ==========================================================================
-# 3. 跨批合并与按点收敛
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -280,27 +243,16 @@ def test_group_by_point_keeps_every_spelling_and_every_chunk():
     groups = module._group_by_point(rows)
     by_key = {group.point_key: group for group in groups}
 
-    # 主名 = 第一次出现的写法；另一种拼法排在后面（它不是别名以外的信息）
     assert by_key["react"].names == ["React", "ReAct"]
     assert by_key["react"].chunk_ids == [c, b]
     assert by_key["react"].first_index == 3
     assert by_key["死锁"].names == ["死锁"]
-    # 文档序：react 的第 3 块在死锁的第 5 块之前
     assert [group.point_key for group in groups] == ["react", "死锁"]
 
 
-# ==========================================================================
-# 替身模型
-# ==========================================================================
 
 
 class _Chat:
-    """脚本化问答客户端：按调用次序回剧本，并记下每次的 prompt 与 deadline。
-
-    剧本每一项可以是三种之一：一段固定 JSON、一个 `prompt -> JSON` 的**可调用**、
-    或一个要抛出的异常。可调用那一种是为「按 prompt 里的片段数造点」准备的——
-    固定字符串写不出来（片段数取决于这一批有几块）。
-    """
 
     def __init__(self, script) -> None:
         self.calls: list[dict] = []
@@ -330,7 +282,6 @@ class _Chat:
 
 
 def _points_payload(prompt: str, per_fragment: int = 2) -> str:
-    """按 prompt 里的片段数回点：每片段 `per_fragment` 个（默认正好撞上批上限）。"""
     fragments = prompt.count("[片段 ")
     points = [
         {"fragment": fragment, "point": f"考点{fragment}-{slot}"}
@@ -379,11 +330,6 @@ async def _seed_file(
     filename: str = "讲义.docx",
     notebook_id: str | None = None,
 ) -> tuple[str, str]:
-    """建一条 files + 若干 chunks，挂进一本笔记本，返回 `(file_id, notebook_id)`。
-
-    P1 起知识点按**笔记本**存，`notebook_files` 那一行不只是「归属」：026 搬家时
-    「这份文件的点要展开到哪几本笔记本」就是按它算的，所以造数必须真的写出来。
-    """
     file_id = uuid.uuid4()
     if notebook_id is None:
         notebook_id = await _seed_notebook(db, user_id)
@@ -460,10 +406,6 @@ async def _state(db, file_id: str, notebook_id: str):
 
 
 async def _points(db, file_id: str, notebook_id: str):
-    """这份文件在这本笔记本里贡献的点（一条证据一行，按块号排）。
-
-    形状与 `contributions` 对齐：`chapter` 由 `heading_path` 兜底成 `未标注`。
-    """
     rows = await fetch_all(
         db,
         """
@@ -494,9 +436,6 @@ def _deadline(seconds: float = 60) -> float:
     return time.monotonic() + seconds
 
 
-# ==========================================================================
-# 4. 状态机（真库 + 替身模型）
-# ==========================================================================
 
 
 @requires_db
@@ -512,7 +451,6 @@ async def test_two_concurrent_first_extractions_do_not_duplicate_rows(db, monkey
     user = unique_user("t_q2_race")
 
     class _SlowChat(_Chat):
-        """每次调用睡一下：不睡的话两个协程可能刚好错开，测不到「同时」。"""
 
         def text_with_finish_reason(self, messages, **kwargs):
             time.sleep(0.05)
@@ -521,8 +459,6 @@ async def test_two_concurrent_first_extractions_do_not_duplicate_rows(db, monkey
     stub = _SlowChat([_points_payload])
     from modules.quiz import generation as quiz_module
 
-    # 这条用例自己装替身（不走 `chat` fixture）：它要的是「带延迟」的那一个。
-    # 忘了这一句就会打到真网关——测试里永远不许发生。
     monkeypatch.setattr(quiz_module, "get_chat_client", lambda: stub)
     try:
         file_id, notebook_id = await _seed_file(
@@ -590,9 +526,7 @@ async def test_extract_writes_ok_and_full_file_order(db, chat):
         assert state["batch_done"] == 1
 
         rows = await _points(db, file_id, notebook_id)
-        # 页码覆盖：三块在不同页，清单里就该出现三页（不是只有第一页）
         assert {row["page"] for row in rows} == {3, 9, 21}
-        # 文档序：块号列必须单调不减
         assert [row["chunk_index"] for row in rows] == sorted(
             row["chunk_index"] for row in rows
         )
@@ -604,7 +538,6 @@ async def test_extract_writes_ok_and_full_file_order(db, chat):
         assert again == (status, point_ids)
         assert len(stub.calls) == calls_before, "缓存命中时不许再问模型"
 
-        # 第二个服务实例（另一套题的请求）同样 0 次调用
         other = FilePointsService(session_factory=db)
         assert await other.ensure_file_points(
             file_id, notebook_id, deadline_at=_deadline()
@@ -628,7 +561,6 @@ async def test_same_name_in_two_sections_merges_into_one_point(db, chat):
     所以这里断言的是「1 条点 + 2 条证据 + aliases 有记录」，不是「两条点」。
     """
     user = unique_user("t_q2_fp")
-    # 两份剧本：第一批给「React」（第 0 节），第二批给「ReAct」（第 1 节）
     stub = chat(
         [
             json.dumps(
@@ -646,7 +578,6 @@ async def test_same_name_in_two_sections_merges_into_one_point(db, chat):
             db,
             user_id=user,
             chunks=[
-                # 两节各自 2500 字 → 两批
                 {"content": "字" * 2500, "section": 0, "heading": "第0节 前端"},
                 {"content": "字" * 2500, "section": 1, "heading": "第1节 agent"},
             ],
@@ -668,11 +599,9 @@ async def test_same_name_in_two_sections_merges_into_one_point(db, chat):
             {"notebook_id": uuid.UUID(notebook_id)},
         )
         assert len(rows) == 1
-        # 主名 = 第一次进来的写法；另一种写法进别名（jsonb 由驱动直接解成 list）
         assert rows[0]["name"] == "React"
         assert rows[0]["aliases"] == ["ReAct"]
 
-        # 两条证据：两节的块各一条，节号也各是 0 与 1
         evidence = await _points(db, file_id, notebook_id)
         assert sorted(row["section_idx"] for row in evidence) == [0, 1]
     finally:
@@ -715,7 +644,6 @@ async def test_rerun_is_idempotent(db, chat):
         first_status, first_ids = await service.ensure_file_points(
             file_id, notebook_id, deadline_at=deadline
         )
-        # 抹掉状态行逼它重跑（模拟「再次首次提炼」）
         async with db() as session:
             await session.execute(
                 text(
@@ -732,7 +660,6 @@ async def test_rerun_is_idempotent(db, chat):
         assert first_status == second_status == "ok"
         assert first_ids and second_ids
         stored = await _points(db, file_id, notebook_id)
-        # 落库的只能是第二次那批：条数一致、集合等于第二次的，**第一次的一条都不剩**
         assert len(stored) == len(second_ids)
         names = {row["point"] for row in stored}
         assert not any(name.startswith("第1批") for name in names), (
@@ -754,7 +681,6 @@ async def test_no_text_layer_is_terminal_and_returns_status(db, chat):
             db,
             user_id=user,
             chunks=[
-                # 只有空白正文：等价于「这一页没有文字层」
                 {"content": "   ", "page": 1},
                 {"content": "\n\t", "page": 2},
             ],
@@ -770,7 +696,6 @@ async def test_no_text_layer_is_terminal_and_returns_status(db, chat):
         assert state["status"] == "no_text_layer"
         assert await _points(db, file_id, notebook_id) == []
 
-        # 终态：指纹没变，第二次也不重试、不再调模型
         assert await service.ensure_file_points(
             file_id, notebook_id, deadline_at=_deadline()
         ) == ("no_text_layer", [])
@@ -797,13 +722,11 @@ async def test_empty_result_is_empty_and_terminal_not_retried(db, chat):
         ) == ("empty", [])
         state = await _state(db, file_id, notebook_id)
         assert state["status"] == "empty", "0 个点不是 ok"
-        # 空清单不是失败，不能算进「连续失败次数」
         assert state["retry_count"] == 0
         assert await _points(db, file_id, notebook_id) == []
         calls = len(stub.calls)
         assert calls == 1
 
-        # 终态：第二次不再提炼（同样输入同样温度，第二次大概率还是空数组）
         assert await service.ensure_file_points(
             file_id, notebook_id, deadline_at=_deadline()
         ) == ("empty", [])
@@ -850,17 +773,11 @@ async def test_failure_counts_then_gives_up_and_never_marks_ok(db, chat):
 
 
 async def _fingerprint(db, file_id: str) -> str:
-    """当前分块指纹——**调服务层那个函数**，不在这里另写一段 SQL。
-
-    手造状态行时指纹必须与文件现状一致，否则读侧按施工单 §3.4 判「文件变了」并重提，
-    造出来的那个态根本进不去判定分支。
-    """
     async with db() as session:
         return await module._chunk_fingerprint(session, uuid.UUID(file_id))
 
 
 async def _insert_state(db, file_id: str, notebook_id: str, **fields) -> None:
-    """直接写一行状态（造「异常残留」这种服务自己造不出来的态）。"""
     payload = {
         "notebook_id": uuid.UUID(notebook_id),
         "file_id": uuid.UUID(file_id),
@@ -906,7 +823,6 @@ async def test_ok_status_with_no_rows_is_corrected_to_empty(db, chat):
         file_id, notebook_id = await _seed_file(
             db, user_id=user, chunks=[{"content": "有正文的一块", "page": 1}]
         )
-        # 造出异常残留：状态写着 ok，清单一行都没有
         await _insert_state(
             db,
             file_id,
@@ -916,14 +832,11 @@ async def test_ok_status_with_no_rows_is_corrected_to_empty(db, chat):
         )
         service = FilePointsService(session_factory=db)
 
-        # 不许返回空列表冒充成功；也不许把它当缓存命中（empty 是终态，不是成功）
         assert await service.ensure_file_points(
             file_id, notebook_id, deadline_at=_deadline()
         ) == ("empty", [])
         assert stub.calls == [], "empty 是终态，不该再花一次调用"
-        # 状态被改正：以后不再走「ok 但没行」这条分支
         assert (await _state(db, file_id, notebook_id))["status"] == "empty"
-        # 只读接口同样报 empty（不把残留演成成功）
         assert (await service.read_points(file_id, notebook_id))["status"] == "empty"
     finally:
         await cleanup_user(db, user)
@@ -983,7 +896,6 @@ async def test_batch_timeout_marks_failed_and_keeps_progress(db, chat):
         assert state["status"] == "failed"
         assert state["batch_total"] == 2
         assert state["batch_done"] == 1, "第一批成功过，进度要留住"
-        # 没有可用的完整清单：部分结果不许当成成功落库
         assert await _points(db, file_id, notebook_id) == []
     finally:
         await cleanup_user(db, user)
@@ -1013,7 +925,6 @@ async def test_read_points_never_extracts(db, chat):
 
 
 async def _replace_chunks(db, file_id: str, chunks) -> None:
-    """S4 的形状：删掉旧块、换上一批新块（分块版本号也会跟着变）。"""
     async with db() as session:
         await session.execute(
             text("DELETE FROM chunks WHERE file_id = :file_id"),
@@ -1074,10 +985,8 @@ async def test_zero_chunks_terminal_only_while_the_fingerprint_holds(db, chat):
         ) == ("no_text_layer", [])
         state = await _state(db, file_id, notebook_id)
         assert state["status"] == "no_text_layer"
-        # 指纹照写：没有它，这条终态以后无法被证伪
         assert state["chunks_fingerprint"] == f"1:0:-1", state["chunks_fingerprint"]
 
-        # 指纹没变：第二次 0 次模型调用、状态不动
         assert await service.ensure_file_points(
             file_id, notebook_id, deadline_at=_deadline()
         ) == ("no_text_layer", [])
@@ -1113,7 +1022,6 @@ async def test_new_chunks_after_no_text_layer_are_extracted_again(db, chat):
         ) == ("no_text_layer", [])
         assert stub.calls == []
 
-        # S4：旧块整批换掉，块数从 0 变成 1（指纹 `1:0:-1` → `1:1:0`）
         await _replace_chunks(
             db, file_id, [{"content": "重构后的第1块：词法分析要构造正则", "page": 3}]
         )
@@ -1167,7 +1075,6 @@ async def test_rewritten_chunks_force_a_re_extraction(db, chat):
         )[0] == "ok"
         assert len(stub.calls) == 1
 
-        # 内容重切：块数从 2 变成 3（同一个文件不可能改内容，换块等于换了一版切法）
         await _replace_chunks(
             db,
             file_id,
@@ -1188,9 +1095,6 @@ async def test_rewritten_chunks_force_a_re_extraction(db, chat):
         await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 5. 上限：每文件 40
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -1207,7 +1111,6 @@ def test_normalize_spreads_the_cap_across_fragments_not_the_tail():
     points = module._normalize_file_points(payload, chunks, limit=6)
 
     assert len(points) == 6
-    # 六个片段各留下第一条：页码就是 1..6，一条都不少
     assert [point["page"] for point in points] == [1, 2, 3, 4, 5, 6]
     assert [point["point"] for point in points] == [f"考点{index}-1" for index in range(6)]
 
@@ -1234,7 +1137,6 @@ def test_batch_limit_counts_answered_fragments_not_batch_chunks():
     这条钉的是实现与注释的分叉：注释曾经写「本批实际片段数」，读起来像块数。
     """
     chunks = [_chunk(index, page=index + 1) for index in range(10)]
-    # 只答 3 个片段（fragment 1..3），每片段 4 条候选
     payload = _payload(
         *[(fragment, f"考点{fragment}-{slot}") for fragment in (1, 2, 3) for slot in range(4)]
     )
@@ -1242,7 +1144,6 @@ def test_batch_limit_counts_answered_fragments_not_batch_chunks():
     points = module._normalize_file_points(payload, chunks)
 
     assert len(points) == 6, "按答到的 3 个片段算，不是按 10 块算"
-    # 每片段各留 2 条（轮流取），证实「每片段 2 个」这条约束真的生效
     assert [point["point"] for point in points] == [
         "考点1-0", "考点2-0", "考点3-0", "考点1-1", "考点2-1", "考点3-1",
     ]
@@ -1269,21 +1170,16 @@ def test_points_per_file_cap_is_forty():
 @pytest.mark.unit
 def test_batch_limit_scales_with_fragments():
     """批级上限按片段数算：3 个片段 → 6；10 个片段 → 20（封顶），不是两种都写死 6。"""
-    # 3 个片段、每片段 4 条候选（模型超额）→ 上限 2×3=6
     small = [_chunk(index, page=index + 1) for index in range(3)]
     many = _payload(*[(index + 1, f"考点{index}-{slot}") for index in range(3) for slot in range(4)])
     assert len(module._normalize_file_points(many, small)) == 6
 
-    # 10 个片段、每片段 4 条候选 → 上限 2×10=20（正是 POINTS_PER_BATCH_MAX）
     big = [_chunk(index, page=index + 1) for index in range(10)]
     huge = _payload(*[(index + 1, f"考点{index}-{slot}") for index in range(10) for slot in range(4)])
     assert len(module._normalize_file_points(huge, big)) == POINTS_PER_BATCH_MAX
     assert POINTS_PER_FRAGMENT * 10 == POINTS_PER_BATCH_MAX
 
 
-# ==========================================================================
-# 7. 唯一键：`(notebook_id, point_key)` —— 库层判据
-# ==========================================================================
 
 
 @requires_db
@@ -1323,7 +1219,6 @@ async def test_unique_key_merges_same_normalized_name_in_one_notebook(db):
                 await session.commit()
 
         await insert(notebook_id, "React")
-        # `ReAct` 归一化后同键 → 撞唯一键（同一本笔记本里只许有一个「React」）
         with pytest.raises(IntegrityError):
             await insert(notebook_id, "ReAct")
         rows = await fetch_all(
@@ -1333,7 +1228,6 @@ async def test_unique_key_merges_same_normalized_name_in_one_notebook(db):
         )
         assert [row["name"] for row in rows] == ["React"]
 
-        # 另一本笔记本：同一个概念各有一条，互不相认
         await insert(other_notebook, "React")
         assert (
             len(
@@ -1349,9 +1243,6 @@ async def test_unique_key_merges_same_normalized_name_in_one_notebook(db):
         await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 6. 预算：逐层下传的 deadline_at（不是每层自己 wait_for）
-# ==========================================================================
 
 
 @requires_db
@@ -1379,7 +1270,6 @@ async def test_each_batch_gets_min_of_overall_and_per_batch_budget(db, chat):
         )
         service = FilePointsService(session_factory=db)
 
-        # 方向一：整份的预算比每批的 120s 更紧 → 每批必须按整份的来，不是 now+120
         overall = clock.monotonic() + 5
         await service.ensure_file_points(narrow, narrow_notebook, deadline_at=overall)
         assert [call["stage"] for call in stub.calls] == [
@@ -1389,7 +1279,6 @@ async def test_each_batch_gets_min_of_overall_and_per_batch_budget(db, chat):
         for call in stub.calls:
             assert call["deadline_at"] == pytest.approx(overall, abs=1e-6)
 
-        # 方向二：整份很宽 → 每批必须在 now+120 处收敛（不然一批能吃到整份的预算）
         stub.calls.clear()
         wide, wide_notebook = await _seed_file(db, user_id=user, chunks=two_batches)
         started = clock.monotonic()

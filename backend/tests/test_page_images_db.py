@@ -1,17 +1,3 @@
-"""S2 页图入库、落盘、删除、清扫与接口（真实 PostgreSQL）。
-
-这一组钉住施工单 §9（顺序与降级）、§12.3（落盘路径 / 删除 / 清扫 / 接口）与
-§12.4（dedup、幂等、并发）里必须连真库才能验证的部分：
-
-* 落盘在写库之前，且文件名与库里的 `(page_number, image_index, ext)` 一一对应；
-* 直存的 PNG 扩展名是 `.png` 而不是 `.jpg`；
-* 删最后一个引用时，行、图目录、原文件三者都没了；还有别的引用时三者都在；
-* 台账清空（账户注销）时行与目录都清；
-* 启动清扫能扫到 `pages/{file_id}/` 这一层（孤儿与老代码的漏网都在这里）；
-* 接口：非本笔记本 404、没抽过的老文件 `scanned=false`。
-
-风格照 `tests/test_file_raw.py`：真实库 + 真实路由 + 函数级装配，收尾 `cleanup_user()`。
-"""
 
 from __future__ import annotations
 
@@ -85,9 +71,6 @@ async def _version(session_factory, file_id: str):
     )
 
 
-# --------------------------------------------------------------------------
-# 1. 落盘与写库：名字、张数、扩展名
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -138,7 +121,6 @@ async def test_direct_stored_png_keeps_png_extension(monkeypatch, tmp_path):
 
                 assert [row["ext"] for row in rows] == ["png"]
                 assert (store / "pages" / file_id / "1-0.png").is_file()
-                # 落盘尺寸 = 源尺寸（没缩、没放大）
                 assert (rows[0]["width"], rows[0]["height"]) == (200, 133)
         finally:
             await cleanup_user(db, user)
@@ -197,7 +179,6 @@ async def test_reingest_same_file_id_is_idempotent(monkeypatch, tmp_path):
             first_bytes = sum(row["bytes"] for row in first)
             first_files = sorted(path.name for path in (store / "pages" / str(file_id)).iterdir())
 
-            # S4 的复用姿势：同一个 file_id 整份重来（先把 files 行丢掉）
             await execute(db, "DELETE FROM files WHERE id = :fid", {"fid": file_id})
             await ingestion.ingest(**kwargs)
 
@@ -212,7 +193,6 @@ async def test_reingest_same_file_id_is_idempotent(monkeypatch, tmp_path):
 
 
 def test_write_page_images_clears_stale_files(tmp_path):
-    """先写 2 张、再写 1 张：目录里只剩 1 个文件（S4 重抽后张数变少也不能留旧图）。"""
     from parsers.pdf_images import PageImage
     from modules.files.store import page_image_dir, write_page_images
 
@@ -250,9 +230,6 @@ def _ingestion(session_factory):
     )
 
 
-# --------------------------------------------------------------------------
-# 2. dedup 与删除
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -322,7 +299,7 @@ async def test_removing_one_of_two_references_keeps_everything(monkeypatch, tmp_
                 second = await _create_notebook(client, headers, "第二个")
                 uploaded = (await _upload(client, first, headers, pdf)).json()
                 file_id = uploaded["file_id"]
-                await _upload(client, second, headers, pdf)  # 第二次是 dedup
+                await _upload(client, second, headers, pdf)
 
                 resp = await client.delete(
                     f"/api/notebooks/{first}/files/{file_id}", headers=headers
@@ -390,9 +367,6 @@ async def test_account_deletion_clears_page_image_rows_and_dirs(monkeypatch, tmp
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 3. 启动清扫：pages/ 这一层也要扫到
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -425,7 +399,6 @@ async def test_sweep_removes_orphan_page_image_dirs(monkeypatch, tmp_path):
                 assert removed >= 1
                 assert not orphan.exists()
                 assert manual.is_dir()
-                # 有 files 行的目录不能动
                 assert (store / "pages" / str(file_id)).is_dir()
         finally:
             await cleanup_user(db, user)
@@ -454,9 +427,6 @@ async def test_sweep_removes_orphan_pdf_next_to_page_dirs(monkeypatch, tmp_path)
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 4. 接口：这一页几张
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -530,7 +500,6 @@ async def test_page_images_endpoint_reports_unscanned_old_file(monkeypatch, tmp_
                 file_id = (await _upload(client, notebook_id, headers, pdf)).json()[
                     "file_id"
                 ]
-                # 老数据的形状：版本列 NULL、page_images 一行都没有
                 await execute(
                     db,
                     "UPDATE files SET image_extraction_version = NULL WHERE id = :fid",
@@ -553,9 +522,6 @@ async def test_page_images_endpoint_reports_unscanned_old_file(monkeypatch, tmp_
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 5. 并发三份大文件：不报错、事件循环还活着、图都落盘
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -569,7 +535,6 @@ async def test_three_concurrent_large_uploads(monkeypatch, tmp_path):
     pages = 400
     uploads = []
     for index in range(3):
-        # 每页一行正文 + 一张 40×16px 的小图（300×120pt = 15% 页面积）
         uploads.append(_large_pdf(tmp_path / f"big-{index}.pdf", pages=pages, seed=index))
 
     async with make_db() as db:
@@ -603,7 +568,6 @@ async def test_three_concurrent_large_uploads(monkeypatch, tmp_path):
                 assert all(resp.status_code == 200 for resp in responses), [
                     resp.text for resp in responses
                 ]
-                # 事件循环在整段上传期间还在跑（被按住的话心跳一次都涨不上去）
                 assert ticks["count"] > 0
                 assert elapsed < 120
 
@@ -622,10 +586,6 @@ async def test_three_concurrent_large_uploads(monkeypatch, tmp_path):
 
 
 def _large_pdf(path: Path, *, pages: int, seed: int) -> Path:
-    """一份 400 页的 PDF：每页一张 300×120pt 的位图 + 一行正文。
-
-    每页的图大小差一个像素，digest 就不同——否则 400/400 页同键会被规则一当背景丢掉。
-    """
     import pymupdf as fitz
 
     doc = fitz.open()
@@ -641,9 +601,6 @@ def _large_pdf(path: Path, *, pages: int, seed: int) -> Path:
     return path
 
 
-# --------------------------------------------------------------------------
-# 6. 迁移 023：幂等与列形状
-# --------------------------------------------------------------------------
 
 
 def _load_migration(name: str = "migration_023_page_images"):
@@ -707,7 +664,6 @@ async def test_migration_023_is_idempotent(db):
 
 
 def test_model_columns_match_migration():
-    """`models.PageImage` 与迁移 023 逐列对齐（新库走 create_all、老库走迁移）。"""
     from storage.models import DocumentFile, PageImage
 
     table = PageImage.__table__
@@ -730,7 +686,6 @@ def test_model_columns_match_migration():
         "image_index",
     ]
     assert {index.name for index in table.indexes} == {"ix_page_images_file"}
-    # files 那一列必须可空：NULL = 没抽过
     assert "image_extraction_version" in DocumentFile.__table__.columns
     assert DocumentFile.__table__.columns["image_extraction_version"].nullable is True
 

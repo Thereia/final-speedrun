@@ -1,14 +1,3 @@
-"""VectorStore 的契约测试：真实 PostgreSQL + pgvector。
-
-不打桩 SQL，也不断言 SQL 文本：直接建数据 → 调 ``PgVectorStore`` → 断言
-可观察结果。覆盖四件事：命中、user_id 隔离（含「别人的文件被手工挂进我的
-笔记本」）、is_enabled 过滤、试卷按展示名/页码读取。
-
-库不可达时整批 skip；默认 ``pytest`` 不跑，显式要：
-
-    cd backend
-    .venv\\Scripts\\python.exe -m pytest -m integration tests/test_vector_store_contract.py -v
-"""
 
 import uuid
 
@@ -24,7 +13,6 @@ DIM = 2048
 
 
 def one_hot(index: int) -> list[float]:
-    """单位向量：同一 index 的两个向量余弦距离为 0。"""
     vector = [0.0] * DIM
     vector[index] = 1.0
     return vector
@@ -80,8 +68,6 @@ async def _seed_file(
     enabled: bool = True,
     chunks: list[tuple[int, str, list[float] | None, int | None]],
 ) -> None:
-    """建一条 files + notebook_files + 若干 chunks。chunks 项为
-    (chunk_index, content, embedding, page_number)。"""
     async with db() as session:
         await session.execute(
             text(
@@ -94,7 +80,6 @@ async def _seed_file(
             {
                 "id": file_id,
                 "user_id": user_id,
-                # 契约测试里一个文件一行，sha256 只需要满足 64 字符长度
                 "sha256": uuid.uuid4().hex + uuid.uuid4().hex,
                 "filename": filename,
                 "category": category,
@@ -135,9 +120,6 @@ async def _seed_file(
             )
 
 
-# --------------------------------------------------------------------------
-# search：命中、返回形状、user_id 隔离、is_enabled 过滤
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -165,7 +147,6 @@ async def test_search_returns_hit_with_score_title_and_location(db):
         assert row["content"] == "进程调度的时间片"
         assert row["doc_title"] == "第一章 讲义.docx"
         assert str(row["file_id"]) == str(file_id)
-        # DOCX 没有页概念：必须是 NULL（不是 0/1）
         assert row["page_number"] is None
         assert row["score"] == pytest.approx(1.0)
     finally:
@@ -201,14 +182,12 @@ async def test_search_isolates_users_even_if_foreign_file_is_attached(db):
             filename="bob.docx",
             chunks=[(0, "bob 的课件", one_hot(0), None)],
         )
-        # 数据写坏：把 bob 的文件挂进 alice 的笔记本
         await _attach_file(db, notebook_id=alice_nb, file_id=bob_file, display_name="bob")
 
         store = PgVectorStore(session_factory=db)
         rows = await store.search(one_hot(0), str(alice_nb), alice)
         assert [row["content"] for row in rows] == ["alice 的课件"]
 
-        # 拿别人的 notebook_id 搜：笔记本归属就挡住了
         assert await store.search(one_hot(0), str(bob_nb), alice) == []
 
         bob_rows = await store.search(one_hot(0), str(bob_nb), bob)
@@ -276,9 +255,6 @@ async def test_search_and_exam_list_honor_is_enabled(db):
         await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# read_document：按展示名读取、页码范围、归属与启用状态
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -295,8 +271,6 @@ async def test_read_document_by_display_name_with_page_range(db):
             filename="exam.pdf",
             category="exam",
             display_name="期中试卷.pdf",
-            # 倒序插入：若 read_document 去掉 ORDER BY chunk_index，这里会按插入
-            # 顺序返回 3→2→1，下面的正序断言立即变红。
             chunks=[
                 (2, "第三页：附加题", None, 3),
                 (1, "第二页：大题", None, 2),
@@ -328,7 +302,6 @@ async def test_read_document_by_display_name_with_page_range(db):
         )
         assert page_two == "（第 2 页）\n第二页：大题"
 
-        # 别人的名字与别人的身份都读不到
         assert await store.read_document(str(notebook_id), user, "期末") == ""
         assert await store.read_document(str(notebook_id), other, "期中") == ""
     finally:
@@ -344,7 +317,6 @@ async def test_list_exam_files_sorts_by_title_not_insert_order(db):
     b_file, a_file = uuid.uuid4(), uuid.uuid4()
     try:
         await _insert_notebook(db, notebook_id=notebook_id, user_id=user, title="排序")
-        # 先插 b 再插 a：去掉 ORDER BY title 后按插入顺序返回 b, a
         await _seed_file(
             db,
             user_id=user,
@@ -373,9 +345,6 @@ async def test_list_exam_files_sorts_by_title_not_insert_order(db):
         await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 混合检索：关键词腿把「向量最像但字面无关」的碎片挤下去
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -422,7 +391,6 @@ async def test_hybrid_search_demotes_fragment_and_keeps_cosine_score(db):
         )
 
         assert hybrid[0]["content"].startswith("死锁的四个必要条件")
-        # 正文命中的那块与查询向量正交 → 余弦 0；碎片同向 → 余弦 1
         assert hybrid[0]["score"] == pytest.approx(0.0, abs=1e-4)
         assert hybrid[1]["score"] == pytest.approx(1.0, abs=1e-4)
         assert set(hybrid[0]) == {
@@ -434,7 +402,6 @@ async def test_hybrid_search_demotes_fragment_and_keeps_cosine_score(db):
             "score",
         }
 
-        # 关键词一路零命中时退回纯向量顺序，不清空
         fallback = await store.search(
             one_hot(0), str(notebook_id), user, limit=2, query_text="zzzz 不存在"
         )

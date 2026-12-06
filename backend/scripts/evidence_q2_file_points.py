@@ -1,21 +1,3 @@
-"""验收证据（Q2）：真实语料上「一份资料能提炼出多少条、覆盖到哪几页」。
-
-## 这份脚本证明什么、不证明什么
-
-**证明**：分批与覆盖这一层的数字。真实的三份语料（57 页课件 / 441 页教材 / 一份无
-结构的 PDF）在真实块上会分几批、每批几段、最后落多少条、页码铺开到哪儿、要不要截断。
-
-**不证明**：提炼质量。模型是**替身**（按片段正文头 15 个字造一个点），因为本仓库的
-取证一律不调真实 LLM/embedding——那既不可复现，也会把额度烧在取证上。所以这里量的是
-「管道能给模型多少次机会、把它的答案留得住多少」，不是「模型答得好不好」。
-
-**只读**：从共享库里读 `chunks`，不写 `file_knowledge_*`、不写任何文件。写进去的话，
-这些替身造出来的点会在用户下次真出题时被当成缓存命中，比不取证糟得多。
-
-用法（在 backend/ 下）：
-
-    E:/.../python.exe scripts/evidence_q2_file_points.py
-"""
 
 from __future__ import annotations
 
@@ -35,8 +17,6 @@ from modules.files.points import BATCH_CHAR_BUDGET, MAX_BATCHES, POINTS_PER_FILE
 from modules.quiz.generation import SAMPLED_SEGMENTS, _render_extraction_prompt
 from storage.database import get_session  # noqa: E402
 
-# 三份语料按「它是怎么被认出来的」定位，不写死 uuid：换一份库也能跑。
-# 每项是 (标签, HAVING 片段, 绑定参数)；HAVING 片段里可以引用聚合函数本身。
 TARGETS = (
     ("57 页课件", "count(DISTINCT c.page_number) = 57", {}),
     ("441 页教材", "max(c.page_number) = 441", {}),
@@ -70,12 +50,6 @@ class Report:
 
 
 def _stub_payload(prompt: str) -> dict:
-    """替身模型的一批输出：每个片段 2 个点，名字取该片段正文的头 15 字。
-
-    为什么解析 prompt 而不是直接看 `chunks`：这样顺带验证了渲染出来的片段编号与
-    `_normalize_file_points` 的 `fragment` 定位是同一套编号。编错一位，这里的点数会
-    立刻掉下来。
-    """
     pattern = re.compile(
         r"\[片段 (\d+)\] [^\n]*\n(.*?)(?=\n\n\[片段 |\n\n请提取|\Z)", re.DOTALL
     )
@@ -92,7 +66,6 @@ def _stub_payload(prompt: str) -> dict:
 
 
 async def _pick_one(session, having: str, params: dict) -> dict | None:
-    """按条件挑一份有正文的文件（同内容去重会留多份，取 chunk 最多的那份）。"""
     sql = f"""
         SELECT f.id, f.original_filename, count(c.id) AS chunks,
                coalesce(sum(length(c.content)), 0) AS chars
@@ -206,12 +179,6 @@ def _print(reports: list[Report]) -> None:
 
 
 def _verdict(reports: list[Report]) -> bool:
-    """三条判据，跟施工单 §6 对得上：条目数、页码**跨度**、批数上限。
-
-    为什么页码看跨度而不是「有正文页的占比」：每批最多 6 个点、模型每片段最多给 2 个，
-    所以一批只能覆盖 3 段的页——占比天生上不去，而是不是「只覆盖了前几页」由**跨度**
-    决定。占比仍然打出来，因为它是「模型愿不愿意在前面几段挤着答」的直接读数。
-    """
     ok = True
     for report in reports:
         print(f"\n{report.label}（{report.filename}）id={report.file_id[:8]}")
@@ -221,11 +188,9 @@ def _verdict(reports: list[Report]) -> bool:
         )
         print(f"  条目数 {report.points}（批 {report.batches}，片段 {report.fragments}）")
         if report.label.startswith("57"):
-            # 施工单 §6 第 1 条只对「同一份 57 页课件」定 ≥ 9
             enough = report.points >= 9
             print(f"  §6-1 条目数 ≥ 9：{report.points}（{'是' if enough else '否'}）")
             ok = ok and enough
-        # §6-2 覆盖：清单的页要横跨全文（不是只有前几页）
         if report.page_min is not None and span_low is not None:
             full = report.page_max - report.page_min
             covered = span_high - span_low

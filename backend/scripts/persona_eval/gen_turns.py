@@ -1,7 +1,3 @@
-"""用 glm-4 生成两个人设的 8 轮话术，冻结到 turns.json。
-
-冻结的理由：实验要可复现。每次跑都重新让模型现编，两次结果没法比。
-"""
 
 from __future__ import annotations
 

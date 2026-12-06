@@ -1,12 +1,3 @@
-"""验收证据：无结构 PDF 走 `structure_source=none`，行为不变（除参数）。只读，不写库。
-
-跑的是主仓 `backend/uploads/files` 下的真实上传件，只读打开，不写文件。
-
-**S3 之后这里变过一次**：S1 时代 30 条记录**全部**是 `none`，而 S3 让 18 条走结构树、
-1 条走书签（441 页扫描教材）。所以「无结构 PDF 行为不变」这条证据的对象从「全部」
-收窄成「仍然是 `none` 的那 11 条」——抽样也只在它们里面抽，否则会拿一份有书签的扫描件
-去断言 `structure_source=none`，红得莫名其妙。
-"""
 
 from __future__ import annotations
 
@@ -23,10 +14,8 @@ from parsers.base import BaseParser  # noqa: E402
 from parsers.pdf_parser import PDFParser  # noqa: E402
 from parsers.structure import SOURCE_NONE  # noqa: E402
 
-# 主仓是用户在跑的那份；这里只读它的 uploads，不碰任何写路径
 CORPUS = Path(r"E:\code\final-speedrun\backend\uploads\files")
 
-# S3 之后的期望值：30 条记录里 11 条仍无结构（6 条 tagged 但无标题角色 + 5 条未标记）
 EXPECTED_NONE = 11
 
 
@@ -46,13 +35,11 @@ def main() -> None:
             doc.close()
         results.append((path, pages, chars, PDFParser().parse(str(path))))
 
-    # S1 的证据对象是「无结构」的那几份：有结构树的文件在 S3 之后不再走 none
     candidates = [item for item in results if item[3].structure_source == SOURCE_NONE]
     if not candidates:
         print("语料里一份无结构 PDF 都没有了，这条证据已经不成立")
         return
 
-    # 抽「每页字符数最少」的那份：它就是最像扫描件的那个
     path, pages, chars, parsed = min(candidates, key=lambda item: item[2] / max(item[1], 1))
     lengths = [len(chunk.content) for chunk in parsed.chunks]
 

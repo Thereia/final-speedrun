@@ -1,13 +1,3 @@
-"""笔记本 / 文件 API 与 001 迁移的集成测试（真实 PostgreSQL）。
-
-为什么用真实库：内容寻址去重靠 UNIQUE(user_id, sha256)，引用计数靠
-SQL 计数与 ON DELETE CASCADE，假 session 顶替会把被测语义一起顶掉。
-数据库不可达时整个模块 skip，不拖累其他测试。
-
-运行：
-    cd backend
-    .venv\\Scripts\\python.exe -m pytest tests/test_notebooks_api.py -v
-"""
 
 import importlib.util
 import json
@@ -46,7 +36,6 @@ def _load_migration():
     spec = importlib.util.spec_from_file_location(module_name, MIGRATION_PATH)
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
-    # dataclass 需要能从 sys.modules 找到模块本身，先注册再执行
     sys.modules[module_name] = module
     spec.loader.exec_module(module)
     return module
@@ -72,9 +61,6 @@ async def _upload(client, notebook_id, headers, filename="os-ch3.docx"):
     )
 
 
-# --------------------------------------------------------------------------
-# 建表
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -100,7 +86,7 @@ async def test_create_all_is_idempotent_and_creates_six_tables():
             await connection.run_sync(Base.metadata.create_all)
         async with db() as session:
             connection = await session.connection()
-            await connection.run_sync(Base.metadata.create_all)  # 第二次不报错
+            await connection.run_sync(Base.metadata.create_all)
 
         tables = {
             row["tablename"]
@@ -116,13 +102,9 @@ async def test_create_all_is_idempotent_and_creates_six_tables():
             Message.__tablename__,
             GenerationRun.__tablename__,
         } <= tables
-        # 会话层已合并：conversations 表不许再出现（兼容期也不行）
         assert "conversations" not in tables
 
 
-# --------------------------------------------------------------------------
-# 笔记本 CRUD
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -217,7 +199,6 @@ async def test_notebook_ownership_and_missing_are_both_404(monkeypatch, tmp_path
                     assert envelope["message"]
                     assert envelope["trace_id"] == resp.headers["X-Trace-Id"]
 
-                # 文件接口同样口径：别人的笔记本一律 404
                 blocked_upload = await _upload(
                     client, notebook_id, intruder_headers
                 )
@@ -397,7 +378,6 @@ async def test_single_id_cross_user_matrix_is_all_404(monkeypatch, tmp_path):
                     assert resp.status_code == 404, (name, resp.status_code, resp.text)
                     assert resp.json()["code"] == 404, name
 
-                # A 的笔记本与文件都没被 B 动过
                 detail = await client.get(
                     f"/api/notebooks/{notebook_id}", headers=alice_headers
                 )
@@ -409,9 +389,6 @@ async def test_single_id_cross_user_matrix_is_all_404(monkeypatch, tmp_path):
             await cleanup_user(db, bob)
 
 
-# --------------------------------------------------------------------------
-# 文件上传 / 详情 / 删除
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -465,8 +442,6 @@ async def test_upload_rejects_unsupported_and_empty(monkeypatch, tmp_path):
                 headers = headers_for(user)
                 notebook_id = await _create_notebook(client, headers)
 
-                # .txt / .md 现在是被接受的了（无结构也要能进知识库），
-                # 所以这里换一个真的不在白名单里的后缀
                 unsupported = await client.post(
                     f"/api/notebooks/{notebook_id}/files",
                     headers=headers,
@@ -571,7 +546,6 @@ async def test_delete_file_not_in_notebook_returns_404(monkeypatch, tmp_path):
                 )
                 assert resp.status_code == 404
                 assert resp.json()["code"] == 404
-                # 关系与文件都还在
                 assert (
                     await fetch_scalar(
                         db,
@@ -602,11 +576,9 @@ async def test_delete_notebook_cascades_relations_and_orphan_files(
                 second = await _create_notebook(client, headers, title="笔记本二")
                 file_id = (await _upload(client, first, headers)).json()["file_id"]
 
-                # 同一个文件再挂到第二个笔记本：删除第一个时不能真删文件
                 reuploaded = await _upload(client, second, headers)
                 assert reuploaded.json()["deduped"] is True
 
-                # 消息与运行记录挂在第一个笔记本下：删笔记本必须由外键级联带走
                 await execute(
                     db,
                     "INSERT INTO messages "
@@ -634,8 +606,6 @@ async def test_delete_notebook_cascades_relations_and_orphan_files(
                     )
                     == 0
                 )
-                # generation_runs 以前没有外键，删完还留着孤儿行（已知 bug）；
-                # migrations/011 补上外键之后必须归零
                 assert (
                     await fetch_scalar(
                         db,
@@ -655,7 +625,6 @@ async def test_delete_notebook_cascades_relations_and_orphan_files(
                 detail = await client.get(f"/api/notebooks/{second}", headers=headers)
                 assert [f["file_id"] for f in detail.json()["files"]] == [file_id]
 
-                # 最后一个引用没了，才删 files / chunks
                 await client.delete(f"/api/notebooks/{second}", headers=headers)
                 assert (
                     await fetch_scalar(
@@ -677,13 +646,9 @@ async def test_delete_notebook_cascades_relations_and_orphan_files(
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# category 概念已删除
-# --------------------------------------------------------------------------
 
 
 def test_upload_api_accepts_category_and_model_has_column():
-    """上传接口接 category（material/exam）；files 表有对应列。"""
     from fastapi import FastAPI
 
     from modules.files.api import router as files_router
@@ -702,15 +667,8 @@ def test_upload_api_accepts_category_and_model_has_column():
     assert "category" in DocumentFile.__table__.columns
 
 
-# --------------------------------------------------------------------------
-# 迁移 001
-# --------------------------------------------------------------------------
 
 
-# 旧模型（documents / document_chunks）已随 T3 删除，旧表也由
-# migrations/002_drop_legacy_tables.py 删掉。迁移测试要验证「从旧库搬数据」，
-# 所以这里用 DDL 临时把旧表建回来造数——不依赖任何 Python 模型，反而更接近
-# 真实场景（迁移脚本面对的是一张历史遗留的表，不是本仓库当前的 ORM 类）。
 LEGACY_DDL = (
     """
     CREATE TABLE IF NOT EXISTS documents (
@@ -742,7 +700,6 @@ LEGACY_DDL = (
 
 
 async def _drop_legacy_tables(db) -> None:
-    """删掉本用例临时建回来的旧表（幂等）。"""
     from sqlalchemy import text
 
     async with db() as session:
@@ -804,7 +761,7 @@ async def test_migration_001_is_idempotent_and_preserves_embeddings(tmp_path):
     first_source = tmp_path / "old-a.pdf"
     second_source = tmp_path / "old-b.pdf"
     first_source.write_bytes(payload)
-    second_source.write_bytes(payload)  # 同用户同内容 → 迁移侧也应按 sha256 去重
+    second_source.write_bytes(payload)
 
     async with make_db() as db:
         try:
@@ -818,8 +775,6 @@ async def test_migration_001_is_idempotent_and_preserves_embeddings(tmp_path):
             report_first = await migration.migrate(
                 session_factory=db, file_store_dir=store
             )
-            # 库里可能已有历史数据（本机开发库就迁移过），所以只断言「本测试
-            # 用户至少贡献了 1 个新文件 / 2 个切片 / 命中去重 1 次」。
             assert report_first.files_created >= 1
             assert report_first.chunks_copied >= 2
             assert report_first.files_reused >= 1
@@ -828,7 +783,6 @@ async def test_migration_001_is_idempotent_and_preserves_embeddings(tmp_path):
             report_second = await migration.migrate(
                 session_factory=db, file_store_dir=store
             )
-            # 第一次已把全库旧文档迁完，第二次必须是 0 增量（幂等）
             assert report_second.notebooks_created == 0
             assert report_second.files_created == 0
             assert report_second.notebook_files_created == 0
@@ -863,11 +817,8 @@ async def test_migration_001_is_idempotent_and_preserves_embeddings(tmp_path):
                 "ORDER BY display_name",
                 {"nid": notebook_id},
             )
-            # 两条旧文档内容相同（sha256 命中），落在同一个默认笔记本里，
-            # 关系按 UNIQUE(notebook_id, file_id) 收敛成 1 条，保留先到的展示名
             assert [row["display_name"] for row in relations] == ["旧讲义.pdf"]
 
-            # embedding 原样保留（不重新调 embedding API）
             old_embedding = await fetch_scalar(
                 db,
                 "SELECT string_agg(embedding::text, '|' ORDER BY chunk_index) "
@@ -882,7 +833,6 @@ async def test_migration_001_is_idempotent_and_preserves_embeddings(tmp_path):
             )
             assert new_embedding == old_embedding
 
-            # 同一份旧内容的两条 documents 都归到同一个 file 与同一条关系
             assert (
                 await fetch_scalar(
                     db,
@@ -894,6 +844,4 @@ async def test_migration_001_is_idempotent_and_preserves_embeddings(tmp_path):
             assert second_doc != first_doc
         finally:
             await cleanup_user(db, user)
-            # 旧表是本用例临时建回来造数的（真实环境里它们已被迁移 002 删除），
-            # 用完必须删掉，否则会污染后续用例与本机开发库。
             await _drop_legacy_tables(db)

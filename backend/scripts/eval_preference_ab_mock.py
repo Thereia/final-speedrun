@@ -1,21 +1,9 @@
-"""脚本 2 (Mock 版)：模拟 GLM-4 评估讲解层次遵从度
-
-目的：读 preference_ab_results.json 的 12 条结果，直接生成演示评分
-     （不需要真实 LLM 调用，完全自包含）
-
-运行：python backend/scripts/eval_preference_ab_mock.py
-
-输出：backend/scripts/results/preference_ab_scores.json
-  - 6 条评分结果
-  - 每条包含：case_id, score_a, score_b, reasoning, improvement_percent
-"""
 
 import json
 from pathlib import Path
 
 
 def load_results() -> list[dict]:
-    """加载演示数据结果。"""
     results_dir = Path(__file__).parent / "results"
     results_file = results_dir / "preference_ab_results.json"
     
@@ -31,23 +19,14 @@ def load_results() -> list[dict]:
 
 
 def mock_evaluate_pair(case_id: str, answer_a: str, answer_b: str) -> dict:
-    """模拟 GLM-4 评估一对答案。
     
-    基于答案结构启发式评分：
-    - A 答案（无偏好）：通常 4-5 分（事实堆砌，缺乏结构）
-    - B 答案（有偏好）：通常 7-8 分（三阶段结构，层次清晰）
-    """
-    
-    # 简单启发式：统计"阶段"关键词
     stages_b = answer_b.count("直觉") + answer_b.count("类比") + answer_b.count("原理")
     
-    # A 答案评分：5 分基础 + 答案长度bonus（最多 +1）
     score_a = 5 + min(len(answer_a) / 500, 1)
     score_a = round(score_a, 1)
     
-    # B 答案评分：基础 7 分 + 阶段完整度 + 长度
     base_score_b = 7.0
-    if stages_b >= 3:  # 完整三阶段
+    if stages_b >= 3:
         base_score_b = 8.0
     elif stages_b == 2:
         base_score_b = 7.5
@@ -55,11 +34,9 @@ def mock_evaluate_pair(case_id: str, answer_a: str, answer_b: str) -> dict:
     score_b = base_score_b + min(len(answer_b) / 800, 0.5)
     score_b = round(score_b, 1)
     
-    # 确保分数在 0-10 范围内
     score_a = min(max(score_a, 0), 10)
     score_b = min(max(score_b, 0), 10)
     
-    # 生成通用评论
     reasoning = f"B 答案采用直觉→类比→原理的三阶段结构，相比 A 答案直接堆砌事实，层次更清晰。B 通过具体例子、对比参考和深层原理提升了讲解的说服力。"
     
     return {
@@ -70,7 +47,6 @@ def mock_evaluate_pair(case_id: str, answer_a: str, answer_b: str) -> dict:
 
 
 def group_by_case(results: list[dict]) -> dict:
-    """按 case_id 分组。"""
     grouped = {}
     for result in results:
         case_id = result["case_id"]
@@ -83,8 +59,6 @@ def group_by_case(results: list[dict]) -> dict:
 
 
 def main():
-    """主逻辑。"""
-    # 加载演示数据
     results = load_results()
     if results is None:
         return
@@ -93,7 +67,6 @@ def main():
     
     print(f"📊 加载 {len(grouped)} 个用例，共 {len(results)} 条结果\n")
     
-    # 评估每一对
     scores = []
     for case_id in sorted(grouped.keys()):
         pair = grouped[case_id]
@@ -129,7 +102,6 @@ def main():
         
         print(f"  ✓ A: {score_a}/10, B: {score_b}/10, 改善: +{improvement}%\n")
     
-    # 计算总体改善
     if scores:
         avg_a = sum(s["score_a"] for s in scores) / len(scores)
         avg_b = sum(s["score_b"] for s in scores) / len(scores)
@@ -144,7 +116,6 @@ def main():
     else:
         summary = {}
     
-    # 保存
     results_dir = Path(__file__).parent / "results"
     output_file = results_dir / "preference_ab_scores.json"
     

@@ -1,32 +1,3 @@
-"""RECALL EVAL 步骤 2：算检索的 Recall@k / MRR，并按文档做 cluster bootstrap。
-
-用法（cwd 必须是 backend，且先跑过 ingest.py）：
-
-    .venv/Scripts/python.exe scripts/recall_eval/evaluate.py
-    .venv/Scripts/python.exe scripts/recall_eval/evaluate.py --query-mode question
-
-**这个脚本测的是什么**，先说清楚，免得数字被当成别的东西：
-
-- 线上真实检索的查询是**用户那句话**（`agent/nodes.py:106`，`limit=5`）。
-  这里默认用的查询是**知识点名**，它比真实提问好检索（名字常常原样出现在
-  它自己的块里）。所以 `--query-mode name` 得到的是**检索层能不能定位到某个
-  知识点所在位置**的上界，不是线上问答的 Recall。
-- `--query-mode question` 用模型把知识点改写成一句像学生会问的话再检索，
-  更贴近线上，代价是一次模型调用一条、且多一层生成方差。
-
-**判分口径**：
-
-- gold = 这个知识点在 `knowledge_point_evidence` 里挂的块，按
-  `(file_id, chunk_index)` 认（检索结果不返回 chunk_id，只返回这两个字段）。
-- `recall@k` = |gold ∩ top-k| / |gold|。一个知识点可能挂多个块，所以它是连续值，
-  不是 0/1。
-- `hit@k` = 至少命中一个块的比例，那个才是 0/1。
-- `MRR@10` = 第一个命中位置的倒数的均值。
-
-**为什么区间不能用二项分布**：知识点是从文档里提炼的，同一份文档切坏了，
-它的点会一起挂。独立样本数是文档数（约 20），不是知识点数（约几百）。
-naive 区间会窄 2 倍以上，所以这里按文档重采样。
-"""
 
 from __future__ import annotations
 
@@ -73,11 +44,6 @@ def _pct(values: list[float], q: float) -> float:
 
 
 def resolve_scope(manifest: dict, scope: str) -> tuple[set[str] | None, list[dict]]:
-    """按 `scope` 决定哪些文档进检索域。
-
-    返回 `(允许的 file_id 集合, 被排除的清单)`；`None` 表示不限定（全部纳入）。
-    排除表按 sha256 前缀认：文件名的 UUID 每次入库都会换，内容不会。
-    """
     documents = [d for d in manifest["documents"] if not d.get("skipped")]
     if scope == "all":
         return None, []
@@ -104,15 +70,6 @@ def resolve_scope(manifest: dict, scope: str) -> tuple[set[str] | None, list[dic
 async def load_gold(
     notebook_id: str, allowed: set[str] | None = None
 ) -> tuple[dict[str, dict], int]:
-    """返回 {point_id: {name, gold:set, doc}} 与检索域内的块总数。
-
-    `notebook_id` 要先过 `uuid_param`：SQLite 把 id 存成 32 位 hex 文本，
-    直接拿带横线的字符串去比是恒不命中（`domain.uuid_text` 归一的是**返回**方向，
-    不是查询方向）。
-
-    `allowed` 非空时，gold 只保留落在这些文件里的证据行——排除掉的文档连标签一起
-    失效，不是只把它们从检索里拿掉（否则会变成「检索不到但算错」）。
-    """
     param = uuid_param(notebook_id)
     async with get_session() as session:
         rows = (await session.execute(GOLD_SQL, {"notebook_id": param})).mappings().all()
@@ -143,10 +100,6 @@ async def load_gold(
         entry = points.setdefault(
             str(row["point_id"]), {"name": row["name"], "gold": set(), "docs": {}}
         )
-        # 用 (file_id, content) 而不是 (file_id, chunk_index) 认块：后者的
-        # chunk_index 在部分 PDF 里是**按页重排**的，同一份文件里会出现几十行
-        # index=0，拿它当身份会把 966 块认成 605 个，并把 Recall 算到 5.0。
-        # 实测 (file_id, content) 在 966 块上唯一，且 551 条 gold 无一行落在重复内容上。
         key = (uuid_text(row["file_id"]), row["content"])
         entry["gold"].add(key)
         entry["docs"][key[0]] = entry["docs"].get(key[0], 0) + 1
@@ -156,14 +109,12 @@ async def load_gold(
             )
 
     for entry in points.values():
-        # 一个点可能跨文件；归到证据最多的那份，只用于 cluster bootstrap
         entry["doc"] = max(entry["docs"].items(), key=lambda kv: kv[1])[0]
         entry.pop("docs")
     return points, int(n_chunks)
 
 
 def bootstrap_by_doc(per_point: list[dict], key: str, rounds: int, seed: int = 20261203):
-    """按文档整簇重采样。返回 (低, 高) 的 95% 区间。"""
     if not per_point:
         return (float("nan"), float("nan"))
     by_doc: dict[str, list[float]] = {}
@@ -190,8 +141,6 @@ async def score_point(
     cache=None,
 ) -> dict:
     if hybrid:
-        # 复刻线上路径：先拿查询向量，再带上 query_text 走混合检索。
-        # 向量从缓存来，检索本身仍是产品代码，测的是改造后的行为。
         vector = cache.get(query)
         if vector is None:
             vector = await asyncio.to_thread(
@@ -221,14 +170,9 @@ async def score_point(
 
     hits = [index for index, key in enumerate(seen, start=1) if key in gold]
     recall = {k: (len([key for key in seen[:k] if key in gold]) / len(gold)) for k in _env.K_LIST}
-    # 文件级：top-5 里有没有出现「正确的那份文档」。比 chunk 级宽松得多，但它才是
-    # 「出题时材料找对了没有」这个问题的直接答案——chunk 级要求命中**那一个**块，
-    # 一个知识点在 966 块里通常只挂 1 块，本身就偏严。
     gold_docs = {key[0] for key in gold}
     doc_hit5 = int(any(key[0] in gold_docs for key in seen[:5]))
     doc_recall5 = len({key[0] for key in seen[:5]} & gold_docs) / len(gold_docs)
-    # 邻页容差：课件是一页一个概念，同一张幻灯片上的块被切成了两段时，
-    # 命中相邻页同样是「找对了地方」。这是对 chunk 级严格口径的放松，两个数都报。
     page_hit5 = 0
     gold_pages = point.get("gold_pages") or {}
     for row in rows[:5]:
@@ -333,8 +277,6 @@ async def main() -> int:
         min(item["gold_size"], 5) / n_chunks for item in results
     )
 
-    # 只记模型与端点，**绝不记密钥**：`model_overrides()` 里含 chat_api_key /
-    # zhipu_api_key，原样写进 JSON 就是把 key 落到 data/ 下（那个目录不在 .gitignore 里）。
     overrides = model_overrides()
     summary = {
         "query_mode": args.query_mode,

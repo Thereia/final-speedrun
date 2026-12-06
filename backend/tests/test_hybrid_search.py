@@ -1,10 +1,3 @@
-"""关键词腿与融合的契约。
-
-守三件事：
-1. 分词规则（中文二元组 + 英文词）不会悄悄退化成整串匹配；
-2. 融合**只改顺序**：两路都没命中时结果与纯向量逐条相同，绝不清空；
-3. `score` 永远是余弦相似度，不是融合分数——前端那个百分比标的是「相似度」。
-"""
 
 from __future__ import annotations
 
@@ -21,7 +14,7 @@ from storage.models import Base, Chunk, DocumentFile, Notebook, NotebookFile
 from storage.vector_store.bm25 import Bm25Index, rrf_fuse, tokenize
 
 
-def _unit(x: float, y: float):  # 二维单位向量，方便手算余弦
+def _unit(x: float, y: float):
     norm = math.hypot(x, y)
     return [x / norm, y / norm]
 
@@ -29,7 +22,6 @@ def _unit(x: float, y: float):  # 二维单位向量，方便手算余弦
 def test_tokenize_splits_chinese_into_bigrams_and_latin_into_words():
     assert tokenize("有界缓冲区") == ["有界", "界缓", "缓冲", "冲区"]
     assert tokenize("CPU Scheduling") == ["cpu", "scheduling"]
-    # 单字中文单独成词，不然「锁」这种一个字的查询会零命中
     assert tokenize("锁") == ["锁"]
 
 
@@ -44,15 +36,13 @@ def test_bm25_ranks_literal_overlap_first():
     ranked = index.search("死锁的四个必要条件", limit=3)
     assert ranked, "中文查询必须有命中"
     assert ranked[0][0] == 2
-    # 零字面重合的文档不该出现在关键词结果里（它仍然活在向量那一路）
     assert [position for position, _ in ranked] == [2]
 
 
 def test_rrf_prefers_the_item_both_legs_like():
     fused = rrf_fuse([["a", "b", "c"], ["c", "b", "a"]])
-    assert fused[0] == "a"  # 两路都是第一/第三，总分并列时按 key 稳定排序
+    assert fused[0] == "a"
     assert set(fused) == {"a", "b", "c"}
-    # 只在一路里出现的也能被带进来
     assert rrf_fuse([["a"], ["b"]])[0] in {"a", "b"}
 
 
@@ -101,7 +91,6 @@ async def sqlite_factory():
 
 
 async def _seed(factory):
-    """造出真实故障的形状：向量最像的那块字面毫不相干。"""
     notebook_id = uuid.uuid4()
     file_id = uuid.uuid4()
     async with factory() as session:
@@ -125,9 +114,6 @@ async def _seed(factory):
             )
         )
         await session.flush()
-        # ① 与查询向量完全相同，但正文是碎片 —— 纯向量的第一名
-        # ② 余弦 0.6，但正文命中了查询词 —— 关键词的第一名
-        # ③ 余弦 0，正文也无关
         for index, (content, vector) in enumerate(
             [
                 ("correct operation", [1.0, 0.0]),
@@ -170,7 +156,6 @@ async def test_keyword_leg_demotes_the_fragment(sqlite_factory):
         [1.0, 0.0], notebook_id, "local", limit=2, query_text="死锁的四个必要条件"
     )
     assert rows[0]["content"].startswith("死锁的四个必要条件")
-    # score 仍然是余弦，不是融合分数：它标的是「相似度」
     assert rows[0]["score"] == pytest.approx(0.6, abs=1e-5)
     assert rows[1]["score"] == pytest.approx(1.0, abs=1e-5)
 

@@ -1,9 +1,3 @@
-"""ReviewScheduler 在真实 PostgreSQL 上的窗口与游标推进。
-
-接缝仍是 ``on_turn_completed``：用真实的 ReviewWindowReader + PreferenceStore，
-只把 LLM 换成记录器。断言的是「喂进去的是哪几条」「游标落到哪一条」——
-不查 SQL 文本，也不碰私有方法。
-"""
 
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -53,7 +47,6 @@ async def _make_notebook(db, user_id: str, title: str = "偏好窗口") -> uuid.
 
 
 async def _seed_messages(db, notebook_id, rows, start_minute: int = 0) -> list[dict]:
-    """rows = [(role, content), …]；时间从 start_minute 起每 2 分钟一条。"""
     seeded = []
     base = datetime(2026, 1, 1, 12, 0)
     async with db() as session:
@@ -119,7 +112,6 @@ async def test_window_only_reads_own_notebook_and_cursor_advances_to_last_fed(db
     notebook_id = await _make_notebook(db, user)
     other_notebook = await _make_notebook(db, user, "另一本")
     await _seed_messages(db, notebook_id, _pairs(6))
-    # 另一本笔记本同样有 6 条 user 消息：范围必须只限当前笔记本
     await _seed_messages(db, other_notebook, _pairs(6))
     cache = InMemoryCache()
     reviewer = _Reviewer()
@@ -136,7 +128,6 @@ async def test_window_only_reads_own_notebook_and_cursor_advances_to_last_fed(db
         assert [m["role"] for m in window] == ["user", "assistant"] * 6
         assert all("另一本" not in m["content"] for m in window)
 
-        # 偏好全文写进去了，游标落在实际喂入的最后一条
         store = PreferenceStore(session_factory=db, cache=InMemoryCache())
         assert await store.load(user) == "- 汇总偏好"
         cursor = await store.cursor(user, str(notebook_id))
@@ -145,7 +136,6 @@ async def test_window_only_reads_own_notebook_and_cursor_advances_to_last_fed(db
             tzinfo=timezone.utc
         )
 
-        # 再触发一次：游标之后没有新消息 → 不重复复盘
         await scheduler.on_turn_completed(user, str(notebook_id))
         assert len(reviewer.calls) == 1
     finally:
@@ -167,7 +157,6 @@ async def test_next_window_starts_after_cursor_and_needs_six_new_user_messages(d
         await scheduler.on_turn_completed(user, str(notebook_id))
         assert len(reviewer.calls) == 1
 
-        # 只补 5 条 user 消息：不够到期
         await _seed_messages(
             db, notebook_id, [("user", f"补问{index}") for index in range(5)],
             start_minute=24,
@@ -175,7 +164,6 @@ async def test_next_window_starts_after_cursor_and_needs_six_new_user_messages(d
         await scheduler.on_turn_completed(user, str(notebook_id))
         assert len(reviewer.calls) == 1, "5 条新 user 消息不该触发复盘"
 
-        # 再补一轮（user + assistant）→ 游标后 user 消息 6 条 → 触发，窗口只含新消息
         new_rows = await _seed_messages(db, notebook_id, _pairs(1), start_minute=34)
         await scheduler.on_turn_completed(user, str(notebook_id))
 
@@ -198,7 +186,6 @@ async def test_budget_advances_cursor_only_to_last_fed_message(db):
     user = unique_user("prefsched")
     await _make_user(db, user)
     notebook_id = await _make_notebook(db, user)
-    # 每条 1000 字：预算 8000 只喂得下前 8 条
     rows = [
         (role, ("问" if role == "user" else "答") * 1000) for role, _ in _pairs(6)
     ]

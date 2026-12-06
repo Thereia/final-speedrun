@@ -1,20 +1,9 @@
-"""脚本 1：生成演示数据（无需 LangGraph/数据库）
-
-目的：加载 fixtures，对每个用例模拟两个答案（A：无偏好，B：有偏好）
-
-运行：python backend/scripts/gen_preference_ab_demo.py
-
-输出：backend/scripts/results/preference_ab_results.json
-  - 12 条结果（6 个用例 × 2 快照）
-  - 每条包含：case_id, snapshot_id, question, answer, materials, expected_keywords
-"""
 
 import json
 from pathlib import Path
 
 
 def load_fixtures():
-    """加载 cases 和 snapshots。"""
     fixtures_dir = Path(__file__).parent / "fixtures"
     
     with open(fixtures_dir / "preference_ab_cases.json") as f:
@@ -27,11 +16,9 @@ def load_fixtures():
 
 
 def gen_answer_without_preference(case: dict) -> str:
-    """生成答案 A：无偏好，直接堆砌事实。"""
     q = case["question"]
     materials = case["materials"]
     
-    # 简单提取材料中的事实，直接列出
     answers = {
         "Q1": f"""根据课程规则，实验三占总评的 15%。迟交每天扣 5 分，最多扣 25 分。""",
         
@@ -67,7 +54,6 @@ def gen_answer_without_preference(case: dict) -> str:
 
 
 def gen_answer_with_preference(case: dict) -> str:
-    """生成答案 B：有偏好，按"直觉→类比→原理"组织。"""
     answers = {
         "Q1": """直觉：实验三在你的总成绩中占 15%。
 
@@ -110,18 +96,15 @@ def gen_answer_with_preference(case: dict) -> str:
 
 
 def main():
-    """主逻辑。"""
     cases, snapshots = load_fixtures()
     results_dir = Path(__file__).parent / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
     
     all_results = []
     
-    # 对每个用例，生成两个答案
     for case in cases:
         case_id = case["case_id"]
         
-        # 答案 A：无偏好
         result_a = {
             "case_id": case_id,
             "snapshot_id": "A",
@@ -132,7 +115,6 @@ def main():
         }
         all_results.append(result_a)
         
-        # 答案 B：有偏好
         result_b = {
             "case_id": case_id,
             "snapshot_id": "B",
@@ -145,7 +127,6 @@ def main():
         
         print(f"✓ {case_id}")
     
-    # 保存
     output_file = results_dir / "preference_ab_results.json"
     with open(output_file, "w", encoding="utf-8") as f:
         json.dump({"results": all_results}, f, ensure_ascii=False, indent=2)

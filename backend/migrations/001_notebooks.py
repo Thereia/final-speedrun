@@ -1,23 +1,3 @@
-"""001_notebooks：把旧 `documents` 迁移到新模型（notebooks / files / notebook_files / chunks）。
-
-迁移规则（ADR-001）：
-- 为每个拥有旧文档的用户建一个「默认笔记本」（已存在则复用）；
-- 每份旧文档转成一行 `files` + 一行 `notebook_files` + 若干 `chunks`；
-- 切片向量原样从 `document_chunks.embedding` 复制，**不调用 embedding API**；
-- 文件按 (user_id, sha256) 去重：同一用户上传过同样内容的多份旧文档只保留一份
-  `files`，其余只补 `notebook_files` 关系。
-
-幂等性（可重复执行）：
-- 笔记本以 (user_id, title='默认笔记本') 复用；
-- 文件以 UNIQUE(user_id, sha256) 判重；
-- 关系以 UNIQUE(notebook_id, file_id) 判重（ON CONFLICT DO NOTHING）；
-- 切片按 file_id 计数，已有切片就不再复制。
-因此第二次运行不会产生任何新行，只会打印 0 增量。
-
-用法：
-    cd backend
-    .venv\\Scripts\\python.exe migrations/001_notebooks.py
-"""
 
 from __future__ import annotations
 
@@ -35,7 +15,7 @@ import structlog
 from sqlalchemy import text
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
-if str(BACKEND_ROOT) not in sys.path:  # 允许 `python migrations/001_notebooks.py` 直接跑
+if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
 from modules.notebook.service import FILE_STORE_DIR
@@ -48,7 +28,6 @@ DEFAULT_NOTEBOOK_TITLE = "默认笔记本"
 
 @dataclass
 class MigrationReport:
-    """一次迁移的增量统计；重复执行时各项应为 0。"""
 
     users_scanned: int = 0
     documents_scanned: int = 0
@@ -64,15 +43,11 @@ async def migrate(
     session_factory=get_session,
     file_store_dir: Path | str = FILE_STORE_DIR,
 ) -> MigrationReport:
-    """执行 001 迁移，返回增量报告。可重复调用。"""
     report = MigrationReport()
     file_store = Path(file_store_dir)
     file_store.mkdir(parents=True, exist_ok=True)
 
     async with session_factory() as session:
-        # 旧表可能已被 002 删掉（本迁移跑过之后再删），此时本迁移无事可做。
-        # 直接 SELECT 会抛 UndefinedTable，所以先探测一次——这样 migrations/
-        # 整个目录可以反复重跑。
         legacy_exists = (
             await session.execute(text("SELECT to_regclass('documents')"))
         ).scalar()
@@ -187,7 +162,6 @@ async def _migrate_document(session, notebook_id: uuid.UUID, doc, file_store: Pa
         file_id = uuid.uuid4()
         stored_path = str(file_store / f"{file_id}{_suffix(source_path) or '.' + doc_type}")
         if missing:
-            # 源文件已不在磁盘：仍然保留旧路径作为线索，切片照常迁移（向量在库里）
             stored_path = str(source_path)
         else:
             shutil.copyfile(source_path, stored_path)
@@ -236,7 +210,6 @@ async def _migrate_document(session, notebook_id: uuid.UUID, doc, file_store: Pa
         )
     ).scalar_one()
     if existing_chunks:
-        # 该 file 已迁移过（或已由新链路入库），切片不重复写
         return
 
     copied = await session.execute(
@@ -257,7 +230,6 @@ def _suffix(path: Path) -> str:
 
 
 def _resolve_source_path(raw_path: str) -> Path:
-    """兼容旧数据里 Windows 反斜杠、相对路径等写法。"""
     candidates = [Path(raw_path)]
     if "\\" in raw_path:
         candidates.append(Path(raw_path.replace("\\", "/")))
@@ -271,11 +243,6 @@ def _resolve_source_path(raw_path: str) -> Path:
 
 
 def _hash_file(path: Path, document_id: uuid.UUID) -> tuple[str, int, bool]:
-    """返回 (sha256, 字节数, 是否缺文件)。
-
-    缺文件时用 document id 派生一个确定性哈希：这样重复运行仍能命中同一
-    行 files，不会每次生成新文件行。
-    """
     if path.is_file():
         digest = hashlib.sha256()
         size = 0

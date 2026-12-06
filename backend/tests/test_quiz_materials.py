@@ -1,17 +1,3 @@
-"""按勾选的资料出题：入参校验、抽样、知识点、生成计划（真实 PostgreSQL）。
-
-钉住的是设计文档 docs/quiz-gen-from-materials.md 里的六条硬约束，一条一段：
-
-1. `file_ids` 的四种非法情况各自 400，空选择且没有可用课件也 400（§2.2）
-2. 检索端口按文件过滤：勾了哪几份，返回的就只来自那几份
-3. 抽样按页码分层：PDF 的样本覆盖全范围（不是全挤开头），DOCX 退回 chunk_index
-4. 知识点落库 + 一题一点 + 同一个点最多 2 题（§3.3 / §4 / §8）
-5. evidence 非空时 prompt 里出现片段与页码，`source_pages` / `source_file_id` 落库
-6. `max_tokens == 2000`，被截断（`finish_reason='length'`）时日志里有标记
-
-LLM 全部在进程里替掉：问答客户端换成脚本化替身（第 1 次回知识点，之后回题目），
-智谱校验换成假客户端。一条网络请求都不发。
-"""
 
 from __future__ import annotations
 
@@ -42,13 +28,9 @@ from workers.quiz_generation_worker import QuizGenerationWorker
 DIM = 2048
 
 
-# ==========================================================================
-# 造数与替身
-# ==========================================================================
 
 
 def one_hot(index: int) -> str:
-    """单位向量的 pgvector 字面量（同一 index 的两条余弦距离为 0）。"""
     vector = [0.0] * DIM
     vector[index] = 1.0
     return "[" + ",".join(repr(value) for value in vector) + "]"
@@ -64,11 +46,6 @@ async def _seed_file(
     enabled: bool = True,
     chunks: list[tuple[str, int | None, bool]] = (),
 ) -> str:
-    """建一条 files + notebook_files + 若干 chunks，返回 file_id。
-
-    chunks 每项是 (正文, 页码, 有没有向量)。试卷/作业本来就不向量化，
-    传 (正文, None, False) 就是真实的试卷形状。
-    """
     file_id = uuid.uuid4()
     async with db() as session:
         await session.execute(
@@ -84,7 +61,6 @@ async def _seed_file(
             {
                 "id": file_id,
                 "user_id": user_id,
-                # 同一用户同一用途下 sha256 唯一：每份文件给一个新值
                 "sha256": uuid.uuid4().hex + uuid.uuid4().hex,
                 "filename": filename,
                 "category": category,
@@ -132,11 +108,6 @@ async def _seed_file(
 
 
 async def _seed_message(db, *, notebook_id: str, role: str, content: str, tools=None):
-    """往笔记本里塞一条消息（会话上下文的原料）。
-
-    每条消息单独一个事务，所以 `now()` 会递增：后插入的更新，正好对上「新→旧」
-    的读取顺序。
-    """
     async with db() as session:
         await session.execute(
             text(
@@ -176,11 +147,6 @@ QUIZ_JSON = json.dumps(
 
 
 class _ScriptedChat:
-    """按剧本回话的问答客户端替身：剧本项是 (正文, finish_reason)，用完重复最后一项。
-
-    记录每次请求的 prompt、预算与 temperature，用例据此断言「知识点/片段进没进
-    prompt」「预算是不是一次给够」「空正文时有没有重试」。
-    """
 
     def __init__(self, script: list[tuple[str, str]]) -> None:
         self.calls: list[dict] = []
@@ -191,12 +157,6 @@ class _ScriptedChat:
         deadline_at=None, stage=None
     ):
         if stage == "file_knowledge_points":
-            # Q2 的文件级清单。**本文件钉的是「按套提炼 + 一题一点」**，文件级缓存
-            # 由 `tests/test_quiz_q2_file_points.py` 覆盖。回空清单 → 退回按套提炼，
-            # 行为与 Q2 之前逐项相同。
-            #
-            # 不记进 `self.calls`：下面的用例按调用次序取剧本、按 `budgets` 下标断言，
-            # 多记一条就整体错位。
             return json.dumps({"knowledge_points": []}, ensure_ascii=False), "stop"
         self.calls.append(
             {
@@ -216,13 +176,6 @@ class _ScriptedChat:
 
 
 def _with_unique_question(content: str, call_no: int) -> str:
-    """给题目剧本的题干带上调用序号。
-
-    R1 之后 `_save_quiz` 会按 `(set_id, question)` 查重（命中就不插入，返回已有行）。
-    这段剧本每次都回同一个 QUIZ_JSON，不区分的话同一套卡里的第 2 道起全被判成重复题，
-    用例就从「一题一点 / 出处落库」变成在验查重了。知识点那段剧本没有 question
-    字段，原样返回。
-    """
     try:
         payload = json.loads(content)
     except (TypeError, ValueError):
@@ -233,9 +186,6 @@ def _with_unique_question(content: str, call_no: int) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
-# ==========================================================================
-# 1. file_ids 校验（§2.2）：四种非法情况 + 空选择
-# ==========================================================================
 
 
 @requires_db
@@ -295,14 +245,12 @@ async def test_validate_file_ids_rejects_four_kinds():
 
             service = QuizGenerationService(session_factory=db)
 
-            # 合法：课件有向量 → 通过
             assert await service.validate_file_ids(
                 notebook_id=notebook_id,
                 user_id=user,
                 file_ids=[usable],
             ) == [usable]
 
-            # 越权：别的笔记本里的文件
             with pytest.raises(BadRequestError):
                 await service.validate_file_ids(
                     notebook_id=notebook_id,
@@ -310,7 +258,6 @@ async def test_validate_file_ids_rejects_four_kinds():
                     file_ids=[foreign],
                 )
 
-            # 未启用
             with pytest.raises(BadRequestError):
                 await service.validate_file_ids(
                     notebook_id=notebook_id,
@@ -318,7 +265,6 @@ async def test_validate_file_ids_rejects_four_kinds():
                     file_ids=[disabled],
                 )
 
-            # 没有向量
             with pytest.raises(BadRequestError):
                 await service.validate_file_ids(
                     notebook_id=notebook_id,
@@ -326,7 +272,6 @@ async def test_validate_file_ids_rejects_four_kinds():
                     file_ids=[no_vector],
                 )
 
-            # 试卷不能作为出题来源（S5）：勾选里含试卷 → 400
             with pytest.raises(BadRequestError) as rejected:
                 await service.validate_file_ids(
                     notebook_id=notebook_id,
@@ -335,7 +280,6 @@ async def test_validate_file_ids_rejects_four_kinds():
                 )
             assert "试卷不能作为出题来源" in str(rejected.value)
 
-            # 缺省 = 该来源下全部可用文件（课件只算有向量的那份）
             assert await service.validate_file_ids(
                 notebook_id=notebook_id, user_id=user, file_ids=None
             ) == [usable]
@@ -405,7 +349,6 @@ async def test_create_rejects_file_ids_with_400_and_empty_notebook(
                 )
                 assert mixed.status_code == 400, mixed.text
 
-                # 试卷文件不能作为出题来源（S5）：勾了它就是 400，文案说清原因
                 rejected = await client.post(
                     "/api/quiz-sets",
                     json={
@@ -422,9 +365,6 @@ async def test_create_rejects_file_ids_with_400_and_empty_notebook(
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 2. 检索端口按文件过滤
-# ==========================================================================
 
 
 @requires_db
@@ -461,11 +401,9 @@ async def test_search_returns_only_chunks_of_selected_files():
             assert {str(row["file_id"]) for row in filtered} == {picked}
             assert len(filtered) == 2
 
-            # file_ids=None：行为与改造前一致，两份都返回
             everything = await store.search(vector, notebook_id, user, limit=10)
             assert {str(row["file_id"]) for row in everything} == {picked, other}
 
-            # 试卷列表同样支持按文件过滤
             exam = await _seed_file(
                 db,
                 user_id=user,
@@ -491,9 +429,6 @@ async def test_search_returns_only_chunks_of_selected_files():
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 3. 抽样：PDF 分层、DOCX 兜底
-# ==========================================================================
 
 
 @requires_db
@@ -561,28 +496,17 @@ async def test_sampling_falls_back_to_chunk_index_for_docx():
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 4-6. 端到端：知识点、一题一点、出处、prompt 与截断
-# ==========================================================================
 
 
 def _points_payload() -> str:
-    """模型该回的形状：用 fragment 编号定位，不猜 file_id（真实链路就是这么回的）。
-
-    混进一条编造的 file_id 与一条越界片段编号、再给片段 1 塞第 3 个概念，
-    这三条都必须被丢掉。
-    """
     return json.dumps(
         {
             "knowledge_points": [
                 {"fragment": 1, "chapter": "语法分析", "point": "LL(1) 判定条件"},
                 {"fragment": 2, "chapter": "语法分析", "point": "LR(1) 项目集"},
-                # 模型自己编的 file_id：必须被丢掉，否则会写成外键违规
                 {"file_id": str(uuid.uuid4()), "page": 9, "chapter": "幻觉", "point": "编的概念"},
                 {"fragment": 1, "chapter": "语法分析", "point": "候选概念乙"},
-                # 片段 1（第 3 页）上第 3 个概念：超过「每片段最多 2 个」，丢掉
                 {"fragment": 1, "chapter": "语法分析", "point": "第三个概念"},
-                # 片段编号越界：同样丢掉
                 {"fragment": 99, "chapter": "语法分析", "point": "越界的概念"},
             ]
         },
@@ -610,7 +534,6 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
                     ("LR(1) 项目集规范族与闭包", 7, True),
                 ],
             )
-            # 会话上下文：最近用过「讲解」，更早有两条纯问候（应被过滤掉）
             await _seed_message(db, notebook_id=notebook_id, role="user", content="你好")
             await _seed_message(db, notebook_id=notebook_id, role="user", content="谢谢")
             await _seed_message(
@@ -652,7 +575,6 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
                 db, "SELECT status FROM quiz_sets WHERE id = :id", {"id": uuid.UUID(set_id)}
             ) == "completed"
 
-            # --- 知识点落库：编造的 file_id 与「每页第 3 个」都被丢掉，按提炼顺序存
             points = await fetch_all(
                 db,
                 "SELECT id, file_id, page, chapter, point FROM quiz_set_knowledge_points "
@@ -667,7 +589,6 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
             assert {str(row["file_id"]) for row in points} == {file_id}
             assert {row["chapter"] for row in points} == {"语法分析"}
 
-            # --- 一题一点、同点最多 2 题
             quizzes = await fetch_all(
                 db,
                 "SELECT id, knowledge_point_id, source_file_id, source_pages "
@@ -679,12 +600,11 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
             assert all(point_id != "None" for point_id in point_ids)
             counts = {point_id: point_ids.count(point_id) for point_id in set(point_ids)}
             assert counts == {
-                str(points[0]["id"]): 2,  # 第 1 个点在第二轮又轮到了
+                str(points[0]["id"]): 2,
                 str(points[1]["id"]): 1,
                 str(points[2]["id"]): 1,
             }
 
-            # --- 出处落库：文件、页码、片段 id
             quiz_rows = await fetch_all(
                 db,
                 "SELECT source_chunk_ids, source_pages, source_file_id FROM quizzes "
@@ -708,33 +628,27 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
                 [page_chunks[3]],
             ]
 
-            # --- 知识点提炼 prompt：片段带页码、方向、会话上下文都在
             extraction = chat.calls[0]["prompt"]
             assert "[片段 1] 《Chapter 03--语法分析.pdf》第 3 页" in extraction
             assert "这次出题的方向是「语法分析」" in extraction
             assert "学生最近在学：帮我讲讲 LR 分析是怎么做归约的" in extraction
             assert "你好" not in extraction and "谢谢" not in extraction
 
-            # --- 出题 prompt：知识点 + 支撑片段 + 页码 + 已出题干，且不带会话口语
             first = chat.calls[1]["prompt"]
             second = chat.calls[2]["prompt"]
             assert first.startswith("生成一道 语法分析 题目。")
             assert "本题只考这一个知识点：语法分析 / LL(1) 判定条件" in first
             assert "第 3 页" in first and "LL(1) 判定条件：每个非终结符" in first
             assert "不要出现来源编号" in first
-            # c8：干扰项要求也进 prompt（唯一不需要额外质量门的质量提升点）
             assert "看起来合理但确实错误" in first
-            # 凭常识出题那段「关系数据库 1NF」示例不进按知识点出题的 prompt
             assert "第一范式" not in first
             assert "已经出过的题目" not in first
             assert "已经出过的题目" in second
-            assert "LR 分析用栈保存状态" not in first  # 会话上下文不进题目 prompt
+            assert "LR 分析用栈保存状态" not in first
             assert "帮我讲讲 LR 分析" not in first
 
-            # --- 预算：两个阶段都一次给够 32000（不为省几分钱卡死）
             assert set(chat.budgets) == {32000}
 
-            # --- 详情接口：知识点清单 + 每题的知识点指向
             async with make_client(monkeypatch, db, tmp_path / "store") as (client, *_):
                 detail = await client.get(
                     f"/api/quiz-sets/{set_id}", headers=headers_for(user)
@@ -755,9 +669,7 @@ async def test_grounded_generation_links_quizzes_to_knowledge_points(
                     "page",
                     "chapter",
                     "point",
-                    # Q1 c8：知识点多了一列「出自第几节」（老知识点是 null）
                     "section_idx",
-                    # S5：参考题按笔记本级那一行的 id 查，所以它要在响应里
                     "point_id",
                     "reference_questions",
                 }
@@ -816,7 +728,6 @@ async def test_truncated_generation_is_logged_apart(monkeypatch, capfd):
                     lease_token=claim["lease_token"],
                 )
 
-            # 每次生成 = 一次调用 + 一次同预算重试；3 次生成尝试 → 6 次，预算不变
             assert chat.max_tokens == [32000] * 6
             out = capfd.readouterr().out
             assert "quiz_llm_retry" in out
@@ -847,7 +758,6 @@ async def test_knowledge_point_failure_degrades_instead_of_failing_the_set(
                 ],
             )
 
-            # 前两次（提炼 + 同预算重试）空正文；之后出题正常回 JSON
             chat = _ScriptedChat([("", "length"), ("", "length"), (QUIZ_JSON, "stop")])
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
 
@@ -876,7 +786,6 @@ async def test_knowledge_point_failure_degrades_instead_of_failing_the_set(
                     {"id": uuid.UUID(set_id)},
                 )
             )[0]
-            # 关键行为：整批不崩，题照出
             assert row["status"] == "completed"
             assert row["generated_count"] == 2
             assert row["error_message"] == "知识点提炼失败，已降级"
@@ -893,12 +802,10 @@ async def test_knowledge_point_failure_degrades_instead_of_failing_the_set(
                 "WHERE set_id = :id ORDER BY created_at, id",
                 {"id": uuid.UUID(set_id)},
             )
-            # 没有知识点可挂，但出处照旧落库（题目仍基于勾选的片段）
             assert [row_["knowledge_point_id"] for row_ in quizzes] == [None, None]
             assert {str(row_["source_file_id"]) for row_ in quizzes} == {file_id}
             assert [row_["source_pages"] for row_ in quizzes] == [[2], [5]]
 
-            # 提炼两次都在同一个预算上重试
             assert chat.budgets[:2] == [32000, 32000]
             assert "quiz_knowledge_points_degraded" in capfd.readouterr().out
         finally:
@@ -906,11 +813,6 @@ async def test_knowledge_point_failure_degrades_instead_of_failing_the_set(
 
 
 def _rate_limited_chat(quiz_calls: list[int]):
-    """真 ChatClient + MockTransport：提炼的请求一律 429，出题的请求回 JSON。
-
-    为什么用真客户端而不是替身：这条用例要钉的正是「网关 429 用尽重试之后抛哪种
-    异常」，替身抛什么由用例自己决定，测不出异常族换了之后业务分支还接不接得住。
-    """
     import httpx
 
     from llm.chat import ChatClient
@@ -920,9 +822,6 @@ def _rate_limited_chat(quiz_calls: list[int]):
         if "knowledge_points" in prompt:
             return httpx.Response(429, json={"error": {"message": "限流"}})
         quiz_calls.append(1)
-        # 每个槽位必须拿到不同题干：R3 之后题按 (set_id, slot) 落库，
-        # 同一道题重复回两次会被「同套同题」查重挡掉，第二槽就没有行，
-        # 终态按行数推导会变成 partial，测不到本条要验的「降级仍然完成」。
         payload = json.loads(QUIZ_JSON)
         payload["question"] = f"{payload['question']}（第 {len(quiz_calls)} 次）"
         return httpx.Response(
@@ -982,7 +881,6 @@ async def test_knowledge_point_rate_limit_degrades_instead_of_failing_the_set(
             monkeypatch.setattr(
                 module, "get_chat_client", lambda: _rate_limited_chat(quiz_calls)
             )
-            # 退避不真睡：这条用例只关心「重试用尽之后业务层接不接得住」
             monkeypatch.setattr(policy, "_sleep", lambda _seconds: None)
 
             sets = QuizSetService(session_factory=db)
@@ -1018,9 +916,6 @@ async def test_knowledge_point_rate_limit_degrades_instead_of_failing_the_set(
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 纯函数：轮流出题计划 / 知识点归一 / 会话上下文
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -1031,11 +926,9 @@ def test_plan_takes_one_point_per_quiz_and_caps_at_two():
     plan = module._plan_quiz_sources(points, {}, 5)
     assert [item["id"] for item in plan] == ["p0", "p1", "p2", "p0", "p1"]
 
-    # 已经出过一次的点排在后面：补缺额时接着上次的进度排，不把前面的点再出一遍
     plan = module._plan_quiz_sources(points, {"p0": 1}, 3)
     assert [item["id"] for item in plan] == ["p1", "p2", "p0"]
 
-    # 知识点不够时少出题，而不是给同一个点出第 3 题
     plan = module._plan_quiz_sources(points, {"p0": 2, "p1": 2, "p2": 2}, 5)
     assert plan == []
 
@@ -1050,16 +943,16 @@ def test_normalize_points_uses_fragment_number_and_caps_two_per_page():
     file_id = str(uuid.uuid4())
     chunks = [
         {"file_id": uuid.UUID(file_id), "page_number": 3},
-        {"file_id": uuid.UUID(file_id), "page_number": None},  # DOCX 片段
+        {"file_id": uuid.UUID(file_id), "page_number": None},
     ]
     payload = {
         "knowledge_points": [
             {"fragment": 1, "chapter": "", "point": "概念甲"},
             {"fragment": 1, "chapter": "章", "point": "概念乙"},
-            {"fragment": 1, "chapter": "章", "point": "概念丙"},  # 同页第 3 个 → 丢
-            {"fragment": 99, "chapter": "章", "point": "越界"},  # 编号越界 → 丢
-            {"file_id": str(uuid.uuid4()), "page": 3, "point": "编的"},  # 编造 → 丢
-            {"fragment": 2, "chapter": "章", "point": "概念丁"},  # DOCX → 没有页
+            {"fragment": 1, "chapter": "章", "point": "概念丙"},
+            {"fragment": 99, "chapter": "章", "point": "越界"},
+            {"file_id": str(uuid.uuid4()), "page": 3, "point": "编的"},
+            {"fragment": 2, "chapter": "章", "point": "概念丁"},
         ]
     }
 
@@ -1070,7 +963,6 @@ def test_normalize_points_uses_fragment_number_and_caps_two_per_page():
         (None, "概念丁"),
     ]
     assert {item["file_id"] for item in points} == {file_id}
-    # chapter 缺省落成「未标注」，不是空串
     assert points[0]["chapter"] == "未标注"
 
 
@@ -1091,7 +983,6 @@ def test_session_context_prefers_tool_turn_then_meaningful_questions():
         {"role": "user", "content": "谢谢", "selected_tools": None},
         {"role": "user", "content": "事务的隔离级别有几种", "selected_tools": None},
     ]
-    # quiz_generator 不在「考点分析/讲解/类比/对比」里，退回有效提问
     assert module._pick_session_context(plain) == "B+ 树和哈希索引的区别；事务的隔离级别有几种"
 
     assert module._pick_session_context([]) is None
@@ -1123,7 +1014,6 @@ async def test_empty_content_retries_once_on_the_same_budget(monkeypatch):
             self.reasons.append(reason)
             return content, reason
 
-    # 第一次空正文，第二次拿到真题
     chat = _Chat([("", "length"), (QUIZ_JSON, "stop")])
     monkeypatch.setattr(module, "get_chat_client", lambda: chat)
     payload = await module.QuizGenerationService()._ask_json(
@@ -1134,10 +1024,9 @@ async def test_empty_content_retries_once_on_the_same_budget(monkeypatch):
         deadline_at=time.monotonic() + 10,
     )
     assert payload["question"].startswith("LR(1)")
-    assert chat.max_tokens == [32000, 32000]  # 预算不变，不是翻倍
+    assert chat.max_tokens == [32000, 32000]
     assert chat.reasons == ["length", "stop"]
 
-    # 两次都空：只重试一次就放手（剩下的交给上层降级）
     from exceptions import ValidationError
 
     chat = _Chat([("", "length")])
@@ -1196,7 +1085,7 @@ async def test_quiz_call_gets_the_single_and_step_budgets(monkeypatch):
 def test_prompts_cut_excerpts_to_the_limit():
     """进 prompt 的片段按上限裁剪（不再整页塞进去），抽样与库里的全文不动。"""
     tail = "【这一段在被裁掉的尾部，不该进 prompt】"
-    long_text = "词法分析把字符流切成记号。" * 400 + tail  # 远超上限
+    long_text = "词法分析把字符流切成记号。" * 400 + tail
     assert len(long_text) > module._EXCERPT_CHARS
 
     extraction = module._render_extraction_prompt(
@@ -1213,7 +1102,6 @@ def test_prompts_cut_excerpts_to_the_limit():
     assert tail not in quiz_prompt
     assert "第 4 页" in quiz_prompt
 
-    # 短片段原样保留，不加省略号
     short = module._render_extraction_prompt(
         [{"doc_title": "本章.pdf", "page_number": 4, "content": "NFA 到 DFA 的子集构造"}]
     )

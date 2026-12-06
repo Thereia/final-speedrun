@@ -1,11 +1,3 @@
-"""两份方言实现必须都对。
-
-拆成两个文件之后，``storage/dialect/__init__.py`` 在导入时只会选一份。所以这里不能
-用「切换当前方言」的方式测，而是**直接导入两个子模块**，各自断言 + 各自真执行一遍。
-
-SQLite 那份用标准库 ``sqlite3`` 跑真语句：片段拼错一个引号，PG 上要等真链路才炸，
-SQLite 上要等本地化那天才炸。这里当场红。
-"""
 
 from __future__ import annotations
 
@@ -32,7 +24,6 @@ def test_postgres_fragments_keep_pg_spelling():
 
 
 def test_sqlite_fragments_execute():
-    """SQLite 分支拼出来的 SQL 必须能被真库执行。"""
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE t (id TEXT PRIMARY KEY, status TEXT, ts TEXT)")
     conn.execute("INSERT INTO t VALUES ('a', 'pending', NULL)")
@@ -76,7 +67,6 @@ def test_sqlite_any_list_matches_only_listed_values():
 
 
 def test_sqlite_any_param_accepts_dashed_uuid_strings():
-    """带横线的 UUID 字符串也要认：外面传进来的就是那种形态。"""
     value = "0d225318-9f11-425b-bb79-7f88b7d67b26"
     assert json.loads(sqlite.any_param([value])) == [
         "0d2253189f11425bbb797f88b7d67b26"
@@ -98,7 +88,6 @@ def test_cast_kind_mapping():
 
 
 def test_both_modules_expose_the_same_names():
-    """两份实现必须同名：漏一个，切到另一边就是 AttributeError。"""
     from storage.dialect import postgres as pg
     from storage.dialect import sqlite as sq
 

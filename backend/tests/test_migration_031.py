@@ -1,21 +1,3 @@
-"""迁移 031：`messages.file_ids` 加列 + 删 `user_quiz_history.judge_confidence`。
-
-钉两件事：
-
-1. **加列幂等**：`ADD COLUMN IF NOT EXISTS`，连跑两次第二次 `column_added=False`，
-   列可空（老行没有范围概念，不回填）。
-2. **死字段真的没了**：`judge_confidence` 在 024 建的，代码里只有 `models.py` 那一行
-   定义、没有任何读写。用户口径是「不做分数，只看对错」，所以 031 把它删掉；
-   `models.py` 里那一行也同批删掉——否则 ORM 的 INSERT 会带上一个不存在的列，
-   下一次提交作答就 `UndefinedColumn`。
-
-`judge_status` / `judge_reason` 是活的（判卷状态机与判卷理由），一行不动；
-`migrations/024_judge_status.py` 是历史迁移，照原样冻结（它当初建这列是对的）。
-
-用法（先备份，再执行）：
-    cd backend
-    .venv\\\\Scripts\\\\python.exe -m pytest tests/test_migration_031.py -v
-"""
 
 from __future__ import annotations
 
@@ -47,7 +29,6 @@ pytestmark = [
 
 
 def _load_migration():
-    """按文件路径加载迁移模块（migrations/ 不是包，文件名以数字开头，不能 import）。"""
     backend_root = Path(__file__).resolve().parents[1]
     name = "migration_031_message_file_scope"
     if name not in sys.modules:
@@ -61,7 +42,6 @@ def _load_migration():
 
 
 async def _column_exists(db, table: str, column: str) -> bool:
-    """列在不在：`fetch_scalar` 用的是 scalar_one()，查不到会抛，这里要的是「没有」。"""
     rows = await fetch_all(
         db,
         "SELECT 1 AS found FROM information_schema.columns"
@@ -82,11 +62,6 @@ async def _is_nullable(db, table: str, column: str) -> bool:
 
 
 async def _drop_message_file_ids(db) -> None:
-    """把列拿掉，好让 `apply()` 走一次「真的加列」的分支。
-
-    与 030 的 `DROP NOT NULL` 同一个理由：只跑已经迁移过的库，永远证明不了
-    「加列那一条路径是通的」。这一列对老行全是 `NULL`，拿掉再建回来不丢语义。
-    """
     async with db() as session:
         await session.execute(text("ALTER TABLE messages DROP COLUMN IF EXISTS file_ids"))
         await session.commit()
@@ -104,13 +79,10 @@ async def test_adds_the_column_and_runs_twice_without_error(db):
         assert first.executed is True
         assert first.column_added is True
         assert second.column_added is False
-        # 可空：老行没有范围概念，不回填也不该被 NOT NULL 拦住
         assert await _column_exists(db, "messages", "file_ids") is True
         assert await _is_nullable(db, "messages", "file_ids") is True
-        # 第二次跑判决删列也是 no-op（第一次已经删掉了）
         assert second.judge_confidence_dropped is False
     finally:
-        # 无论如何把列留成「已迁移」的样子：后面所有用例都假设它在
         await _load_migration().apply(db)
 
 
@@ -125,7 +97,6 @@ async def test_drops_the_dead_judge_confidence_column(db):
 
     assert await _column_exists(db, "user_quiz_history", "judge_confidence") is False
     assert not hasattr(UserQuizHistory, "judge_confidence")
-    # 活的判卷列一个不少
     assert await _column_exists(db, "user_quiz_history", "judge_status") is True
     assert await _column_exists(db, "user_quiz_history", "judge_reason") is True
 

@@ -1,12 +1,3 @@
-"""套卡的认领 + 租约 + 收敛：回收、收尾、心跳、条件写（真实 PostgreSQL）。
-
-这里的每条断言都是**外观可观测量**（库里的 status / owner / 计数 / 日志），不是
-「某个内部方法被调了几次」。参数一律按比例缩小：`lease_seconds=2`，于是
-心跳 0.5s、收敛 1s，整条用例不到十秒，CI 里不必等 90 秒。
-
-LLM 全在进程内替掉（直接复用 `test_quiz_set_worker.py` 的 `_StubGeneration`，
-真写 `quizzes` 行、一条网络请求都不发）。
-"""
 
 from __future__ import annotations
 
@@ -78,7 +69,6 @@ async def _status(db, set_id: str) -> str:
 
 
 async def _claim(sets, set_id: str, owner: str = "test:1:aaaaaaaa") -> int:
-    """测试用认领助手：拿到令牌，避免每处都写五个参数。"""
     claim = await sets.claim(
         set_id, owner=owner, lease_seconds=60, auto_retry_limit=1
     )
@@ -87,12 +77,6 @@ async def _claim(sets, set_id: str, owner: str = "test:1:aaaaaaaa") -> int:
 
 
 class _RecordingLogger:
-    """记录 structlog 事件名的替身。
-
-    为什么不用 caplog：本仓库的 structlog 走 `PrintLoggerFactory`（直接写 stdout），
-    不过 stdlib logging，caplog 抓不到。断言面仍是「有没有这条事件」，只是换了
-    一个记录者。
-    """
 
     def __init__(self) -> None:
         self.events: list[tuple[str, str, dict]] = []
@@ -116,9 +100,6 @@ class _RecordingLogger:
         return [event for _, event, _ in self.events]
 
 
-# --------------------------------------------------------------------------
-# c2：认领与任务生命周期
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -160,7 +141,6 @@ async def test_claim_is_single_winner():
             assert row["status"] == QUIZ_SET_RUNNING
             assert row["lease_token"] == 1
 
-            # 回归锁：两次排期只跑一份缺额（stub 的调用次数不是两倍）
             other = await _set(
                 db, sets, await _notebook(db, user), user, requested_count=2
             )
@@ -208,8 +188,6 @@ async def test_pipeline_crash_is_logged(monkeypatch):
 
             monkeypatch.setattr(worker, "_run_pipeline", _boom)
 
-            # 模块级入口被 schedule() 按属性取：指到本用例的 worker 上，避免
-            # 拿到全局单例（它连的是全局引擎，绑在别的事件循环上）
             async def _process(sid: str) -> None:
                 await worker.process_quiz_set(sid)
 
@@ -226,7 +204,6 @@ async def test_pipeline_crash_is_logged(monkeypatch):
             assert crash[2]["set_id"] == set_id
             assert "管线炸了" in crash[2]["error"]
             assert worker._jobs == set()
-            # 租约账也摘干净了，否则心跳会一直替一张没人跑的卡续租
             assert worker._leased == {}
         finally:
             await cleanup_user(db, user)
@@ -273,16 +250,12 @@ async def test_fill_failures_resets_reclaims():
             assert row["lease_reclaims"] == 0
             assert row["manual_next_visible_at"] is not None
 
-            # 计数归零 + 立刻可见 ⇒ 认领成功（退避窗口挡不住人）
             assert await _claim(sets, set_id) == 1
             assert await _status(db, set_id) == QUIZ_SET_RUNNING
         finally:
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# c4：条件写
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -302,10 +275,9 @@ async def test_old_holder_writes_are_rejected_after_interrupt():
             set_id = await _set(
                 db, sets, await _notebook(db, user), user, requested_count=2
             )
-            old_token = await _claim(sets, set_id)  # lease_token = 1
+            old_token = await _claim(sets, set_id)
             assert old_token == 1
 
-            # 模拟收敛判死：状态离开 running，租约置到过去
             await execute(
                 db,
                 """
@@ -328,14 +300,12 @@ async def test_old_holder_writes_are_rejected_after_interrupt():
             )
             assert row["generated_count"] == 0, "条件写抛了异常却仍然写进去了"
 
-            # 收尾同样被挡：返回 False，且不把别人的卡改成终态
             assert (
                 await sets.finish(set_id, lease_token=old_token)
                 is False
             )
             assert await _status(db, set_id) == QUIZ_SET_INTERRUPTED
 
-            # 新持有者（lease_token = 2）写同一个字段成功
             new_token = await _claim(sets, set_id)
             assert new_token == old_token + 1
             assert (
@@ -355,7 +325,6 @@ async def test_old_holder_writes_are_rejected_after_interrupt():
 
 
 class _SlowStub(_StubGeneration):
-    """生成慢到超过租约的替身：心跳必须由循环负责，管线里一个心跳都不写。"""
 
     def __init__(self, session_factory, delay: float) -> None:
         super().__init__(session_factory)
@@ -396,7 +365,7 @@ async def test_heartbeat_keeps_lease_alive_while_step_hangs():
 
             worker_task = asyncio.create_task(worker.start())
             try:
-                await asyncio.sleep(4.5)  # 超过 2 个租约，单步还没走完
+                await asyncio.sleep(4.5)
                 row = await _fetch_one(
                     db,
                     "SELECT status, lease_expires_at, lease_reclaims, "
@@ -450,7 +419,7 @@ async def test_heartbeat_loop_survives_a_db_error(monkeypatch):
             worker.running = True
             loop_task = asyncio.create_task(worker._heartbeat_loop())
             try:
-                await asyncio.sleep(1.8)  # 3 个心跳周期
+                await asyncio.sleep(1.8)
             finally:
                 worker.running = False
                 loop_task.cancel()
@@ -503,7 +472,6 @@ async def test_shutdown_expires_own_leases():
             assert row["owner"] == worker._owner
             assert row["expired"] is True
 
-            # 置过期之后，收敛立刻能接手（不必等租约自然到期）
             assert await worker.reconcile_once() == 1
             assert await _status(db, set_id) == QUIZ_SET_PENDING
         finally:
@@ -537,8 +505,6 @@ async def test_cap_starved_warns_after_three_rounds(monkeypatch):
             worker = QuizGenerationWorker(
                 session_factory=db, sets=sets, lease_seconds=60, max_concurrency=1
             )
-            # 本进程名下有一张「还在跑」的卡：租约有效、归我，收敛不会回收它，
-            # 也不会再派新的（cap=1 已顶满）
             await _claim(sets, set_id, owner=worker._owner)
             worker._leased[set_id] = (1, None)
 
@@ -554,7 +520,6 @@ async def test_cap_starved_warns_after_three_rounds(monkeypatch):
             assert starved[2]["cap"] == 1
             assert starved[2]["running"] == 1
 
-            # 顶满不再继续刷日志：一条就够下判断，刷屏反而没人看
             await worker.reconcile_once()
             assert (
                 len([e for e in recorder.events if e[1] == "quiz_worker_cap_starved"])
@@ -564,13 +529,9 @@ async def test_cap_starved_warns_after_three_rounds(monkeypatch):
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# c5：收敛
-# --------------------------------------------------------------------------
 
 
 async def _park(db, set_id: str, *, status: str, lease: str, reclaims: int = 0) -> None:
-    """手工摆一张「刚被杀掉」的卡：状态、owner、令牌、租约到期、回收计数一次写定。"""
     await execute(
         db,
         f"""
@@ -658,7 +619,6 @@ async def test_reclaim_limit_marks_interrupted():
             assert row["completed_at"] is not None
             assert row["lease_reclaims"] == 3
 
-            # 判死之后自动派发不再认领它（否则计数只增不减，进程被反复带走）
             assert (
                 await sets.claim(
                     set_id,

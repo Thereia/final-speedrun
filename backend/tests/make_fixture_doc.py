@@ -1,4 +1,3 @@
-"""生成一份测试用的课程讲义 DOCX，用于验证「上传 → 分块 → 向量化 → 检索 → 作答」。"""
 from pathlib import Path
 
 from docx import Document

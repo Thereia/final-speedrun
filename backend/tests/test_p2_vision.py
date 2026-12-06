@@ -1,14 +1,3 @@
-"""P2 c0：视觉前置（`docs/archive/spec-p2-exam-bank.md` §1）。
-
-钉住三件事，一条用例一个面：
-
-1. **只加了一个设置**：`chat_vision_model` 为空 → 视觉不可用，且一条网络请求都不发；
-2. **调用点拼 content parts**：`messages` 原样透传给客户端，`llm/chat.py` 一行不改
-   （结构测试 S1–S6 仍绿，这里只断言拼出来的形状）；
-3. **能力探测**：每个进程只探一次；失败 → `exam_vision_unavailable` + 视为不可用。
-
-全是内存用例（客户端是替身，不联网）。
-"""
 
 from __future__ import annotations
 
@@ -24,12 +13,6 @@ pytestmark = pytest.mark.unit
 
 
 def _caplog_stub() -> tuple[object, list[str]]:
-    """structlog 直接写 stdout，pytest 的 caplog 收不到：装一个观测点收事件名。
-
-    `llm.policy.set_listener` 只在模型调用那一条链上生效，这里要收的是
-    `exam_vision` 自己发的日志，所以换成 monkeypatch structlog 的 logger 太重。
-    做法：把模块的 logger 换成记录器（只实现 warning/info 两个用到的方法）。
-    """
     events: list[str] = []
 
     class _Recorder:
@@ -46,7 +29,6 @@ def _caplog_stub() -> tuple[object, list[str]]:
 
 
 class _Client:
-    """记录调用的视觉客户端替身：返回 canned 正文，或按脚本抛异常。"""
 
     def __init__(self, content: str = "好", error: Exception | None = None) -> None:
         self.calls: list[dict] = []
@@ -87,7 +69,6 @@ def probe(monkeypatch):
 
 
 def _settings(monkeypatch, model: str) -> None:
-    """把 `chat_vision_model` 换掉（设置是 lru_cache 的，直接换读设置的入口）。"""
     monkeypatch.setattr(
         exam_vision,
         "get_settings",
@@ -100,7 +81,6 @@ def _client(monkeypatch, client: _Client | None) -> None:
 
 
 def test_unset_model_means_unavailable_without_any_call(probe, monkeypatch):
-    """没配模型 → 不可用，而且连客户端都不建（探测一次网络请求都不发）。"""
     _settings(monkeypatch, "")
 
     def _boom():  # pragma: no cover - 走到这里就是用例失败
@@ -123,7 +103,6 @@ async def test_probe_runs_once_and_caches_the_answer(probe, monkeypatch):
     assert await exam_vision.vision_available() is True
     assert len(client.calls) == 1
     assert client.calls[0]["stage"] == "exam_vision_probe"
-    # 探测本身就是一次带图的请求：没图等于没探
     assert client.calls[0]["messages"][0]["content"][1]["type"] == "image_url"
 
 
@@ -136,7 +115,6 @@ async def test_probe_failure_marks_unavailable_and_logs(probe, monkeypatch):
     monkeypatch.setattr(exam_vision, "logger", recorder)
 
     assert await exam_vision.vision_available() is False
-    # 判定落进缓存：再问一次不重探
     assert await exam_vision.vision_available() is False
     assert "exam_vision_unavailable" in events
 
@@ -171,7 +149,6 @@ async def test_probe_without_client_object_is_unavailable(monkeypatch):
 
 
 def test_image_message_carries_text_then_inline_png():
-    """文字在前、图在后，图走 data URI（试卷是本机私有文件，没有公网 URL）。"""
     png = b"\x89PNG\r\n\x1a\nrest"
     messages = exam_vision.image_message("这是第 1 页", png)
 
@@ -221,7 +198,6 @@ async def test_ask_json_without_client_raises_unavailable(monkeypatch):
 
 
 def test_chat_client_modules_are_untouched():
-    """`llm/chat.py` 里不许出现视觉/多模态分支（P2 §1 的硬承诺）。"""
     from pathlib import Path
 
     source = (
@@ -232,13 +208,6 @@ def test_chat_client_modules_are_untouched():
 
 
 def test_vision_client_inherits_the_chat_session_header(monkeypatch):
-    """视觉客户端必须继承 chat 的会话级请求头（真卷 eval 撞出来的回归）。
-
-    转发通道（opencode zen）对**每一条**请求都要求 `x-opencode-session`，缺了直接
-    400。第一版用 `create_chat_client(model=...)` 的显式分支装配，把 `session_header`
-    与静态头丢掉了，于是「配了视觉模型名却永远 400」——而探针会把它记成
-    `exam_vision_unavailable`，看起来像「这个部署没有视觉」。
-    """
     import config
 
     settings = types.SimpleNamespace(

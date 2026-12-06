@@ -1,4 +1,3 @@
-"""``app_settings`` 的存取与「不回显明文」口径（SQLite 上真跑）。"""
 
 from __future__ import annotations
 
@@ -48,7 +47,6 @@ async def test_replace_writes_and_clears(session):
     await session.commit()
     assert await repo.all(session) == {"chat_api_key": "abc12345", "chat_model": "m1"}
 
-    # 空串 = 删掉这一项，别的键不受影响
     await repo.replace(session, {"chat_api_key": ""})
     await session.commit()
     assert await repo.all(session) == {"chat_model": "m1"}
@@ -64,7 +62,6 @@ def test_describe_never_returns_secrets(monkeypatch):
     assert view["fields"]["chat_api_key"]["hint"] == "****7890"
     assert "sk-live" not in str(view)
     assert view["fields"]["zhipu_api_key"]["hint"] == "****efgh"
-    # 非密钥字段直接给值（地址和模型名不是秘密）
     assert view["chat_ready"] is True and view["embedding_ready"] is True
 
 

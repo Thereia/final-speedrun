@@ -1,8 +1,3 @@
-"""本地内存替身：命令面与 Redis 一致，语义按项目实际用法断言。
-
-只测项目真正用到的命令（get / set(ex=) / setex / exists / delete / incr /
-expire / pipeline）。这不是通用 Redis 兼容层，别按 Redis 文档全部行为要求它。
-"""
 
 from __future__ import annotations
 
@@ -54,7 +49,7 @@ async def test_incr_and_expire_like_rate_limit():
     assert await store.incr("rl") == 2
 
     clock.now += 61
-    assert await store.incr("rl") == 1  # 窗口重置
+    assert await store.incr("rl") == 1
 
 
 @pytest.mark.asyncio

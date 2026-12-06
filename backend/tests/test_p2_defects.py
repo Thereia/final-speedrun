@@ -1,16 +1,3 @@
-"""P2 缺陷①的验收（真链路验证 `docs/archive/reports/p2-byquestion-verify.txt` 查出来的）。
-
-==  ==========================================================================
-①   文字密的页：8000 的预算被思考吃光 → 这一页读不出字 → 整卷不落结论；
-    预算 16000 才切得出题（真卷实测 reasoning_tokens=6565 + 正文 1033）
-==  ==========================================================================
-
-②③④（按题出题 0 道退回页路径 / 补缺额名额空转 / 试卷卡文案）在 S5 随试卷出题路径
-一起删掉了：出题只剩课件一条路，那三条钉的行为已经不存在。切题链路一条没改，所以 ①
-仍在。
-
-模型一律打桩：`ScriptedVision`（视觉切题），不调真模型。
-"""
 
 from __future__ import annotations
 
@@ -33,7 +20,6 @@ from notebook_test_utils import (
 
 pytestmark = pytest.mark.integration
 
-# 一页「文字密」的卷面要多少预算：真卷 `9942df26` 第 2 页实测 6565（思考）+ 1033（正文）
 DENSE_PAGE_TOKENS = 16000
 
 
@@ -45,9 +31,6 @@ async def _notebook(db, user: str, title: str = "P2 缺陷") -> str:
     )["notebook_id"]
 
 
-# ==========================================================================
-# ① 每页预算：8000 装不下「思考 + 正文」
-# ==========================================================================
 
 
 @requires_db
@@ -67,7 +50,6 @@ async def test_dense_page_needs_the_16000_budget(monkeypatch):
         try:
             vision_settings(monkeypatch)
             client = ScriptedVision()
-            # 预算不够 → 正文被思考吃光（空串）；够 → 正常切出 3 道题
             client.script[1] = lambda _page: (
                 "" if client.budgets[-1] < DENSE_PAGE_TOKENS else CANNED_PAGE_1
             )

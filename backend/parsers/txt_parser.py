@@ -1,8 +1,3 @@
-"""纯文本解析器：没有结构，按长度切，但**不拒收**。
-
-「没有结构」是终态分支而不是错误：语料体检里 26 份文件有一半两个结构来源都没有，
-所以一定有一条「按长度切」的路要走得通。TXT 就是这条路的入口。
-"""
 
 from pathlib import Path
 
@@ -15,10 +10,8 @@ logger = structlog.get_logger()
 
 
 class TxtParser(BaseParser):
-    """没有结构：整份当成一节，按 400 字切。"""
 
     def parse_pages(self, file_path: str) -> ParsedDocument:
-        """试卷路径：整份原文一段，不切块、不向量化。"""
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"TXT file not found: {file_path}")
@@ -36,7 +29,6 @@ class TxtParser(BaseParser):
         )
 
     def parse(self, file_path: str) -> ParsedDocument:
-        """解析 TXT 文件。"""
         path = Path(file_path)
         if not path.exists():
             raise FileNotFoundError(f"TXT file not found: {file_path}")

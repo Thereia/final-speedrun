@@ -1,18 +1,9 @@
-"""脚本 3：汇总报告
-
-目的：读 preference_ab_scores.json，计算平均改善 %，生成 Markdown 报告
-
-运行：python backend/scripts/gen_preference_report.py
-
-输出：docs/experiment-report-preference-ab.md
-"""
 
 import json
 from pathlib import Path
 
 
 def load_scores() -> dict:
-    """加载评分结果。"""
     results_dir = Path(__file__).parent.parent / "scripts" / "results"
     scores_file = results_dir / "preference_ab_scores.json"
     
@@ -28,7 +19,6 @@ def load_scores() -> dict:
 
 
 def gen_markdown_report(data: dict) -> str:
-    """生成 Markdown 报告。"""
     
     summary = data.get("summary", {})
     scores = data.get("scores", [])
@@ -38,7 +28,6 @@ def gen_markdown_report(data: dict) -> str:
     avg_b = summary.get("avg_score_b", 0)
     overall_improvement = summary.get("overall_improvement_percent", 0)
     
-    # 构建表格
     table_rows = []
     for score in scores:
         case_id = score["case_id"]
@@ -47,7 +36,6 @@ def gen_markdown_report(data: dict) -> str:
         sb = score["score_b"]
         imp = score["improvement_percent"]
         
-        # 格式化改善百分比
         imp_str = f"+{imp}%" if imp >= 0 else f"{imp}%"
         
         table_rows.append(f"| {case_id} | {question} | {sa} | {sb} | {imp_str} |")
@@ -102,16 +90,13 @@ def gen_markdown_report(data: dict) -> str:
 
 
 def main():
-    """主逻辑。"""
     data = load_scores()
     
     if data is None:
         return
     
-    # 生成报告
     markdown = gen_markdown_report(data)
     
-    # 保存
     docs_dir = Path(__file__).parent.parent.parent / "docs"
     docs_dir.mkdir(parents=True, exist_ok=True)
     

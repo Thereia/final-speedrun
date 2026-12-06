@@ -1,17 +1,3 @@
-"""迁移 032：`user_quiz_history.judge_verdict` 加列 + 从 `is_correct` 回填老行。
-
-钉三件事：
-
-1. **加列幂等**：`ADD COLUMN IF NOT EXISTS`，连跑两次第二次 `column_added=False`，
-   列可空（`NULL` = 这一行还没判出结论，不是「答错了」）。
-2. **回填只认 `is_correct`**：`true → correct` / `false → incorrect`，
-   `is_correct IS NULL` 的行（pending / failed）留 NULL。
-3. **模型与库同形**：`models.py` 有这一列且可空，ORM 写入不写它时库里是 NULL。
-
-用法（先备份，再执行）：
-    cd backend
-    .venv\\\\Scripts\\\\python.exe -m pytest tests/test_q5b_migration_032.py -v
-"""
 
 from __future__ import annotations
 
@@ -43,7 +29,6 @@ pytestmark = [
 
 
 def _load_migration():
-    """按文件路径加载迁移模块（migrations/ 不是包，文件名以数字开头，不能 import）。"""
     backend_root = Path(__file__).resolve().parents[1]
     name = "migration_032_judge_verdict"
     if name not in sys.modules:
@@ -57,7 +42,6 @@ def _load_migration():
 
 
 async def _column_exists(db, table: str, column: str) -> bool:
-    """列在不在：`fetch_scalar` 用的是 scalar_one()，查不到会抛，这里要的是「没有」。"""
     rows = await fetch_all(
         db,
         "SELECT 1 AS found FROM information_schema.columns"
@@ -78,11 +62,6 @@ async def _is_nullable(db, table: str, column: str) -> bool:
 
 
 async def _drop_judge_verdict(db) -> None:
-    """把列拿掉，好让 `apply()` 走一次「真的加列 + 真的回填」的分支。
-
-    只跑已经迁移过的库，永远证明不了「加列那一条路径是通的」。这一列对老行全由回填
-    重建，拿掉再建回来不丢语义（回填的输入 `is_correct` 一直在）。
-    """
     async with db() as session:
         await session.execute(
             text("ALTER TABLE user_quiz_history DROP COLUMN IF EXISTS judge_verdict")
@@ -91,7 +70,6 @@ async def _drop_judge_verdict(db) -> None:
 
 
 async def _seed_user_with_rows(db) -> dict:
-    """三个老行：判对 / 判错 / 没判出结论（`is_correct IS NULL`）。"""
     user = unique_user("t_m032")
     notebook_id = (
         await NotebookService(session_factory=db).create(user_id=user, title="迁移 032")
@@ -143,7 +121,6 @@ async def test_adds_the_column_and_backfills_then_runs_twice(db):
     seed = await _seed_user_with_rows(db)
     try:
         if await _column_exists(db, "user_quiz_history", "judge_verdict"):
-            # 已经迁移过的库：先拿掉，才能证明加列与回填这两条路径是通的
             await _drop_judge_verdict(db)
 
         first = await _load_migration().apply(db)
@@ -151,7 +128,6 @@ async def test_adds_the_column_and_backfills_then_runs_twice(db):
 
         assert first.executed is True
         assert first.column_added is True
-        # 回填对**全库**可判的行生效（共享库里还有别的用户的作答）：至少那两行
         assert first.backfilled >= 2
         assert second.column_added is False
         assert second.backfilled == 0
@@ -165,10 +141,8 @@ async def test_adds_the_column_and_backfills_then_runs_twice(db):
             " WHERE user_id = :uid ORDER BY attempt_number",
             {"uid": seed["user"]},
         )
-        # `is_correct IS NULL` 的那行不许被猜成任何一档
         assert [row["judge_verdict"] for row in rows] == ["correct", "incorrect", None]
 
-        # 全库口径：判出过对错的行都有 verdict，且与 is_correct 一致；没判的不许被回填
         assert (
             await fetch_scalar(
                 db,
@@ -187,7 +161,6 @@ async def test_adds_the_column_and_backfills_then_runs_twice(db):
             >= 1
         )
     finally:
-        # 无论如何把列留成「已迁移」的样子：后面所有用例都假设它在
         await _load_migration().apply(db)
         await cleanup_user(db, seed["user"])
 

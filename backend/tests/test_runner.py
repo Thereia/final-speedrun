@@ -1,18 +1,3 @@
-"""回合执行器（agent/runner.py）的单元用例。
-
-执行器是 ADR-002 里「回合执行器」这一层的第一刀：它只认两个协议（跑图、落库）——
-Postgres 与学习模式都留在服务层。这里用假执行器 + 假存储把这一层的契约钉死：
-
-1. 帧顺序：custom 帧原样转发、done 在最后，一个不少一个不多；
-2. 正文口径：``"".join(token) or final_state["final_response"]``；
-3. 落库恰好一次，参数齐全（answer / sources / stages / selected_tools）；
-4. 取消 = 留「已中断」痕迹：生成器被 close 时，独立任务写一条 interrupted 记录；
-5. 执行器抛异常：异常向上抛，且不落库（失败写库是下一刀）；
-6. 成功轮写一条 completed 运行记录（首字 / 整轮 / 帧数，时钟注入不 sleep）；
-   运行记录写失败只记日志，不影响本轮成功。
-
-这些都是**行为不变**的守卫：本切片只搬代码，不改任何一条口径。
-"""
 
 from __future__ import annotations
 
@@ -32,20 +17,15 @@ pytestmark = pytest.mark.unit
 
 
 async def _drain_background() -> None:
-    """等执行器甩出去的「已中断」写库任务跑完（取消语境里不能 await，只能事后等）。"""
     from agent.runner import drain_background_writes
 
     await drain_background_writes()
 
 
-# --------------------------------------------------------------------------
-# 替身：假执行器按脚本发帧，假存储记录写库调用
-# --------------------------------------------------------------------------
 
 
 @dataclass
 class ScriptedExecutor:
-    """按脚本顺序吐 ``(mode, chunk)``；顺便记下执行器喂进来的 state 与 stream_mode。"""
 
     steps: list[tuple[str, dict]] = field(default_factory=list)
     calls: list[dict] = field(default_factory=list)
@@ -57,7 +37,6 @@ class ScriptedExecutor:
 
 
 class ExplodingExecutor:
-    """发一帧之后炸：验证异常向上抛、且不落库。"""
 
     async def astream(self, state, stream_mode=None):
         yield "custom", events.token("前半句")
@@ -65,7 +44,6 @@ class ExplodingExecutor:
 
 
 class RecordingStore:
-    """TurnStore 的内存替身：只记录 write_turn / write_run 的调用参数。"""
 
     def __init__(self) -> None:
         self.write_calls: list[dict] = []
@@ -79,12 +57,10 @@ class RecordingStore:
 
 
 def _state(prepared) -> dict:
-    """本轮状态的最小版本：执行器只读其中的 notebook_id（收尾帧用）。"""
     return {"notebook_id": prepared.notebook_id, "final_response": ""}
 
 
 def _persist_spy(persisted: list[TurnOutcome]):
-    """服务层那一侧的 persist：记录产物，并拼成 write_turn 的关键字参数。"""
 
     def persist(outcome: TurnOutcome) -> dict:
         persisted.append(outcome)
@@ -101,13 +77,9 @@ def _persist_spy(persisted: list[TurnOutcome]):
 
 
 def _prepared(notebook_id: str = "nb-1"):
-    """本轮上下文：执行器不解释它的字段，只有 state_builder 读它。"""
     return SimpleNamespace(notebook_id=notebook_id)
 
 
-# --------------------------------------------------------------------------
-# 帧顺序 / 正文 / 落库 / done
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -149,7 +121,6 @@ async def test_forwards_frames_in_order_and_persists_exactly_once():
         )
     ]
 
-    # 1) 事件顺序：帧数、类型顺序都不能变（前端按这个顺序渲染）
     assert [frame["type"] for frame in frames] == [
         "stage",
         "sources",
@@ -157,22 +128,18 @@ async def test_forwards_frames_in_order_and_persists_exactly_once():
         "token",
         "done",
     ]
-    # 原样转发，不是复制重建：节点写的帧对象就是流里那一帧
     assert frames[0] is stage_frame
     assert frames[1] is sources_frame
     assert [frame["text"] for frame in frames[2:4]] == ["时间片是", "调度单位。"]
 
-    # 2) 正文口径：用户实际看到的 token 序列
     assert len(persisted) == 1
     outcome = persisted[0]
     assert outcome.answer == "时间片是调度单位。"
 
-    # 3) 四项产物都在，且没有被重新映射（sources 用的就是帧里那一份）
     assert outcome.sources is sources_frame["sources"]
     assert outcome.stages == ["检索文档 · 基于 2 段检索结果"]
     assert outcome.final_state is final_state
 
-    # 4) 落库恰好一次，参数 = persist 补的「这一轮是谁」+ 执行器产物
     assert len(store.write_calls) == 1
     call = store.write_calls[0]
     assert call["answer"] == "时间片是调度单位。"
@@ -181,16 +148,12 @@ async def test_forwards_frames_in_order_and_persists_exactly_once():
     assert call["selected_tools"] == ["knowledge_explainer"]
     assert call["user_message"] == "第一问"
 
-    # 5) done 在最后，取的是本轮状态里的会话 id
     assert frames[-1] == events.done(
         notebook_id="nb-1",
         knowledge_points=["时间片轮转"],
         selected_tools=["knowledge_explainer"],
     )
 
-    # 6) 执行器拿到 state_builder 建的状态 + 两种流（custom / values）
-    #    本轮总闸是执行器写进状态的（`time.monotonic()` 域），单独断言：它是
-    #    节点的模型调用预算的上界，且必须与 Runner 的计时域分开。
     passed = executor.calls[0]
     assert passed["stream_mode"] == STREAM_MODES
     deadline = passed["state"].pop("turn_deadline_at")
@@ -265,13 +228,9 @@ async def test_on_event_sees_every_frame_without_changing_them():
     assert [frame["type"] for frame in seen] == ["stage", "token", "done"]
 
 
-# --------------------------------------------------------------------------
-# 运行记录：成功轮一条 completed，计时可注入（不在测试里等真实时间）
-# --------------------------------------------------------------------------
 
 
 class FakeClock:
-    """每次读表推进 50ms：计时只取决于调用次数，与真实时间无关。"""
 
     def __init__(self, step: float = 0.05) -> None:
         self._now = 0.0
@@ -309,18 +268,14 @@ async def test_successful_turn_records_completed_run_with_positive_timings():
     run = store.runs[0]
     assert run["notebook_id"] == "nb-1"
     assert run["status"] == "completed"
-    # 三个数字都测到了；首字不可能晚于整轮结束
     assert run["first_token_ms"] > 0
     assert run["total_ms"] > 0
     assert run["total_ms"] >= run["first_token_ms"]
-    # 帧数 = 客户端实际收到的帧（stage + token×2 + done），不是只数 token
     assert run["frame_count"] == len(frames) == 4
-    # write_turn 不动消息 id，本切片不建立 run 与消息的关联
     assert run.get("message_id") is None
 
 
 class ExplodingRunStore(RecordingStore):
-    """消息写成功、运行记录写失败：模拟 generation_runs 表写挂。"""
 
     async def write_run(self, **kwargs) -> None:
         raise RuntimeError("generation_runs 写挂了")
@@ -345,14 +300,10 @@ async def test_run_write_failure_does_not_break_the_successful_turn():
         )
     ]
 
-    # 消息照常写、回答照常收尾（帧序列一个不少）
     assert len(store.write_calls) == 1
     assert [frame["type"] for frame in frames] == ["token", "done"]
 
 
-# --------------------------------------------------------------------------
-# 取消 / 失败：落库那一步都不执行
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -394,10 +345,9 @@ async def test_closing_early_persists_interrupted():
     await stream.aclose()
     await _drain_background()
 
-    # 成功路径的落库没有执行，中断路径的写库执行了一次
     assert persisted == []
     assert [call["status"] for call in store.write_calls] == ["interrupted"]
-    assert store.write_calls[0]["answer"] == "第一段"  # 只消费到第一个 token
+    assert store.write_calls[0]["answer"] == "第一段"
     assert [run["status"] for run in store.runs] == ["interrupted"]
     assert store.runs[0]["error_code"] == "cancelled"
 
@@ -423,13 +373,9 @@ async def test_executor_error_without_fail_callback_still_records_failed_run():
     assert [run["status"] for run in store.runs] == ["failed"]
 
 
-# --------------------------------------------------------------------------
-# 失败轮留痕：写消息（回调给参数时）→ 写 failed 运行记录 → 重新抛出
-# --------------------------------------------------------------------------
 
 
 def _fail_spy(returned: dict | None):
-    """服务层那一侧的 fail：记录入参，返回要写的消息参数（None = 只写运行记录）。"""
 
     def seen(exc, outcome):
         calls.append((exc, outcome))
@@ -467,23 +413,18 @@ async def test_failure_writes_the_turn_then_records_failed_run_and_rethrows():
         ):
             pass
 
-    # 回调拿到的是「异常 + 失败前已收集的产物」，不是空壳
     assert len(fail_calls) == 1
     exc, outcome = fail_calls[0]
     assert isinstance(exc, RuntimeError) and "provider 挂了" in str(exc)
     assert outcome.answer == "前半句", "失败前已经流出的正文要交给服务层"
-    # 消息恰好写一次，参数原样传下去
     assert store.write_calls == [turn_args]
-    # 运行记录一条 failed，error_code 与消息同一口径（来自同一个分类函数）
     assert len(store.runs) == 1
     run = store.runs[0]
     assert run["status"] == "failed"
     assert run["error_code"] == "internal"
     assert run["attempt_no"] == 1
     assert run["step_count"] == 1
-    # 失败前已发出的 token 帧计入；没发出的 done 帧不算
     assert run["frame_count"] == 1
-    # 出过 token 就有首字可测；整轮耗时到失败点为止
     assert run["first_token_ms"] is not None
     assert run["total_ms"] is not None
 
@@ -505,13 +446,9 @@ async def test_failure_callback_returning_none_writes_run_only():
     assert [run["status"] for run in store.runs] == ["failed"]
 
 
-# --------------------------------------------------------------------------
-# 协议与真实仓储同形（防止两处签名悄悄漂移）
-# --------------------------------------------------------------------------
 
 
 def _param_shape(func) -> list[tuple[str, object, object]]:
-    """参数名 / 种类 / 默认值三元组，忽略类型注解（两处文件一个延迟求值一个不延迟）。"""
     return [
         (name, param.kind, param.default)
         for name, param in inspect.signature(func).parameters.items()
@@ -519,7 +456,6 @@ def _param_shape(func) -> list[tuple[str, object, object]]:
 
 
 def test_store_port_matches_repository_write_turn_signature():
-    """TurnStore 是 ChatRepository.write_turn 的镜像：参数一变就得两边一起改。"""
     from agent.ports import TurnStore
     from modules.chat.service import ChatRepository
 
@@ -529,7 +465,6 @@ def test_store_port_matches_repository_write_turn_signature():
 
 
 def test_store_port_matches_repository_write_run_signature():
-    """运行记录的写入形状同样只有一处定义：端口与真实仓储逐字一致。"""
     from agent.ports import TurnStore
     from modules.chat.service import ChatRepository
 
@@ -562,7 +497,6 @@ async def test_failure_callback_error_does_not_replace_original_exception():
     assert store.runs[-1]["error_code"] == "internal"
 
 class _ExplodingWriteStore(RecordingStore):
-    """write_turn 抛错：模拟「消息写库失败」。"""
 
     async def write_turn(self, **kwargs):
         self.write_calls.append(kwargs)
@@ -570,7 +504,6 @@ class _ExplodingWriteStore(RecordingStore):
 
 
 class _SlowWriteStore(RecordingStore):
-    """write_turn 开始后挂住：模拟「写库事务被取消、回滚」。"""
 
     def __init__(self) -> None:
         super().__init__()
@@ -584,7 +517,6 @@ class _SlowWriteStore(RecordingStore):
 
 
 class _BlockingRunStore(RecordingStore):
-    """消息已写完、运行记录挂住：模拟「成功落库后、收尾前被取消」。"""
 
     def __init__(self) -> None:
         super().__init__()
@@ -619,7 +551,6 @@ async def test_success_write_failure_is_recorded_as_failure_not_interrupt():
     await _drain_background()
 
     assert [run["status"] for run in store.runs] == ["failed"]
-    # 成功写库失败一次（没带 status，默认 ok）+ 失败路径补写一次 failed
     assert [call.get("status", "ok") for call in store.write_calls] == ["ok", "failed"]
 
 
@@ -646,7 +577,6 @@ async def test_cancel_during_success_write_falls_back_to_interrupted():
     await _drain_background()
 
     assert [run["status"] for run in store.runs] == ["interrupted"]
-    # 没有 interrupt 回调时只写运行记录；消息写入这一次被取消（真实库会回滚）
     assert [call.get("status", "ok") for call in store.write_calls] == ["ok"]
 
 
@@ -677,7 +607,6 @@ async def test_cancel_after_write_succeeded_does_not_add_interrupted_row():
     assert all(run["status"] != "interrupted" for run in store.runs)
 
 class _StallingExecutor:
-    """按给定延迟逐帧产出：用来触发首字 / 分片 / 整轮超时。"""
 
     def __init__(self, delays: list[float]) -> None:
         self._delays = delays

@@ -1,11 +1,3 @@
-"""补分：把"三个维度全是 0"的格子重新打分。
-
-全 0 只有一个来源：打分模型返回的 JSON 键名不对或干脆没给分，被 `body.get(k, 0)`
-兜成 0——回答本身有 500 多字，不可能三项全 0。所以这里只重打这些格子，
-并且改判"重试两次仍全 0 就记为 None"，不再把解析失败当成 0 分。
-
-用法：python scripts/persona_eval/repair_scores.py [key ...]
-"""
 
 from __future__ import annotations
 

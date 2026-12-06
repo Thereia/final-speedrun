@@ -1,12 +1,3 @@
-"""内容寻址去重与引用计数删除的集成测试（真实 PostgreSQL）。
-
-验收对应：
-- 同一 PDF 同一用户二次上传：deduped=true、files 行数不变、不重新 embedding；
-- 删除是引用计数：第一个笔记本删只删关系，最后一个引用删完才删 files 与 chunks；
-- notebook_files.display_name 各自保存上传名，空则回落到 files.original_filename。
-
-数据库不可达时整个模块 skip。
-"""
 
 import uuid
 from pathlib import Path
@@ -37,9 +28,6 @@ DOCX_MIME = (
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 )
 
-# 断言条数时不要写死数字：切块参数一改（800→400）这个数就变，而那时
-# 「引用计数删对了没有」这个被测行为根本没变。用解析器算一遍，断言的是
-# 「库里的块数 = 解析器产出的块数」——这才是这条用例真正关心的事。
 EXPECTED_CHUNKS = len(
     DocxParser().parse(str(Path(__file__).parent / "fixtures" / "os-ch3-scheduling.docx")).chunks
 )
@@ -95,7 +83,6 @@ async def test_second_upload_is_deduped_without_embedding(monkeypatch, tmp_path)
                 assert second_body["file_id"] == first_body["file_id"]
                 assert second_body["chunk_count"] == first_body["chunk_count"]
 
-                # 关键断言：没有第二次 embedding、没有第二行 files、切片没变
                 assert stub.batch_calls == 1
                 assert (
                     await fetch_scalar(
@@ -194,7 +181,6 @@ async def test_display_name_falls_back_to_original_filename(monkeypatch, tmp_pat
                     "file_id"
                 ]
 
-                # display_name 为空时回落到 files.original_filename
                 await execute(
                     db,
                     "UPDATE notebook_files SET display_name = NULL "
@@ -250,7 +236,6 @@ async def test_remove_keeps_file_until_last_reference(monkeypatch, tmp_path):
                 )
                 assert first_delete.status_code == 204
 
-                # 只删关系：files / chunks / 落盘文件都还在
                 assert (
                     await fetch_scalar(
                         db,
@@ -283,7 +268,6 @@ async def test_remove_keeps_file_until_last_reference(monkeypatch, tmp_path):
                     file_id
                 ]
 
-                # 最后一个引用删掉：files / chunks / 文件才消失
                 last_delete = await client.delete(
                     f"/api/notebooks/{second}/files/{file_id}", headers=headers
                 )
@@ -326,7 +310,6 @@ async def test_dedup_is_scoped_per_user(monkeypatch, tmp_path):
                     notebook_id = await _create_notebook(client, headers, title=label)
                     uploaded = await _upload(client, notebook_id, headers)
                     assert uploaded.status_code == 200, uploaded.text
-                    # 每个用户第一次上传都是新文件
                     assert uploaded.json()["deduped"] is False
 
                 assert stub.batch_calls == 2
@@ -374,10 +357,8 @@ async def test_disabled_file_drops_out_of_retrieval(monkeypatch, tmp_path):
                     )
                     return got.json()
 
-                # 默认启用
                 assert (await detail())["files"][0]["is_enabled"] is True
 
-                # 停用
                 resp = await client.patch(
                     f"/api/notebooks/{notebook_id}/files/{file_id}",
                     json={"enabled": False},
@@ -385,17 +366,14 @@ async def test_disabled_file_drops_out_of_retrieval(monkeypatch, tmp_path):
                 )
                 assert resp.status_code == 204, resp.text
                 assert (await detail())["files"][0]["is_enabled"] is False
-                # 文件没被删
                 assert len((await detail())["files"]) == 1
 
-                # 检索确实不再命中（走真实的 search 实现，不是断言 SQL 文本）
                 ingestion = FileIngestionService(embedding_service=stub)
                 disabled_hits = await ingestion.search(
                     query="测试", notebook_id=notebook_id, user_id=user
                 )
                 assert disabled_hits == [], f"停用后仍检索到内容：{disabled_hits}"
 
-                # 重新启用 → 恢复命中
                 resp = await client.patch(
                     f"/api/notebooks/{notebook_id}/files/{file_id}",
                     json={"enabled": True},
@@ -406,8 +384,6 @@ async def test_disabled_file_drops_out_of_retrieval(monkeypatch, tmp_path):
                     query="测试", notebook_id=notebook_id, user_id=user
                 )
                 assert enabled_hits, "重新启用后应当能检索到内容"
-                # 检索结果要能定位回原文：file_id 指向这条命中的文件；
-                # DOCX 没有页概念，page_number 必须是 NULL（不是 0/1）
                 assert str(enabled_hits[0]["file_id"]) == file_id
                 assert enabled_hits[0]["page_number"] is None
         finally:

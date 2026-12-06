@@ -1,4 +1,3 @@
-"""冒烟：确认一个账号能走通 注册→建本→上传→提问，并打出回答。"""
 
 import sys
 from pathlib import Path

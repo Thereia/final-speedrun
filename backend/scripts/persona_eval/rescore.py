@@ -1,8 +1,3 @@
-"""对已经跑完的 result_<key>.json 重新打分（回答不动，只换评分）。
-
-用途：评分表刻度变宽时，不必重跑生成——回答是冻结的，重打分即可。
-用法：python scripts/persona_eval/rescore.py jia1 [jia2 ...]
-"""
 
 from __future__ import annotations
 

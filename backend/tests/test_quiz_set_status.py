@@ -1,10 +1,3 @@
-"""试题集三态判定与迁移表：纯函数，不碰库。
-
-规格（docs/quiz-set-design.md §3）把口径写死了，这里逐条钉住：
-generated == requested → completed；0 < generated < requested → partial；
-generated == 0 → failed。另钉「表外迁移一律不在集合里」，服务层的
-transition() 就靠这张表拒绝 completed → running 这类回退。
-"""
 
 from __future__ import annotations
 
@@ -27,10 +20,10 @@ from domain import (
 @pytest.mark.parametrize(
     "generated, requested, expected",
     [
-        (3, 3, QUIZ_SET_COMPLETED),  # 全出成
-        (1, 3, QUIZ_SET_PARTIAL),  # 出成一部分
+        (3, 3, QUIZ_SET_COMPLETED),
+        (1, 3, QUIZ_SET_PARTIAL),
         (2, 3, QUIZ_SET_PARTIAL),
-        (0, 3, QUIZ_SET_FAILED),  # 一道都没出成
+        (0, 3, QUIZ_SET_FAILED),
         (1, 1, QUIZ_SET_COMPLETED),
         (0, 1, QUIZ_SET_FAILED),
     ],

@@ -1,8 +1,3 @@
-"""证明会话级请求头真的按会话区分：本地起一个真实 HTTP 服务，记录收到的头。
-
-不依赖任何真实 LLM key，也不 mock 内部对象——走真实 socket + 真实 ChatClient +
-真实 agent 节点函数。
-"""
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -107,7 +102,6 @@ def main() -> None:
     nodes_mod._llm = client
     learning_tools._llm = client
 
-    # 两个会话交错跑，模拟真实并发用户
     print("执行序列：")
     plan = [
         ("会话A · 提取知识点", lambda: nodes_mod.extract_knowledge_points(state("conv-A"))),

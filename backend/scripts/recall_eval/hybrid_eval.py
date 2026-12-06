@@ -1,27 +1,3 @@
-"""RECALL EVAL 步骤 5：双路召回（BM25 关键词 + 向量），用 RRF 融合，看能不能降噪。
-
-用法（cwd 必须是 backend）：
-
-    .venv/Scripts/python.exe scripts/recall_eval/hybrid_eval.py
-
-**测三组，同一批知识点**：
-
-1. 纯向量（现有链路，复用缓存，不花钱）
-2. 纯 BM25（关键词单路）
-3. 双路 RRF 融合
-
-**BM25 的几个实现取舍**：
-
-- **不装 jieba**：中文用字符二元组（“有界缓冲区” → 有界/界缓/缓冲/冲区）。分词器能更准，
-  但引入一个依赖只为一次实验不值；二元组在短块上召回足够，代价是索引大一点。
-- **b 参数取 1.0 而不是默认 0.75**：BM25 的长度归一化会让**短文档命中时得分虚高**。
-  这批数据里 23% 的块不到 100 字，而它们正是要压掉的碎块；b=1.0 是全额归一化，
-  短块的虚高最少。这个选择直接关系到“会不会换个地方犯同样的错”。
-- **没有硬门槛**：某一路没结果就只贡献另一路，绝不清空。RRF 只决定顺序，不决定准入。
-
-**RRF**：`分数 = Σ 1/(k + 排名)`，k 取 60（论文默认）。两路名次相加，不看原始分数——
-因为余弦相似度和 BM25 分数不在同一个量纲上，直接加权相加没有意义。
-"""
 
 from __future__ import annotations
 
@@ -51,7 +27,6 @@ CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
 WORD = re.compile(r"[a-z0-9]+")
 CJK = re.compile(r"[\u4e00-\u9fff]")
 
-# 上一轮实测出来"对什么都像"的 4 个碎块，只用来观测它们在关键词路排多低
 HUB_PROBE = {
     "correct operation",
     "the procedure on the server.",
@@ -104,7 +79,6 @@ class BM25:
 
 
 def rrf(legs: list[list[str]], k: int = 60) -> list[str]:
-    """每路给一个按名次排序的 key 列表，返回融合后的顺序。"""
     scores: dict[str, float] = {}
     for leg in legs:
         for rank, key in enumerate(leg, start=1):
@@ -160,7 +134,6 @@ async def main() -> int:
     cache = QueryVectorCache()
     started = time.time()
     per_point: list[dict] = []
-    # 数「碎片有没有被关键词路压掉」：438 个查询里，它们一共进了几次 BM25 前 50
     hub_appearances: dict[str, int] = {content: 0 for content in HUB_PROBE}
 
     ordered_points = sorted(points.items())

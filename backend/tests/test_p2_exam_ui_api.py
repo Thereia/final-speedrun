@@ -1,10 +1,3 @@
-"""P2 界面数据面（`spec-p2-exam-bank.md` §7）里与**套卡**有关的那半。
-
-文件详情那一行（`examImportText` / `examUnclassifiedText`）在
-`frontend/src/tests/exam-import*.test.ts` 与 `test_notebook_detail_reports_exam_import_state`
-里；这里钉「老试卷卡的详情仍然打得开」——卡片进度（`exam_split`）在 S5 删掉了
-（新卡不是 `past_exam`，老卡冻结，那个数永远无意义），所以它现在断言**没有**这个字段。
-"""
 
 from __future__ import annotations
 

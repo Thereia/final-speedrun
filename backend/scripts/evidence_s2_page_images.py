@@ -1,13 +1,3 @@
-"""S2 验收取证：六份真实 PDF 全量跑一遍页图抽取（只读，不写盘、不写库）。
-
-对应 `docs/archive/spec-s2-page-images.md` §12.1 / §12.2。跑的是主仓 `backend/uploads/files`
-下的真实上传件，只 `pymupdf.open()`，不落盘、不改库。
-
-    cd backend
-    .venv\\Scripts\\python.exe scripts/evidence_s2_page_images.py
-
-数字对不上就 `exit 1`：这个脚本是可复跑的验收，不是演示。
-"""
 
 from __future__ import annotations
 
@@ -24,19 +14,16 @@ if str(BACKEND_ROOT) not in sys.path:
 
 import parsers.pdf_images as pdf_images  # noqa: E402
 
-# 主仓是用户在跑的那份；这里只读它的 uploads
 CORPUS = Path(r"E:\code\final-speedrun\backend\uploads\files")
 
 
 @dataclass(frozen=True)
 class Sample:
-    """一份语料：(文件名, 展示名)。展示名与 §12.1 的表一致。"""
 
     filename: str
     label: str
 
 
-# 六份语料按 uploads 里的真实文件名挑（同内容有多个 uuid 副本，取第一份）
 SAMPLES = (
     Sample("0da9788b-885c-4dd3-82a3-163cfcda3290.pdf", "编译原理 第3章 词法分析"),
     Sample("149fa780-b17d-490b-a8ce-f9fb0a11e642.pdf", "OS ch9（88 页）"),
@@ -52,23 +39,19 @@ class Row:
     label: str
     pages: int
     file_mb: float
-    refs: int  # get_image_info 的位图引用数
-    inline_pages: int  # 位图里走了 digest 路径（有内嵌图）的页数
-    icon_dropped: int  # 规则二（面积 <1%）丢掉的
-    repeat_dropped: int  # 规则一（≥30% 页）丢掉的
-    vector_pages: int  # 产出矢量图的页数
+    refs: int
+    inline_pages: int
+    icon_dropped: int
+    repeat_dropped: int
+    vector_pages: int
     kept: int
     kept_mb: float
-    direct_store: int  # 源像素 ≤512、按原字节直存的张数
+    direct_store: int
     max_per_page: int
     seconds: float
 
 
 def _stats(doc) -> tuple[int, int, int, int]:
-    """(引用数, 内嵌图页数, 面积过滤丢掉, 跨页重复丢掉)。
-
-    直接用实现里的两个私有步骤：取证要的是「真代码丢了多少」，不是另抄一份判据。
-    """
     refs = 0
     inline_pages = 0
     candidates = []
@@ -181,11 +164,6 @@ def main() -> None:
 
 
 def verify(rows: list[Row]) -> None:
-    """§12.2 的四条断言，逐条落在真语料上。
-
-    数字以本实现实测为准（施工单 §12.1 那段是另一份临时脚本跑的，没进仓库）：
-    六份合计 652 张 / 14.84MB，与 §12.1 的 653 张 / 15.08MB 相差 1 张。
-    """
 
     def row(label_prefix: str) -> Row:
         for item in rows:
@@ -200,25 +178,19 @@ def verify(rows: list[Row]) -> None:
     intro = row("课程介绍")
     book = row("教材")
 
-    # ① Chapter 03 的矢量图不能被跳过：这份文件几乎全是矢量（57 页里只有 9 页有位图）。
-    #    11 页走矢量路线、产出 13 张（p6/p23 各有第二块 ≥1% 的图区），加 11 张位图 = 24。
     assert chapter3.vector_pages == 11, chapter3
     assert chapter3.kept == 24, chapter3
 
-    # ② 重复背景图被过滤：ch9/ch8 的整页渐变背景 88/88 页整批丢弃
     assert ch9.repeat_dropped == 88, ch9
     assert ch8.repeat_dropped == 88, ch8
     assert ch9.kept == 21 and ch8.kept == 18, (ch9, ch8)
 
-    # ③ 缩略图体积：教材 86.63MB → 10.78MB（8.0×）
     assert book.kept == 433, book
     assert book.file_mb / book.kept_mb >= 7.5, book
 
-    # ④ 过滤不误杀真内容：第4章 p8 那张 410×47pt 的黄底答案留下；一页最多 13 张
     assert chapter4.kept == 103, chapter4
     assert chapter4.max_per_page == 13, chapter4
 
-    # 顺带确认另外两份语料没有跑偏
     assert intro.kept == 53, intro
 
     print("\n§12.2 四条断言全部通过（矢量图、重复背景、缩略体积、过滤不误杀）")

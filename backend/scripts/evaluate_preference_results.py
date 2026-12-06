@@ -1,20 +1,3 @@
-"""阶段 4：用 GLM-4 评估 12 条推理结果，生成最终报告。
-
-运行：python -m backend.scripts.evaluate_preference_results
-
-输入：backend/scripts/results/preference_ab_results.json
-输出：docs/experiment-report-preference-ab.md
-
-评估维度（总 10 分）：
-  - 直觉（3 分）：是否直接给出简单例子说清"是什么"
-  - 类比（3 分）：是否与已知概念比较
-  - 原理（4 分）：是否深入为什么这样设计
-
-快照 A：无偏好（基线）
-快照 B：有偏好（开启讲解层次优化）
-
-改善 = (B 评分 - A 评分) / A 评分 × 100%
-"""
 
 import asyncio
 import json
@@ -30,7 +13,6 @@ import structlog
 
 logger = structlog.get_logger()
 
-# 一次评分调用的预算（秒）：脚本也是「客户端的使用者」，同样要给出上界
 SCORE_BUDGET_S = 120.0
 
 RESULTS_DIR = Path(__file__).parent / "results"
@@ -88,7 +70,6 @@ async def evaluate_pair(
     answer_b: str,
     client,
 ) -> dict:
-    """用 GLM-4 评估一对答案（A vs B）。"""
     
     prompt = f"""【问题】{question}
 
@@ -114,11 +95,9 @@ async def evaluate_pair(
             stage="prefs_eval",
         )
         
-        # 验证格式
         if not isinstance(result, dict):
             raise ValueError(f"Expected dict, got {type(result)}")
         
-        # 计算改善百分比
         a_total = result["snapshot_a"].get("total", 0)
         b_total = result["snapshot_b"].get("total", 0)
         
@@ -150,9 +129,7 @@ async def evaluate_pair(
 
 
 async def main():
-    """加载结果 → 评估 → 生成报告。"""
     
-    # 加载 12 条推理结果
     results_file = RESULTS_DIR / "preference_ab_results.json"
     if not results_file.exists():
         print(f"❌ 结果文件不存在: {results_file}")
@@ -165,7 +142,6 @@ async def main():
     results = data["results"]
     logger.info("loaded_results", count=len(results))
     
-    # 按 case_id 分组
     by_case = {}
     for result in results:
         case_id = result["case_id"]
@@ -176,10 +152,8 @@ async def main():
     
     logger.info("grouped_results", case_count=len(by_case))
     
-    # 准备 LLM 客户端
     client = get_chat_client()
     
-    # 对每个用例评估
     evaluations = []
     for case_id in sorted(by_case.keys()):
         pair = by_case[case_id]
@@ -203,10 +177,8 @@ async def main():
     
     logger.info("evaluations_done", count=len(evaluations))
     
-    # 生成报告
     report = _generate_report(evaluations)
     
-    # 写出报告
     DOCS_DIR.mkdir(parents=True, exist_ok=True)
     report_file = DOCS_DIR / "experiment-report-preference-ab.md"
     with open(report_file, "w", encoding="utf-8") as f:
@@ -219,12 +191,9 @@ async def main():
 
 
 def _generate_report(evaluations: list[dict]) -> str:
-    """生成 markdown 报告。"""
     
-    # 筛出有效评估
     valid = [e for e in evaluations if "error" not in e or not e["error"]]
     
-    # 计算汇总数字
     if not valid:
         return "# 偏好学习 A/B 验证报告\n\n❌ 评估失败，无有效数据。\n"
     
@@ -236,7 +205,6 @@ def _generate_report(evaluations: list[dict]) -> str:
     avg_b = sum(b_scores) / len(b_scores)
     avg_improvement = sum(improvements) / len(improvements)
     
-    # 构建表格
     rows = []
     for eval_result in valid:
         case_id = eval_result["case_id"]
@@ -248,7 +216,6 @@ def _generate_report(evaluations: list[dict]) -> str:
     
     table = "\n".join(rows)
     
-    # 拼报告
     report = f"""# 偏好学习 A/B 验证报告
 
 ## 实验设计

@@ -1,13 +1,3 @@
-"""测试用：把方言临时切成 SQLite。
-
-拆包之后方言在**导入时**选定，所以不能直接改函数，要改配置、清缓存、重新加载
-``storage.dialect``。仓库层都是 ``from storage import dialect`` 再按属性调用，
-重新加载后自然拿到另一份。
-
-``storage.vector_store`` 也在导入时选实现，跟着一起重载。
-
-这个 helper 只管测试：线上进程只选一次，不存在运行时切换。
-"""
 
 from __future__ import annotations
 

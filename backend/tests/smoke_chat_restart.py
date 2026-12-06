@@ -1,19 +1,3 @@
-"""真实环境「重启后历史仍在」实测（验收 3 的进程级证据）。
-
-单测里「重启」= 新建图 / 仓储 / 连接池实例；这里做的是**真的换进程**：
-两个 uvicorn 进程先后跑在同一个 127.0.0.1:8700 上，中间没有任何内存状态传递，
-第二轮能答出第一轮说过的信息，唯一可能的来源就是 messages 表。
-
-外部依赖全部用真实环境（.env 里的 PostgreSQL / Redis / LLM）：
-- 第 1 轮：告诉模型「学号后四位是 7391」；
-- 杀进程 → 起新进程；
-- 第 2 轮：在同一个 notebook 里追问「学号后四位」，回答里必须有 7391；
-- 再用 GET /notebooks 与 GET /notebooks/{id}/messages 确认历史在库里。
-
-不会自动收集（文件名不是 test_*.py），手动跑：
-    cd backend
-    .venv\\Scripts\\python.exe tests/smoke_chat_restart.py
-"""
 
 from __future__ import annotations
 
@@ -34,9 +18,6 @@ import httpx  # noqa: E402
 
 BASE_URL = "http://127.0.0.1:8700"
 
-# 必须绕开系统代理：httpx 默认 trust_env=True，在 Windows 上读到的代理绕过列表
-# 含 IPv6 字面量 [::1]，httpx 的 URLPattern 会把它误解析成端口号，连 127.0.0.1
-# 都直接抛 InvalidURL: Invalid port ':1]'（本项目 config.py 也踩过同一个坑）。
 def make_client(timeout: float) -> httpx.Client:
     return httpx.Client(trust_env=False, timeout=timeout)
 HEALTH_TIMEOUT = 60.0
@@ -56,7 +37,6 @@ def check(name: str, condition: bool, detail: str = "") -> None:
 
 
 def start_server() -> subprocess.Popen:
-    """起一个真实 uvicorn 进程（不带 --reload：与 Dockerfile 的生产形态一致）。"""
     process = subprocess.Popen(
         [
             sys.executable,
@@ -96,7 +76,6 @@ def stop_server(process: subprocess.Popen) -> None:
 
 
 def sse_round(token: str, notebook_id: str, message: str) -> dict:
-    """打一轮流式对话，返回 {notebook_id, answer, stages, sources}。"""
     payload: dict = {"message": message}
 
     answer_parts: list[str] = []

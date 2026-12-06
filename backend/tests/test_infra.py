@@ -1,12 +1,3 @@
-"""基础设施层测试：异常类、缓存 key 模板、trace_id / 全局异常 / 限流中间件。
-
-跑法（必须以 backend 为 cwd，`python -m pytest` 才会把 backend 放进 sys.path）：
-
-    cd backend && .venv\\Scripts\\python.exe -m pytest tests/test_infra.py -v
-
-限流中间件需要一个 Redis 客户端，这里用内存版假客户端替代，测试不依赖外部服务；
-真实 Redis 上的 INCR/EXPIRE 语义没有在本文件覆盖（本地无 Redis 实例）。
-"""
 
 import json
 import logging
@@ -17,13 +8,10 @@ from pathlib import Path
 
 import pytest
 
-# 仓库的 import 根是 backend/（main.py 里是 `from storage.database import ...`）。
-# 这样无论用 `python -m pytest` 还是裸 `pytest` 跑，测试都能 import 到被测模块。
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-# config.Settings 的必填项。仓库里有 .env 时不去覆盖它，避免污染同进程的其他测试。
 if not (BACKEND_ROOT / ".env").exists():
     os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost:5432/test")
     os.environ.setdefault("REDIS_URL", "redis://localhost:6379/0")
@@ -47,9 +35,6 @@ from middleware.rate_limit import is_exempt_path, resolve_rate_limit
 from middleware.request_id import RequestIDMiddleware
 
 
-# --------------------------------------------------------------------------
-# exceptions.py
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -68,7 +53,6 @@ def test_exception_status_and_default_detail(exc_factory, expected_status, expec
 
 
 def test_exceptions_are_app_exceptions():
-    """上层用 AppException 统一 catch 时，四个子类都必须被兜住。"""
     for exc_factory in (AuthException, PermissionException, NotFoundException, ValidationError):
         exc = exc_factory()
         assert isinstance(exc, AppException)
@@ -81,9 +65,6 @@ def test_exception_custom_detail_is_kept():
     assert exc.status_code == 404
 
 
-# --------------------------------------------------------------------------
-# cache/keys.py
-# --------------------------------------------------------------------------
 
 
 def test_prefs_key():
@@ -114,9 +95,6 @@ def test_ttl_constants(ttl_name, expected):
     assert getattr(keys, ttl_name) == expected
 
 
-# --------------------------------------------------------------------------
-# middleware/request_id.py
-# --------------------------------------------------------------------------
 
 
 def _request_id_app() -> FastAPI:
@@ -165,9 +143,6 @@ def test_request_id_writes_structured_access_log(caplog):
     assert isinstance(entry["latency_ms"], int)
 
 
-# --------------------------------------------------------------------------
-# middleware/error_handler.py
-# --------------------------------------------------------------------------
 
 
 class _Item(BaseModel):
@@ -219,7 +194,6 @@ def test_http_exception_envelope_and_headers():
         "message": "token 无效",
         "trace_id": resp.headers["X-Trace-Id"],
     }
-    # 401 必须保留 WWW-Authenticate，否则 Swagger/OAuth2 客户端拿不到认证方案
     assert resp.headers["WWW-Authenticate"] == "Bearer"
 
 
@@ -237,7 +211,7 @@ def test_app_exception_envelope():
 
 def test_validation_error_envelope():
     client = TestClient(_error_app())
-    resp = client.get("/items")  # 缺 count
+    resp = client.get("/items")
 
     assert resp.status_code == 422
     body = resp.json()
@@ -248,7 +222,6 @@ def test_validation_error_envelope():
 
 
 def test_validation_error_with_value_error_ctx_is_json_serializable():
-    """pydantic 的 ctx.error 是异常对象，直接塞进 JSONResponse 会 500。"""
     client = TestClient(_error_app())
     resp = client.post("/items", json={"count": -1})
 
@@ -266,17 +239,12 @@ def test_unhandled_exception_returns_500_with_trace_id():
     assert resp.status_code == 500
     assert resp.json() == {
         "code": 500,
-        # 文案改中文：原先直接返回英文 "Internal Server Error"，
-        # 用户看不懂发生了什么，也不知道可以凭 trace_id 找日志
         "message": "服务器内部错误，请稍后重试（可凭 trace_id 查日志）",
         "trace_id": resp.headers["X-Trace-Id"],
     }
-    assert "数据库连接串" not in resp.text  # 异常细节只进日志，不进响应
+    assert "数据库连接串" not in resp.text
 
 
-# --------------------------------------------------------------------------
-# middleware/rate_limit.py —— 限流标识/额度的解析（纯函数，不碰 Redis）
-# --------------------------------------------------------------------------
 
 SECRET = "test-secret"
 
@@ -303,7 +271,6 @@ def test_logged_in_api_is_limited_per_user():
 
 
 def test_forged_token_falls_back_to_ip_limit():
-    """签名不对的 token 不能换来更宽的额度。"""
     forged = _token("alice", secret="attacker-secret")
     assert resolve_rate_limit("/api/documents", "1.2.3.4", f"Bearer {forged}", secret_key=SECRET) == (
         "1.2.3.4",
@@ -320,19 +287,14 @@ def test_malformed_authorization_header_falls_back_to_ip_limit():
 
 
 def test_login_route_ignores_valid_token():
-    """登录接口按 IP 计（防撞库），带 token 也不该放宽到 60。"""
     assert resolve_rate_limit(
         "/api/auth/login", "1.2.3.4", f"Bearer {_token('alice')}", secret_key=SECRET
     ) == ("1.2.3.4", 20)
 
 
-# --------------------------------------------------------------------------
-# middleware/rate_limit.py —— 超限行为（假 Redis，不依赖外部服务）
-# --------------------------------------------------------------------------
 
 
 class _FakeRedis:
-    """只实现限流用到的两个命令，语义对齐 redis-py。"""
 
     def __init__(self):
         self.counters: dict[str, int] = {}
@@ -354,7 +316,6 @@ def fake_redis(monkeypatch) -> _FakeRedis:
 
     fake = _FakeRedis()
     monkeypatch.setattr(redis_module, "redis_client", fake)
-    # 钉死窗口号，免得测试刚好跨分钟边界导致计数被重置
     monkeypatch.setattr(rate_limit_module, "_current_window", lambda: 12345)
     return fake
 
@@ -420,13 +381,11 @@ def test_non_api_paths_are_not_rate_limited(fake_redis):
 
 
 def test_health_check_is_exempt_from_rate_limit(fake_redis):
-    """探针高频打健康检查也不能被限流：429 会被部署平台当成「服务不健康」。"""
     client = TestClient(_rate_app())
 
     for _ in range(100):
         assert client.get("/api/health").status_code == 200
 
-    # 白名单路径不产生计数；其它 /api/ 接口照常计数
     assert fake_redis.counters == {}
     assert client.get("/api/documents").status_code == 200
     assert fake_redis.counters == {"rate:testclient:12345": 1}
@@ -440,7 +399,6 @@ def test_health_check_exemption_tolerates_trailing_slash():
 
 
 def test_rate_limit_fails_open_when_redis_is_down(monkeypatch):
-    """Redis 挂掉时放行并只记 warning：限流是保护手段，不该演变成全站 5xx。"""
     from storage import redis_client as redis_module
 
     class _BrokenRedis:
@@ -456,5 +414,4 @@ def test_rate_limit_fails_open_when_redis_is_down(monkeypatch):
     assert client.get("/api/documents").status_code == 200
 
 
-# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
 pytestmark = pytest.mark.unit

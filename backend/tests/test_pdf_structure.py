@@ -1,16 +1,3 @@
-"""PDF 结构提取：两档来源（结构树 / 书签）+ S1 的四道闸门 + 节的组装。
-
-接缝 = `parsers.pdf_structure` 的 `extract_pdf_sections(doc, page_texts)` 与三个模块级
-私有函数（`_tree_headings` / `_toc_headings` / `_build_sections`）。
-
-**不依赖任何真实 PDF**：树的形状用 monkeypatch 换掉 finder 来造，书签的形状用
-`get_toc()` 的返回值造。真实 PDF 在 `test_parsers_formats.py`（带结构的夹具）与
-`test_pdf_structure_snapshot.py`（结构树快照回归）里。
-
-为什么这一层要测得这么细：`TEXT_COLLECT_STRUCTURE` 没有官方成文说明，书签档在本语料
-里又几乎没有样本（唯一只有书签的是 441 页扫描教材）。所以书签档的层级、前缀、同页多
-条目、越界页号只能当契约钉住，不能靠"跑一遍没报错"。
-"""
 
 from __future__ import annotations
 
@@ -38,13 +25,9 @@ from parsers.structure import (
 pytestmark = pytest.mark.unit
 
 
-# --------------------------------------------------------------------------
-# 假文档：只实现 finder 用得到的三个接口
-# --------------------------------------------------------------------------
 
 
 class _FakePage:
-    """`get_text()` 可按页抛错，用来测单页降级。"""
 
     def __init__(self, text: str, headings: list[tuple[int, str]] | None = None,
                  error: Exception | None = None):
@@ -62,7 +45,6 @@ class _FakePage:
 
 
 class _FakeDoc:
-    """假的 `fitz.Document`：页数、书签、按页取的假 page。"""
 
     def __init__(self, pages: int, toc=(), page_texts=None, headings=None,
                  failing_page: int | None = None):
@@ -92,16 +74,11 @@ class _FakeDoc:
 
 
 def _tree_block(text: str, role: str = "H1") -> dict:
-    """结构块的真实形状：`H1 → Span(type 2) → Span(type 0) → lines`。
-
-    两层嵌套是实测出来的（57 页课件第 5 页就是 `type==2` 的 Span 套文本），只取一层
-    会拿到空串，所以这里刻意不让夹具比真实形状简单。
-    """
     return {
         "type": 2,
         "std": role,
         "raw": role,
-        "number": 8,  # 实测这个字段不是页码；实现不许用它
+        "number": 8,
         "blocks": [
             {
                 "type": 2,
@@ -121,11 +98,6 @@ _UNSET = object()
 
 
 def _patch_finders(monkeypatch, *, tree=_UNSET, toc=_UNSET, tagged=True, outline=False):
-    """换掉快路径判据，按需换掉两个 finder。
-
-    `tree` / `toc` 是 list（直接返回）或 callable（可以抛错、可以记 spy）；不传就保留
-    真实现——书签档的用例正是要跑真的 `_toc_headings`。
-    """
     monkeypatch.setattr("parsers.pdf_structure._has_structure_tree", lambda doc: tagged)
     monkeypatch.setattr("parsers.pdf_structure._has_outline", lambda doc: outline)
     if tree is not _UNSET:
@@ -140,13 +112,9 @@ def _patch_finders(monkeypatch, *, tree=_UNSET, toc=_UNSET, tagged=True, outline
         )
 
 
-# --------------------------------------------------------------------------
-# 组装：页是唯一物理边界
-# --------------------------------------------------------------------------
 
 
 def test_sections_partition_all_pages(monkeypatch):
-    """硬不变量 1：有结构时节必须不重不漏地盖住 1..pages，节号连续。"""
     headings = [(1, "第1章", 2), (2, "1.1", 5), (1, "第2章", 7)]
     _patch_finders(monkeypatch, tree=headings, outline=False)
 
@@ -160,24 +128,16 @@ def test_sections_partition_all_pages(monkeypatch):
 
 
 def test_front_matter_becomes_section_zero(monkeypatch):
-    """第一个标题之前的页归第 0 节，且 heading_path 是空串（落库为 NULL）。"""
     _patch_finders(monkeypatch, tree=[(1, "第1章", 5), (1, "第2章", 6), (1, "第3章", 7)], outline=False)
 
     structure = extract_pdf_sections(_FakeDoc(8), ["正文"] * 8)
 
     assert structure.sections[0].heading_path == ""
     assert structure.sections[0].pages == (1, 2, 3, 4)
-    # 后面每一节都有标题
     assert all(section.heading_path for section in structure.sections[1:])
 
 
 def test_adjacent_same_title_pages_merge(monkeypatch):
-    """同名相邻页合并：同一个知识点被挤成两三页，不该吃掉两三份出题配额。
-
-    夹具多带两条**不同**标题不是为了凑数：`2 条同名 / 3 条标题 = 67% ≥ 60%` 会先触发
-    闸门 3（判页眉），整份降成 `none`，用例就测不到合并了。真实语料里标题几十条，
-    两三页同名远达不到 60%。
-    """
     headings = [
         (1, "第1章 引言", 1),
         (1, "第1章 引言", 2),
@@ -195,7 +155,6 @@ def test_adjacent_same_title_pages_merge(monkeypatch):
 
 
 def test_non_adjacent_same_title_does_not_merge(monkeypatch):
-    """同名但不相邻不合并：那几乎都是"本章小结"这类横向重复，合并会造出不连续的节。"""
     headings = [
         (1, "本章小结", 1),
         (1, "第2章 进程", 2),
@@ -224,7 +183,6 @@ def test_non_adjacent_same_title_does_not_merge(monkeypatch):
 
 
 def test_heading_path_stack(monkeypatch):
-    """heading_path 是标题栈拼的：遇到同级/更高级标题要弹出，不残留更深一层。"""
     headings = [(1, "第1章", 1), (2, "1.1", 2), (3, "1.1.1", 3), (2, "1.2", 4)]
     _patch_finders(monkeypatch, tree=headings, outline=False)
 
@@ -238,13 +196,9 @@ def test_heading_path_stack(monkeypatch):
     ]
 
 
-# --------------------------------------------------------------------------
-# 书签档
-# --------------------------------------------------------------------------
 
 
 def test_toc_export_prefix_is_stripped():
-    """`Slide 12: xxx` 的导出前缀要剥掉，但标题自带的冒号不能被吃掉。"""
     doc = _FakeDoc(
         20,
         toc=[
@@ -265,7 +219,6 @@ def test_toc_export_prefix_is_stripped():
 
 
 def test_toc_out_of_range_page_is_dropped():
-    """指向站外/坏目标的页号不是页号：丢掉并记数，不能让它变成一节。"""
     doc = _FakeDoc(
         10,
         toc=[[1, "封面", 0], [1, "越界", 11], [1, "第三章", 5], [1, "   ", 6]],
@@ -280,7 +233,6 @@ def test_toc_out_of_range_page_is_dropped():
 
 
 def test_toc_shared_page_keeps_last_entry(monkeypatch):
-    """同一页 3 条书签（1/2/3 级）：该页归最深层那条的路径，另外两条只进层级栈。"""
     doc = _FakeDoc(4, toc=[[1, "第1章", 1], [2, "1.1", 1], [3, "1.1.1", 1]])
     _patch_finders(monkeypatch, tagged=False, outline=True)
 
@@ -291,13 +243,9 @@ def test_toc_shared_page_keeps_last_entry(monkeypatch):
     assert structure.sections[0].heading_path == "第1章 > 1.1 > 1.1.1"
 
 
-# --------------------------------------------------------------------------
-# 闸门
-# --------------------------------------------------------------------------
 
 
 def test_gate_min_headings_pdf(monkeypatch):
-    """闸门 1：标题少于 3 条 → 整份 none、sections 为空，调用方走逐页切块。"""
     _patch_finders(monkeypatch, tree=[(1, "第1章", 1), (1, "第2章", 2)], outline=False)
 
     structure = extract_pdf_sections(_FakeDoc(3), ["正文"] * 3)
@@ -308,7 +256,6 @@ def test_gate_min_headings_pdf(monkeypatch):
 
 
 def test_gate_long_heading_pdf(monkeypatch):
-    """闸门 2：81 字那条当正文（不建节），其余 ≥3 条仍出结构，gate 记 `long_heading`。"""
     long_title = "这一段被误标成了标题，" + "填充" * 60
     assert len(long_title) > MAX_HEADING_CHARS
     headings = [
@@ -324,12 +271,10 @@ def test_gate_long_heading_pdf(monkeypatch):
     assert structure.source == SOURCE_TREE
     assert structure.gate == "long_heading"
     assert long_title not in [section.heading_path for section in structure.sections]
-    # 第 2 页仍然要落在第 1 章里（只是不另开一节）
     assert structure.sections[0].pages == (1, 2)
 
 
 def test_gate_repeated_heading_pdf(monkeypatch):
-    """闸门 3：6 条里 4 条同名（≥60%）→ 判页眉，整份降级 none。"""
     headings = [(1, "操作系统 2024 秋", page) for page in range(1, 5)]
     headings += [(1, "第2章 进程", 5), (1, "第3章 内存", 6)]
     _patch_finders(monkeypatch, tree=headings, outline=False)
@@ -342,7 +287,6 @@ def test_gate_repeated_heading_pdf(monkeypatch):
 
 
 def test_tree_wins_over_toc(monkeypatch):
-    """两个来源都有时用结构树：它是作者在导出工具里声明的角色。"""
     _patch_finders(
         monkeypatch,
         tree=[(1, "树的第1章", 1), (1, "树的第2章", 2), (1, "树的第3章", 3)],
@@ -357,7 +301,6 @@ def test_tree_wins_over_toc(monkeypatch):
 
 
 def test_tree_skipped_when_not_tagged_and_no_toc(monkeypatch):
-    """没打标记也没书签时**不跑逐页 dict 解析**（性能契约：88 页未标记文件不白跑）。"""
     calls: list[int] = []
 
     def spy(doc, page_texts):
@@ -374,7 +317,6 @@ def test_tree_skipped_when_not_tagged_and_no_toc(monkeypatch):
 
 
 def test_structure_failure_falls_back_to_none(monkeypatch):
-    """整体失败只降级：记 `pdf_structure_failed`，不抛（否则上传会变成 422「文件已损坏」）。"""
 
     def boom(doc, page_texts):
         raise RuntimeError("坏的 RoleMap")
@@ -390,13 +332,12 @@ def test_structure_failure_falls_back_to_none(monkeypatch):
 
 
 def test_page_level_failure_keeps_other_headings():
-    """坏一页只丢那一页的标题，整份不降级（记 `pdf_structure_page_failed`）。"""
     headings = {1: [(1, "第1章",)], 2: [(1, "第2章",)], 4: [(1, "第3章",)]}
     doc = _FakeDoc(
         5,
         page_texts=["正文"] * 5,
         headings=headings,
-        failing_page=2,  # 第 3 页的 dict 解析抛错
+        failing_page=2,
     )
 
     with structlog.testing.capture_logs() as logs:
@@ -408,11 +349,6 @@ def test_page_level_failure_keeps_other_headings():
 
 
 def test_repeated_heading_gate_matches_docx(monkeypatch, tmp_path):
-    """同一组重复标题喂 DOCX 与 PDF 两条路径 → 两边同时降为 none。
-
-    闸门 3 在 PDF 侧是重写的四行（不 import S1 的私有函数），这条用例钉住两份实现的
-    等价性：只在一边加/减阈值时它会红。
-    """
     titles = ["操作系统 2024 秋季学期"] * 5 + ["参考书目"]
 
     docx_path = Path(tmp_path) / "header.docx"
@@ -434,13 +370,9 @@ def test_repeated_heading_gate_matches_docx(monkeypatch, tmp_path):
     assert pdf_structure.source == SOURCE_NONE
 
 
-# --------------------------------------------------------------------------
-# 组装函数的直接契约
-# --------------------------------------------------------------------------
 
 
 def test_build_sections_drops_nothing_when_first_heading_is_on_page_one():
-    """第一个标题就在第 1 页时不造空节（封面节没有页 = 零长度切片）。"""
     sections = _build_sections([(1, "第1章", 1), (1, "第2章", 2)], 2)
 
     assert len(sections) == 2

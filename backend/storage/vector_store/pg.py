@@ -1,13 +1,3 @@
-"""PostgreSQL + pgvector：向量排序交给数据库的 ``<=>``，关键词腿在 Python 侧补一路。
-
-向量那一段 SQL 与改造前逐字相同（只把 LIMIT 换成候选深度）。关键词腿需要全量正文，
-在数据库侧只能再查一次——SQLite 那份（`local.py`）已经把行读进内存了，没这问题。
-
-**为什么不把关键词腿也写成 SQL**：PG 的中文全文检索要装 `zhparser` 扩展，线上库不一定
-有；而 SQLite 的 FTS5 中文要用 trigram tokenizer。两边各写一套等于把「双方言」这件事
-从 9 个片段扩散到一整个检索功能。内存 BM25 一份代码两端都能跑，代价是每次查询多读一遍
-正文（966 块约 200KB）。
-"""
 
 from __future__ import annotations
 
@@ -43,7 +33,6 @@ _FROM = """
 
 
 class PgVectorStore(SqlVectorStore):
-    """``VectorStore`` 的 PostgreSQL + pgvector 实现。"""
 
     async def search(
         self,
@@ -54,17 +43,6 @@ class PgVectorStore(SqlVectorStore):
         file_ids: list[str] | None = None,
         query_text: str | None = None,
     ) -> list[dict]:
-        """在指定笔记本内检索。
-
-        返回的每一行都带 doc_title、score（余弦相似度，1 - 距离）、file_id 与
-        page_number（DOCX 是 NULL），直接就是 sources 帧需要的形状。
-
-        `query_text` 非空时多跑一条关键词腿并做 RRF 融合：顺序由融合决定，
-        `score` 仍然是余弦——前端那个百分比标的是「相似度」，换成别的量纲会撒谎。
-
-        `file_ids` 的过滤写在 SQL 里而不是查完再筛：LIMIT 在筛之前生效，先取 5 条
-        再过滤会把「勾了 A 文件」变成「A 文件里可能一条都不剩」。
-        """
         depth = max(int(limit), CANDIDATE_DEPTH) if query_text else max(1, int(limit))
         params = {
             "query_vec": str(query_vector),
@@ -105,7 +83,6 @@ class PgVectorStore(SqlVectorStore):
         keyword_order = [str(texts[position]["chunk_id"]) for position, _ in index.search(query_text, depth)]
         vector_order = [str(row["chunk_id"]) for row in rows]
         if not keyword_order:
-            # 关键词一路零命中：只按向量走，不清空。融合只决定顺序，不决定谁在不在。
             return [_row(row, float(row["score"])) for row in rows[: max(1, int(limit))]]
 
         chosen = rrf_fuse([vector_order, keyword_order])[: max(1, int(limit))]
@@ -120,7 +97,6 @@ class PgVectorStore(SqlVectorStore):
         ]
 
     async def _cosines(self, query_vector: list[float], chunk_ids: list[str]) -> dict[str, float]:
-        """关键词腿带进来的行没有余弦，补一次小查询（最多 `limit` 条）。"""
         async with self._session() as session:
             rows = (
                 await session.execute(
@@ -149,7 +125,6 @@ def _file_ids(file_ids: list[str] | None):
 
 
 def _row(row, score: float) -> dict:
-    """对外形状与本地实现逐字段一致。"""
     return {
         "content": row["content"],
         "page_number": row["page_number"],

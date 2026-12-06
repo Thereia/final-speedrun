@@ -1,11 +1,3 @@
-"""跑一个人设的全部四组，并给 12 份回答打分。
-
-用法：python scripts/persona_eval/run_persona.py jia1
-
-一个进程只管一个账号：建对话、等偏好文档落库、跑四组、打分、写 result_<key>.json。
-六个人设互不依赖（错配组用的是 personas_r2.CROSS_DOCS 里的固定文档），
-所以可以六个进程并行。
-"""
 
 from __future__ import annotations
 
@@ -38,7 +30,6 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
-# ----------------------------------------------------------------- 评分
 def score_client():
     return create_chat_client(
         base_url=ZHIPU_OPENAI_BASE_URL,
@@ -83,7 +74,6 @@ def score_one(client, direction: str, answer: str) -> dict:
     return clean
 
 
-# ----------------------------------------------------------------- 系统侧
 def build(client: Client, key: str, turns: list[str]) -> dict:
     nb = client.create_notebook(f"r2-build-{key}")
     up = client.upload(nb)

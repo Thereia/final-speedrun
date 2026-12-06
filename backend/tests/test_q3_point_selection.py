@@ -1,27 +1,3 @@
-"""Q3 施工单 §6.1 的十八条纯函数验收（`docs/archive/spec-q3-point-selection.md`）。
-
-一条用例钉一条验收项，编号照抄施工单。这批不碰数据库、不碰模型：选点的全部
-状态都由调用方算好塞进候选行（`services/point_selection.py` 只吃 dict）。
-
-造数只用一个工厂 `_point()`，因为这一层的契约就是「一行候选」：
-
-============  ==========================================================
-键            含义
-============  ==========================================================
-`point_id`    笔记本级知识点 id（uuid 字符串；同分时按它决胜）
-`file_id`     这个点的主证据落在哪份文件（文件因子的键）
-`section_idx` 这一节（节因子的键；None 时退回 `page`
-`page`        没有节的格式（DOCX / 无结构 PDF）用它当节的身份
-`wrong`/`n`   最近 `K=3` 次作答里的错题数与作答数（算 `weak`）
-`used_count`  这个点**历史上**一共出过几题（曝光因子）
-`sets_since_last_use`  上一次出题离现在几套（0 = 从没出过）
-`point_cnt`/`file_cnt`/`sec_cnt`
-              **本套**已经出过几题（补缺额重跑时 > 0）
-============  ==========================================================
-
-「先跑红」的做法：这个文件先提交过，`services/point_selection.py` 还不存在，
-十七条收集期就 ImportError；`#9` 那条另有一段「分组字段正确性」的注记。
-"""
 
 from __future__ import annotations
 
@@ -71,9 +47,6 @@ def _picked_ids(rows: list[dict]) -> list[str]:
     return [row["point_id"] for row in rows]
 
 
-# ==========================================================================
-# 1. 数量
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -86,9 +59,6 @@ def test_one_returns_exactly_the_requested_count():
     assert len(picked) == 5
 
 
-# ==========================================================================
-# 2. 本套不重复（倾向，不是硬约束）
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -105,9 +75,6 @@ def test_two_spreads_over_distinct_points_in_one_set():
     assert len(set(_picked_ids(picked))) == 5
 
 
-# ==========================================================================
-# 2b. 点内缩水的幅度（0.25 的推导，施工单 §1.3）
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -125,13 +92,10 @@ def test_two_b_point_shrink_drops_below_every_rival_after_one_pick():
     assert highest * ps.POINT_SHRINK <= lowest + 1e-9
 
     strong = _point("p-a", wrong=3, n=3)
-    rival = _point("p-b", wrong=1, n=3)  # weak = 0.4
+    rival = _point("p-b", wrong=1, n=3)
     assert ps.point_score(strong, point_cnt=1) < ps.point_score(rival)
 
 
-# ==========================================================================
-# 3. 刚考过必排最后（准确形式见施工单 §1.4）
-# ==========================================================================
 
 @pytest.mark.unit
 def test_three_just_used_point_ranks_last():
@@ -148,9 +112,6 @@ def test_three_just_used_point_ranks_last():
     assert _picked_ids(ps.select_points([just_used, never], 1, seed=SEED)) == ["p-b"]
 
 
-# ==========================================================================
-# 4. 上两套可以反超
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -169,9 +130,6 @@ def test_four_two_sets_ago_very_weak_point_wins_again():
     assert _picked_ids(ps.select_points([two_sets_ago, never], 1, seed=SEED)) == ["p-a"]
 
 
-# ==========================================================================
-# 5 / 6 / 7. 补弱与覆盖的边界
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -214,9 +172,6 @@ def test_seven_seven_uses_yields_to_coverage():
     assert _picked_ids(ps.select_points([worn_out, never], 1, seed=SEED)) == ["p-b"]
 
 
-# ==========================================================================
-# 8. 覆盖 tiebreak
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -233,9 +188,6 @@ def test_eight_lower_exposure_wins_between_equals():
     assert _picked_ids(ps.select_points([fresh, overused], 1, seed=SEED)) == ["p-a"]
 
 
-# ==========================================================================
-# 9. `M > N` 分布
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -286,9 +238,6 @@ def test_nine_b_weak_points_are_not_starved_by_coverage():
         assert weak_average >= fresh_average, f"seed {index}: 弱点被覆盖挤掉了"
 
 
-# ==========================================================================
-# 10. `N = 1`
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -306,9 +255,6 @@ def test_ten_single_point_fills_the_whole_set():
     assert all(ps.point_score(point) > 0 for point in [only])
 
 
-# ==========================================================================
-# 11. `F > M`
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -321,9 +267,6 @@ def test_eleven_more_files_than_quizzes_covers_distinct_files():
     assert len({point["file_id"] for point in picked}) == 5
 
 
-# ==========================================================================
-# 12. 文件因子压热点
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -336,9 +279,6 @@ def test_twelve_file_factor_pushes_away_from_a_hot_file():
     assert _picked_ids(ps.select_points([hot, fresh], 1, seed=SEED)) == ["p-b"]
 
 
-# ==========================================================================
-# 13. 节因子顺序
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -360,9 +300,6 @@ def test_thirteen_section_factor_starts_after_the_free_quota():
     assert _picked_ids(ps.select_points([third, fresh], 1, seed=SEED)) == ["p-b"]
 
 
-# ==========================================================================
-# 14. 全部已掌握
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -376,13 +313,9 @@ def test_fourteen_all_mastered_degrades_to_rotation():
     picked = ps.select_points(points, 10, seed=SEED)
 
     assert len(picked) == 10
-    # 从来没出过的点（used_count=0）在头几轮里一定被选中：它的分数最高
     assert "p00" in _picked_ids(picked)[:2]
 
 
-# ==========================================================================
-# 15 / 16. 两条硬性质
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -408,13 +341,9 @@ def test_sixteen_weak_stays_below_one():
     assert ps.compute_weak(3, 3) == pytest.approx(0.8)
     assert ps.compute_weak(0, 0) == pytest.approx(0.5)
     assert ps.compute_weak(0, 3) == pytest.approx(0.2)
-    # 错题数不该超过作答数（脏数据不能让 weak > 1）
     assert ps.compute_weak(5, 3) <= 0.8
 
 
-# ==========================================================================
-# 17. `topic` 命中加分
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -427,15 +356,11 @@ def test_seventeen_topic_only_boosts_a_match():
     assert ps.topic_factor(miss, "LR 分析") == pytest.approx(1.0)
     assert ps.topic_factor(hit, None) == pytest.approx(1.0)
     assert ps.topic_factor(hit, "   ") == pytest.approx(1.0)
-    # 加分只影响排序倾向，不排除不匹配的点：20 轮下来两个都在（都还是候选）
     assert ps.point_score(hit, topic="LR 分析") > ps.point_score(miss, topic="LR 分析")
     picked = ps.select_points([hit, miss], 20, seed=SEED, topic="LR 分析")
     assert set(_picked_ids(picked)) == {"p-a", "p-b"}
 
 
-# ==========================================================================
-# 18. 确定性
-# ==========================================================================
 
 
 @pytest.mark.unit
@@ -447,7 +372,6 @@ def test_eighteen_same_inputs_and_seed_give_the_same_picks():
     again = _picked_ids(ps.select_points(points, 6, seed=SEED))
 
     assert first == again
-    # 种子真的进了随机数：换种子至少有一条用例上不一样（`top-2` 里各占一半）
     assert any(
         _picked_ids(ps.select_points(points, 6, seed=f"other-{index}")) != first
         for index in range(4)

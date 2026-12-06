@@ -1,14 +1,3 @@
-"""P2 c6 验收：两条路撞在一起（`spec-p2-exam-bank.md` §9 #19）。
-
-上传后的后台切题与存量回填（`scripts/backfill_exam_bank.py`，S5 之前是出题兜底切题）
-会**同时**切同一份卷：两个执行者都「先删旧题再写」。要钉的两件事：
-
-1. 题集合一致——两次切题之后，`(file_id, number, sub_number)` 每个只有一行
-2. 不撞 UNIQUE——两个执行者都不报唯一约束冲突（按文件的 advisory lock 让「删+插」
-   不交错）
-
-模型一律打桩：视觉客户端是替身，一条网络请求都不发。
-"""
 
 from __future__ import annotations
 
@@ -39,11 +28,6 @@ pytestmark = pytest.mark.integration
 
 
 class _SlowVision(ScriptedVision):
-    """每页慢一点再回答：让两个执行者真的交错。
-
-    不加这会怎样：两个 `ensure_split` 在第一个 await 点就排好队，第二个等第一个整份
-    跑完才开始，竞态窗口根本没打开——用例会绿，但绿的是一件没被测过的事。
-    """
 
     def __init__(self, script=None, *, delay: float = 0.02) -> None:
         super().__init__(script)
@@ -51,7 +35,7 @@ class _SlowVision(ScriptedVision):
 
     def text_with_finish_reason(self, messages, *, stage=None, **kwargs):
         if stage != "exam_vision_probe":
-            time.sleep(self.delay)  # 给另一个执行者插进来的机会
+            time.sleep(self.delay)
         return super().text_with_finish_reason(messages, stage=stage, **kwargs)
 
 
@@ -82,15 +66,11 @@ async def test_background_split_and_quiz_split_do_not_double_write(monkeypatch):
                 db, user_id=user, notebook_id=notebook_id, pages=3
             )
 
-            # ① 两条路同时切同一份卷
             background = ExamSplitService(
                 session_factory=db, renderer=StubRenderer(3)
             )
             backfill = ExamSplitService(session_factory=db, renderer=StubRenderer(3))
 
-            # 让两个执行者**同时**进到写库那一步：不加这道闸，谁先谁后全看调度，
-            # 用例会在「其实没交错」的情况下变绿。闸放在 `_settle` 开头（事务已开，
-            # 还没取锁）——那正是「先删后插」的竞态窗口前门
             barrier = asyncio.Barrier(2)
             original = ExamSplitService._settle
 

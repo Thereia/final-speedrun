@@ -1,28 +1,3 @@
-"""013_quiz_module：题目集完整功能的表结构与初始化。
-
-## 做什么
-
-建立 4 张新表：
-1. material_quiz: 教材题库（带 difficulty 字段）
-2. past_exam_quiz: 往年试题库（带 difficulty 字段）
-3. user_quiz_history: 用户做题历史（material_quiz_id / past_exam_quiz_id 二选一）
-4. quiz_generation_job: 异步题目生成任务追踪
-
-## 外键设计
-
-- material_quiz_id 与 past_exam_quiz_id 在 user_quiz_history 中恰好一个非空
-- notebook_id 冗余但保留：用于权限校验与查询优化
-- user_id 是 JWT 的 username（varchar），与其他表保持一致
-
-## 幂等性
-
-所有 CREATE TABLE 都用 IF NOT EXISTS；可重复运行不报错。
-
-用法（先备份，再执行）：
-
-    cd backend
-    .venv\\Scripts\\python.exe migrations/013_quiz_module.py
-"""
 
 from __future__ import annotations
 
@@ -43,7 +18,6 @@ from storage.database import get_session  # noqa: E402
 
 logger = structlog.get_logger()
 
-# 建表语句（顺序即依赖顺序）
 CREATE_STATEMENTS = (
     (
         "material_quiz",
@@ -128,7 +102,6 @@ CREATE_STATEMENTS = (
     ),
 )
 
-# 建索引语句
 INDEX_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_material_quiz_notebook ON material_quiz(notebook_id)",
     "CREATE INDEX IF NOT EXISTS idx_material_quiz_difficulty ON material_quiz(difficulty)",
@@ -151,11 +124,9 @@ class MigrationReport:
 
 
 async def apply(session_factory=get_session) -> MigrationReport:
-    """建新表与索引；可重复调用。"""
     report = MigrationReport(executed=True)
 
     async with session_factory() as session:
-        # 建表
         for table, statement in CREATE_STATEMENTS:
             existed = (
                 await session.execute(
@@ -166,7 +137,6 @@ async def apply(session_factory=get_session) -> MigrationReport:
             if existed is None:
                 report.created.append(table)
 
-        # 建索引
         for index_stmt in INDEX_STATEMENTS:
             await session.execute(text(index_stmt))
             index_name = index_stmt.split("ON")[0].split("idx_")[-1].strip()

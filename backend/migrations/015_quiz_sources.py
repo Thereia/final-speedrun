@@ -1,19 +1,3 @@
-"""015_quiz_sources：给两张题库表记下「这道题是从哪几段材料出的」。
-
-出题服务已经能接受材料片段（见 services/quiz_generation_service.py 的 evidence
-参数），存题时把出处一起留下，两列按下标一一对应：
-
-- source_chunk_ids：每段材料的来源标识（检索结果给到文件粒度，所以现在是 file_id）
-- source_pages：对应片段的页码（DOCX 这类没有页概念的文档如实存 null）
-
-两列可空、无默认值：凭常识出的题与历史数据都没有出处，可空才表达得出「不知道」，
-写空数组会让人以为「查过，一段都没有」。旧代码读到多出来的可空列不受影响。
-
-用法：
-
-    cd backend
-    .venv\\Scripts\\python.exe migrations/015_quiz_sources.py
-"""
 
 from __future__ import annotations
 
@@ -34,7 +18,6 @@ from storage.database import get_session  # noqa: E402
 
 logger = structlog.get_logger()
 
-# 两张表都要补：题目落在哪张表取决于考察来源，出处的形状完全一样。
 TABLES = ("material_quiz", "past_exam_quiz")
 
 COLUMNS = ("source_chunk_ids", "source_pages")
@@ -49,7 +32,6 @@ class MigrationReport:
 
 
 async def apply(session_factory=get_session) -> MigrationReport:
-    """加列（ADD COLUMN IF NOT EXISTS，可重复执行）。"""
     added: list[str] = []
     async with session_factory() as session:
         for table in TABLES:

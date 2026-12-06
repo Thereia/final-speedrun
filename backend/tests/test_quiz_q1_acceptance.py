@@ -1,25 +1,3 @@
-"""Q1 施工单（`docs/archive/spec-q1-quiz-redesign.md` §12）的验收用例。
-
-一条用例钉一条验收项，编号照抄施工单，便于对账：
-
-===========  ============================================================
-编号          钉住什么
-===========  ============================================================
-A1–A4        按节分题：题目铺开、每份文件都有、每节最多 2 题、重跑不填满过的节
-B1–B2        难度删掉：请求不带它也 201；老客户端多带被忽略（不 422、库里 NULL）
-C1–C5        题型是「允许哪些」：按绝对 slot 轮转、空列表 400、默认两种、不符降级、重跑稳定
-D1–D2        重复题重问一次：第一次重问成功，第二次记失败且卡片上看得见原因
-F1–F4        薄弱节：优先占配额、上限一半、最少 2 次尝试、冷启动不变（+ §7.4 三个例子）
-G1–G2        判分归一化：选项带前缀也判对（真踩得到的 bug）、前缀只在行首剥
-H1–H3        产物质量：选项可判性守卫、解析作答前不给、prompt 三条硬要求
-===========  ============================================================
-
-前端的三条（B3 / B4 / H4）在 `frontend/src/tests/` 里；真链路那条（A6）跑
-`scripts/q1_acceptance_a6.py`；B5 是 §5.6 那条 grep 门禁。
-
-LLM 一律在进程里替掉（脚本化替身），一条网络请求都不发。需要真库的用例挂
-`@requires_db`（integration 标记），纯函数用例挂 `unit`。
-"""
 
 from __future__ import annotations
 
@@ -51,13 +29,9 @@ CHOICE_OPTIONS = [
 ]
 
 
-# ==========================================================================
-# 造数
-# ==========================================================================
 
 
 def _one_hot(index: int) -> str:
-    """单位向量的 pgvector 字面量。"""
     vector = [0.0] * DIM
     vector[index % DIM] = 1.0
     return "[" + ",".join(repr(value) for value in vector) + "]"
@@ -80,12 +54,6 @@ async def _seed_file(
     category: str = "material",
     chunks=(),
 ) -> str:
-    """建一条 files + notebook_files + 若干 chunks，返回 file_id。
-
-    `chunks` 每项是 dict：`content` / `page`（默认 None）/ `section`（默认 None，
-    写进 `chunks.section_idx`）/ `heading`（写进 `heading_path`）/ `embedded`
-    （默认 True；没有向量的那一档用来验「没向量不能出题」）。
-    """
     file_id = uuid.uuid4()
     async with db() as session:
         await session.execute(
@@ -150,7 +118,6 @@ async def _seed_file(
 
 
 def _section_chunks(count: int, per: int = 2, prefix: str = "第") -> list[dict]:
-    """`count` 个节、每节 `per` 段的块（DOCX 形状：没有页码）。"""
     chunks: list[dict] = []
     for section in range(count):
         for index in range(per):
@@ -164,13 +131,9 @@ def _section_chunks(count: int, per: int = 2, prefix: str = "第") -> list[dict]
     return chunks
 
 
-# ==========================================================================
-# 模型替身（一条网络请求都不发）
-# ==========================================================================
 
 
 def _points_from_prompt(prompt: str) -> str:
-    """按 prompt 里的片段数回知识点：每片段 2 个（正好等于每节上限）。"""
     fragments = prompt.count("[片段 ")
     points = [
         {"fragment": fragment, "chapter": "未标注", "point": f"考点{fragment}-{slot}"}
@@ -181,12 +144,6 @@ def _points_from_prompt(prompt: str) -> str:
 
 
 def _file_points_payload(prompt: str) -> str:
-    """文件级清单（Q2 的 `file_knowledge_points` 档）：每片段 2 个点，点名带资料名。
-
-    点名必须带**资料名**：笔记本级的点是按归一化名去重的（同名 = 同一概念），
-    多份资料的替身都回「考点1-1」的话，它们会被合并成同一个点——「每份文件都有题」
-    （A2）那条断言就变成了在验主证据块恰好落在哪份文件（uuid 排序，随机）。
-    """
     match = re.search(r"《([^》]+)》", prompt)
     title = match.group(1) if match else "资料"
     fragments = prompt.count("[片段 ")
@@ -206,11 +163,6 @@ def _quiz_payload(
     answer: str | None = None,
     question: str | None = None,
 ) -> str:
-    """一道题的 JSON。kind 只影响默认选项形状（选择给 4 项，填空给 null）。
-
-    题干默认带随机尾巴：同一张卡重跑（补缺额）时，`_save_quiz` 会按题干原文查重，
-    固定题干会让第二条用例（C5）变成在验查重而不是在验题型稳定性。
-    """
     if kind == "choice":
         options = CHOICE_OPTIONS if options is None else options
         answer = CHOICE_OPTIONS[0] if answer is None else answer
@@ -229,20 +181,10 @@ def _quiz_payload(
 
 
 def _default_quiz(prompt: str, number: int) -> str:
-    """守约的模型：prompt 要单选就给选项，要填空就给 null。"""
     return _quiz_payload("fill" if "出填空题" in prompt else "choice", number)
 
 
 class _Chat:
-    """脚本化问答客户端：按 stage 分派，记录每次 prompt（断言面）。
-
-    Q3 起**文件级清单是主路径的题库**：选题单位是知识点，点来自
-    `ensure_file_points`（`file_knowledge_points` 这一档）。所以这个替身在这里回
-    「每片段 2 个点」，走的是产品真正走的那条路。
-
-    `knowledge_points`（按套抽样提炼）仍然是降级路径的剧本：只有文件级清单一份都
-    拿不到时才会走到它（`tests/test_quiz_q2_file_points.py` 钉那条路）。
-    """
 
     def __init__(self, quiz=None, points=None) -> None:
         self.calls: list[dict] = []
@@ -262,8 +204,6 @@ class _Chat:
     ):
         prompt = messages[0]["content"]
         if stage == "file_knowledge_points":
-            # 不记进 `self.calls`：本文件断言的是「选点 / 出题」两条流的调用与 prompt，
-            # 多记一条会让按调用次序取剧本的用例错位（与 Q1 时的理由相同）
             return _file_points_payload(prompt), "stop"
         self.calls.append({"prompt": prompt, "stage": stage})
         if stage == "knowledge_points":
@@ -275,7 +215,6 @@ class _Chat:
         return [call["prompt"] for call in self.calls if call["stage"] == stage]
 
     def replace(self, other: "_Chat") -> "_Chat":
-        """换剧本但保留同一个对象（fixture 已经把 `get_chat_client` 指向它）。"""
         self._quiz = other._quiz
         self._points = other._points
         self.calls.clear()
@@ -306,9 +245,6 @@ def no_worker(monkeypatch):
     return _noop
 
 
-# ==========================================================================
-# 服务装配
-# ==========================================================================
 
 
 async def _create_set(db, *, notebook_id, user, file_ids, count, quiz_types=None):
@@ -349,7 +285,6 @@ async def _set_row(db, set_id: str):
 
 
 async def _quiz_rows(db, set_id: str):
-    """按 slot 排的题：section_idx / options / explanation 都在里面。"""
     return await fetch_all(
         db,
         """
@@ -364,15 +299,6 @@ async def _quiz_rows(db, set_id: str):
     )
 
 
-# ==========================================================================
-# A. 一套题铺开（Q3：单位是知识点，三个套内因子取代「按节配额」）
-# ==========================================================================
-#
-# Q1 的 A1–A4 钉的是「节配额 + 等距铺开」（`_plan_section_quotas` /
-# `_plan_quizzes_by_section`）。Q3 把那套规划器整个删了：选题单位换成知识点，
-# 「别把题挤在开头 / 每份文件都有」改由文件因子与点内缩水承担。A3/A4（配额上限、
-# 重跑跳过填满的节）没有对应物，由 `tests/test_q3_point_selection.py` 的 #9/#13
-# 与「补缺额接着排」覆盖；留在这里的 A1/A2 改用行为断言，不再碰规划器。
 
 
 @requires_db
@@ -461,9 +387,6 @@ async def test_section_plan_covers_every_file(chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# B. 删掉难度
-# ==========================================================================
 
 
 @requires_db
@@ -539,9 +462,6 @@ async def test_legacy_difficulty_field_is_ignored(no_worker, monkeypatch, tmp_pa
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# C. 题型 = 允许哪些
-# ==========================================================================
 
 
 @requires_db
@@ -722,7 +642,6 @@ async def test_quiz_types_stable_across_rerun(chat):
                 quiz_types=["single_choice", "fill_blank"],
             )
 
-            # 第一轮：第 4、5 次出题失败（只留 slot 0/1/2 三道）
             def _fail_late(prompt: str, number: int) -> str:
                 if number >= 4:
                     raise RuntimeError("网关 502")
@@ -733,7 +652,6 @@ async def test_quiz_types_stable_across_rerun(chat):
             first = await _quiz_rows(db, created["id"])
             assert [row["slot"] for row in first] == [0, 1, 2]
 
-            # 补缺额：只有 slot 3、4 空着
             chat.replace(_Chat())
             await _run_worker(db, created["id"])
 
@@ -744,9 +662,6 @@ async def test_quiz_types_stable_across_rerun(chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# D. 重复题重问一次
-# ==========================================================================
 
 
 @requires_db
@@ -816,9 +731,6 @@ async def test_duplicate_twice_fails_the_slot(chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# G. 判分归一化
-# ==========================================================================
 
 
 @requires_db
@@ -892,9 +804,6 @@ def test_normalize_answer_strips_prefix_only_at_start():
     assert normalize_answer("（A） 原子 性") == normalize_answer("原子性")
 
 
-# ==========================================================================
-# H. 产物质量
-# ==========================================================================
 
 
 @requires_db
@@ -1009,13 +918,9 @@ def test_prompt_requirements_are_judgeable():
     assert "options 必须是 null" in fill
 
 
-# ==========================================================================
-# 小工具：合成单元（纯函数用例用）
-# ==========================================================================
 
 
 def _units(file_id: str, count: int, char_total: int = 100) -> list[dict]:
-    """合成 `list_sections` 的形状：文档序、每节 2 块。"""
     return [
         {
             "file_id": file_id,

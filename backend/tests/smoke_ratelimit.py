@@ -1,7 +1,3 @@
-"""分别验证两个独立机制：IP 限流 与 账号锁定。
-
-关键：测 IP 限流时必须每次换用户名，否则先撞上账号锁定，测不到限流。
-"""
 import asyncio
 import uuid
 
@@ -33,7 +29,7 @@ asyncio.run(clear("rate:*", "login_fail:*"))
 c = client()
 first_429 = None
 for i in range(25):
-    u = f"rl_{uuid.uuid4().hex[:10]}"  # 每次全新用户名，永不触发锁定
+    u = f"rl_{uuid.uuid4().hex[:10]}"
     r = c.post("/auth/login", json={"username": u, "password": "WrongPass123"})
     if r.status_code == 429 and first_429 is None:
         first_429 = i + 1

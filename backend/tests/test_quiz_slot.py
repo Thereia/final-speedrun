@@ -1,11 +1,3 @@
-"""R3：槽位 + 唯一约束 + 计数改推导 + 产物行条件写（真实 PostgreSQL）。
-
-施工单 `docs/archive/spec-r3-slot-idempotency.md` §8.1 的用例。其中 4 条是「改前红」：
-它们今天就能写在 R2 的代码上并今天就失败，钉住的正是 R3 要杀的四个缺陷（原始
-红色输出记在交付报告里）。
-
-LLM 一条都不发：`_StubGeneration` 只写 `quizzes` 行。
-"""
 
 from __future__ import annotations
 
@@ -81,11 +73,6 @@ def _slot_column_ready():
 
 
 class _StubGeneration:
-    """替身出题服务：成功时真的往 `quizzes` 写一行，并按剧本失败。
-
-    `fail_calls` 里的序号（从 1 起）抛异常，模拟「LLM 返回不是有效 JSON」这类单题
-    失败。`prepare_error` 非空时资料准备直接抛，用来触发管线的崩溃兜底路径。
-    """
 
     def __init__(
         self,
@@ -161,7 +148,6 @@ async def _set(db, sets: QuizSetService, notebook_id: str, user: str, **kwargs) 
 async def _insert_quiz(
     db, set_id: str, question: str, slot: int | None = None
 ) -> uuid.UUID:
-    """直接塞一道题；`slot=None` 只用于迁移回填那条用例（造出「没有位置的老行」）。"""
     quiz_id = uuid.uuid4()
     async with db() as session:
         await session.execute(
@@ -214,7 +200,6 @@ async def _claim(sets: QuizSetService, set_id: str) -> int:
 
 
 async def _patch_counts(db, set_id: str, **fields) -> None:
-    """直接改计数列：模拟「题已写、计数未写」的崩溃窗口。"""
     assignments = ", ".join(f"{key} = :{key}" for key in fields)
     async with db() as session:
         await session.execute(
@@ -224,9 +209,6 @@ async def _patch_counts(db, set_id: str, **fields) -> None:
         await session.commit()
 
 
-# --------------------------------------------------------------------------
-# §8.1 用例 1（改前红）：陈旧计数不加题
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -259,9 +241,6 @@ async def test_stale_generated_count_does_not_add_quizzes():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# §8.1 用例 5：位置是逻辑位置
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -294,9 +273,6 @@ async def test_positions_are_logical_not_insertion_order():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# §8.1 用例 6：旧令牌写不进产物行
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -315,7 +291,6 @@ async def test_stale_token_cannot_write_a_quiz_row():
                 db, sets, await _notebook(db, user), user, requested_count=2
             )
             old_token = await _claim(sets, set_id)
-            # 模拟收敛判死：这两次都在同一毫秒里认领/判死
             async with db() as session:
                 await session.execute(
                     text(
@@ -325,7 +300,6 @@ async def test_stale_token_cannot_write_a_quiz_row():
                     {"id": uuid.UUID(set_id)},
                 )
                 await session.commit()
-            # 新持有者接着认领：位置 0 归他
             new_token = await _claim(sets, set_id)
             assert new_token > old_token
 
@@ -346,9 +320,6 @@ async def test_stale_token_cannot_write_a_quiz_row():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# §8.1 用例 7：撞槽返回 None
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -387,9 +358,6 @@ async def test_occupied_slot_returns_none_without_raising():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# §8.1 用例 8：只补缺额
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -426,13 +394,9 @@ async def test_only_the_free_positions_are_filled():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# §8.1 用例 10：迁移幂等
-# --------------------------------------------------------------------------
 
 
 def _load_migration():
-    """按文件路径加载迁移模块（migrations/ 不是包，不能直接 import）。"""
     backend_root = Path(__file__).resolve().parents[1]
     name = "migration_020_quiz_slot"
     if name not in sys.modules:
@@ -463,7 +427,6 @@ async def test_migration_is_idempotent_and_backfills_same_instant_rows():
                 db, sets, await _notebook(db, user), user, requested_count=4
             )
             await _insert_quiz(db, set_id, "先有位置的行", slot=0)
-            # 两行同刻 + 都没有位置：模拟「克隆套卡的 5 行 created_at 完全相同」
             async with db() as session:
                 for question in ("同刻的行 A", "同刻的行 B"):
                     await session.execute(
@@ -500,9 +463,6 @@ async def test_migration_is_idempotent_and_backfills_same_instant_rows():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# §8.1 用例 2（改前红）：终态由行数定
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -535,9 +495,6 @@ async def test_finish_derives_status_from_row_count():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# §8.1 用例 3（改前红）：崩溃兜底也走推导
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -573,9 +530,6 @@ async def test_fail_quietly_derives_status_and_skips_auto_retry():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# §8.1 用例 4（改前红）：failed_count 不跨认领累积
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -612,9 +566,6 @@ async def test_failed_count_resets_on_claim():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# §8.1 用例 9：列表不 N+1
-# --------------------------------------------------------------------------
 
 
 @asynccontextmanager
@@ -687,9 +638,6 @@ async def test_list_query_count_does_not_grow_with_set_count():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# §8.1 用例 11：不变量成立
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -716,9 +664,6 @@ async def test_invariant_holds_after_a_full_run():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# §8.2：不变量 SQL
-# --------------------------------------------------------------------------
 
 
 INVARIANT_SQL = """
@@ -739,5 +684,4 @@ HAVING count(q.id) <> count(q.slot)
 
 
 async def _violations(db, user: str) -> list[dict]:
-    """§8.2 的不变量：期望 0 行。四条 HAVING 各对应一个改前会坏的地方。"""
     return list(await fetch_all(db, INVARIANT_SQL, {"user_id": user}))

@@ -1,16 +1,3 @@
-"""试题集领域层：状态机、重练、补全、改名的集成测试（真实 PostgreSQL）。
-
-钉的是行为，不是实现：
-
-1. transition 只认迁移表里的组合，`completed → running` 返回 False 且库里状态不改；
-2. 条件 UPDATE 的并发语义：两个调用方抢同一张 pending，只有一个拿到 True；
-3. 重练不调 LLM（把 LLM 两个入口换成会炸的替身，复制照样成功），题目内容一致，
-   题 id 是新的，所以做题历史天然各自独立；
-4. 补全只算出「还差几道」，不重出已经成功的题；
-5. 只有 partial / failed / interrupted 能补全，pending / completed 一律 400。
-
-数据库不可达时整个模块 skip。
-"""
 
 from __future__ import annotations
 
@@ -69,12 +56,6 @@ async def _set_status(db, set_id: str) -> str:
 
 
 async def _claim(service: QuizSetService, set_id: str) -> int:
-    """认领一张卡并拿回令牌：收尾/计数写都必须带它（§6.4）。
-
-    收尾之前必须真的持有一次认领：`finish()` / `update_fields()` 的条件写要求
-    「status 仍是 running、令牌相同、租约没过期」。手工 `transition` 推成 running
-    的行没有租约，写不进去——这不是测试的麻烦，而是「没有租约就没有持有者」。
-    """
     claim = await service.claim(
         set_id, owner="test:1:aaaaaaaa", lease_seconds=60, auto_retry_limit=1
     )
@@ -92,14 +73,6 @@ async def _add_quiz(
     explanation: str | None = None,
     knowledge_point_id: str | None = None,
 ) -> str:
-    """直接塞一道题（重练/补全用不到 LLM，题行用 SQL 造更快也更明确）。
-
-    `slot` 必须给：位置是「这套还缺几道」的唯一口径，两行占同一个位置会被
-    `ux_quizzes_set_slot` 当场拒绝。
-
-    `explanation` / `knowledge_point_id` 默认为空：只有「重练要抄哪些列」那类
-    用例才需要它们，其它用例少传就是老题的真实形状（老题没有解析也没有知识点）。
-    """
     from sqlalchemy import text
 
     quiz_id = uuid.uuid4()
@@ -129,11 +102,6 @@ async def _add_quiz(
 
 
 async def _add_knowledge_point(db, set_id: str, user: str) -> str:
-    """给这套卡塞一个真知识点行，返回它的 id。
-
-    题目的 `knowledge_point_id` 是有外键的列，要断言「重练把它抄过去了」就得先有
-    一行真数据；`file_id` 同样是外键，所以顺带建一行最简 `files`。
-    """
     from sqlalchemy import text
 
     file_id = uuid.uuid4()
@@ -152,7 +120,6 @@ async def _add_knowledge_point(db, set_id: str, user: str) -> str:
             {
                 "id": file_id,
                 "user_id": user,
-                # 同一用户同一用途下 sha256 唯一：每个用例给一个新值
                 "sha256": uuid.uuid4().hex + uuid.uuid4().hex,
             },
         )
@@ -173,11 +140,6 @@ async def _add_knowledge_point(db, set_id: str, user: str) -> str:
 
 async def _record_history(db, quiz_id: str, set_id: str, notebook_id: str, user: str,
                           is_correct: bool = True) -> None:
-    """直接写一条做题历史。
-
-    领域层的用例只关心「统计是不是按 quiz_id / set_id 分开算」，做题接口本身
-    在兼容层那批用例里覆盖，这里不绕经它，省一次接口装配。
-    """
     from sqlalchemy import text
 
     async with db() as session:
@@ -204,7 +166,6 @@ async def _record_history(db, quiz_id: str, set_id: str, notebook_id: str, user:
 
 
 def _forbid_llm(monkeypatch) -> None:
-    """把出题的两个 LLM 入口换成会炸的替身：谁真去生成，用例就当场失败。"""
 
     def _boom(*args, **kwargs):  # noqa: ARG001
         raise AssertionError("这个用例不允许调用 LLM")
@@ -214,9 +175,6 @@ def _forbid_llm(monkeypatch) -> None:
     monkeypatch.setattr(module, "get_chat_client", _boom)
 
 
-# --------------------------------------------------------------------------
-# 状态机
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -233,13 +191,11 @@ async def test_transition_rejects_illegal_edge_and_keeps_status():
 
             assert await service.transition(set_id, (QUIZ_SET_PENDING,), QUIZ_SET_COMPLETED) is False
             token = await _claim(service, set_id)
-            # 终态由产物行数决定（R3）：先真把 3 道题写进去，收尾才会是 completed
             for slot in range(3):
                 await _add_quiz(db, set_id, f"第 {slot + 1} 题", slot=slot)
             assert await service.finish(set_id, lease_token=token)
             assert await _set_status(db, set_id) == QUIZ_SET_COMPLETED
 
-            # 表外迁移：即便调用方自己把 completed 放进 allowed_from 也不放行
             refused = await service.transition(
                 set_id, (QUIZ_SET_COMPLETED,), QUIZ_SET_RUNNING
             )
@@ -326,9 +282,6 @@ async def test_finish_picks_partial_and_failed_verdicts():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 重练
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -372,12 +325,10 @@ async def test_duplicate_copies_quizzes_without_touching_llm(monkeypatch):
             assert [(r["question"], r["correct_answer"]) for r in clone_rows] == [
                 (r["question"], r["correct_answer"]) for r in origin_rows
             ]
-            # 新 id ⇒ 做题历史按 quiz_id 计，两套天然分开
             assert {str(r["id"]) for r in clone_rows}.isdisjoint(
                 {str(r["id"]) for r in origin_rows}
             )
 
-            # 历史独立：在复制出来的题上记一次，原套统计不受影响
             clone_quiz_id = str(clone_rows[0]["id"])
             await _record_history(db, clone_quiz_id, clone["id"], notebook_id, user)
             origin_detail = await service.detail(origin["id"], user)
@@ -387,7 +338,6 @@ async def test_duplicate_copies_quizzes_without_touching_llm(monkeypatch):
                 "attempted": 0,
                 "correct": 0,
                 "accuracy": 0.0,
-                # 源卡一道没答，「判卷中」与「未判」两格都是 0（Q4 / Q5c 加的）
                 "judging": 0,
                 "unjudged": 0,
             }
@@ -453,11 +403,9 @@ async def test_duplicate_copies_knowledge_point_explanation_and_quiz_types(monke
                 "部分依赖是候选码的真子集决定非主属性，2NF 才排除它。"
             )
             assert str(rows[0]["knowledge_point_id"]) == point_id
-            # 源卡本来没有解析和知识点的位置，副本也不许凭空长出来
             assert rows[1]["explanation"] is None
             assert rows[1]["knowledge_point_id"] is None
 
-            # 套卡级题型按源卡复制：worker 读重练卡时拿到的仍是「只允许填空」
             cloned_snapshot = await service.snapshot(clone["id"])
             assert cloned_snapshot["quiz_types"] == ["fill_blank"]
         finally:
@@ -481,9 +429,6 @@ async def test_duplicate_refuses_empty_set():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 补全失败
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -508,7 +453,6 @@ async def test_fill_failures_only_accepts_retryable_states():
                 )["id"]
                 await service.transition(set_id, (QUIZ_SET_PENDING,), QUIZ_SET_RUNNING)
                 await service.transition(set_id, (QUIZ_SET_RUNNING,), state)
-                # 接口层只做校验：状态不动，交给 worker 的条件 UPDATE 接手
                 summary = await service.fill_failures(set_id, user)
                 assert summary["status"] == state
                 assert await _set_status(db, set_id) == state
@@ -525,9 +469,6 @@ async def test_fill_failures_only_accepts_retryable_states():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 别名与归属
-# --------------------------------------------------------------------------
 
 
 @requires_db

@@ -1,14 +1,3 @@
-"""P2（试卷变题库）测试的共用替身：一份真卷页的 PNG、脚本化视觉客户端、渲图替身。
-
-为什么单独一个模块：c2（切题）/ c3（按题出题）/ c4（分类）三条链的替身是同一套，
-各抄一份就会出现「一处改了 canned 输出、另一处还在断言旧形状」。
-
-## 像素从哪来
-
-`tests/fixtures/exam-page-1.png` 是真卷 `9942df26` 第 1 页在 **100dpi** 下的渲图
-（`docs/archive/spec-p2-exam-bank.md` §9 的 fixture 做法，与 `pdf-tagged-deck.pdf` 同一个先例）。
-CI 里不调真模型：像素是真的，模型用 `ScriptedVision` 返回 canned 输出。
-"""
 
 from __future__ import annotations
 
@@ -19,8 +8,6 @@ from pathlib import Path
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 EXAM_PAGE_PNG = BACKEND_ROOT / "tests" / "fixtures" / "exam-page-1.png"
 
-# §0.2 那次真实调用的形状（真卷第 1 页：一、15 分 右线性文法 → DFA/正则/文法，答案段同名
-# 题号）。喂给 CI 的 canned 响应就是它：合并/归一化/落库要断言的确定性的东西都在里面。
 CANNED_PAGE_1 = {
     "page_role": "mixed",
     "questions": [
@@ -48,7 +35,6 @@ CANNED_PAGE_1 = {
     ],
 }
 
-# 「第 1 页有 3 道题」的另一种形状：只考题干、不带答案（题卷常见的纯题目页）
 def questions_only(number: int, count: int = 2, *, page: int | None = None) -> dict:
     return {
         "page_role": "questions",
@@ -66,7 +52,6 @@ def questions_only(number: int, count: int = 2, *, page: int | None = None) -> d
 
 
 def page_of(prompt: str) -> int:
-    """从 prompt 里取出「第 N 页 的 N」：切题 prompt 的第一行就写着它。"""
     marker = "第 "
     index = prompt.find(marker)
     if index < 0:
@@ -81,28 +66,13 @@ def page_of(prompt: str) -> int:
 
 
 class ScriptedVision:
-    """按页号分派的视觉客户端替身（记录每一页被调用了几次）。
-
-    `script` 是 `{页号: 配方}`，配方可以是：
-
-    - `dict`：直接 `json.dumps` 成正文
-    - `str`：原样当正文（用来造坏 JSON / 半截 JSON）
-    - `Exception`：抛出来（造超时 / 429 / 网关 500）
-    - 可调用：`fn(page)` 返回上面任一种
-
-    没在 script 里的页返回「纯答案页」（`page_role=answers`、无题）：试卷里大多数页是
-    这一种，逐条写进 script 只会让用例读不清哪条是断言面。
-    """
 
     def __init__(self, script: dict[int, object] | None = None) -> None:
         self.script = dict(script or {})
         self.pages: list[int] = []
         self.probes = 0
-        # 每一页请求要到的 token 预算（按调用次序）。配方可以读 `budgets[-1]`
-        # 表达「预算够才读得出字」，那是「思考烧光预算」这个真实现象的唯一入口。
         self.budgets: list[int] = []
 
-    # 与 ChatClient.text_with_finish_reason 同签名（多模态 messages 原样收下）
     def text_with_finish_reason(
         self,
         messages,
@@ -155,7 +125,6 @@ class StubDocument:
 
 
 class StubRenderer:
-    """渲图替身：每一页都返回同一张真卷 PNG（不依赖 PyMuPDF 打开 PDF）。"""
 
     def __init__(self, pages: int, png: bytes | None = None) -> None:
         self.pages = pages
@@ -166,7 +135,6 @@ class StubRenderer:
 
 
 def vision_settings(monkeypatch, model: str = "stub-vision", settings_module=None):
-    """让 `exam_vision.configured()` 为真，并清掉探测缓存。"""
     import types
 
     from modules.exam import vision as exam_vision
@@ -182,7 +150,6 @@ def vision_settings(monkeypatch, model: str = "stub-vision", settings_module=Non
 
 
 def install_vision(monkeypatch, client: ScriptedVision) -> ScriptedVision:
-    """把视觉客户端换成脚本替身（打桩点只有这一个：`exam_vision.get_vision_client`）。"""
     from modules.exam import vision as exam_vision
 
     monkeypatch.setattr(exam_vision, "get_vision_client", lambda: client)
@@ -198,7 +165,6 @@ async def seed_exam_file(
     file_path: str | None = None,
     pages: int = 3,
 ) -> str:
-    """建一条 exam 文件（不切块：试卷本来就不切）+ 本笔记本关系，返回 file_id。"""
     from sqlalchemy import text
 
     file_id = uuid.uuid4()
@@ -251,11 +217,6 @@ async def seed_material_point(
     page: int = 7,
     section: int = 2,
 ) -> dict:
-    """建一份课件 + 一段 chunk + 一个笔记本级知识点 + 课件证据行。
-
-    「有课件证据」是知识点能进套卡的前提（`_seed_file_points` / P2 §6.4 的搬运都要求
-    证据能 INNER JOIN 到 chunk）。返回三个 id。
-    """
     from sqlalchemy import text
 
     file_id = uuid.uuid4()
@@ -289,7 +250,6 @@ async def seed_material_point(
                 "file_id": file_id,
             },
         )
-        # 有向量：课件才能被 validate_file_ids 放行（这份测试不真的检索，只要非空）
         await session.execute(
             text(
                 """
@@ -351,7 +311,6 @@ async def seed_exam_questions(
     layout: str = "by_question",
     questions: list[tuple[int, int]] | None = None,
 ) -> list[str]:
-    """给一份卷造题并写 `files.exam_layout`，返回题目 id（按传入顺序）。"""
     from sqlalchemy import text
 
     pairs = questions or [(1, 1), (1, 2), (2, 1)]
@@ -389,7 +348,6 @@ async def seed_exam_questions(
 
 
 async def classify(db, *, point_id: str, question_ids: list[str]) -> None:
-    """写题目证据行 = 「这些题考这个点」（分类的结果）。"""
     from sqlalchemy import text
 
     async with db() as session:
@@ -416,7 +374,6 @@ async def classify(db, *, point_id: str, question_ids: list[str]) -> None:
 async def seed_exam_page_chunks(
     db, *, file_id: str, pages: int = 3
 ) -> None:
-    """给 exam 文件造「按页原文」（页路径的输入，与 E1/E2 同形）。"""
     from sqlalchemy import text
 
     async with db() as session:

@@ -1,8 +1,3 @@
-"""InMemoryCache 端口的行为测试（不连真实 Redis）。
-
-InMemoryCache 只给测试与本地单机用，这里守的是端口语义本身：
-取回写入的值、TTL 到点即失效、delete 清掉。
-"""
 
 import pytest
 

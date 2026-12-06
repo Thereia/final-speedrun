@@ -1,23 +1,3 @@
-"""Q3 集成验收（施工单 §6.2）：证据只从 `knowledge_point_evidence` 取。
-
-一条用例钉一条验收项，编号照抄施工单：
-
-============  ==========================================================
-编号          钉住什么
-============  ==========================================================
-19            出了题的点，`source_chunk_ids` 就是它的证据块（不是猜的）
-20            证据被删（点表行还在）的点不出现在候选里
-21            证据只在不勾选的文件里的点不出现在候选里
-============  ==========================================================
-
-这一批的共同前提：**点的文件归属与证据都按 `knowledge_point_evidence` 判**。老的
-`_support_evidence` 是拿抽样池按 (文件, 节) 现猜的，猜错就是「题面讲这节、证据是
-别的节」——#20 / #21 两条正是猜不出来的东西（猜法看不见「这条证据被删了」）。
-
-造数刻意不经过模型：`_seed_points` 直接写点在证据表里的一行，并把提炼状态写成
-`ok`（带当前分块指纹），于是 `_seed_file_points` 只做复制、不发提炼请求。#19 需要
-一次真的出题，那时才用到出题替身。
-"""
 
 from __future__ import annotations
 
@@ -53,19 +33,11 @@ def chat(monkeypatch):
     return stub
 
 
-# ==========================================================================
-# 造数：直接写「点 + 证据 + 提炼状态」，不经过模型
-# ==========================================================================
 
 
 async def _seed_points(
     db, *, notebook_id: str, file_id: str, points: list[tuple[str, int]]
 ) -> dict[str, str]:
-    """给一份文件造 `(点名, 第几块)` 的点与证据行，返回 `{点名: 点 id}`。
-
-    「第几块」是该文件 `chunk_index` 的序号：证据行指到那一块上，与真实提炼写进去的
-    形状一致（一行一个 `(点, 块)`）。
-    """
     chunks = await fetch_all(
         db,
         "SELECT id, chunk_index FROM chunks WHERE file_id = :id ORDER BY chunk_index",
@@ -111,7 +83,6 @@ async def _seed_points(
 
 
 async def _mark_extracted(db, *, notebook_id: str, file_id: str, batches: int = 1) -> None:
-    """把这份文件的提炼状态写成 `ok`（指纹与文件现状一致）→ 复制时不再提炼。"""
     async with db() as session:
         fingerprint = await file_points_module._chunk_fingerprint(
             session, uuid.UUID(str(file_id))
@@ -151,9 +122,6 @@ async def _candidates(db, *, set_id: str, notebook_id: str, user: str, file_ids:
     )
 
 
-# ==========================================================================
-# 19. 证据从表取
-# ==========================================================================
 
 
 @requires_db
@@ -227,9 +195,6 @@ async def test_19_evidence_comes_from_the_evidence_table(chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 20 / 21. 两类点被排除：没有证据、证据不在勾选范围
-# ==========================================================================
 
 
 @requires_db
@@ -252,7 +217,6 @@ async def test_20_points_without_evidence_are_excluded(db):
             await _mark_extracted(db, notebook_id=notebook_id, file_id=file_id)
 
             async with db() as session:
-                # 只删证据行：点表那一行还在（GC 是另一条路，这里故意不走）
                 await session.execute(
                     text(
                         "DELETE FROM knowledge_point_evidence WHERE point_id = :id"
@@ -321,7 +285,6 @@ async def test_21_points_are_filtered_by_the_selected_files(db):
             )
             names = {row["name"] for row in rows}
             assert names == {"勾选文件里的点"}, names
-            # 反过来勾另一份，候选也跟着换（证明不是「只出第一份」的巧合）
             rows = await _candidates(
                 db,
                 set_id=created["id"],
@@ -334,9 +297,6 @@ async def test_21_points_are_filtered_by_the_selected_files(db):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 22 / 22a / 23. 状态派生：曝光只数实际出题、分组字段、老数据
-# ==========================================================================
 
 
 async def _set_position_rows(db, set_id: str):
@@ -393,7 +353,6 @@ async def test_22_exposure_counts_only_questions_that_were_actually_generated(ch
             assert used_counts == [0] * 15 + [1] * 5, (
                 f"曝光该只数实际出题的 5 个点：{used_counts}"
             )
-            # 三套内因子的计数同理（补缺额时从这里接着排）
             from modules.quiz.generation import QuizGenerationService
 
             point_counts, _file_counts, _section_counts = await QuizGenerationService(
@@ -454,7 +413,6 @@ async def test_22a_same_point_in_two_sets_counts_twice(db):
                             "user_id": user,
                         },
                     )
-                    # 每套一行套卡知识点（同一个笔记本点 → 两个不同的行 id）
                     seat = uuid.uuid4()
                     await session.execute(
                         text(
@@ -624,9 +582,6 @@ async def test_23_old_rows_without_point_id_do_not_break_selection(chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 补缺额：接着这一套的进度排（老的 A4「重跑不填满过的节」的对应物）
-# ==========================================================================
 
 
 @requires_db
@@ -672,7 +627,6 @@ async def test_rerun_continues_instead_of_filling_the_same_points(db):
             assert len(first["sources"]) == 3
             already = [source["knowledge_point"] for source in first["sources"]]
 
-            # 模拟这 3 道已经出好（补缺额时它们就是「本套已出题」）
             async with db() as session:
                 for slot, point in enumerate(already):
                     await session.execute(

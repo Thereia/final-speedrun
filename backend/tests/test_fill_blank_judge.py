@@ -1,24 +1,3 @@
-"""填空题接入 AI 判卷：Q4 只做了一半，当时只有简答题过模型。
-
-## 口径（用户多次确认）
-
-- 选择题有真正的标准答案 → 文本/下标比较，**不过模型**
-- 填空、简答 → 模型判卷：参考要点只做参考，方向对即可，小细节错只纠正不判错
-- 数值必须严格相等（`12.5` == `十二点五` == `25/2`，`12.5` != `13`）；
-  参考答案是无限小数或位数很多时允许四舍五入（`16.666666…` → `16.7`，
-  `19.79486` → `19.8`，但 `19.7` 不对）
-
-## 这个文件钉两层，别混
-
-1. **prompt 层**（纯函数，不碰库不联网）：判卷标准**全部写在 prompt 里，没有一行
-   代码判数值**（用户明确不要代码判数值）。所以这层钉的是「规则真的进了那段文字」
-   ——按题型措辞、参考要点只做参考、短答案不判错、数值严格相等 + 四舍五入例外。
-2. **链路层**（真库 + 打桩模型）：填空题提交会调一次模型、选择题一次都不调、
-   结论落 `done` / `failed`、判卷在事务外、`failed` 能重判；模型给出的
-   `user_value` / `reference_value` 要落进 `judge_reason`，否则「12.5 判对」事后查不到。
-
-判得对不对是模型的事：`#5`–`#7` 在链路层是打桩的，真正保证在 prompt 层那几条断言。
-"""
 
 from __future__ import annotations
 
@@ -53,18 +32,13 @@ requires_db = pytest.mark.integration(
     )
 )
 
-# 填空题的两种参考：一个是词（同名/同义要算对），一个是数值（严格相等）
 _SHORT_SJF = "短作业优先"
 _REFERENCE_NUMERIC = "12.5"
 
 
-# ==========================================================================
-# 一、prompt 层：判卷标准全部写在 prompt 里
-# ==========================================================================
 
 
 def test_fill_blank_prompt_is_worded_for_fill_blank():
-    """同一份规则，题干是填空题就得说「填空题」：模型要知道自己在判哪一种。"""
     prompt = render_judge_prompt(
         question="进程调度算法里，哪种算法让平均等待时间最小？",
         reference_answer=_SHORT_SJF,
@@ -76,7 +50,6 @@ def test_fill_blank_prompt_is_worded_for_fill_blank():
 
 
 def test_short_answer_prompt_is_still_worded_for_short_answer():
-    """简答那条路不能被填空题的字样带跑。"""
     prompt = render_judge_prompt(
         question="LL(1) 为什么要求 FIRST 集不相交？",
         reference_answer="1. 预测分析表会冲突",
@@ -88,7 +61,6 @@ def test_short_answer_prompt_is_still_worded_for_short_answer():
 
 
 def test_prompt_says_reference_points_are_only_a_reference():
-    """要点只做参考：方向一致即可，不要求逐条对齐，不同但正确的说法判对。"""
     prompt = render_judge_prompt(
         question="题干", reference_answer="要点", user_answer="答案", quiz_type="fill_blank"
     )
@@ -98,7 +70,6 @@ def test_prompt_says_reference_points_are_only_a_reference():
 
 
 def test_prompt_says_short_answers_are_not_wrong_for_being_short():
-    """答案短不等于错：填空题的答案本来就只有一个词/一个数值。"""
     prompt = render_judge_prompt(
         question="题干", reference_answer="要点", user_answer="答案", quiz_type="fill_blank"
     )
@@ -106,29 +77,21 @@ def test_prompt_says_short_answers_are_not_wrong_for_being_short():
 
 
 def test_prompt_carries_the_strict_numeric_rule():
-    """数值规则整条进 prompt：等价写法、不允许近似、四舍五入例外都要写出来。
-
-    这是 #5–#7 的真保证：代码里没有一行判数值（用户明确不要），模型只能靠这段文字。
-    """
     prompt = render_judge_prompt(
         question="平均周转时间是多少？",
         reference_answer=_REFERENCE_NUMERIC,
         user_answer="十三",
         quiz_type="fill_blank",
     )
-    # 等价写法算对
     assert "十二点五" in prompt
     assert "25/2" in prompt
-    # 近似写法算错
     assert "13" in prompt
-    # 四舍五入的例外，三个例子都要给全（对的那个和错的那个）
     assert "四舍五入" in prompt
     assert "16.666666" in prompt and "16.7" in prompt
     assert "19.79486" in prompt and "19.8" in prompt and "19.7" in prompt
 
 
 def test_prompt_still_judges_empty_talk_as_incorrect():
-    """空话判错这条规则不能因为改写 prompt 掉了（原来的 #8 验收）。"""
     prompt = render_judge_prompt(
         question="题干", reference_answer="要点", user_answer="对的", quiz_type="fill_blank"
     )
@@ -136,7 +99,6 @@ def test_prompt_still_judges_empty_talk_as_incorrect():
 
 
 def test_verdict_values_are_written_into_the_reason():
-    """`user_value` / `reference_value` 要落进给学生看的那段理由里（可查）。"""
     is_correct, reason = judge_verdict_to_result(
         JudgeVerdict(
             verdict="incorrect",
@@ -149,16 +111,10 @@ def test_verdict_values_are_written_into_the_reason():
     )
     assert is_correct is False
     assert "13" in reason and "12.5" in reason
-    # 单独一段，便于人眼与日志里定位「判的是哪两个数」
     assert "数值核对" in reason
 
 
 def test_equivalent_numeric_writing_keeps_the_values_out_of_the_reason():
-    """12.5 判对时两个值**不进**理由：那等于把参考答案念给学生（Q5b §2.3）。
-
-    判对只给评价，两个数值只进 `quiz_judge_done` 日志——事后排查靠日志，
-    展示靠理由，两件不同的事。
-    """
     is_correct, reason = judge_verdict_to_result(
         JudgeVerdict(
             verdict="correct",
@@ -176,7 +132,6 @@ def test_equivalent_numeric_writing_keeps_the_values_out_of_the_reason():
 
 
 def test_reason_without_values_has_no_numeric_line():
-    """不涉及数值的题（同义表述那种）不该凭空多出一行「数值核对」。"""
     is_correct, reason = judge_verdict_to_result(
         JudgeVerdict(
             verdict="correct", covered=["短作业优先"], missing=[], reason="用词不同，意思一致"
@@ -187,7 +142,6 @@ def test_reason_without_values_has_no_numeric_line():
 
 
 def test_parse_keeps_numeric_values_and_tolerates_junk():
-    """中间值是可选字段：能给就给（数字也收），给不出来就是 null，别毁掉整次判卷。"""
     parsed = parse_verdict(
         json.dumps(
             {
@@ -209,13 +163,9 @@ def test_parse_keeps_numeric_values_and_tolerates_junk():
     assert bare.reference_value is None
 
 
-# ==========================================================================
-# 二、链路层：真库 + 打桩模型
-# ==========================================================================
 
 
 class _StubJudge:
-    """判卷模型替身：按脚本回正文、记下被调几次与被喂了什么 prompt。"""
 
     def __init__(self, reply) -> None:
         self.reply = reply
@@ -266,7 +216,6 @@ def _use(monkeypatch, stub) -> None:
 
 
 async def _seed(db, *, count: int = 1) -> dict:
-    """一本笔记本 + 一张套卡（create 只落一行 pending，不调 LLM）。"""
     user = unique_user("t_fillai")
     notebook_id = (
         await NotebookService(session_factory=db).create(user_id=user, title="填空判卷")
@@ -316,13 +265,6 @@ async def _add_quiz(
 
 
 async def _submit(db, seed: dict, quiz_id: str, answer: str) -> dict:
-    """提交 → 等后台判卷落地 → 把库里的结论并进返回的 dict。
-
-    Q5c 起提交是异步的：响应本身只有 `judge_status='pending'`，结论由后台任务写库。
-    所以这里用 `settle_judge()`（= `drain_judge_tasks()`）等它写完——**不轮询**，因此
-    不 flaky——再把那一行的判卷结论读回来拼进返回值。用例体继续按「提交之后的结论」
-    断言，而那份结论仍然就是用户在详情里看到的同一个东西。
-    """
     result = await QuizSubmissionService(session_factory=db).submit_answer(
         notebook_id=seed["notebook_id"],
         quiz_id=quiz_id,
@@ -364,7 +306,6 @@ async def test_fill_blank_submit_calls_the_model_once(db, monkeypatch):
         rows = await _history(db, seed["user"])
         assert [row["judge_status"] for row in rows] == ["done"]
         assert rows[0]["is_correct"] is True
-        # 题型真的传到了 prompt：模型知道自己在判填空题
         assert "填空题" in stub.prompts[0]
     finally:
         await cleanup_user(db, seed["user"])
@@ -423,7 +364,6 @@ async def test_synonym_answer_is_correct(db, monkeypatch):
 
         assert result["is_correct"] is True
         assert result["judge_status"] == "done"
-        # 用词差异要能在理由里读到：只判对不给说法，用户会以为模型没看
         assert "用词" in (result["judge_reason"] or "")
     finally:
         await cleanup_user(db, seed["user"])
@@ -541,7 +481,6 @@ async def test_long_decimal_rounding_is_accepted_but_not_loose(db, monkeypatch):
         )
         rounded = await _submit(db, seed, quiz_id, "19.8")
         assert rounded["is_correct"] is True
-        # 判对时那个数不进理由（它就是参考答案的近似值）
         assert "19.8" not in (rounded["judge_reason"] or "")
 
         _use(
@@ -662,7 +601,6 @@ async def test_failed_fill_blank_can_be_regraded(db, monkeypatch):
         assert regraded["is_correct"] is True
         assert regraded["judge_status"] == "done"
 
-        # 已判完的再重判仍是 409，且不调模型
         stub = _StubJudge(_verdict_json("correct", [], [], "不该被调到"))
         _use(monkeypatch, stub)
         with pytest.raises(ConflictError):
@@ -777,5 +715,4 @@ async def test_judge_answer_forwards_the_quiz_type_into_the_prompt(monkeypatch):
 
     assert "填空题" in stub.prompts[0]
     assert "简答题" in stub.prompts[1]
-    # 题干、参考、作答三样都得在（判卷没有别的输入）
     assert "题干" in stub.prompts[0] and "要点" in stub.prompts[0]

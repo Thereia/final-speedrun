@@ -1,8 +1,3 @@
-"""盲评：两份回答，问 glm-4 哪一份更贴合这位用户的偏好。
-
-盲的点：提示里只有"回答 A / 回答 B"，没有组名、没有轮次、没有文档版本。
-每对比两遍（正反各一次），两次结论一致才算分出胜负，矛盾记为平局。
-"""
 
 from __future__ import annotations
 
@@ -79,9 +74,8 @@ def _judge_once(client, *, pref: str, question: str, a: str, b: str) -> str:
 
 
 def _verdict(client, *, pref, question, x, y, x_label, y_label) -> dict:
-    """正反各判一次；一致才算数。返回胜者标签或平局。"""
-    w1 = _judge_once(client, pref=pref, question=question, a=x, b=y)  # A=x, B=y
-    w2 = _judge_once(client, pref=pref, question=question, a=y, b=x)  # A=y, B=x
+    w1 = _judge_once(client, pref=pref, question=question, a=x, b=y)
+    w2 = _judge_once(client, pref=pref, question=question, a=y, b=x)
     first = {"A": x_label, "B": y_label, "平局": "平局"}.get(w1, "平局")
     second = {"A": y_label, "B": x_label, "平局": "平局"}.get(w2, "平局")
     return {

@@ -1,12 +1,3 @@
-"""`GET /api/notebooks/{id}/files/{file_id}/knowledge-points`（施工单 §5）。
-
-这一层只做三件事：归属校验、把状态原样交出去、**不触发提炼**。所以这里的用例钉的是
-「谁能看」和「看到什么状态」，不是清单怎么来的（那在 `test_file_points_service.py`
-与 `test_quiz_q2_file_points.py`）。
-
-归属三条与 `GET …/raw` 同口径，一律 404「文件不存在」：笔记本不存在、不是自己的、
-文件不在这个笔记本里——不给跨笔记本留存在性探测的信道。
-"""
 
 from __future__ import annotations
 
@@ -52,7 +43,6 @@ async def _seed_notebook(db, user: str, title: str = "Q2 清单") -> str:
 
 async def _seed_file(db, *, user_id: str, notebook_id: str, filename: str = "讲义.docx",
                      chunks=()) -> str:
-    """建 files + notebook_files + chunks，返回 file_id（与 Q1 验收同一造数）。"""
     file_id = uuid.uuid4()
     async with db() as session:
         await session.execute(
@@ -118,13 +108,6 @@ async def _seed_points(db, *, file_id: str, notebook_id: str, status: str,
                        truncated: bool = False,
                        batch_total: int = 1, batch_done: int = 1,
                        points=()) -> None:
-    """直接写缓存：这条接口是只读的，所以清单本身用手写造数，不经提炼。
-
-    P1 起「清单」= 点表 + 证据表，而 `chapter` / `page` 是从**证据块**推导的
-    （`contributions` 取该文件内 `MIN(chunk_index)` 那一块的 `heading_path` /
-    `page_number`）。所以每个点都要配一块对应形状的 chunk，不能只写点行——
-    只写点行的点在接口里根本不会出现（读侧按证据 join）。
-    """
     async with db() as session:
         await session.execute(
             text(
@@ -204,9 +187,6 @@ async def _seed_points(db, *, file_id: str, notebook_id: str, status: str,
         await session.commit()
 
 
-# ==========================================================================
-# 1. 有清单：按文档序返回 point / chapter / page
-# ==========================================================================
 
 
 @requires_db
@@ -241,8 +221,6 @@ async def test_returns_points_with_chapter_and_page(monkeypatch, tmp_path):
             body = response.json()
             assert body["status"] == "ok"
             assert body["truncated"] is False
-            # 清单这一层的位置：`point_id` 是笔记本级那一行（参考题按它查），
-            # `reference_questions` 只读参考（这套数据里一份试卷都没切过 → 空）
             points = body["points"]
             assert [
                 {
@@ -288,7 +266,7 @@ async def test_truncated_and_progress_are_passed_through(monkeypatch, tmp_path):
                 db,
                 file_id=file_id,
                 notebook_id=notebook_id,
-                status="failed",  # 在途：前端据此显示「正在整理（1/3）」
+                status="failed",
                 truncated=True,
                 batch_total=3,
                 batch_done=1,
@@ -303,16 +281,12 @@ async def test_truncated_and_progress_are_passed_through(monkeypatch, tmp_path):
 
             assert body["truncated"] is True
             assert (body["batch_total"], body["batch_done"]) == (3, 1)
-            # 在途时清单是空的：提炼还没跑完，不能拿半份当结果
             assert body["points"] == []
             assert body["status"] == "failed"
         finally:
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 2. 状态原样：missing / no_text_layer / empty
-# ==========================================================================
 
 
 @requires_db
@@ -341,7 +315,6 @@ async def test_missing_status_when_never_extracted(monkeypatch, tmp_path):
                 "batch_total": 0,
                 "batch_done": 0,
             }
-            # 只读：没写任何缓存行
             async with db() as session:
                 rows = (
                     await session.execute(
@@ -451,7 +424,6 @@ async def test_shared_point_is_marked_on_both_files(monkeypatch, tmp_path):
                     ),
                     {"id": point_id, "notebook_id": uuid.UUID(notebook_id)},
                 )
-                # 两份文件各给一条证据，各自带自己的页与章节
                 for file_id, page, heading in ((first, 1, "第1章"), (second, 2, "第2章")):
                     chunk_id = uuid.uuid4()
                     await session.execute(
@@ -513,7 +485,6 @@ async def test_shared_point_is_marked_on_both_files(monkeypatch, tmp_path):
                         ).json()
                     )
 
-            # 两边各看到一条「死锁」，都标 shared=true，但各自的页码/章节是自己的
             assert [
                 [
                     {
@@ -531,9 +502,6 @@ async def test_shared_point_is_marked_on_both_files(monkeypatch, tmp_path):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 3. 归属：三条一律 404（与 GET …/raw 同口径）
-# ==========================================================================
 
 
 @requires_db
@@ -614,7 +582,6 @@ async def test_unknown_notebook_and_bad_uuid_are_404(monkeypatch, tmp_path):
                     f"/api/notebooks/{uuid.uuid4()}/files/{uuid.uuid4()}/knowledge-points",
                     headers=headers,
                 )).status_code == 404
-                # 不是 UUID 的 id 与「不存在」同义，不能 500 泄露内部格式
                 assert (await client.get(
                     "/api/notebooks/not-a-uuid/files/not-a-uuid/knowledge-points",
                     headers=headers,

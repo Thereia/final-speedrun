@@ -1,26 +1,3 @@
-"""出题管线：外部调用（LLM / GLM）不在数据库事务里。
-
-接缝 = 连接池的 checkedout 计数与「另一个会话能不能立刻查库」，都是用户能观测到
-的事实：点 20 张卡时对话会不会 500、或者整站卡住。
-
-三条用例：
-
-1. `test_concurrent_generation_does_not_starve_the_pool`（**改前红**）
-   生成在飞的时候，另一个普通查询必须 1 秒内拿到连接。改前 `generate_quiz_with_
-   verification` 从入口一直攥着连接调 LLM，池被占满后普通查询只能等 pool_timeout。
-2. `test_no_connection_is_held_while_the_llm_runs`（改后契约）
-   LLM 挂起期间 `checkedout` 必须是 0：外部调用的整段时间都不持有连接。
-3. `test_deleting_the_set_midway_is_a_404_without_retry`（**改前红**）
-   生成途中套卡被删 → 404「试题集不存在」，不是 422/500，也不该重试三次。
-
-池的大小：施工单 §5.2 写的是「并发 25 > 池 20」，但生产配的是
-`DATABASE_POOL_SIZE=20` + `DATABASE_MAX_OVERFLOW=10`（合计 30 条），25 个并发
-占不满，那条断言在真配置下压根不会红。这里仍是同一台真库、同一个引擎参数，
-只把池缩到 2 且 `max_overflow=0`（静态池就是全部），并发 3 个生成——同一个缺陷
-（生成期间持连接）在更小的规模上确定性复现，断言一字未改。
-
-LLM / GLM 全部替掉：不联网、不烧额度。
-"""
 
 from __future__ import annotations
 
@@ -44,9 +21,6 @@ from modules.quiz.generation import QuizGenerationService
 from modules.quiz.set_service import QuizSetService
 
 
-# --------------------------------------------------------------------------
-# 引擎 / 造数 / 替身
-# --------------------------------------------------------------------------
 
 
 @asynccontextmanager
@@ -82,7 +56,6 @@ async def _bounded_pool(pool_size: int):
 
 
 def _quiz_payload(index: int) -> str:
-    """每道题题干都不同：本题集要验的是连接，不是「重复题被查重挡住」。"""
     return json.dumps(
         {
             "question": f"第 {index} 题：LR(1) 项目集的闭包如何计算？",
@@ -95,10 +68,6 @@ def _quiz_payload(index: int) -> str:
 
 
 class _BlockingChat:
-    """挂起的问答客户端：每次调用先记账，再等用例放行。
-
-    改前它挂在**事务里**，所以它一挂住，池里的连接就少一条——这正是要复现的场景。
-    """
 
     def __init__(self) -> None:
         self.release = threading.Event()
@@ -112,13 +81,11 @@ class _BlockingChat:
         with self._lock:
             self.calls += 1
             index = self.calls
-        # 用例断言完再放行；超时兜底，别把线程池永久占住
         self.release.wait(30)
         return _quiz_payload(index), "stop"
 
 
 class _SignallingChat:
-    """第一次被调用就举手（entered），然后等用例放行（go）：用来做「途中删卡」。"""
 
     def __init__(self) -> None:
         self.entered = threading.Event()
@@ -139,17 +106,11 @@ class _SignallingChat:
 
 
 async def _plain_query(session_factory) -> int:
-    """一条与出题无关的普通查询（对话链路每一步都要它）。"""
     async with session_factory() as session:
         return (await session.execute(text("SELECT 1"))).scalar_one()
 
 
 async def _new_set(factory, user: str, requested_count: int = 3) -> tuple[str, int]:
-    """建一个笔记本 + 一张 running 的套卡（worker 抢到卡之后就是这个状态）。
-
-    返回 `(set_id, lease_token)`：产物行写入要带「我还持有这张卡的租约」这个条件
-    （R3），手工 `transition` 推成 running 的行没有租约，写不进去。
-    """
     notebook_id = (
         await NotebookService(session_factory=factory).create(
             user_id=user, title="事务外调用"
@@ -169,7 +130,6 @@ async def _new_set(factory, user: str, requested_count: int = 3) -> tuple[str, i
 
 
 async def _wait_for(predicate, timeout: float) -> bool:
-    """轮询到 predicate() 为真或超时；返回是否等到。"""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -178,9 +138,6 @@ async def _wait_for(predicate, timeout: float) -> bool:
     return predicate()
 
 
-# --------------------------------------------------------------------------
-# 1. 连接池压力（改前红）
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -201,8 +158,6 @@ async def test_concurrent_generation_does_not_starve_the_pool(monkeypatch):
             monkeypatch.setattr(module, "get_chat_client", lambda: chat)
             service = QuizGenerationService(session_factory=factory)
 
-            # 三个并发各占一个位置：同一位置会撞 ux_quizzes_set_slot，那时测的就不是
-            # 连接池了
             tasks = [
                 asyncio.ensure_future(
                     service.generate_quiz_with_verification(
@@ -213,8 +168,6 @@ async def test_concurrent_generation_does_not_starve_the_pool(monkeypatch):
                 )
                 for index in range(3)
             ]
-            # 等到三个生成都进了 LLM。改前第 3 个卡在等连接上，永远等不到 → 超时后
-            # 继续往下走，由下面那条断言把问题暴露出来。
             all_in_llm = await _wait_for(lambda: chat.calls >= 3, timeout=3)
 
             try:
@@ -236,9 +189,6 @@ async def test_concurrent_generation_does_not_starve_the_pool(monkeypatch):
                 await cleanup_user(cleanup, user)
 
 
-# --------------------------------------------------------------------------
-# 2. 出题不持连接（改后契约）
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -271,7 +221,6 @@ async def test_no_connection_is_held_while_the_llm_runs(monkeypatch):
                 "生成没有走到 LLM 调用"
             )
 
-            # 外部调用正在进行：这时候一条连接都不该被这单生成占着
             assert engine.pool.checkedout() == 0, (
                 f"LLM 调用期间仍有 {engine.pool.checkedout()} 条连接被占住"
             )
@@ -281,7 +230,6 @@ async def test_no_connection_is_held_while_the_llm_runs(monkeypatch):
 
             chat.release.set()
             await asyncio.wait_for(asyncio.gather(*tasks), timeout=30)
-            # 写完一条题之后连接也必须还回去
             assert engine.pool.checkedout() == 0
         finally:
             chat.release.set()
@@ -293,9 +241,6 @@ async def test_no_connection_is_held_while_the_llm_runs(monkeypatch):
                 await cleanup_user(cleanup, user)
 
 
-# --------------------------------------------------------------------------
-# 3. 套卡中途被删（改前红）
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -341,7 +286,6 @@ async def test_deleting_the_set_midway_is_a_404_without_retry(monkeypatch):
                 )
             )
             assert await asyncio.to_thread(chat.entered.wait, 10), "生成没有走到 LLM"
-            # 生成已经开始（LLM 在飞），这时套卡被删
             await execute(
                 db, "DELETE FROM quiz_sets WHERE id = :id", {"id": uuid.UUID(set_id)}
             )
@@ -351,7 +295,6 @@ async def test_deleting_the_set_midway_is_a_404_without_retry(monkeypatch):
                 await asyncio.wait_for(task, timeout=60)
 
             assert "试题集不存在" in str(raised.value.detail)
-            # 套卡都没了，重试三次没有任何意义：只调了一次 LLM
             assert chat.calls == 1
         finally:
             chat.go.set()

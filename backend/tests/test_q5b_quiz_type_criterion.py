@@ -1,21 +1,3 @@
-"""Q5b §4.2：生成侧的「选项对不上答案」判据收紧（互子串 → normalize 相等）。
-
-只做一件事：判据从「互为子串」收紧到「`normalize_answer` 后完全相等」。**降级保留**
-（不丢弃）：对不上的题降成填空 + 记 `quiz_options_mismatch`，题仍在、可判、无洞。
-
-## 为什么不能丢弃
-
-worker 把 `generate_one` 返回 `None` 当成「这个位置被占了」——不计 `failed_count`、
-不写 `error_message`。丢弃等于一个没有解释、也不会被自动补上的洞（补缺额是用户手动
-点的按钮，自动重试只认 `failed`）。
-
-## 为什么互子串是错的
-
-`correct_answer = "原子的"`、选项里有一条 `"属性值必须是原子的"`：互为子串会判它
-「选项里有答案」，于是一道可判的题被留下了——但用户点中那条选项时，判分拿
-`normalize_answer` 比的是两个不同的字符串，**点对了也判错**。收紧之后这类题降级成
-填空，用户打字答「原子的」就能被判对。
-"""
 
 from __future__ import annotations
 
@@ -44,44 +26,31 @@ pytestmark = [
     ),
 ]
 
-# 正确答案只是某个选项的**子串**：互含判据会放行，normalize 全等会拒绝
 _SUBSTRING_ANSWER = "原子的"
 _SUBSTRING_OPTIONS = ["属性值必须是原子的", "允许重复", "必须非空"]
 
 
-# --------------------------------------------------------------------------
-# 纯函数：判据本身
-# --------------------------------------------------------------------------
 
 
 def test_substring_only_no_longer_qualifies():
-    """互子串不再算匹配：正确答案只是选项的一段，会让「点对了也判错」。"""
     assert _options_fit_answer(_SUBSTRING_OPTIONS, _SUBSTRING_ANSWER) is False
-    # 反向的子串（选项是答案的一段）同样不算：那一条选项点下去必错
     assert _options_fit_answer(["原子", "非空"], _SUBSTRING_ANSWER) is False
 
 
 def test_normalized_equality_still_qualifies():
-    """正常相等照旧放行：剥掉选项前缀与标点之后相等就算对得上。"""
     assert _options_fit_answer(["原子的", "非空", "唯一"], _SUBSTRING_ANSWER) is True
-    # 选项带 `B.` 前缀、答案裸写：判分用的同一套归一化会剥掉前缀
     assert _options_fit_answer(["A. 10%", "B. 20%", "C. 30%"], "20%") is True
 
 
 def test_empty_answer_never_fits():
-    """没有参考答案就没有「对不对得上」这回事：一律降级（比留一道必错的选择题安全）。"""
     assert _options_fit_answer(["原子", "非空"], "") is False
     assert _options_fit_answer(["原子", "非空"], "   ") is False
     assert _options_fit_answer(None, "原子") is False
 
 
-# --------------------------------------------------------------------------
-# 链路：降级不丢弃
-# --------------------------------------------------------------------------
 
 
 class _RecordingLogger:
-    """记录 structlog 事件名（本仓库的 structlog 不走 stdlib logging）。"""
 
     def __init__(self) -> None:
         self.events: list[tuple[str, dict]] = []
@@ -103,7 +72,6 @@ class _RecordingLogger:
 
 
 class _StubModel:
-    """出题模型替身：回一道「答案只是选项的一段」的选择题。"""
 
     def __init__(self, options, answer, question="1NF 要求什么？") -> None:
         self.options = options
@@ -116,7 +84,6 @@ class _StubModel:
         deadline_at=None, stage=None
     ):
         self.calls += 1
-        # 每次的题干都不同：同一句会撞这套的查重（`avoid_questions`）
         question = f"{self.question}（第 {self.calls} 次）"
         return (
             json.dumps(
@@ -192,10 +159,8 @@ async def test_mismatched_options_degrade_to_fill_blank_instead_of_being_dropped
         assert rows[0]["slot"] == 0
         assert rows[0]["quiz_type"] == "fill_blank"
         assert rows[0]["options"] is None
-        # 答案原样留着：降级之后它仍然是判卷用的参考答案
         assert rows[0]["correct_answer"] == _SUBSTRING_ANSWER
 
-        # 没有失败计数：它不是「这一轮跑失败了」，是一道正常的填空题
         failed = await fetch_scalar(
             db, "SELECT failed_count FROM quiz_sets WHERE id = :id",
             {"id": uuid.UUID(seed["set_id"])},

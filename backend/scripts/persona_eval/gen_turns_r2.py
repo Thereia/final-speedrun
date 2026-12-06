@@ -1,4 +1,3 @@
-"""生成六个人设的话术，冻结到 turns_r2.json。"""
 
 from __future__ import annotations
 

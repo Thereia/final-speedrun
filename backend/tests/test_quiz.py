@@ -1,13 +1,3 @@
-"""B 阶段题目集：表结构 + 提交/统计/权限的集成测试（真实 PostgreSQL）。
-
-验收对应（原 B 阶段题目集规格（已随 016 迁移废弃））：
-- 迁移后 4 张表、difficulty 列、索引、CHECK 约束都在；
-- 同一题提交 3 次，attempt_number 依次 1/2/3；
-- 统计用「每题最后一次尝试」：先错后对 → 该题算对，unique_quizzes 不重复计数；
-- 权限：别人的笔记本不能提交，/user/quiz-history 忽略 ?user_id 参数。
-
-数据库不可达时整个模块 skip。
-"""
 
 import uuid
 
@@ -47,12 +37,6 @@ async def _insert_quiz(
     difficulty="medium",
     source="material",
 ) -> str:
-    """造一道题：016 之后题目必须挂在套卡上，所以先建一张已完成的套卡再挂题。
-
-    题型固定 `single_choice`：这批用例验的是作答次数 / 统计口径 / 越权，它们都靠
-    「提交当场就判出对错」才成立；填空题现在过模型（`test_fill_blank_judge.py`），
-    用它当「一道简单的题」会顺带调一次真模型。
-    """
     set_id = uuid.uuid4()
     quiz_id = uuid.uuid4()
     async with db() as session:
@@ -104,7 +88,6 @@ async def _submit(client, headers, notebook_id, quiz_id, answer, seconds=30, qui
 async def test_schema_objects_exist():
     """016 之后：新表在、旧表与旧列也还在、历史行只能指向一道题。"""
     async with make_db() as db:
-        # 新结构
         tables = await fetch_scalar(
             db,
             """
@@ -115,7 +98,6 @@ async def test_schema_objects_exist():
         )
         assert tables == 2, f"缺少新表，只有 {tables} 张"
 
-        # 016 是纯加法：旧表与旧的两列必须还在（017 才清理）
         legacy = await fetch_scalar(
             db,
             """
@@ -146,7 +128,6 @@ async def test_schema_objects_exist():
         )
         assert has_col == 1, "quizzes 缺 set_id 列"
 
-        # 「三者至少有一个」：两个旧 FK 同时给值必须被数据库拒绝
         bad = None
         try:
             await execute(
@@ -190,11 +171,9 @@ async def test_attempt_number_increments_and_last_attempt_wins(monkeypatch, tmp_
                 assert third.status_code == 200, third.text
                 assert third.json()["attempt_number"] == 3
                 assert third.json()["is_correct"] is True
-                # 提交后才回答案；quiz 里带得出类型
                 assert third.json()["quiz"]["type"] == "material_quiz"
                 assert third.json()["correct_answer"] == "无左递归且无公共左因子"
 
-                # 数据库里真的有 3 条
                 rows = await fetch_scalar(
                     db,
                     "SELECT COUNT(*) FROM user_quiz_history WHERE quiz_id = :q",
@@ -202,7 +181,6 @@ async def test_attempt_number_increments_and_last_attempt_wins(monkeypatch, tmp_
                 )
                 assert rows == 3
 
-                # 统计：3 条记录 / 1 道题 / 该题算对（最后一次对了）
                 history = await client.get("/api/user/quiz-history", headers=headers)
                 assert history.status_code == 200, history.text
                 summary = history.json()["summary"]
@@ -212,11 +190,8 @@ async def test_attempt_number_increments_and_last_attempt_wins(monkeypatch, tmp_
                 assert summary["overall_accuracy"] == 1.0
                 assert summary["by_difficulty"]["medium"]["unique_quizzes"] == 1
 
-                # 历史里三条都返回，前端才有得展开
                 assert len(history.json()["history"]) == 3
 
-                # 旧列表接口现在读 quizzes + quiz_sets，形状不变（quiz_type 由
-                # 套卡的 source 推导），前端产物区照旧能用
                 listed = await client.get(
                     f"/api/quizzes?notebook_id={notebook_id}&difficulty=medium",
                     headers=headers,
@@ -265,8 +240,6 @@ async def test_history_summary_is_one_aggregate_of_latest_attempts(monkeypatch, 
                 )
 
                 base = datetime(2026, 11, 25, 9, 0, tzinfo=timezone.utc)
-                # (题、第几次、答案、对错、几分钟后)：
-                # easy 先错后对（算对）、medium 先对后错（算错）、hard 只答一次（算对）
                 attempts = (
                     (easy, 1, "错的", False, 0),
                     (easy, 2, "ABC", True, 1),
@@ -275,7 +248,6 @@ async def test_history_summary_is_one_aggregate_of_latest_attempts(monkeypatch, 
                     (hard, 1, "向前看符集合", True, 4),
                 )
                 for quiz_id, attempt_number, answer, is_correct, minutes in attempts:
-                    # set_id 从 quizzes 取：016 之后历史行按题挂套卡，测试不必自己拼
                     await execute(
                         db,
                         """
@@ -306,13 +278,11 @@ async def test_history_summary_is_one_aggregate_of_latest_attempts(monkeypatch, 
                 body = resp.json()
                 summary = body["summary"]
 
-                # 整体：5 条记录 / 3 道题 / 最后一次答对的是 2 道
                 assert summary["total_attempts"] == 5
                 assert summary["unique_quizzes"] == 3
                 assert summary["total_correct"] == 2
                 assert summary["overall_accuracy"] == 0.667
 
-                # 按难度：同一题做两次只算 1 道题，但记录数照报（前端要显示 2 条）
                 assert summary["by_difficulty"] == {
                     "easy": {
                         "total_attempts": 2,
@@ -334,7 +304,6 @@ async def test_history_summary_is_one_aggregate_of_latest_attempts(monkeypatch, 
                     },
                 }
 
-                # 对账：整体 == 按难度求和，记录数 == 列表长度 == 分页 total
                 by_difficulty = summary["by_difficulty"]
                 assert summary["total_attempts"] == len(body["history"])
                 assert summary["total_attempts"] == body["pagination"]["total"]
@@ -391,7 +360,6 @@ async def test_deprecated_generation_job_forwards_to_quiz_sets(monkeypatch, tmp_
                 job_id = created.json()["job_id"]
                 assert created.json()["status"] == "pending"
 
-                # 真落库了：落在 quiz_sets 上（旧 quiz_generation_job 不再被写）
                 rows = await fetch_scalar(
                     db,
                     "SELECT COUNT(*) FROM quiz_sets WHERE id = :id",
@@ -410,7 +378,6 @@ async def test_deprecated_generation_job_forwards_to_quiz_sets(monkeypatch, tmp_
                 )
                 assert pending == 1
 
-                # 查状态：还是 pending，进度按请求量初始化，题目列表为空
                 status = await client.get(
                     f"/api/notebooks/{notebook_id}/quizzes/generate-job/{job_id}",
                     headers=owner_headers,
@@ -424,14 +391,12 @@ async def test_deprecated_generation_job_forwards_to_quiz_sets(monkeypatch, tmp_
                 assert body["created_at"]
                 assert body["completed_at"] is None
 
-                # 别人的卡：即使知道 id 也读不到（404，不区分「存在但无权」）
                 denied = await client.get(
                     f"/api/notebooks/{notebook_id}/quizzes/generate-job/{job_id}",
                     headers=intruder_headers,
                 )
                 assert denied.status_code == 404, denied.text
 
-                # 不存在的 job 与不存在的笔记本同口径
                 missing = await client.get(
                     f"/api/notebooks/{notebook_id}/quizzes/generate-job/{uuid.uuid4()}",
                     headers=owner_headers,
@@ -463,7 +428,6 @@ async def test_other_user_cannot_submit_or_read_history(monkeypatch, tmp_path):
                 denied = await _submit(client, intruder_headers, notebook_id, quiz_id, "随便")
                 assert denied.status_code in (403, 404), denied.text
 
-                # 越权读：即使显式传 owner 的 user_id 也只回自己的
                 sneaky = await client.get(
                     f"/api/user/quiz-history?user_id={owner}", headers=intruder_headers
                 )
@@ -471,8 +435,6 @@ async def test_other_user_cannot_submit_or_read_history(monkeypatch, tmp_path):
                 assert sneaky.json()["history"] == []
                 assert sneaky.json()["summary"]["total_attempts"] == 0
 
-                # 越权列题：/quizzes?notebook_id=别人的笔记本 必须 403，不能 500
-                # （这里曾 raise 一个不存在的异常名，NameError 被兜成 500）
                 listed = await client.get(
                     f"/api/quizzes?notebook_id={notebook_id}", headers=intruder_headers
                 )

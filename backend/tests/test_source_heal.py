@@ -1,5 +1,4 @@
 # -*- coding: utf-8 -*-
-"""历史消息 sources 的 file_id 修复：按文件名在笔记本内重新对齐。"""
 
 from modules.chat.service import _heal_sources
 

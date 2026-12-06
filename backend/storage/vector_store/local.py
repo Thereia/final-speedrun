@@ -1,10 +1,3 @@
-"""SQLite 本地实现：候选读出来，Python 算余弦；关键词腿也在同一批行上算。
-
-两路做在同一处不是偷懒：这一路已经把整个笔记本的块读进内存了，BM25 的倒排顺手就能建，
-再单独查一次库纯属浪费。线上那条（`pg.py`）没有这份特权，所以它多一次查询。
-
-`query_text` 为 None 时行为与改造前逐字一致（纯向量），这样老调用方与既有用例不受影响。
-"""
 
 from __future__ import annotations
 
@@ -34,7 +27,6 @@ def _as_vector(value: Any) -> list[float] | None:
 
 
 class LocalVectorStore(SqlVectorStore):
-    """``VectorStore`` 的本地实现：候选读出来，Python 算余弦。"""
 
     async def search(
         self,
@@ -98,10 +90,6 @@ class LocalVectorStore(SqlVectorStore):
 def _fuse(
     scores: np.ndarray, kept: list[dict], query_text: str | None, limit: int
 ) -> list[int]:
-    """返回最终要返回的行下标（已按融合后的顺序排好）。
-
-    `query_text` 为空时就是改造前的「按余弦取前 limit」。
-    """
     depth = max(int(limit), CANDIDATE_DEPTH)
     vector_order = list(np.argsort(-scores, kind="stable")[:depth])
     if not query_text:
@@ -110,8 +98,6 @@ def _fuse(
     index = Bm25Index([row["content"] or "" for row in kept])
     keyword_order = [position for position, _ in index.search(query_text, depth)]
     if not keyword_order:
-        # 关键词一路一个都没命中（纯符号查询、纯英文查中文等等）：只按向量走，
-        # 绝不清空——融合只决定顺序，不决定谁在不在。
         return vector_order[: max(1, int(limit))]
 
     fused = rrf_fuse(
@@ -124,11 +110,6 @@ def _fuse(
 
 
 def _row(row: dict, score: float) -> dict:
-    """对外形状与改造前一致：六个字段，不多不少。
-
-    融合用的是**行下标**，不是 `chunk_index`——后者在部分 PDF 里是按页重排的
-    （同一份文件里出现几十行 `chunk_index=0`），拿它当身份会把不同的块认成同一块。
-    """
     return {
         "content": row["content"],
         "page_number": row["page_number"],

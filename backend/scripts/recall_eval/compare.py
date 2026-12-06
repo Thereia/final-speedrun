@@ -1,25 +1,3 @@
-"""RECALL EVAL 步骤 3：把两次评测的明细做配对比较，判断「改动到底有没有用」。
-
-用法（cwd 必须是 backend）：
-
-    .venv/Scripts/python.exe scripts/recall_eval/compare.py \
-        data/eval_recall_name_teaching.json data/eval_recall_name_all.json
-
-**为什么必须配对，不能直接比两个均值**：
-
-两次评测用的是同一批知识点，同一道题在 A 里中对在 B 里错是高度相关的。把两组
-均值当独立样本比，方差里混进了「题目难度」这一大块，任何 5 个点以内的改动都会被
-噪声吃掉。配对之后只看**不一致的那些题**（A 中 B 不中 / B 中 A 不中），
-方差小一个量级。
-
-**区间仍然按文档聚类**：不一致的题也会按文档成串出现（一份文件的切法变了，
-它的题一起变），所以回答要重采样文档，不是重采样题。
-
-**McNemar** 给的是「不一致的两边是否对称」的显著性，只对 0/1 指标（Hit@5）
-成立；Recall@5 是连续值，只看配对差值的区间是否跨 0。
-
-退出码：配对差值的区间跨 0 时返回 1（便于脚本里当门禁用）。
-"""
 
 from __future__ import annotations
 
@@ -42,7 +20,6 @@ def load(path: Path) -> dict[str, dict]:
 
 
 def mcnemar_exact(only_a: int, only_b: int) -> float:
-    """McNemar 精确检验（双侧）。只在不一致的对子足够多时才有意义。"""
     n = only_a + only_b
     if n == 0:
         return 1.0
@@ -53,11 +30,6 @@ def mcnemar_exact(only_a: int, only_b: int) -> float:
 def paired_cluster_bootstrap(
     pairs: list[tuple[str, float, float]], rounds: int, seed: int = 20261203
 ) -> tuple[float, float]:
-    """按文档整簇重采样，返回差值 (mean(新) - mean(旧)) 的 95% 区间。
-
-    符号方向要和打印的「差值」列一致（candidate - baseline），否则区间和下界
-    会看起来自相矛盾：差值为正，区间却是负的。
-    """
     by_doc: dict[str, list[tuple[float, float]]] = {}
     for doc, a, b in pairs:
         by_doc.setdefault(doc, []).append((a, b))
@@ -134,9 +106,6 @@ def main() -> int:
     if discordant < 20:
         print("[warn] 不一致对少于 20，这次比较基本说明不了问题（改动太小或样本太少）")
 
-    # 判定要同时满足两条：主指标的配对区间不跨 0，且不一致对子够多。
-    # 只看区间不看对子数会出这种事：3 道题里翻了对，区间照样可能不跨 0，
-    # 但那不是「改动有效」，是样本太少。
     interval_clean = not (recall5_interval[0] <= 0 <= recall5_interval[1])
     significant = interval_clean and discordant >= 20
     print()

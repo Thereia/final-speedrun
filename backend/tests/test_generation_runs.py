@@ -1,30 +1,3 @@
-"""消息终态与生成记录（ADR-002 §二.3 的第一个实现切片）。
-
-这一片落**数据结构与读路径**：migration 008 加两列 + 一张表，仓储把 status /
-error_code 读出来，历史接口把它们透给前端，喂模型的历史滤掉非 ok 的行。写入行为
-（失败写库、重试替换、中断扫描）留给后续切片，所以这里没有一条用例断言「新写入的
-行是 failed」——那还没有代码能写。
-
-后续切片追加的一组：**成功轮写一条 generation_runs 终态记录**（write_run，
-completed / attempt_no=1 / 三个数字），要真实 PostgreSQL 才验得到 SQL 与列形状。
-
-四组断言：
-
-1. **喂模型的历史**：失败 / 中断的半截回答不能回到 prompt 里（纯函数 + 内存替身
-   两层各测一次，都不起真图、不碰真库）；
-2. **读路径**：load_messages 带出 status / error_code；历史接口把它们编码进 JSON
-   （Pydantic 少一个字段就会静默丢掉，同 selected_tools / stages 的历史教训）；
-3. **迁移**：008 可重复执行（第二次返回 False），列与表的形状与 models.py 对齐；
-4. **写运行记录**：真实仓储插入 completed 行，attempt_no 默认 1、message_id 可空。
-
-第 2、3、4 组要真实 PostgreSQL（SQL 语义与 information_schema 只有真库测得准），
-真库不可达时整组 skip；第 1 组是纯内存，默认 `pytest` 就会跑。
-
-运行：
-    cd backend
-    .venv\\Scripts\\python.exe -m pytest tests/test_generation_runs.py -v
-    .venv\\Scripts\\python.exe -m pytest -m integration tests/test_generation_runs.py -v
-"""
 
 from __future__ import annotations
 
@@ -49,17 +22,12 @@ from notebook_test_utils import (
 from modules.chat import service as chat_service
 
 
-# --------------------------------------------------------------------------
-# 1. 喂模型的历史：非 ok 的行不许进 prompt
-# --------------------------------------------------------------------------
 
-# 一条「失败」的 assistant 行，内容就是用户当时看到的错误文案
 FAILED_TEXT = "生成失败：上游 500，请重试"
 INTERRUPTED_TEXT = "被中断的半截回答"
 
 
 def _rows() -> list[dict]:
-    """一段混合了三种终态的历史（顺序即 created_at 顺序）。"""
     return [
         {"role": "user", "content": "第一问", "status": "ok", "error_code": None},
         {"role": "assistant", "content": "第一答", "status": "ok", "error_code": None},
@@ -76,7 +44,6 @@ def _rows() -> list[dict]:
 
 
 def test_select_for_model_keeps_only_completed_answers():
-    """ok 留下；failed / interrupted 去掉；旧行没有 status 时按 ok 兜底。"""
     rows = [*_rows(), {"role": "assistant", "content": "旧行没有 status 字段"}]
 
     kept = chat_service.select_for_model(rows)
@@ -91,13 +58,11 @@ def test_select_for_model_keeps_only_completed_answers():
 
 
 def test_failed_answer_never_becomes_an_ai_message():
-    """筛完之后拼出来的 LangChain 消息里，失败 / 中断的半截正文一条都不剩。"""
     messages = chat_service._history_messages(chat_service.select_for_model(_rows()))
 
     contents = [message.content for message in messages]
     assert FAILED_TEXT not in contents
     assert INTERRUPTED_TEXT not in contents
-    # 完成态的两条问答照旧在
     assert "第一答" in contents
     assert [type(message).__name__ for message in messages] == [
         "HumanMessage",
@@ -108,12 +73,10 @@ def test_failed_answer_never_becomes_an_ai_message():
 
 
 def test_failed_answer_does_not_eat_the_token_budget():
-    """过滤发生在截断之前：一条失败的长回答不能把真正的历史挤出窗口。"""
     history = [
         {"role": "user", "content": "第一问", "status": "ok"},
         {"role": "assistant", "content": "第一答", "status": "ok"},
         {"role": "user", "content": "第二问", "status": "ok"},
-        # 半截回答是最新的一条，而且很长：不先滤掉，它一个人就吃掉整个预算
         {"role": "assistant", "content": "失" * 5000, "status": "failed"},
     ]
 
@@ -128,11 +91,9 @@ def test_failed_answer_does_not_eat_the_token_budget():
 
 
 def test_failed_answer_is_not_fed_back_through_http(api_client, deps):
-    """端到端（内存替身，不碰真库）：本笔记本多一条 failed 行，下一轮 prompt 里没有它。"""
     notebook_id = deps.notebook()
     chat_once(api_client, notebook_id, "第一问：时间片")
 
-    # 下一个切片才会有的写路径：直接往内存仓储里塞一条 failed 的半截回答
     deps.repository.rows(notebook_id).append(
         {
             "role": "assistant",
@@ -153,17 +114,12 @@ def test_failed_answer_is_not_fed_back_through_http(api_client, deps):
     )
     assert second.status_code == 200, second.text
 
-    # 断言的是假 LLM 在第二轮实际收到的 messages，不是我们自己拼的列表
     messages = deps.llm.compose_requests()[-1]["messages"]
     joined = "\n".join(message["content"] for message in messages)
     assert FAILED_TEXT not in joined, "失败的半截回答被当成上一版回答喂回模型了"
-    # 完成态的那条回答照旧在（过滤没有误伤）
     assert FIXED_ANSWER in joined
 
 
-# --------------------------------------------------------------------------
-# 2. 模型与接口模型：字段漏一处就静默丢
-# --------------------------------------------------------------------------
 
 
 def test_message_model_declares_status_columns():
@@ -178,7 +134,6 @@ def test_message_model_declares_status_columns():
 
 
 def test_generation_run_model_matches_migration_columns():
-    """ORM 与 migration 008 必须逐列对齐（建库有 create_all 与迁移两条路）。"""
     from storage.models import GenerationRun
 
     table = GenerationRun.__table__
@@ -198,7 +153,6 @@ def test_generation_run_model_matches_migration_columns():
     }
     assert table.columns["notebook_id"].nullable is False
     assert table.columns["status"].nullable is False
-    # message_id 可空但唯一：重新生成失败只写 run，没有对应的消息行
     assert table.columns["message_id"].nullable is True
     assert table.columns["message_id"].unique is True
     assert table.columns["attempt_no"].nullable is False
@@ -209,7 +163,6 @@ def test_generation_run_model_matches_migration_columns():
 
 
 def test_message_item_defaults_to_ok():
-    """历史接口的模型：不带终态字段时默认 ok / None（旧前端旧数据都不 422）。"""
     from modules.chat.api import MessageItem
 
     item = MessageItem(role="assistant", content="答一句")
@@ -227,7 +180,6 @@ def test_message_item_defaults_to_ok():
 
 
 def test_history_endpoint_returns_status_with_memory_double(api_client, deps):
-    """内存替身这条路也要带 status：缺值兜成 ok，不能是 null（null 会让前端崩）。"""
     notebook_id = deps.notebook()
     chat_once(api_client, notebook_id, "问一句")
 
@@ -241,13 +193,9 @@ def test_history_endpoint_returns_status_with_memory_double(api_client, deps):
     assert [message["error_code"] for message in messages] == [None, None]
 
 
-# --------------------------------------------------------------------------
-# 3. 迁移 008 与真实库的读路径
-# --------------------------------------------------------------------------
 
 
 def _load_migration():
-    """按文件路径加载迁移模块（migrations/ 不是包，不能直接 import）。"""
     backend_root = Path(__file__).resolve().parents[1]
     name = "migration_008_generation_runs"
     if name not in sys.modules:
@@ -272,7 +220,7 @@ async def test_migration_008_is_idempotent(monkeypatch, db):
     migration = _load_migration()
     monkeypatch.setattr(migration, "get_session", db)
 
-    await migration.up()  # 本机已跑过 = 跳过；新库上 = 真的新建
+    await migration.up()
     assert await migration.up() is False, "第二次执行不该再改任何东西"
 
     columns = {
@@ -328,7 +276,6 @@ async def test_migration_008_is_idempotent(monkeypatch, db):
     for name in ("first_token_ms", "total_ms", "frame_count", "error_code"):
         assert runs[name]["is_nullable"] == "YES", f"generation_runs.{name} 应当可空"
 
-    # message_id 有唯一约束（可空，但非空值不许重复）
     indexdefs = [
         row["indexdef"]
         for row in await fetch_all(
@@ -397,7 +344,6 @@ async def test_write_turn_persists_failed_status_and_error_code(db, user):
         rows = await repo.load_messages(notebook_id)
 
         assert [row["role"] for row in rows] == ["user", "assistant"]
-        # 提问行永远是 ok：失败的是回答，不是提问
         assert [row["status"] for row in rows] == ["ok", "failed"]
         assert [row["error_code"] for row in rows] == [None, "upstream_error"]
         assert rows[1]["content"] == failure
@@ -457,7 +403,6 @@ async def test_write_run_inserts_one_completed_row(db, user):
             17,
         )
     finally:
-        # generation_runs 现在有外键（migrations/011 补的），cleanup_user 一条龙清掉
         await cleanup_user(db, user)
 
 
@@ -510,7 +455,6 @@ async def test_history_endpoint_exposes_status_from_real_db(monkeypatch, db):
                     "id": uuid.uuid4(),
                     "nid": uuid.UUID(notebook_id),
                     "content": FAILED_TEXT,
-                    # 比提问与回答都晚，顺序才确定（真实仓储就是靠 created_at 排序）
                     "now": datetime.utcnow() + timedelta(seconds=1),
                 },
             )
@@ -530,7 +474,6 @@ async def test_history_endpoint_exposes_status_from_real_db(monkeypatch, db):
             "assistant",
             "assistant",
         ]
-        # 历史接口不隐藏失败行：前端要能把它画成失败气泡
         assert [message["status"] for message in messages] == ["ok", "ok", "failed"]
         assert [message["error_code"] for message in messages] == [
             None,
@@ -542,7 +485,6 @@ async def test_history_endpoint_exposes_status_from_real_db(monkeypatch, db):
         await cleanup_user(db, user)
 
 
-# 文件内既有纯内存用例，也有需要真实库的；后者另带 integration 标记
 pytestmark = pytest.mark.unit
 
 @pytest.mark.asyncio

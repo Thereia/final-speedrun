@@ -1,16 +1,3 @@
-"""表归属：**写入口**只能有一个模块。
-
-模块边界要成立，得有两件东西：
-
-1. 依赖方向：跨模块只能依赖对方的 service —— `test_module_boundaries.py` 守住。
-2. 数据归属：一张表的**写**只能来自拥有它的模块 —— 这个文件守住。
-
-为什么只卡写、不卡读：读多表是常态（列表页的一列可能来自三张表），硬拆成多次
-service 调用只会换来 N+1 和支离破碎的事务边界。写入不同——两个模块都能改同一张表，
-就等于这条数据没有主人，改列要同时改两个模块。
-
-台账只许减：新出现一处跨模块写当场红，收口一处就把台账改小。
-"""
 
 from __future__ import annotations
 
@@ -26,7 +13,6 @@ MODULES = BACKEND / "modules"
 WRITE = re.compile(r"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+([a-z_][a-z0-9_]*)\b", re.I)
 REAL_TABLES = {table.name for table in Base.metadata.tables.values()}
 
-# 表 → 拥有它的模块。读写都以此为归属依据。
 OWNER: dict[str, str] = {
     "files": "files",
     "chunks": "files",
@@ -49,7 +35,6 @@ OWNER: dict[str, str] = {
     "app_settings": "settings",
 }
 
-# 还没收口的跨模块写：(写方模块, 表) → 允许次数。只许减。
 CROSS_WRITE_ALLOWED: dict[tuple[str, str], int] = {
 }
 

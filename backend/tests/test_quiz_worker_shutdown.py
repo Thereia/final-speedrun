@@ -1,19 +1,3 @@
-"""出题 worker 的关停路径（R4 验收，真实 PostgreSQL）。
-
-LLM 全在进程内替掉（`_StubGeneration`），一条网络请求都不发。钉住施工单 §3 的
-六行，每行的「改前红」在施工报告里贴了原始输出：
-
-1. 取消时按**产物行数**落终态（有产物 → `partial`，0 产物 → `failed`），
-   不再把卡留在 `running`；
-2. 取消期间**再取消一次**，终态仍然写入（`asyncio.shield` 让内层那次
-   「读一次 + 写一次」跑完）；
-3. `shutdown()` 的等待有上限：一条不响应取消的管线 10 秒后记 `forced` 并返回；
-4. 三条正常管线 → 返回时没有一张 `running`，日志 `drained=3`；
-5. 收尾之后那张卡不会被下一次收敛回收。
-
-用例自己排期（`worker.schedule`）而不是直调 `process_quiz_set`：关停只认
-`_jobs` 一个集合，接口排期的任务也在里面，绕开它测不到真实路径。
-"""
 
 from __future__ import annotations
 
@@ -47,11 +31,6 @@ pytestmark = [
 
 
 class _RecordingLogger:
-    """记录 structlog 事件名与字段的替身。
-
-    本仓库的 structlog 走 `PrintLoggerFactory`（直接写 stdout），不过 stdlib
-    logging，`caplog` 抓不到——与 `test_quiz_set_lease.py` 里那份同形。
-    """
 
     def __init__(self) -> None:
         self.events: list[tuple[str, str, dict]] = []
@@ -79,12 +58,6 @@ class _RecordingLogger:
 
 
 class _StubGeneration:
-    """按剧本出题：前 `filled` 次真写一行产物，之后的每一次调用都卡住不动。
-
-    卡住点在 `generate_quiz_with_verification` 的 await 上，正是管线「在途」的
-    样子：`task.cancel()` 就从这里抛进 `_run_pipeline`。`ignore_cancel=True` 时
-    把取消吞掉继续等，模拟「卡在不可取消的同步调用里」那条安定不了的任务。
-    """
 
     def __init__(self, session_factory, filled: int = 0) -> None:
         self._session = session_factory
@@ -143,11 +116,6 @@ class _StubGeneration:
 
 
 class _GatedFinish:
-    """包住真服务的 `finish`：进闸前先打一个信号，闸开之前一直挂着。
-
-    用途只有一个：让「第二次取消」正好落在写终态**途中**。这是 shield 存在的
-    全部理由——实测（改前）两次取消会让事务回滚、卡留在 running。
-    """
 
     def __init__(self, inner: QuizSetService) -> None:
         self._inner = inner
@@ -199,10 +167,6 @@ async def _quiz_count(db, set_id: str) -> int:
 
 
 def _point_module_entry_at(worker: QuizGenerationWorker, monkeypatch) -> None:
-    """`schedule()` 按模块属性取 `process_quiz_set`：指到本用例的 worker 上。
-
-    不指的话会拿到全局单例（它连全局引擎，绑在别的事件循环上）。
-    """
     from workers import quiz_generation_worker as worker_module
 
     async def _process(set_id: str) -> None:
@@ -216,9 +180,6 @@ def _scheduled_task(worker: QuizGenerationWorker) -> asyncio.Task:
     return task
 
 
-# --------------------------------------------------------------------------
-# 取消写终态（c1）
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -312,32 +273,25 @@ async def test_second_cancel_does_not_lose_the_terminal_write(monkeypatch):
             task = _scheduled_task(worker)
             await asyncio.wait_for(stub.stuck.wait(), 10)
 
-            # 第一次取消：抛进管线，取消路径开始写终态，卡在闸前
             task.cancel()
-            # 第二次取消：正好落在「读一次」与「写一次」之间
             await asyncio.wait_for(gated.entered.wait(), 10)
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.wait_for(task, 10)
             assert task.cancelled()
 
-            # 闸开，让被 shield 保护的内层把终态写完；shutdown 等它落地
             gated.gate.set()
             await asyncio.wait_for(worker.shutdown(), 20)
 
             row = await _row(db, set_id)
             assert row["status"] == QUIZ_SET_FAILED
             assert "服务关停" in row["error_message"]
-            # 取消不是崩溃：兜底那条路一次都不该走
             assert "quiz_set_pipeline_crashed" not in recorder.names()
             assert "quiz_set_generation_crashed" not in recorder.names()
         finally:
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 等待有上限（c2）
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -368,8 +322,6 @@ async def test_shutdown_wait_is_bounded_and_reports_forced(monkeypatch):
             await asyncio.wait_for(stub.stuck.wait(), 10)
 
             started = time.monotonic()
-            # 关停跑在自己的任务里，这里只「等」不「取消它」：改前的 shutdown 永不
-            # 返回，而 `wait_for` 超时会把测试任务自己挂死（等 gather 取消完才走）。
             shutdown_task = asyncio.create_task(worker.shutdown())
             try:
                 await asyncio.wait([shutdown_task], timeout=20)
@@ -383,12 +335,10 @@ async def test_shutdown_wait_is_bounded_and_reports_forced(monkeypatch):
                 drained = recorder.fields("quiz_worker_shutdown_drained")
                 assert (drained["drained"], drained["forced"]) == (0, 1)
 
-                # 租约已置过期：卡还是 running，但下一个进程的第一轮收敛就能接手
                 row = await _row(db, set_id)
                 assert row["status"] == QUIZ_SET_RUNNING
                 assert row["lease_expired"] is True
             finally:
-                # 放它跑到底，别把未完成的任务留给下一条用例的事件循环
                 stub.release.set()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await asyncio.wait([shutdown_task, task], timeout=15)
@@ -411,7 +361,7 @@ async def test_shutdown_drains_three_pipelines(monkeypatch):
             sets = QuizSetService(session_factory=db)
             notebook_id = await _notebook(db, user)
             set_ids = [await _set(db, sets, notebook_id, user, 2) for _ in range(3)]
-            stub = _StubGeneration(db, filled=0)  # 每次调用都卡住，直到被取消
+            stub = _StubGeneration(db, filled=0)
             worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
             _point_module_entry_at(worker, monkeypatch)
             recorder = _RecordingLogger()
@@ -466,7 +416,6 @@ async def test_terminal_card_after_cancel_is_not_reclaimed(monkeypatch):
             row = await _row(db, set_id)
             assert row["status"] == QUIZ_SET_PARTIAL
 
-            # 共享真库：别处的过期 running 行也可能被这一轮捞到，只断言「本卡不在里面」
             reclaimed = await sets.reclaim_expired(lease_seconds=60, limit=3)
             assert set_id not in {str(item["id"]) for item in reclaimed}
             satisfied = await sets.finish_satisfied()

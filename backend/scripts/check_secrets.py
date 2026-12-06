@@ -1,34 +1,3 @@
-"""提交前扫描：拦住被粘进文档/代码的真实密钥。
-
-为什么需要它
-------------
-2026-11-28 有一次真实事故：`backend/.env` 明明在 `.gitignore` 里，但一次「验证报告」
-为了证明「配置已还原」，把 `Select-String backend\\.env` 的输出原样贴进了
-`docs/archive/reports/p2-byquestion-verify.txt`。`.gitignore` 保护的是那个**文件**，
-保护不了一段**文本副本**——于是 key 跟着公开仓库走了四天。
-
-`.gitignore` 管不到的东西，只能用「提交前扫一遍」来管。
-
-判据
-----
-只看**将要提交的内容**（`git diff --cached` 里新增的行），不看整个仓库：
-历史里已经有过的命中不该拦住今天的提交（历史由 `git filter-repo` 单独清）。
-
-三类命中：
-
-1. 已知前缀的真密钥：`oc_sk_` / `sk-ant-` / `ghp_` / `gho_` / `github_pat_` / `xoxb-`；
-2. 通用形态：`sk-` 或 `sk_` 后面跟 20 位以上，或 UUID 形态的 sk；
-3. 「赋值给密钥名的长值」：`*_API_KEY=` / `*_SECRET=` / `*_TOKEN=` 等，值长度 ≥ 16，
-   且不像占位符。
-
-占位符白名单写在 `ALLOW` 里，避免误伤 `your_key_here`、`test-key`、`***` 这类。
-
-用法
-----
-    python scripts/check_secrets.py              # 扫暂存区（pre-commit 走这条）
-    python scripts/check_secrets.py --all        # 扫工作区全部跟踪文件（手工体检）
-退出码 1 = 有命中，提交应被拒绝。
-"""
 
 from __future__ import annotations
 
@@ -37,7 +6,6 @@ import re
 import subprocess
 import sys
 
-#: 这些值明显不是密钥，直接放行
 ALLOW_SUBSTRINGS = (
     "your_",
     "_here",
@@ -56,25 +24,18 @@ ALLOW_SUBSTRINGS = (
     "fake",
 )
 
-#: 已知的密钥前缀，命中即报
 KNOWN_PREFIXES = re.compile(
-    r"(oc_sk_[A-Za-z0-9_-]{8,}"      # opencode / zhipu 网关
-    r"|sk-ant-[A-Za-z0-9_-]{8,}"     # anthropic
-    r"|ghp_[A-Za-z0-9]{20,}"         # github token
+    r"(oc_sk_[A-Za-z0-9_-]{8,}"
+    r"|sk-ant-[A-Za-z0-9_-]{8,}"
+    r"|ghp_[A-Za-z0-9]{20,}"
     r"|gho_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
-    r"|xoxb-[A-Za-z0-9-]{20,}"       # slack
+    r"|xoxb-[A-Za-z0-9-]{20,}"
     r")"
 )
 
-#: 通用 sk- / sk_ 形态：至少 20 位且**含数字**。
-#: 「含数字」这条是为了放过 `sk_json_forwards_the_session_id` 这类测试函数名——
-#: 真密钥几乎都带数字，全小写英文单词拼起来的标识符不带。
 GENERIC_SK = re.compile(r"\b(?:sk-|sk_)(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{20,}")
 
-#: 赋值给密钥名的长值。两条收紧，都是为了不误伤代码：
-#: 1. 名字**以**密钥词结尾（`PASSWORD_CHANGED_KEY` 这种不再命中）；
-#: 2. 值必须是字面量形态的字符集，且含数字（`hash_password(...)`、`max_tokens=4096` 不再命中）。
 ASSIGNED_SECRET = re.compile(
     r"(?P<name>[A-Za-z0-9_]*(?:API_KEY|APIKEY|SECRET|PASSWORD|PASSWD))"
     r"\s*[=:]\s*[\"']?(?P<value>(?=[A-Za-z0-9_\-]*[0-9])[A-Za-z0-9_\-]{16,})[\"']?",
@@ -108,7 +69,6 @@ def scan_line(line: str) -> list[str]:
 
 
 def staged_lines() -> list[tuple[str, int, str]]:
-    """(文件, 行号, 内容)：只看新增行。"""
     diff = subprocess.run(
         ["git", "diff", "--cached", "--unified=0", "--no-color", "--text"],
         capture_output=True,

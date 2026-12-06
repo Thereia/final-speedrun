@@ -1,43 +1,3 @@
-"""存量试卷回填：把还没切过的卷切成题（S5 的一次性脚本）。
-
-## 一句话
-
-S5 把「出题时兜底切题」那条路删了（出题只剩课件一条路），所以切题只剩两个入口：
-
-```
-新卷：上传后台 file_service.upload → schedule_split        ← 一直在，不用动
-存量：本脚本（一次性）                                      ← 之前靠出题兜底，那条路没了
-```
-
-**已知边界：本脚本只切题，不分类。** 分类（这卷的哪道题考哪个知识点）挂在「知识点
-详情被打开」上懒触发（`GET …/files/{id}/knowledge-points`），因为分类需要知识点，
-而知识点是首次出题才提炼的——上传时可能一个点都还没有。
-
-## 幂等
-
-`exam_layout` 非空的卷**直接跳过**：`ensure_split` 本身能续跑（已读完的页不再调
-视觉），但它重跑一次会「删旧题 → 插新题」，而 `knowledge_point_evidence` 的题目证据
-是 `ON DELETE CASCADE`——重切会把已经标好的分类映射一起删掉。所以「已经切过」不是
-省钱，是不破坏已经标好的东西。
-
-连跑两次：第二次 6 份全是 `already_split`，`exam_questions` 行数不变。
-
-## `ensure_split` 返回 None 时（三种含义，别混成一种）
-
-| 含义 | 报告里的 `status` | 处置 |
-|---|---|---|
-| 视觉没配 | `skipped_no_vision` | 部署级状态，配好视觉再跑 |
-| **某页失败但还能重试**（`retry_count` 未达上限，或预算用完） | **`incomplete`** | 再跑一次本脚本，已读完的页不会重切 |
-| 文件缺失 / 读不了 / 切题抛异常 | **`incomplete`** | 查日志里的 `exam_split_no_file` / `exam_split_failed` |
-
-后两种都**什么都没写**（`exam_layout` 仍是 NULL），所以要跑第二次；
-早期版本把这两类一律写成 `skipped_no_text`，等于报告说「这份卷没有文字层」——
-而实际原因可能是「第 2 页 429 了」，看报告的人会被误导成这份卷永远切不出来。
-
-用法（在 backend/ 下）：
-
-    .venv\\Scripts\\python.exe scripts/backfill_exam_bank.py
-"""
 
 from __future__ import annotations
 
@@ -62,14 +22,8 @@ from storage.database import get_session  # noqa: E402
 
 logger = structlog.get_logger()
 
-# 每份卷的预算：`ensure_split` 自己逐页收敛（每页 120s、整卷 300s），这里给足一份
-# 整卷的上界就够——它只是上界，不是「每份都跑这么久」。
 PER_FILE_BUDGET_S = 300.0
 
-# 库里所有 exam 文件及其切题状态。按文件名排序，报告可对账。
-# `:notebook_id` 为 NULL 时是「全库」；给了就只回填那一本（测试与单本重跑用）。
-# 用 EXISTS 而不是 JOIN + DISTINCT：同一份卷可以挂进多本笔记本，DISTINCT 配上
-# `ORDER BY f.original_filename, f.id` 会撞「ORDER BY 表达式必须出现在选择列表中」。
 LIST_SQL = """
     SELECT f.id::text                     AS file_id,
            f.original_filename            AS filename,
@@ -89,7 +43,6 @@ LIST_SQL = """
      ORDER BY f.original_filename, f.id
 """
 
-# 单份卷的同一组数（切完之后重新读一次，报告里的数字才是库里的真值）
 ONE_FILE_SQL = """
     SELECT f.exam_layout                                       AS layout,
            (SELECT count(*) FROM chunks c
@@ -109,8 +62,6 @@ class FileReport:
     layout_after: str | None
     pages: int
     questions: int
-    # already_split / split / skipped_no_vision / incomplete
-    # incomplete = 视觉可用但还没到终态（某页可重试失败 / 预算用完 / 文件读不了）
     status: str
 
 
@@ -143,12 +94,6 @@ async def backfill(
     notebook_id: str | None = None,
     deadline_at: float | None = None,
 ) -> BackfillReport:
-    """逐份 `ensure_split` 还没切过的卷；返回逐份结果。可重复调用。
-
-    Args:
-        notebook_id: 只回填这一本笔记本里的卷；None = 全库（CLI 的默认）。测试用它
-            把范围收在自己的造数上——不然会拿替身视觉去切真实的试卷文件。
-    """
     service = ExamSplitService(session_factory=session_factory)
     vision_ready = exam_vision.configured()
 
@@ -226,11 +171,6 @@ async def backfill(
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
-    """解析命令行。
-
-    没有它的时候 `--help` 不会打用法，而是**直接对全库开始回填**——命令看起来只查了
-    帮助，实际在写库。
-    """
     parser = argparse.ArgumentParser(
         prog="backfill_exam_bank",
         description="把还没切过的存量试卷切成题（S5 的一次性脚本，可重复执行）。",

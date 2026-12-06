@@ -1,13 +1,3 @@
-"""PreferenceReviewer：一次 LLM 复盘把偏好 Markdown 更新掉。
-
-接缝是 ``review(current_markdown, window_messages)``：输入是当前全文与一段
-对话窗口，输出要么是新的整份 Markdown，要么 None（这一轮不写）。测试全用
-假 LLM——不联网、不测模型质量，只测「什么算合法输出、什么必须拒」。
-
-规则文案不逐字断言（措辞会改），只断言几条不能丢的口径还在 prompt 里：
-显式长期偏好、原话出处、不得从话题/语气/工具推断、一次性请求不算、
-已有内容逐字保留、一次最多新增 3 条、输出整份 Markdown、拿不准原样返回。
-"""
 
 import json
 
@@ -19,7 +9,6 @@ pytestmark = pytest.mark.unit
 
 
 class _FakeLLM:
-    """记录 prompt 与调用参数，按配置返回 / 抛异常。"""
 
     def __init__(self, result=None, error: Exception | None = None) -> None:
         self.result = result
@@ -52,9 +41,6 @@ def _review(result=None, error=None, current="", window=None):
     return output, llm
 
 
-# --------------------------------------------------------------------------
-# prompt 必须带上的规则
-# --------------------------------------------------------------------------
 
 
 def test_prompt_carries_review_rules_and_conversation():
@@ -73,13 +59,9 @@ def test_prompt_carries_review_rules_and_conversation():
     assert "整份 Markdown" in prompt
     assert "代码块" in prompt
     assert "拿不准" in prompt
-    # 窗口里的原话必须真的进 prompt，否则模型没有复盘依据
     assert "以后都用中文回答" in prompt
 
 
-# --------------------------------------------------------------------------
-# 合法输出
-# --------------------------------------------------------------------------
 
 
 def test_valid_json_returns_new_markdown():
@@ -103,9 +85,6 @@ def test_empty_markdown_is_allowed_when_there_was_nothing_before():
     assert result == ""
 
 
-# --------------------------------------------------------------------------
-# 拒收：非法形状 / 越界 / 误清空
-# --------------------------------------------------------------------------
 
 
 def test_malformed_json_is_none():
@@ -139,7 +118,6 @@ def test_non_list_markdown_is_rejected():
 
 
 def test_empty_result_cannot_wipe_existing_preferences():
-    """旧内容非空时“返回空”按误清空处理：宁可不改，也不能把长期偏好清零。"""
     result, _ = _review(result={"markdown": ""}, current="- 用中文回答")
 
     assert result is None
@@ -154,10 +132,6 @@ def test_llm_exception_is_none():
 
 
 def test_review_passes_a_budget_to_the_client():
-    """复盘是后台任务，也要给出上界：改前 `json()` 连这个形参都没有。
-
-    不传预算 = 这一次调用没有上界（SDK 默认读写 300s），关停时会把进程拖住。
-    """
     import time
 
     from preferences.reviewer import REVIEW_BUDGET_S

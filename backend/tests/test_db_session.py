@@ -1,10 +1,3 @@
-"""数据库会话在请求被取消时必须回滚并归还连接。
-
-背景：浏览器刷新/关闭会取消在途请求，Starlette 向任务抛 asyncio.CancelledError。
-它不是 Exception 的子类（CancelledError → BaseException），
-所以 `except Exception` 接不住，rollback 被跳过、连接可能漏回池子，
-最后表现为「越用越慢，直至所有查库请求挂起」。
-"""
 import asyncio
 
 import pytest
@@ -13,7 +6,6 @@ import storage.database as db
 
 
 class FakeSession:
-    """记录 rollback / close 调用；可在 execute 时抛指定异常。"""
 
     def __init__(self, raise_on_execute: BaseException | None = None) -> None:
         self.calls: list[str] = []
@@ -85,5 +77,4 @@ async def test_error_path_rolls_back(monkeypatch):
     assert "close" in session.calls
 
 
-# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
 pytestmark = pytest.mark.unit

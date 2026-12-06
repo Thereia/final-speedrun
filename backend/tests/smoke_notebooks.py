@@ -1,20 +1,3 @@
-"""真实 PG + Redis 下的笔记本 / 文件链路冒烟（8600 端口）。
-
-覆盖：
-- 建笔记本、列表、详情
-- 上传（真实解析 + 真实 embedding）→ 二次上传 deduped=true
-- 同一内容挂到第二个笔记本，各自显示上传名
-- 删除文件：第一个笔记本只删关系，最后一个引用才删 files/chunks
-- 删笔记本级联清理
-- 越权 404 / 不存在 404（统一 envelope，不区分 403）
-
-用法：
-    cd backend
-    .venv\\Scripts\\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8600
-    .venv\\Scripts\\python.exe tests/smoke_notebooks.py
-
-脚本自己建临时用户与数据，结束时清理。
-"""
 import asyncio
 import sys
 import uuid

@@ -1,16 +1,3 @@
-"""出题 worker：三态收尾、补缺额、自动重试、启动扫描（真实 PostgreSQL）。
-
-LLM 全在进程内替掉（`_StubGeneration`），一条网络请求都不发。替身真写
-`quizzes` 行，所以「缺额补全」与「已成功的题不重出」是在真表上验的。
-
-钉住的行为：
-
-1. 一部分题失败 → `partial`，失败的题数如实记账，成功的题留在库里；
-2. 一道都没成 → `failed`，并且立刻自动重试一次（最多一次，计数封顶后就停）；
-3. 补全只补 `requested - generated`，已成功的题行一个字段都不变；
-4. 终态套卡不再被抢（重复排期是无操作）；
-5. 启动扫描只把「超租约的 running」判成 interrupted，没超租约的不动。
-"""
 
 from __future__ import annotations
 
@@ -52,11 +39,6 @@ pytestmark = [
 
 
 class _StubGeneration:
-    """替身出题服务：按剧本成功/失败，成功时真的往 quizzes 写一行。
-
-    调用顺序即剧本顺序：`fail_calls` 里的序号（从 1 起）抛异常，模拟
-    「LLM 返回不是有效 JSON」这类单题失败。
-    """
 
     def __init__(self, session_factory, fail_calls: set[int] | None = None) -> None:
         self._session = session_factory
@@ -84,8 +66,6 @@ class _StubGeneration:
         async with self._session() as session:
             from sqlalchemy import text
 
-            # 必须真的写 slot：R3 的缺额是「空位的补集」，不写位置等于空位一个都没
-            # 少，「只补缺额」的用例会多调好几次替身
             await session.execute(
                 text(
                     """
@@ -143,7 +123,6 @@ async def _quiz_count(db, set_id: str) -> int:
 
 
 async def _claim_token(sets: QuizSetService, set_id: str) -> int:
-    """认领一次拿回令牌：收尾/计数写都必须带它（§6.4）。"""
     claim = await sets.claim(
         set_id, owner="test:1:aaaaaaaa", lease_seconds=60, auto_retry_limit=1
     )
@@ -151,9 +130,6 @@ async def _claim_token(sets: QuizSetService, set_id: str) -> int:
     return claim["lease_token"]
 
 
-# --------------------------------------------------------------------------
-# 三态收尾
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -184,7 +160,6 @@ async def test_worker_ends_partial_when_some_quizzes_fail():
             )[0]
             assert (row["generated_count"], row["failed_count"]) == (2, 1)
             assert "道题生成失败" in row["error_message"]
-            # partial 不自动重试：用户决定要不要补
             assert row["auto_retries_used"] == 0
             assert await _quiz_count(db, set_id) == 2
             assert row["started_at"] is not None
@@ -210,7 +185,6 @@ async def test_worker_ends_failed_and_auto_retries_exactly_once():
             await worker.process_quiz_set(set_id)
 
             assert await _status(db, set_id) == QUIZ_SET_FAILED
-            # 首跑 1 次 + 自动重试 1 次 = 2 次调用
             assert len(stub.calls) == 2
             row = (
                 await fetch_all(
@@ -221,14 +195,10 @@ async def test_worker_ends_failed_and_auto_retries_exactly_once():
                 )
             )[0]
             assert row["generated_count"] == 0
-            # 认领把 failed_count 归零（R3）：两轮各失败 1 次，只反映最近一次跑
             assert row["failed_count"] == 1
             assert row["auto_retries_used"] == 1
             assert await _quiz_count(db, set_id) == 0
 
-            # 额度封顶：自动派发不再起跑它（剩下只能等用户点重试）。
-            # 判据落在认领那条 SQL 的 WHERE 里：同一张卡用自动派发的可认领集合拿
-            # 不到，用用户路径的全集才拿得到。
             assert (
                 await sets.claim(
                     set_id,
@@ -256,7 +226,6 @@ async def test_worker_only_fills_the_deficit():
             set_id = await _set(db, sets, notebook_id, user, requested_count=3)
             token = await _claim_token(sets, set_id)
 
-            # 先造一道「已经成功」的题，并把套卡落成 1/3 的 partial
             kept_id = uuid.uuid4()
             from sqlalchemy import text
 
@@ -278,7 +247,6 @@ async def test_worker_only_fills_the_deficit():
             worker = QuizGenerationWorker(session_factory=db, sets=sets, generation=stub)
             await worker.process_quiz_set(set_id)
 
-            # 只补 2 道，不是 3 道
             assert len(stub.calls) == 2
             assert await _status(db, set_id) == QUIZ_SET_COMPLETED
             rows = await fetch_all(
@@ -313,7 +281,6 @@ async def test_terminal_set_is_not_claimed():
                 db, sets, await _notebook(db, user), user, requested_count=1
             )
             token = await _claim_token(sets, set_id)
-            # 终态按产物行数判（R3）：先真写一道题，收尾才会是 completed
             from sqlalchemy import text
 
             async with db() as session:
@@ -339,9 +306,6 @@ async def test_terminal_set_is_not_claimed():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 常驻轮询器
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -384,9 +348,6 @@ async def test_resident_poller_claims_pending_sets():
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 收敛
-# --------------------------------------------------------------------------
 
 
 @requires_db
@@ -411,7 +372,6 @@ async def test_reconcile_only_touches_expired_leases():
             from sqlalchemy import text
 
             async with db() as session:
-                # 租约已过期：没人续租了
                 await session.execute(
                     text(
                         "UPDATE quiz_sets SET status = 'running', owner = 'dead:1:deadbeef', "
@@ -420,7 +380,6 @@ async def test_reconcile_only_touches_expired_leases():
                     ),
                     {"id": uuid.UUID(expired_id)},
                 )
-                # 租约还有效：另一个进程正在跑，动它就是抢别人的活
                 await session.execute(
                     text(
                         "UPDATE quiz_sets SET status = 'running', owner = 'live:2:cafe0000', "
@@ -429,7 +388,6 @@ async def test_reconcile_only_touches_expired_leases():
                     ),
                     {"id": uuid.UUID(alive_id)},
                 )
-                # 升级前在跑的老行：lease_expires_at 是 NULL，一律当「无限久以前」
                 await session.execute(
                     text(
                         "UPDATE quiz_sets SET status = 'running', owner = 'old:3:00000000', "
@@ -489,7 +447,6 @@ async def test_poll_scope_covers_pending_and_retryable_failed_only():
 
             partial_id = await _set(db, sets, notebook_id, user, requested_count=2)
             partial_token = await _claim_token(sets, partial_id)
-            # partial 需要一道真的产物行：终态按行数判（R3）
             from sqlalchemy import text
 
             async with db() as session:
@@ -524,7 +481,6 @@ async def test_poll_scope_covers_pending_and_retryable_failed_only():
             assert not await _dispatchable(exhausted_id)
             assert not await _dispatchable(partial_id)
 
-            # 用户的出路没被堵：partial 走用户路径（全量可认领前态）能拿到
             assert (
                 await sets.claim(
                     partial_id, owner=owner, lease_seconds=60, auto_retry_limit=1

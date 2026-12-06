@@ -1,21 +1,3 @@
-"""量化「补搜有几条命」：把一次检索换成最多三次不同措辞的检索，看并集能到多少。
-
-用法（cwd 必须是 backend）：
-
-    .venv/Scripts/python.exe scripts/recall_eval/multi_attempt.py
-    .venv/Scripts/python.exe scripts/recall_eval/multi_attempt.py --skip-generate
-
-**为什么测这个**：`agent/nodes.py` 的补搜工具有 2 次机会（`MAX_EXTRA_SEARCHES = 2`），
-模型可以「换一种说法」再检索一次，新片段会**追加**进证据列表（按内容去重）。
-所以线上实际看到的是「1 次预检索 + 最多 2 次补搜」的**并集**，不是单次的 top-5。
-
-**口径**：三次都用**当前的纯向量检索**（线上就是这个），每次 limit=5，
-判「并集里有没有 gold」。这样量出来的差额就是补搜本身的价值——不含双路、不含重排。
-
-**改写是模型生成的**：让 chat 模型把知识点改写成两种「学生会怎么问」的说法。
-按批生成（一批 20 个），不逐条调用。生成的变体存到 `data/eval_query_variants.json`，
-可以复跑。
-"""
 
 from __future__ import annotations
 

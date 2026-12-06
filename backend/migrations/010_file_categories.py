@@ -1,9 +1,3 @@
-"""010_file_categories：文件分两类——课件（material）与试卷/作业（exam）。
-
-课件走向量检索；试卷只存原文、不 embedding，由聊天里的 read_document 工具读取。
-去重键从 (user_id, sha256) 改成 (user_id, sha256, category)：同一份文件按两种
-用途上传时各存一份，避免「先当试卷传、后当课件用」时没有向量可检索。
-"""
 
 from __future__ import annotations
 

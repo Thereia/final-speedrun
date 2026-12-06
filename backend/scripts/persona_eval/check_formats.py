@@ -1,7 +1,3 @@
-"""四种格式各真上传一次，看切块数与结构来源，别只信后缀白名单。
-
-用法：python scripts/persona_eval/check_formats.py
-"""
 
 from __future__ import annotations
 
@@ -14,7 +10,6 @@ from client import Client  # noqa: E402
 
 FIX = Path(__file__).resolve().parents[2] / "tests" / "fixtures"
 
-# 每种格式造一个最小样本（PDF/DOCX 用现成 fixture）
 def make_samples(tmp: Path) -> dict[str, Path]:
     md = tmp / "ch3-summary.md"
     md.write_text(

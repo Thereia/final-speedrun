@@ -1,24 +1,3 @@
-"""Q2 接线：出题时先用文件级清单（施工单 §4 + §6 的 1 / 2 / 4 / 6 / 7）。
-
-一条用例钉一条验收项，编号照抄施工单：
-
-======================  ==========================================================
-编号                     钉住什么
-======================  ==========================================================
-1                       同一份资料出两套题：第一套落库条目 ≥ 9；第二套**无新的提炼调用**
-2                       清单的页码覆盖全文范围（不是只有前几页）
-4                       5 份文件首次提炼：同时提炼的数 ≤ 3 且 > 1；一份超时不影响其余
-6                       扫描件：不报错，本套**退回抽样**照常出题
-7                       提炼两次都失败 → 不给整套添乱，本套照常出题
-（§4.1 按文件各自决定）    一份有清单、一份没有 → 各自走各自的路
-（§4.2 复制）             清单按 file_id / section_idx / page / chapter 复制进套卡表
-（§3.5 预算）             `prepare_quiz_sources` 不传 deadline 时也有一份等长上界
-======================  ==========================================================
-
-模型全部在进程里替掉，一条网络请求都不发。造数沿用的是 Q1 验收那套
-（`test_quiz_q1_acceptance` 的 `_seed_file` / `_create_set` / `_run_worker`）：
-两份验收共用一套造数，抄一份过来只会让它们慢慢对不上。
-"""
 
 from __future__ import annotations
 
@@ -59,18 +38,9 @@ def _one_hot(index: int) -> str:
     return "[" + ",".join(repr(value) for value in vector) + "]"
 
 
-# ==========================================================================
-# 模型替身
-# ==========================================================================
 
 
 def _file_points_payload(prompt: str, batch_no: int) -> str:
-    """按 prompt 里的片段数回文件级知识点。
-
-    点名里必须带**批次号**：真模型按内容命名，两批里不同内容自然给出不同的点；
-    而「考点1-1」这种按片段编号起的名字两批会**撞名**，跨批去重（§3.4）就把它们
-    合成一条了——那验的就不是分批判，是测具自己的命名。
-    """
     fragments = prompt.count("[片段 ")
     points = [
         {"fragment": fragment, "point": f"考点{batch_no}-{fragment}-{slot}"}
@@ -81,7 +51,6 @@ def _file_points_payload(prompt: str, batch_no: int) -> str:
 
 
 class _Chat:
-    """按 stage 分派的替身：文件级提炼、按套提炼、出题各走各的剧本。"""
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
@@ -126,16 +95,9 @@ def chat(monkeypatch):
     return stub
 
 
-# ==========================================================================
-# 造数
-# ==========================================================================
 
 
 def _pdf_chunks(count: int, *, chars: int = 700, start_page: int = 1) -> list[dict]:
-    """无节的 PDF 形状：`count` 块、每块 `chars` 字、页码从 `start_page` 起。
-
-    够长才分得出多批（每批约 4000 字），也才看得出「页码是否覆盖全文」。
-    """
     return [
         {
             "content": f"第{index + start_page}页：考点{index}。" + "说明" * (chars // 2),
@@ -155,11 +117,6 @@ async def _set_points(db, set_id: str):
 
 
 async def _file_state(db, file_id: str):
-    """这份文件在（本用例的那一本）笔记本里的状态。
-
-    P1 起状态的主键是 `(notebook_id, file_id)`；这些用例一份文件只挂一本笔记本，
-    所以按 file_id 取一行就够。
-    """
     rows = await fetch_all(
         db,
         "SELECT status, retry_count, batch_total, batch_done, truncated,"
@@ -171,18 +128,10 @@ async def _file_state(db, file_id: str):
 
 
 async def _fingerprint(db, file_id: str) -> str:
-    """当前分块指纹——**调服务层那个函数**，不在这里另写一段 SQL。
-
-    这条用例要手造一个「已经判过 gave_up」的状态行；指纹必须与文件现状一致，
-    否则读侧会把它判成「文件变了」而重提（那正是施工单 §3.4 要的行为）。
-    """
     async with db() as session:
         return await file_points_module._chunk_fingerprint(session, uuid.UUID(file_id))
 
 
-# ==========================================================================
-# 1 + 2. 两套题：第一套提炼并落库，第二套 0 次提炼调用
-# ==========================================================================
 
 
 @requires_db
@@ -210,7 +159,6 @@ async def test_second_set_reuses_file_points_without_any_model_call(chat):
             assert extracted, "第一套应当现场提炼"
             assert len(extracted) >= 2, "12 块 × 700 字该分成多批，不是一批读完"
 
-            # 2：清单的页码覆盖全文（不是只有前几页）
             points = await _set_points(db, first["id"])
             assert len(points) >= 9, f"落库条目只有 {len(points)} 条"
             pages = [row["page"] for row in points if row["page"] is not None]
@@ -221,7 +169,6 @@ async def test_second_set_reuses_file_points_without_any_model_call(chat):
             assert state["status"] == "ok"
             assert state["batch_done"] == state["batch_total"]
 
-            # 第二套：同一个文件，0 次提炼调用（缓存命中）
             chat.reset()
             second = await _create_set(
                 db, notebook_id=notebook_id, user=user, file_ids=[file_id], count=3
@@ -234,7 +181,6 @@ async def test_second_set_reuses_file_points_without_any_model_call(chat):
             )
             second_points = await _set_points(db, second["id"])
             assert len(second_points) >= 9
-            # 两套拿到的是同一份清单（同一个概念的写法一致）
             assert {row["point"] for row in second_points} == {
                 row["point"] for row in points
             }
@@ -247,9 +193,6 @@ async def test_second_set_reuses_file_points_without_any_model_call(chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# §4.2 复制：file_id / section_idx / page / chapter 一起带过去
-# ==========================================================================
 
 
 @requires_db
@@ -286,9 +229,6 @@ async def test_points_are_copied_with_section_and_chapter(chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# §2.4 双写：point_id 与老列同时有值
-# ==========================================================================
 
 
 @requires_db
@@ -331,9 +271,7 @@ async def test_copied_points_carry_the_notebook_point_id(chat):
             )
             assert rows, "清单应当被复制进套卡表"
             for row in rows:
-                # 指向的是**这本笔记本**的点
                 assert str(row["notebook_id"]) == notebook_id
-                # 老列也都有值（chapter 是 NOT NULL，双写必须兜底成「未标注」）
                 assert str(row["file_id"]) == file_id
                 assert row["section_idx"] is not None
                 assert row["chapter"] and row["chapter"] != ""
@@ -342,9 +280,6 @@ async def test_copied_points_carry_the_notebook_point_id(chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 6 / 7. 拿不到清单 → 本套退回抽样，照常出题
-# ==========================================================================
 
 
 @requires_db
@@ -370,7 +305,6 @@ async def test_scanned_file_falls_back_to_sampling_and_still_generates(chat):
             state = await _file_state(db, file_id)
             assert state["status"] == "no_text_layer"
             assert chat.stages().count("file_knowledge_points") == 0, "没有文字层不该花提炼调用"
-            # 退回抽样：按套提炼照旧发生，本套题照出
             assert chat.stages().count("knowledge_points") == 1
             assert await fetch_scalar(
                 db,
@@ -401,7 +335,6 @@ async def test_gave_up_file_keeps_the_set_going_via_sampling(chat):
                 filename="有毒的.pdf",
                 chunks=_pdf_chunks(2),
             )
-            # 先把这份文件逼到 gave_up（等价于前两次出题都失败）
             fingerprint = await _fingerprint(db, file_id)
             async with db() as session:
                 await session.execute(
@@ -435,7 +368,6 @@ async def test_gave_up_file_keeps_the_set_going_via_sampling(chat):
                 "SELECT COUNT(*) FROM quizzes WHERE set_id = :id",
                 {"id": uuid.UUID(created["id"])},
             ) == 2
-            # 缓存行没被这次出题改坏（仍是 gave_up + 原来的原因）
             state = await _file_state(db, file_id)
             assert state["status"] == "gave_up"
         finally:
@@ -455,7 +387,6 @@ async def test_empty_list_falls_back_to_sampling_and_is_not_retried(monkeypatch)
                 {"prompt": prompt, "stage": kwargs.get("stage"), "deadline_at": None}
             )
             if kwargs.get("stage") == "file_knowledge_points":
-                # 模型好好回了，就是一条都没提炼出来
                 return json.dumps({"knowledge_points": []}), "stop"
             if kwargs.get("stage") == "knowledge_points":
                 return _points_from_prompt(prompt), "stop"
@@ -484,7 +415,6 @@ async def test_empty_list_falls_back_to_sampling_and_is_not_retried(monkeypatch)
             assert state["retry_count"] == 0, "空清单不是失败，不算进连续失败次数"
             extracts = [call for call in stub.calls if call["stage"] == "file_knowledge_points"]
             assert len(extracts) == 1
-            # 退回抽样：按套提炼照旧发生，本套题照出
             assert chat_stages(stub).count("knowledge_points") == 1
             assert await fetch_scalar(
                 db,
@@ -492,7 +422,6 @@ async def test_empty_list_falls_back_to_sampling_and_is_not_retried(monkeypatch)
                 {"id": uuid.UUID(first["id"])},
             ) == 2
 
-            # 第二套：empty 是终态，不再提炼一次
             stub.calls.clear()
             second = await _create_set(
                 db, notebook_id=notebook_id, user=user, file_ids=[file_id], count=2
@@ -508,9 +437,6 @@ def chat_stages(stub) -> list[str]:
     return [call["stage"] for call in stub.calls]
 
 
-# ==========================================================================
-# §4.1 按文件各自决定
-# ==========================================================================
 
 
 @requires_db
@@ -529,7 +455,6 @@ async def test_mixed_files_decide_per_file(chat):
                 db, user_id=user, notebook_id=notebook_id, filename="没文字.pdf",
                 chunks=[{"content": "  ", "page": 1}],
             )
-            # 先让 `cached` 有一份清单（走一次 ensure）
             recorder_status, recorder_ids = await file_points_module.FilePointsService(
                 session_factory=db
             ).ensure_file_points(
@@ -551,7 +476,6 @@ async def test_mixed_files_decide_per_file(chat):
             points = await _set_points(db, created["id"])
             assert points, "有清单的那份应当被复制进套卡表"
             assert {str(row["file_id"]) for row in points} == {cached}
-            # 没有清单的那份退回抽样：本套仍然出满题
             assert await fetch_scalar(
                 db,
                 "SELECT COUNT(*) FROM quizzes WHERE set_id = :id",
@@ -561,9 +485,6 @@ async def test_mixed_files_decide_per_file(chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# §4.2 复制：跨文件不去重
-# ==========================================================================
 
 
 @requires_db
@@ -595,7 +516,6 @@ async def test_same_concept_from_two_files_merges_with_evidence_from_both(monkey
             prompt = messages[0]["content"]
             self.calls.append(stage or "")
             if stage == "file_knowledge_points":
-                # 片段正文里写着 `MARKER:<名字>`，替身照着回一个点
                 hit = re.search(r"MARKER:(\S+)", prompt)
                 name = hit.group(1) if hit else "考点"
                 return json.dumps(
@@ -641,10 +561,6 @@ async def test_same_concept_from_two_files_merges_with_evidence_from_both(monkey
                 deadline_at=time.monotonic() + 60,
             )
 
-            # ① 笔记本里只有一个点；主名是其中一种写法，另一种进 aliases。
-            #
-            # **不钉哪一个是主名**：两份文件是并行提炼的，谁先提交谁是主名。钉死顺序
-            # 等于让这条用例依赖 `asyncio.gather` 的调度，那是不稳定断言。
             rows = await fetch_all(
                 db,
                 "SELECT name, aliases FROM notebook_knowledge_points"
@@ -657,7 +573,6 @@ async def test_same_concept_from_two_files_merges_with_evidence_from_both(monkey
             assert names == {"React", "ReAct"}, rows[0]
             assert len(aliases) == 1, "另一种写法进别名，且只记一次"
 
-            # ② 两条证据：两份文件各一条
             evidence = await fetch_all(
                 db,
                 "SELECT c.file_id::text AS file_id FROM knowledge_point_evidence e"
@@ -668,22 +583,15 @@ async def test_same_concept_from_two_files_merges_with_evidence_from_both(monkey
             )
             assert {row["file_id"] for row in evidence} == {frontend, agent}
 
-            # ③ 套卡表两行：(点, 文件) 各一行，各带自己文件的主证据（页码 1 与 7）
             points = await _set_points(db, created["id"])
             assert len(points) == 2, points
             assert len({str(row["file_id"]) for row in points}) == 2
             assert {row["page"] for row in points} == {1, 7}
-            # 两行用的必须是**同一个主名**；至于主名是 React 还是 ReAct，
-            # 取决于哪份文件先提交（并行提炼），不能在这里钉死——否则用例
-            # 会随 gather 的调度时而绿时而红。
             assert {row["point"] for row in points} == {rows[0]["name"]}
         finally:
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# §3.5 预算：不传 deadline 也有一份等长上界
-# ==========================================================================
 
 
 @requires_db
@@ -713,7 +621,6 @@ async def test_prepare_without_deadline_still_bounds_extraction(monkeypatch):
             from modules.quiz.generation import QuizGenerationService
 
             service = QuizGenerationService(session_factory=db)
-            # 换掉服务自己那份缓存层：验的是「它传给缓存层的预算」，不是缓存层的行为
             monkeypatch.setattr(service, "_file_points", _Recorder())
 
             started = time.monotonic()
@@ -732,13 +639,9 @@ async def test_prepare_without_deadline_still_bounds_extraction(monkeypatch):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 4. 并发：5 份文件首次提炼，同时提炼的数 ≤ 3 且 > 1
-# ==========================================================================
 
 
 class _SlowChat:
-    """注入延迟的替身：记录**同时在提炼**的份数，并对指定内容注入超时。"""
 
     def __init__(self, delay: float = 0.35) -> None:
         self.delay = delay
@@ -763,7 +666,6 @@ class _SlowChat:
             self.calls += 1
             self.peak = max(self.peak, self.inflight)
         try:
-            # 真的花时间：这是「同时在提炼几份」唯一的可观测证据
             time.sleep(self.delay)
             if "BOOM" in prompt:
                 raise DeadlineExceeded("注入超时")
@@ -790,7 +692,6 @@ async def test_five_files_extract_concurrently_capped_at_three(monkeypatch):
             notebook_id = await _notebook(db, user, "Q2 并发")
             file_ids = []
             for index in range(5):
-                # 第 4 份注入超时：它自己的调用会抛，别的照常落库
                 body = "BOOM " if index == 3 else ""
                 file_ids.append(
                     await _seed_file(
@@ -819,8 +720,6 @@ async def test_five_files_extract_concurrently_capped_at_three(monkeypatch):
                 deadline_at=time.monotonic() + 60,
             )
 
-            # 判据写死成 3，不拿 `EXTRACT_CONCURRENCY` 去比：拿常量比常量是同义反复，
-            # 把常量改成 10 也照样绿（实测过）。3 是施工单 §2.2 定的网关承受度。
             assert file_points_module.EXTRACT_CONCURRENCY == 3
             assert stub.peak <= 3, f"并发超了：peak={stub.peak}"
             assert stub.peak > 1, f"还是串行：peak={stub.peak}"
@@ -857,8 +756,6 @@ async def test_one_file_raising_does_not_abort_the_fan_out(monkeypatch):
 
             from modules.quiz.generation import QuizGenerationService
 
-            # `bad` 是一个不存在的 file_id：`ensure_file_points` 返回 None，不是抛异常；
-            # 这条用例验的是「拿不到就跳过」，所以断言好文件照常被复制
             await QuizGenerationService(session_factory=db).prepare_quiz_sources(
                 set_id=created["id"],
                 notebook_id=notebook_id,

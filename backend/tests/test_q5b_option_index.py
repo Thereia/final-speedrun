@@ -1,19 +1,3 @@
-"""Q5b §4：选择题比选项下标（`option_index`）。
-
-前端点的是第几项，后端就按第几项判——不再让「选中的那串文字」与 `correct_answer`
-比。四步顺序写死在服务层（施工单 §4.1）：
-
-```
-① 题型不是选择题，却传了 option_index → 400
-② options 不是非空 list，却传了 option_index → 400
-③ 0 <= index < len(options) 不成立 → 400
-④ 用户答案 = options[index]（存库与回响应都用这个值），并记 quiz_option_index_used
-⑤ option_index 缺省 → 回退成「用 user_answer 文本比」（老客户端照旧）
-```
-
-②③ 之所以要单列：`options` 为 NULL 时直接取长度是 `TypeError` → 500。
-每一步都是 400，不是 500——测试冲的就是这条。
-"""
 
 from __future__ import annotations
 
@@ -44,13 +28,9 @@ pytestmark = [
 ]
 
 _OPTIONS = ["A. 10%", "B. 20%", "C. 30%"]
-# 正确项 = options[1]；它的裸值同时是 `correct_answer`（出题 prompt 教的就是这样）
 _ANSWER = "20%"
 
 
-# --------------------------------------------------------------------------
-# 造数
-# --------------------------------------------------------------------------
 
 
 async def _seed(db) -> dict:
@@ -103,7 +83,6 @@ async def _add_quiz(
 
 
 class _StubJudge:
-    """判卷模型替身：选择题一次都不该调到它。"""
 
     def __init__(self) -> None:
         self.calls = 0
@@ -116,7 +95,6 @@ class _StubJudge:
 
 
 class _RecordingLogger:
-    """记录 structlog 事件名（本仓库的 structlog 不走 stdlib logging，caplog 收不到）。"""
 
     def __init__(self) -> None:
         self.events: list[tuple[str, dict]] = []
@@ -173,9 +151,6 @@ async def _rows(db, user: str) -> list[dict]:
     )
 
 
-# --------------------------------------------------------------------------
-# #13 / #17 传下标判对：取 options[index] 比，存库与响应都是那个值
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -224,9 +199,6 @@ async def test_response_matches_the_stored_answer(db, monkeypatch, tmp_path):
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# #14 / #15 / #16 三个 400（不是 500）
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -288,9 +260,6 @@ async def test_option_index_with_null_options_is_400(db, monkeypatch, tmp_path):
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# #18 覆盖要留痕
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -318,9 +287,6 @@ async def test_option_index_override_is_logged(db, monkeypatch, tmp_path):
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# #19 缺省回退：只传文字，与改造前一致
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -342,7 +308,6 @@ async def test_without_option_index_the_text_is_still_compared(db, monkeypatch, 
         assert right.json()["is_correct"] is True
         assert prefixed.json()["is_correct"] is True, prefixed.text
         assert wrong.json()["is_correct"] is False
-        # 回退分支不动 user_answer：用户写的什么就存什么
         rows = await _rows(db, seed["user"])
         assert [row["user_answer"] for row in rows] == [_OPTIONS[1], "B. 20%", _OPTIONS[0]]
     finally:

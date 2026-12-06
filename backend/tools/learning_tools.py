@@ -7,14 +7,6 @@ from config import get_chat_client
 
 
 class _LazyClient:
-    """模块级占位：真正取客户端推迟到调用时。
-
-    不能写成 `_llm = get_chat_client()`：那是**导入时**绑定，界面上改了模型配置、
-    `get_chat_client` 的 lru_cache 被清掉重建之后，这里还捏着旧的那一个。
-
-    保留模块级名字 `_llm` 是为了既有测试可以直接把它替换成假客户端——它们 patch
-    的就是这个名字。`__getattr__` 委托过去，两边都成立。
-    """
 
     def __getattr__(self, name: str):
         return getattr(get_chat_client(), name)
@@ -23,25 +15,10 @@ class _LazyClient:
 _llm = _LazyClient()
 
 
-# 一次加工工具的模型调用预算（秒）。外层 `asyncio.wait_for` 是 60s
-# （agent/nodes.py 的 TOOL_TIMEOUT_S）；取 50 是为了让客户端先到点：
-# 相等会让 wait_for 先抛出 CancelledError→TimeoutError，客户端写好的「谁的调用、
-# 试了几次」就白写了，而且被取消的 to_thread 线程还在跑。
 TOOL_LLM_BUDGET_S = 50.0
 
-# 当前轮次所属的会话 id。
-#
-# 为什么用 ContextVar 而不是参数：这些函数是 LangChain @tool，入参 schema 会
-# 暴露给模型，塞一个 session_id 进去等于让模型自由填写，既污染 schema 又不可靠。
-#
-# 为什么这里安全：工具节点在 async 代码里 set，随后用 asyncio.to_thread 执行
-# 工具；to_thread 会复制当前 context，工具里照样读得到。若把 to_thread 换成别的
-# 线程池或手工起线程，必须显式 copy_context，否则这里会静默拿到 None。
 _session_id: ContextVar[str | None] = ContextVar("tool_session_id", default=None)
 
-# 本轮证据片段：图里的工具节点在执行加工工具前 set，工具 prompt 从这里取。
-# 与 session_id 同样用 ContextVar：工具的入参 schema 会暴露给模型，把证据塞进
-# 参数等于让模型自己决定「依据什么」，既不可靠也绕过检索范围。
 _evidence: ContextVar[str | None] = ContextVar("tool_evidence", default=None)
 
 
@@ -66,7 +43,6 @@ def tool_session(session_id: str | None):
 
 
 def _call_llm(prompt: str) -> str:
-    """工具的 LLM 调用：自动带会话头；有证据时把证据前置并要求只依据它。"""
     evidence = (_evidence.get() or "").strip() or "（本轮没有检索到任何片段）"
     prompt = (
         f"资料片段：\n{evidence}\n\n{prompt}\n\n"
@@ -132,8 +108,6 @@ def knowledge_explainer(concept: str, depth: str = "detailed", output_format: st
         "deep": "深入全面，500 字以内，给背景+原理+推导+边界情况",
     }.get(depth, "适中详细，300 字以内")
 
-    # 公式是可选项而不是必填项：默认模板曾写死「公式」，导致问「实验三怎么评分」
-    # 这类根本没有公式的问题也会被硬塞一个无关公式。要求模型自己判断。
     prompt = f"""请讲解以下知识点，严格按照格式输出。
 
 知识点：{concept}
@@ -194,7 +168,6 @@ def quiz_generator(concept: str, difficulty: str = "medium") -> str:
     return _call_llm(prompt)
 
 
-# 工具注册表（Agent 通过此列表选择工具）
 ALL_TOOLS = [
     analogy_generator,
     comparison_generator,
@@ -203,9 +176,8 @@ ALL_TOOLS = [
     quiz_generator,
 ]
 
-# 按路径分组（供 Agent 状态机按路径过滤）
 PATH_TOOLS = {
-    "A": [analogy_generator, comparison_generator, knowledge_explainer],  # 理解驱动
-    "B": [exam_point_analyzer, knowledge_explainer],                       # 应试驱动
-    "C": [knowledge_explainer, quiz_generator, analogy_generator],         # 日常学习
+    "A": [analogy_generator, comparison_generator, knowledge_explainer],
+    "B": [exam_point_analyzer, knowledge_explainer],
+    "C": [knowledge_explainer, quiz_generator, analogy_generator],
 }

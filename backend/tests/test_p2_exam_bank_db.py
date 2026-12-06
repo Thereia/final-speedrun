@@ -1,19 +1,3 @@
-"""P2 迁移 028：三张新表 + 证据表扩列 + 两处加列（`docs/archive/spec-p2-exam-bank.md` §3）。
-
-一条用例钉一条验收项：
-
-=====================  ==========================================================
-编号                    钉住什么
-=====================  ==========================================================
-#13                    CHECK 生效：两列都空报错、两列都有值报错
-#21                    迁移幂等：连跑两次无报错、第二次不重复建
-（§3.7）                `storage/models.py` 与迁移后的库形状一致（新库走 create_all
-                       时不能因为 `chunk_id NOT NULL` / 缺 CHECK 而假绿）
-（§3.1）                `sub_number` 用 0 不用 NULL：同号重跑撞唯一约束，不出双份题
-=====================  ==========================================================
-
-这一单没有搬数据（三张都是新表），所以这里只管**形状**与**幂等**。
-"""
 
 from __future__ import annotations
 
@@ -40,7 +24,6 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_migration():
-    """按文件路径加载迁移模块（`migrations/` 不是包，不能直接 import）。"""
     name = "migration_028_exam_bank"
     if name not in sys.modules:
         spec = importlib.util.spec_from_file_location(
@@ -52,8 +35,6 @@ def _load_migration():
     return sys.modules[name]
 
 
-# 迁移与 models.py 必须同形的几张表：多一列少一列、可空性不同，都会让「老库」与
-# 「create_all 的新库」走出两种行为，而测试只覆盖其中一种。
 TOUCHED_MODELS = (
     "ExamQuestion",
     "ExamPageExtraction",
@@ -65,7 +46,6 @@ TOUCHED_MODELS = (
 
 
 async def _seed_exam_with_question(db, user: str) -> dict:
-    """一本笔记本 + 一份 exam 文件 + 一道题 + 一个笔记本级知识点。"""
     from modules.notebook.service import NotebookService
 
     notebook_id = (
@@ -172,9 +152,6 @@ async def test_migration_028_is_idempotent(monkeypatch):
             await migration.apply(session_factory=db)
             second = await migration.apply(session_factory=db)
 
-            # 028 会把 `quizzes.exam_question_id` / `source_question_label` **加回来**，
-            # 而 029（S5）删的正是这两列。这条用例跑完把库还原成迁移后的形状，否则
-            # 后面的用例看到的是「028 与 029 之间」的中间态（S5 的验收 #4 就栽在这上面）。
             async with db() as session:
                 await session.execute(
                     text(
@@ -211,8 +188,6 @@ async def test_migration_028_is_idempotent(monkeypatch):
                         AND column_name = 'exam_question_id')
                 """,
             )
-            # `quizzes.exam_question_id` / `source_question_label` 是 028 加的、
-            # 029（S5）删掉的：这里只钉还活着的那三项。
             assert {(row["table_name"], row["column_name"]) for row in columns} == {
                 ("files", "exam_layout"),
                 ("knowledge_point_evidence", "exam_question_id"),
@@ -250,16 +225,13 @@ async def test_one_target_check_rejects_null_and_double():
                 await session.commit()
 
         try:
-            # 两列都空：这个点从哪来解释不了
             with pytest.raises(IntegrityError, match="one_target"):
                 await _insert(None, None, seeded["point_id"])
 
-            # 两列都有值：两个来源被合成一行，删一个目标会连带删另一个的证据
             chunk_id = await _seed_chunk(db, seeded["file_id"])
             with pytest.raises(IntegrityError, match="one_target"):
                 await _insert(chunk_id, seeded["question_id"], seeded["point_id"])
 
-            # 只有题目：合法（这正是 P2 新增的那条路）
             await _insert(None, seeded["question_id"], seeded["point_id"])
             stored = await fetch_all(
                 db,

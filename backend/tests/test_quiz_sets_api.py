@@ -1,18 +1,3 @@
-"""试题集接口：7 个端点的契约测试（真实 PostgreSQL，HTTP 走进程内 ASGI）。
-
-形状按前端 parallel 分支确认过的契约钉住，改一处就会让卡片渲染出错：
-
-- `GET  /api/quiz-sets?notebook_id=` → `{quiz_sets: [...]}`
-- `POST /api/quiz-sets` → 201 + 实体（status=pending）
-- `GET  /api/quiz-sets/{id}` → 实体 + quizzes + stats{total, attempted, correct, accuracy}
-- `PATCH /api/quiz-sets/{id}` → 实体
-- `POST /api/quiz-sets/{id}/fill-failures` → 实体（partial / failed / interrupted 可用）
-- `POST /api/quiz-sets/{id}/duplicate` → 201 + **新建的套卡实体**
-- `DELETE /api/quiz-sets/{id}` → 204
-
-生成一律 stub：`workers.quiz_generation_worker.process_quiz_set` 换成空实现，
-所以本文件一条 LLM 请求都不发。
-"""
 
 from __future__ import annotations
 
@@ -54,11 +39,6 @@ def no_worker(monkeypatch):
 
 
 async def _create_notebook(client, headers, title="试题集接口", material=True) -> str:
-    """建笔记本并（默认）传一份课件。
-
-    课件是「按资料出题」的前置条件：没有可出题的课件时创建套卡会 400（§2.2），
-    所以除「没有资料」那条用例外，这里一律先传一份真的 docx（embedding 已 stub）。
-    """
     resp = await client.post("/api/notebooks", json={"title": title}, headers=headers)
     assert resp.status_code == 200, resp.text
     notebook_id = resp.json()["notebook_id"]
@@ -89,9 +69,6 @@ async def _create_set(client, headers, notebook_id: str, **overrides) -> dict:
     return await client.post("/api/quiz-sets", json=body, headers=headers)
 
 
-# --------------------------------------------------------------------------
-# 创建 + 列表 + 详情
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -122,7 +99,6 @@ async def test_create_returns_pending_entity_and_list_uses_notebook(
                 assert body["started_at"] is None
                 assert body["completed_at"] is None
 
-                # 真落库：status=pending、source/counts 都对，难度是 NULL
                 assert await fetch_scalar(
                     db,
                     """
@@ -204,12 +180,10 @@ async def test_detail_returns_quizzes_and_stats(no_worker, monkeypatch, tmp_path
                 notebook_id = await _create_notebook(client, headers)
                 created = (await _create_set(client, headers, notebook_id)).json()
 
-                # 造两道题（生成由 worker 用例覆盖，这里只验读取形状）
                 from sqlalchemy import text
 
                 async with db() as session:
                     for index, question in enumerate(("第一道题", "第二道题")):
-                        # options 是 JSONB：裸 SQL 里用字面量 + ::jsonb，不要塞 Python 列表
                         options_sql = "'[\"A\", \"B\"]'::jsonb" if index == 0 else "NULL"
                         await session.execute(
                             text(
@@ -237,20 +211,16 @@ async def test_detail_returns_quizzes_and_stats(no_worker, monkeypatch, tmp_path
                 assert detail.status_code == 200, detail.text
                 body = detail.json()
                 assert body["id"] == created["id"]
-                # 同一事务里插入的两行 created_at 相同，库里的先后由 id 兜底；
-                # 题目之间的相对顺序不属于契约，这里按集合断言
                 assert {quiz["question"] for quiz in body["quizzes"]} == {
                     "第一道题",
                     "第二道题",
                 }
-                # 作答前不给答案
                 assert all("correct_answer" not in quiz for quiz in body["quizzes"])
                 assert set(body["stats"]) == {
                     "total",
                     "attempted",
                     "correct",
                     "accuracy",
-                    # Q5c：「还在判」与「没判出来」是两个数，界面分别显示
                     "judging",
                     "unjudged",
                 }
@@ -259,17 +229,14 @@ async def test_detail_returns_quizzes_and_stats(no_worker, monkeypatch, tmp_path
                     "attempted": 0,
                     "correct": 0,
                     "accuracy": 0.0,
-                    # 一道没答，也就没有「判卷中 / 未判」的题（Q4 / Q5c）
                     "judging": 0,
                     "unjudged": 0,
                 }
-                # 没有按资料出题的卡没有知识点：返回空数组而不是缺字段
                 assert body["knowledge_points"] == []
                 assert all(
                     quiz["knowledge_point_id"] is None for quiz in body["quizzes"]
                 )
 
-                # 别人的套卡：404（不区分「存在但无权」）
                 denied = await client.get(
                     f"/api/quiz-sets/{created['id']}",
                     headers=headers_for(unique_user("t_qsa_other")),
@@ -301,7 +268,6 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
 
                 answered_quiz = uuid.uuid4()
                 untouched_quiz = uuid.uuid4()
-                # 时间写死成本机常量：既保证 attempt 2 晚于 attempt 1，也不让服务器钟参与排序
                 first_at = datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc)
 
                 async with db() as session:
@@ -363,41 +329,34 @@ async def test_detail_returns_latest_attempt_per_quiz(no_worker, monkeypatch, tm
                 assert detail.status_code == 200, detail.text
                 by_id = {quiz["id"]: quiz for quiz in detail.json()["quizzes"]}
 
-                # 已作答：最新一次（attempt 2）的摘要，判卷三档一起带回来
                 latest = by_id[str(answered_quiz)]["latest_attempt"]
                 assert latest is not None
                 assert set(latest) == {
                     "user_answer",
                     "correct_answer",
                     "is_correct",
-                    # Q5b 补的三项：前端 api/quiz-sets.ts 早就在读它们
                     "judge_status",
                     "judge_verdict",
                     "judge_reason",
                     "attempt_number",
                     "created_at",
-                    # Q5c：滞留判据由后端算，前端只读（不自己算第二份）
                     "stale",
                 }
                 assert latest["user_answer"] == "对答案"
                 assert latest["is_correct"] is True
                 assert latest["judge_status"] == "done"
                 assert latest["judge_verdict"] == "correct"
-                # 判对的填空**不给**参考答案（Q5b §1.1）：库里存着，读侧按 verdict 摘掉
                 assert latest["correct_answer"] is None
                 assert latest["attempt_number"] == 2
                 assert latest["created_at"].startswith("2026-11-25T10:02")
 
-                # 没作答：null（前端据此渲染答题表单）
                 assert by_id[str(untouched_quiz)]["latest_attempt"] is None
 
-                # 与按套统计同一口径：只算了这一道
                 assert detail.json()["stats"] == {
                     "total": 2,
                     "attempted": 1,
                     "correct": 1,
                     "accuracy": 1.0,
-                    # 这一次作答判完了，没有判卷中 / 未判的题（Q4 / Q5c 的那两格）
                     "judging": 0,
                     "unjudged": 0,
                 }
@@ -434,8 +393,6 @@ async def test_detail_returns_slot_matching_quiz_type_rotation(
                     )
                 ).json()
 
-                # 造 4 道题：偶数位是选择题（有选项），奇数位是填空题（options 为 NULL），
-                # 与 worker 按 slot 轮转落库的形状一致
                 async with db() as session:
                     for slot in range(4):
                         options_sql = (
@@ -471,10 +428,8 @@ async def test_detail_returns_slot_matching_quiz_type_rotation(
                 assert detail.status_code == 200, detail.text
                 quizzes = detail.json()["quizzes"]
 
-                # slot 是本套的绝对位置：0 … n-1 一个不缺、一个不重
                 assert sorted(quiz["slot"] for quiz in quizzes) == [0, 1, 2, 3]
 
-                # 题型轮转：slot % len(quiz_types) 决定题型，卷面表现就是有没有选项
                 allowed = await fetch_scalar(
                     db,
                     "SELECT quiz_types FROM quiz_sets WHERE id = :id",
@@ -485,8 +440,6 @@ async def test_detail_returns_slot_matching_quiz_type_rotation(
                     quiz_type = allowed[quiz["slot"] % len(allowed)]
                     has_options = quiz["options"] is not None
                     assert has_options is (quiz_type == "single_choice"), quiz
-                    # 落库那一列（迁移 030）与轮转算出来的必须一致：界面按这一列选
-                    # 控件，两者漂移就是「选择题渲染成填空框」
                     assert quiz["quiz_type"] == quiz_type, quiz
         finally:
             await cleanup_user(db, user)
@@ -547,7 +500,6 @@ async def test_stats_is_projection_of_latest_attempts(no_worker, monkeypatch, tm
                             },
                         )
 
-                    # 第 1 题：错、错、对（只认第三次）；第 2 题：一次答对；第 3 题没答
                     attempts = (
                         (answered_thrice, 1, "错答案", False),
                         (answered_thrice, 2, "又错", False),
@@ -588,24 +540,20 @@ async def test_stats_is_projection_of_latest_attempts(no_worker, monkeypatch, tm
                 body = detail.json()
                 by_id = {quiz["id"]: quiz for quiz in body["quizzes"]}
 
-                # 四个数：3 道题，2 道答过且最后一次都对
                 stats = body["stats"]
                 assert stats == {
                     "total": 3,
                     "attempted": 2,
                     "correct": 2,
                     "accuracy": 1.0,
-                    # 四条作答都判完了；判卷中与未判两格都是 0，且都不进分母
                     "judging": 0,
                     "unjudged": 0,
                 }
 
-                # 同一响应里的题目：第 1 题认第三次，第 3 题没有作答
                 assert by_id[str(answered_thrice)]["latest_attempt"]["attempt_number"] == 3
                 assert by_id[str(answered_thrice)]["latest_attempt"]["is_correct"] is True
                 assert by_id[str(untouched)]["latest_attempt"] is None
 
-                # 对账：stats 必须是 latest_attempt 的投影，而不是另一套口径
                 latests = [quiz["latest_attempt"] for quiz in body["quizzes"]]
                 assert (
                     sum(1 for latest in latests if latest is not None)
@@ -623,9 +571,6 @@ async def test_stats_is_projection_of_latest_attempts(no_worker, monkeypatch, tm
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 改名 / 补全 / 重练 / 删除
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -678,14 +623,12 @@ async def test_fill_failures_accepts_retryable_states_only(
                 async def _new_set(**overrides) -> dict:
                     return (await _create_set(client, headers, notebook_id, **overrides)).json()
 
-                # pending：还没开始跑，没有「失败的题」可补
                 pending = await _new_set()
                 resp = await client.post(
                     f"/api/quiz-sets/{pending['id']}/fill-failures", headers=headers
                 )
                 assert resp.status_code == 400, resp.text
 
-                # 三种可补状态
                 for state, generated in (
                     ("partial", 1),
                     ("failed", 0),
@@ -698,7 +641,6 @@ async def test_fill_failures_accepts_retryable_states_only(
                         lease_seconds=60,
                         auto_retry_limit=1,
                     )
-                    # 终态按产物行数判（R3）：partial 要真有题，failed 才是一道没有
                     if generated:
                         await execute(
                             db,
@@ -722,7 +664,6 @@ async def test_fill_failures_accepts_retryable_states_only(
                     assert resp.status_code == 200, resp.text
                     assert resp.json()["id"] == created["id"]
 
-                # completed：题都出成了，没什么可补
                 done = await _new_set(requested_count=1)
                 done_claim = await sets.claim(
                     done["id"], owner="test:1:aaaaaaaa", lease_seconds=60,
@@ -794,7 +735,6 @@ async def test_duplicate_returns_new_entity_without_llm(
                 )
                 assert dup.status_code == 201, dup.text
                 body = dup.json()
-                # 响应体是**实体本身**，不是 {set: ...}
                 assert body["id"] != created["id"]
                 assert body["origin"] == "cloned"
                 assert body["status"] == "completed"
@@ -802,7 +742,6 @@ async def test_duplicate_returns_new_entity_without_llm(
                 assert body["requested_count"] == body["generated_count"] == 2
                 assert body["auto_retries_used"] == 0
 
-                # 新套里真有那两道题
                 assert await fetch_scalar(
                     db,
                     "SELECT COUNT(*) FROM quizzes WHERE set_id = :id",

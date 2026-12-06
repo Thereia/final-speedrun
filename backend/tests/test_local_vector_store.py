@@ -1,11 +1,3 @@
-"""本地向量检索（SQLite + Python 余弦）的契约。
-
-线上那条路径（pgvector 的 ``<=>``）由 integration 用例守着；这个文件只管新增的
-本地实现：同样的数据、同样的查询，它取回来的东西是否正确。
-
-不测分数的小数位：pgvector 用 float4、这里用 float32/numpy，末位本来就会差。
-测的是「谁排前面」「该过滤的有没有被过滤」。
-"""
 
 from __future__ import annotations
 
@@ -72,7 +64,6 @@ async def _make_factory():
 
 
 async def _seed(factory, *, enabled: bool = True) -> tuple[str, str, dict]:
-    """一本笔记本、一份课件、三块文本。返回 (notebook_id, file_id, 已知向量)。"""
     notebook_id = uuid.uuid4()
     file_id = uuid.uuid4()
     close = [1.0, 0.0, 0.0]
@@ -93,7 +84,6 @@ async def _seed(factory, *, enabled: bool = True) -> tuple[str, str, dict]:
                 size=10,
             )
         )
-        # 手工指定 id 时 SQLAlchemy 不知道插入顺序，逐段 flush 保证父行先落
         await session.flush()
         session.add(
             NotebookFile(
@@ -133,7 +123,6 @@ async def test_search_orders_by_similarity(sqlite_factory):
     assert rows[0]["score"] == pytest.approx(1.0, abs=1e-5)
     assert rows[1]["score"] == pytest.approx(0.8, abs=1e-5)
     assert rows[2]["score"] == pytest.approx(0.0, abs=1e-5)
-    # 返回形状必须与 PgVectorStore 一致，上层按这几个键取值
     assert set(rows[0]) == {
         "content",
         "page_number",

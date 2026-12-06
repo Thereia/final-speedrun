@@ -1,30 +1,3 @@
-"""RECALL EVAL 步骤 4：给向量检索加一层重排，测它到底能把 Recall@5 抬多少。
-
-用法（cwd 必须是 backend）：
-
-    .venv/Scripts/python.exe scripts/recall_eval/rerank_eval.py
-    .venv/Scripts/python.exe scripts/recall_eval/rerank_eval.py --depth 50 --top 5
-
-**测的是哪一层**：向量检索先捞 `--depth` 条候选，再交给智谱 `rerank-pro` 重排，
-取前 `--top` 条计算指标。不碰产品代码，纯实验。
-
-**为什么必须用 `rerank-pro` 而不是 `rerank`**：实测 `rerank` 对四条候选给出
-1.0000 / 1.0000 / 0.9996 / 0.9979——完全不区分；`rerank-pro` 对同样四条给出
-0.9868 / 0.9466 / 0.00022 / 0.00005。前者的排序等于没排。
-
-**`--backend llm` 是备用通道**：智谱 `rerank` / `rerank-pro` 都按资源包计费，
-资源包耗尽时返回 `429 1113 余额不足`（注意它是 429，不是 402/403）。同一时间
-chat 与 embedding 走的是账户余额、仍然可用，所以用 chat 模型当重排器顶上：
-把带编号的候选一次性给它，要它回 JSON 的前 5 个序号。测的仍是「重排有没有用」
-这件事，只是重排器换了，结果标注为 `llm-rerank`，不与 `rerank-pro` 混为一谈。
-
-**为什么给每条候选加 `[序号] ` 前缀**：`rerank-pro` 的响应里只回 `document`
-文本、**不回 index**（`rerank` 才回 index）。不加前缀就没法把结果映射回候选，
-而候选之间可能存在重复正文。前缀是本次实测的映射手段，会带来一点打分扰动，
-这一条写进报告。
-
-产物格式与 `evaluate.py` 一致，所以可以直接接 `compare.py` 做配对检验。
-"""
 
 from __future__ import annotations
 
@@ -64,12 +37,6 @@ RETRY_STATUS = {429, 500, 502, 503, 504}
 
 
 def rerank(client, query: str, documents: list[str], top: int, attempts: int = 4) -> list[int]:
-    """返回重排后的候选下标（按相关度降序），最多 top 个。
-
-    429 / 5xx 要退避重试，**不能兜底成「按向量顺序」**：那样跑出来的指标与纯向量
-    一模一样，而脚本不会报错，等于悄悄把实验变成了一次无效重跑（第一次就踩到了）。
-    重试仍失败就抛出去，由调用方把这个知识点整个排除并记数。
-    """
     payload_docs = [f"[{index}] {text}" for index, text in enumerate(documents)]
     last_error = ""
     for attempt in range(1, attempts + 1):
@@ -85,8 +52,6 @@ def rerank(client, query: str, documents: list[str], top: int, attempts: int = 4
             continue
         response.raise_for_status()
         results = response.json()["results"]
-        # 不信「服务端已排好序」：显式按分数降序排。被限流时实测会拿到一批同分
-        # 结果（顺序即入参顺序），那样算出来的指标与纯向量逐位相同，而脚本不报错。
         results = sorted(results, key=lambda item: -float(item.get("relevance_score") or 0.0))
         scores = [float(item.get("relevance_score") or 0.0) for item in results]
         if len(results) < 2 or max(scores) - min(scores) < 1e-9:
@@ -101,7 +66,6 @@ def rerank(client, query: str, documents: list[str], top: int, attempts: int = 4
     for item in results:
         match = MARKER.match(item.get("document") or "")
         if match is None:
-            # 兜底：按正文精确匹配（前缀被服务端改写时才会走到这里）
             text = item.get("document")
             if text in payload_docs:
                 ordered.append(payload_docs.index(text))
@@ -121,7 +85,6 @@ LLM_PROMPT = """你是检索结果重排器。用户的查询是一个知识点�
 
 
 def llm_rank(query: str, documents: list[str], top: int) -> list[int]:
-    """用 chat 模型重排。解析失败就抛，由调用方排除该点——不兜底成原顺序。"""
     client = get_chat_client()
     listing = "\n".join(f"[{i}] {text}" for i, text in enumerate(documents))
     raw = client.text(
@@ -160,7 +123,6 @@ async def main() -> int:
     args = parser.parse_args()
 
     if args.backend == "llm":
-        # .env 的 CHAT_* 指向的转发通道密钥已失效，探不通就回落智谱
         print(f"[chat] {_env.ensure_chat_backend('auto', args.chat_model)}")
 
     manifest = json.loads((_env.BACKEND / "data" / "eval_manifest.json").read_text("utf-8"))
@@ -247,7 +209,6 @@ async def main() -> int:
                 }
             )
             if index % 25 == 0:
-                # 中途落盘：向量是按钱买的，跑一半崩了不该连缓存一起丢
                 cache.save()
                 print(
                     f"[run] {index}/{len(ordered_points)}  {time.time() - started:.0f}s  "

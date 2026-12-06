@@ -1,26 +1,3 @@
-"""RECALL EVAL 步骤 1：把去重后的课件灌进独立评测库，并提炼知识点当检索标签。
-
-用法（cwd 必须是 backend）：
-
-    .venv/Scripts/python.exe scripts/recall_eval/ingest.py            # 全量
-    .venv/Scripts/python.exe scripts/recall_eval/ingest.py --reset    # 重建评测库
-    .venv/Scripts/python.exe scripts/recall_eval/ingest.py --skip-points
-
-设计取舍，三条：
-
-1. **去重按文件字节 sha256**，与产品自己的去重键 `(user_id, sha256, category)` 同口径。
-   实测本机 30 个 PDF 里有两组副本（一组 8 份、一组 4 份），按字节和按提取文本
-   去重都得到 20 份且分组完全一致。不去重的话同一段内容在多个 file_id 下各有一份，
-   检索命中的那个副本不一定是标签指定的那个 chunk_id —— 指标会被系统性压低，
-   而且压低多少取决于副本数，不可解释。
-
-2. **知识点由产品自己的提炼链路产出**（`FilePointsService.ensure_file_points`）。
-   它读的是这份文件的全部 chunk、不走向量检索，所以拿它的证据当检索 gold
-   **不构成循环论证**。代价是标签带产品的偏好（模型认为什么算「知识点」），
-   这一点写进结果的 caveat，不当成中立真值。
-
-3. **不改产品库**：库文件、页图目录、user_id 全部独立，跑完可以直接删 `data/eval.db`。
-"""
 
 from __future__ import annotations
 
@@ -48,7 +25,6 @@ MANIFEST = _env.BACKEND / "data" / "eval_manifest.json"
 
 
 def discover(corpus_dir: Path) -> list[tuple[str, Path]]:
-    """按字节 sha256 去重，返回 [(sha256, path)]，每个内容只留排序后第一个文件。"""
     groups: dict[str, list[Path]] = {}
     for path in sorted(corpus_dir.glob("*.pdf")):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -63,8 +39,6 @@ def discover(corpus_dir: Path) -> list[tuple[str, Path]]:
 
 
 async def get_or_create_notebook() -> uuid.UUID:
-    """返回 UUID 对象而不是 str：UuidCol 的绑定处理器要的是 UUID（它取 `.hex`），
-    传字符串会在 flush 时炸 `'str' object has no attribute 'hex'`。"""
     async with get_session() as session:
         row = (
             await session.execute(

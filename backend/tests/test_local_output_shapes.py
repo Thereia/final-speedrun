@@ -1,8 +1,3 @@
-"""本地模式下两种「形状」的出口：时间与 id。
-
-SQLite 没有时间类型和 uuid 类型，``text()`` 查询回来都是文本；PG 回来是 datetime
-与 UUID。这两个函数是出口，测它们等价于测「两种库给前端的东西一样」。
-"""
 
 from __future__ import annotations
 
@@ -17,7 +12,6 @@ def test_to_iso_keeps_datetime_behavior():
     aware = datetime(2026, 12, 1, 10, 30, 0, 123456, tzinfo=timezone.utc)
     naive = datetime(2026, 12, 1, 10, 30, 0, 123456)
     assert to_iso(aware) == "2026-12-01T10:30:00.123456+00:00"
-    # naive 当 UTC：项目里存的就是 naive UTC，出口补时区标记
     assert to_iso(naive) == "2026-12-01T10:30:00.123456+00:00"
 
 

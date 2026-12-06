@@ -1,13 +1,3 @@
-"""Q4 判卷的纯函数那一半：prompt、三档落库、坏返回怎么处理。
-
-真库与提交链路在 `test_q4_short_answer_db.py`。这里不碰库、不联网：
-
-- 判卷 prompt 必须把题目、要点式参考答案、学生答案都写进去，并把「空话判错」
-  写成规则（验收 #9 钉的就是这条）。
-- 三档怎么落到 `is_correct`（验收 #6–#8 的判定口径）：`correct` → true，
-  `partial` / `incorrect` → false，`partial` 的理由里要写「命中 X/Y 条要点，缺：…」。
-- 坏 JSON 重试一次、上游异常不重试、verdict 不在三档里也算坏返回（验收 #10/#11）。
-"""
 
 from __future__ import annotations
 
@@ -30,7 +20,6 @@ def test_judge_prompt_carries_question_reference_and_answer():
     assert "LL(1) 为什么要求消除左递归？" in prompt
     assert _REFERENCE in prompt
     assert "因为 FIRST 集会有交集" in prompt
-    # 空话判错是 prompt 里明写的规则（验收 #9 钉的行为）
     assert "对的" in prompt and "incorrect" in prompt
 
 
@@ -44,7 +33,6 @@ def test_correct_verdict_is_true():
 
 
 def test_partial_verdict_stays_wrong_and_names_the_missing_points():
-    """`partial` → `is_correct=False`，但理由里要写「命中 X/Y 条要点，缺：…」。"""
     verdict = JudgeVerdict(
         verdict="partial",
         covered=["公共左因子"],
@@ -56,7 +44,6 @@ def test_partial_verdict_stays_wrong_and_names_the_missing_points():
     assert "部分正确" in reason
     assert "1/3" in reason
     assert "FIRST 集有交集" in reason
-    # 模型自己的那句话仍然要给学生看
     assert "只答对一半" in reason
 
 
@@ -70,7 +57,6 @@ def test_incorrect_verdict_is_false():
 
 
 class _StubChat:
-    """判卷用的模型替身：按脚本逐次返回正文，并记录被调了几次。"""
 
     def __init__(self, replies: list) -> None:
         self.replies = list(replies)
@@ -94,7 +80,7 @@ async def test_bad_json_is_retried_once(monkeypatch):
 
     stub = _StubChat(
         [
-            "我觉得答得还行。",  # 不是 JSON
+            "我觉得答得还行。",
             json.dumps(
                 {"verdict": "correct", "covered": ["要点一"], "missing": [], "reason": "OK"},
                 ensure_ascii=False,
@@ -147,7 +133,6 @@ async def test_upstream_error_is_a_failure(monkeypatch):
             user_answer="答案",
             quiz_type="short_answer",
         )
-    # 上游自己的重试在 llm.policy 里；这里没有「再调一次」的理由
     assert stub.calls == 1
 
 

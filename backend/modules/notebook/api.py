@@ -1,9 +1,3 @@
-"""笔记本路由：只做 HTTP 适配。
-
-笔记本同时是「对话主体」：标题、置顶、归档都在 PATCH 里，消息历史与对话在
-api/chat.py（同一 /notebooks 前缀）。归属校验、计数、删除时的引用计数清理都在
-services/notebook_service.py；与文件相关的两个端点（上传 / 移除）在 api/files.py。
-"""
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, model_validator
@@ -20,7 +14,6 @@ class NotebookCreateRequest(BaseModel):
 
 
 class NotebookUpdateRequest(BaseModel):
-    """PATCH 请求体：三个字段至少给一个，否则 422（空 PATCH 是客户端 bug）。"""
 
     title: str | None = None
     is_pinned: bool | None = None
@@ -37,20 +30,13 @@ class NotebookFileItem(BaseModel):
     file_id: str
     title: str
     doc_type: str
-    # 课件 / 试卷：前端靠它把列表分成两组；漏了字段 pydantic 会静默丢掉
     category: str = "material"
     chunk_count: int
     added_at: str | None = None
-    # 是否参与本笔记本的检索。停用不等于删除（见 services/file_service.set_enabled）
     is_enabled: bool = True
-    # 试卷怎么导入的（P2 §7）：NULL = 还没切（或切不动，等下一条出题时补切），
-    # `by_question` = 已按题导入，`by_page` = 按页导入。课件恒 NULL。
     exam_layout: str | None = None
-    # 切出/导入的单元数：按题导入时报题数，按页导入时报页数。两个都给，
-    # 前端按 layout 选一个显示，判定只写一份（lib/exam-import.ts）
     exam_question_count: int = 0
     exam_page_count: int = 0
-    # 这本笔记本里这卷的分类结果：未归类比例高时详情页给一行提示
     exam_classified_count: int = 0
     exam_unclassified_count: int = 0
 
@@ -60,13 +46,10 @@ class NotebookSummary(BaseModel):
     title: str
     created_at: str | None = None
     updated_at: str | None = None
-    # 最后一次对话时间：列表排序用它，没聊过时是 None（前端显示「还没有对话」）
     last_message_at: str | None = None
     file_count: int = 0
     message_count: int = 0
-    # 置顶笔记本排最前；前端据此渲染图钉状态
     is_pinned: bool = False
-    # 已归档笔记本仍在列表里（前端自己分组），排序口径不受归档影响
     is_archived: bool = False
 
 

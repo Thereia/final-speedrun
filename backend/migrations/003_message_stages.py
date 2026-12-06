@@ -1,18 +1,3 @@
-"""003_message_stages：给 messages 加 stages 列。
-
-「本轮流程」原先只在前端流式过程中累积（`onStage` 写进消息对象），历史会话
-从数据库重建消息时没有这一列，流程框就消失了——用户实测到「原本有思考过程，
-点一下左侧会话就没了」。
-
-列类型 JSONB：存阶段中文文案的数组，按到达顺序。只对 assistant 行有意义，
-user 行留 NULL。
-
-幂等性：先查 information_schema 再决定是否 ALTER，重复执行无副作用。
-
-用法：
-    cd backend
-    .venv\\Scripts\\python.exe migrations/003_message_stages.py
-"""
 
 from __future__ import annotations
 
@@ -35,7 +20,6 @@ COLUMN = "stages"
 
 
 async def up() -> bool:
-    """加列，返回是否真的新建（已存在返回 False）。"""
     async with get_session() as session:
         exists = (
             await session.execute(

@@ -1,28 +1,3 @@
-"""P1 验收：施工单 §6 的十三条（**行为断言**，不看内部函数）。
-
-| # | 用例 | 用例节点 |
-|---|---|---|
-| 1 | 两份课件含同一概念 | `test_acceptance_01_same_concept_in_two_files_is_one_point` |
-| 2 | 勾两份课件出题 | `test_acceptance_02_two_files_select_chunks_from_both` |
-| 3 | 同一文件在两本笔记本 | `test_acceptance_03_same_file_in_two_notebooks` |
-| 4 | 重跑提炼 | `test_acceptance_04_rerun_leaves_no_orphan_points` |
-| 5 | 共享点 GC | `test_acceptance_05_shared_point_survives_gc` |
-| 6 | S4 重提 | `test_file_points_service.py::test_new_chunks_after_no_text_layer_are_extracted_again` |
-| 7 | 0 块 | `test_file_points_service.py::test_zero_chunks_terminal_only_while_the_fingerprint_holds` |
-| 8 | 新行薄弱节 | `test_acceptance_08_new_rows_make_the_weak_section_first_choice` |
-| 9 | 老行详情 | `test_acceptance_09_old_rows_still_show_chapter_and_page` |
-| 10 | 新库 | `test_acceptance_10_fresh_schema_uploads_and_generates` |
-| 11 | 迁移后可用性 | `test_acceptance_11_migrated_sets_stay_usable` |
-| 12 | aliases 并发 | `test_acceptance_12_concurrent_merge_keeps_both_spellings` |
-| 13 | 不回归 | `test_quiz_q1_acceptance.py` 的 A6（见 `_REGRESSION_NODES`） |
-
-6 / 7 不在本文件重复写：它们的判据是「指纹与终态的关系」，那一层在
-`test_file_points_service.py` 里已经有一对一的最短用例，抄一份只会让两份慢慢对不上。
-13 也一样——A6（按节出题）是既有真链路用例，它**一行未改**，跑绿就是「行为不变」的证据。
-E1/E2（试卷按页出题）在 S5 随那条路径一起删掉了，见 `_REGRESSION_NODES` 上面的注释。
-
-模型全部在进程里替掉，一条网络请求都不发。
-"""
 
 from __future__ import annotations
 
@@ -66,27 +41,14 @@ from test_quiz_q1_acceptance import (
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 MIGRATION_026 = BACKEND_ROOT / "migrations" / "026_notebook_knowledge_points.py"
 
-# 施工单 §6-13 的真链路用例（按节出题 A6）。它**没有改过一行**，跑绿就说明「按节出题」
-# 的行为没变。写在这里是为了让这张表能对上施工单。
-#
-# 试卷那条路（E1「按页出题」/ E2「不同页」）在 S5 删掉了：出题只剩课件一条路，
-# 试卷切成题之后只当知识点的参考题。用例随路径一起删，不是失效。
 _REGRESSION_NODES = (
     "tests/test_quiz_q1_acceptance.py::test_section_plan_spreads_quizzes_across_sections",
 )
 
 
-# ==========================================================================
-# 模型替身：文件级提炼按片段回点，按套提炼与出题也照回
-# ==========================================================================
 
 
 class _P1Chat:
-    """按 stage 分派的替身；文件级那一支的答案可以由用例逐次排队。
-
-    `file_points_replies` 是「每次文件级提炼回什么」的队列（弹出的那一项直接当
-    `knowledge_points` 数组）。队列空了就退回「按片段编号造点」，够大多数用例用。
-    """
 
     def __init__(self, *, per_fragment: int = 1) -> None:
         self.calls: list[str] = []
@@ -135,13 +97,9 @@ def chat(monkeypatch):
     return stub
 
 
-# ==========================================================================
-# 造数与查询
-# ==========================================================================
 
 
 async def _attach_to(db, *, notebook_id: str, file_id: str, name: str = "副本") -> None:
-    """把已经存在的文件挂进另一本笔记本（内容寻址的第二次上传就是这样）。"""
     async with db() as session:
         await session.execute(
             text(
@@ -203,9 +161,6 @@ async def _ensure(service, file_id: str, notebook_id: str):
     )
 
 
-# ==========================================================================
-# 1. 两份课件含同一概念 → 1 条点、2 条证据、aliases 有记录
-# ==========================================================================
 
 
 @requires_db
@@ -248,7 +203,6 @@ async def test_acceptance_01_same_concept_in_two_files_is_one_point(db, chat):
             assert {row["file_id"] for row in evidence} == {left, right}
             assert len(evidence) == 2
 
-            # 逐字相同的写法：同一份文件重提一次，别名不许长出新的一条（假别名）
             chat.file_points_replies = [[{"fragment": 1, "point": "LL(1) 判定条件"}]]
             async with db() as session:
                 await session.execute(
@@ -266,9 +220,6 @@ async def test_acceptance_01_same_concept_in_two_files_is_one_point(db, chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 2. 勾两份课件出题 → 题目的证据跨两个文件
-# ==========================================================================
 
 
 @requires_db
@@ -321,9 +272,6 @@ async def test_acceptance_02_two_files_select_chunks_from_both(db, chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 3. 同一文件在两本笔记本
-# ==========================================================================
 
 
 @requires_db
@@ -368,9 +316,6 @@ async def test_acceptance_03_same_file_in_two_notebooks(db, chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 4. 重跑提炼：点集 / 证据集不变，无孤儿点
-# ==========================================================================
 
 
 @requires_db
@@ -432,9 +377,6 @@ async def test_acceptance_04_rerun_leaves_no_orphan_points(db, chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 5. 共享点 GC
-# ==========================================================================
 
 
 @requires_db
@@ -465,7 +407,6 @@ async def test_acceptance_05_shared_point_survives_gc(db, chat):
             assert (await _ensure(service, right, notebook_id))[0] == "ok"
             assert len(await _points_of(db, notebook_id)) == 1
 
-            # A 重提，这次不再讲死锁
             chat.file_points_replies = [[{"fragment": 1, "point": "自旋锁"}]]
             async with db() as session:
                 await session.execute(
@@ -485,7 +426,6 @@ async def test_acceptance_05_shared_point_survives_gc(db, chat):
             assert [row["file_id"] for row in deadlock] == [right], (
                 "A 侧的证据该没了，B 侧的该留着"
             )
-            # A 的贡献里不再有它
             contributions = await service.contributions(
                 notebook_id=notebook_id, file_id=left
             )
@@ -494,9 +434,6 @@ async def test_acceptance_05_shared_point_survives_gc(db, chat):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 8. 新行进得了 per-point 统计：答错的点是「薄弱点」，两套之后回来
-# ==========================================================================
 
 
 @requires_db
@@ -520,9 +457,6 @@ async def test_acceptance_08_new_rows_make_the_weak_section_first_choice(
     2. 行为：它**不是下一套立刻回来**（刚考过的点有 `decay(1)=0.5`，退到未考点之后，
        施工单 §1.4 ①），隔一套之后作为最高分回来。
     """
-    # 候选点要够多（>= 2 × 题数），否则「4 道题」必然有几道回到刚考过的点上——
-    # 那是 §4 的「M 接近 N」行为，不是这条用例要钉的东西。文件级提炼按批走，而
-    # `_P1Chat` 的点名只带片段号 → 第二批会和第一批撞名被去重，所以这里点名带批次。
     class _DistinctChat(_P1Chat):
         def __init__(self) -> None:
             super().__init__(per_fragment=2)
@@ -542,8 +476,6 @@ async def test_acceptance_08_new_rows_make_the_weak_section_first_choice(
 
     from modules.quiz import generation as quiz_module
 
-    # 同一个替身对象：每次调用都 new 一个的话，批次号每份文件都从 1 开始，
-    # 两份文件的点名会撞在一起（同名 = 同一个笔记本点）→ 又只剩 6 个候选
     stub = _DistinctChat()
     monkeypatch.setattr(quiz_module, "get_chat_client", lambda: stub)
 
@@ -551,8 +483,6 @@ async def test_acceptance_08_new_rows_make_the_weak_section_first_choice(
     async with make_db() as db:
         try:
             notebook_id = await _notebook(db, user, "P1 验收 8")
-            # 两份资料各 6 节：文件级提炼「每批最多 6 个点」，一份只有 6 个候选，
-            # 4 道题会把刚考过的点又拽回来（§4 的 M 接近 N），这条用例要的是 12 个
             file_ids = [
                 await _seed_file(
                     db, user_id=user, notebook_id=notebook_id,
@@ -579,8 +509,6 @@ async def test_acceptance_08_new_rows_make_the_weak_section_first_choice(
             wrong_points = {answered[0]["point_id"], answered[1]["point_id"]}
 
             async with db() as session:
-                # 同一道题错两次：`attempt_number` 是窗口内计数的键，也被
-                # `ROW_NUMBER()` 用来取「最近 K 次」，所以两次都要落行
                 for row in answered[:2]:
                     for attempt in (1, 2):
                         await session.execute(
@@ -611,8 +539,6 @@ async def test_acceptance_08_new_rows_make_the_weak_section_first_choice(
 
             service = QuizGenerationService(session_factory=db)
 
-            # ① 派生状态：先建第二套的行但不跑——`sets_ordered` 要排掉「正在出题的
-            #    这一套」，传进去的 set_id 就是它
             second = await _create_set(
                 db, notebook_id=notebook_id, user=user, file_ids=file_ids, count=4
             )
@@ -630,13 +556,11 @@ async def test_acceptance_08_new_rows_make_the_weak_section_first_choice(
                 assert candidate["sets_since_last_use"] == 1, candidate
             never = [row for row in candidates if row["used_count"] == 0]
             assert never, "12 节该提炼出十来个点，且大部分从没出过题"
-            # 刚考过的弱点仍然排在「从未考过」之后（decay(1) × weak(max) × exposure）
             for point_id in wrong_points:
                 assert point_selection.point_score(
                     by_point[point_id]
                 ) < point_selection.point_score(never[0])
 
-            # ② 下一套让开，再下一套回来
             await _run_worker(db, second["id"])
             used_second = {
                 row["point_id"]
@@ -692,14 +616,10 @@ async def test_acceptance_08_new_rows_make_the_weak_section_first_choice(
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 9 / 11. 老行与迁移后的可用性
-# ==========================================================================
 
 
 async def _seed_old_style_set(db, *, user, notebook_id, file_id, chapter="第3章 死锁",
                               page=42, section_idx=2) -> str:
-    """造一张 P1 之前的套卡：知识点行 `point_id IS NULL`，章节与页码都在老列上。"""
     set_id = uuid.uuid4()
     row_id = uuid.uuid4()
     async with db() as session:
@@ -853,9 +773,6 @@ async def test_acceptance_11_migrated_sets_stay_usable(monkeypatch, tmp_path, ch
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 10. 新库：create_all + 026 → 能上传一份课件并出题
-# ==========================================================================
 
 
 @asynccontextmanager
@@ -896,11 +813,6 @@ async def _scratch_schema(name: str):
 
 
 def _load_migration_026():
-    """按文件路径加载 `026_*.py`（模块名以数字开头，`import` 语句写不出来）。
-
-    必须先塞进 `sys.modules`：脚本里有 `@dataclass`，而 dataclass 解析注解时要拿
-    `sys.modules[cls.__module__]`，没注册就会 AttributeError。
-    """
     import sys
 
     module_name = "p1_migration_026"
@@ -933,7 +845,6 @@ async def test_acceptance_10_fresh_schema_uploads_and_generates(monkeypatch, tmp
     schema = f"p1_scratch_{uuid.uuid4().hex[:8]}"
     async with _scratch_schema(schema) as db:
         try:
-            # ① 建表（新库走 create_all 那条路，不走迁移）
             scratch = MetaData()
             for table in Base.metadata.tables.values():
                 table.to_metadata(scratch, schema=schema)
@@ -948,13 +859,11 @@ async def test_acceptance_10_fresh_schema_uploads_and_generates(monkeypatch, tmp
                 {"schema": schema},
             ) == 1
 
-            # ② 再跑 026：新库上它只做「什么都不用搬」的那一支，不许报错
             migration = _load_migration_026()
             monkeypatch.setattr(migration, "BACKUP_DIR", tmp_path / "backups")
             report = await migration.apply(session_factory=db)
             assert report.executed is True
 
-            # ③ 上传一份真 DOCX（解析、切块、embedding 全是替身/真实夹具）
             async with make_client(monkeypatch, db, tmp_path) as (client, *_):
                 notebook = (
                     await client.post(
@@ -980,7 +889,6 @@ async def test_acceptance_10_fresh_schema_uploads_and_generates(monkeypatch, tmp
             file_id = uploaded.json()["file_id"]
             assert uploaded.json()["chunk_count"] >= 1
 
-            # ④ 出题：文件级提炼 + 复制进套卡 + 排题
             created = await _create_set(
                 db, notebook_id=notebook_id, user=user, file_ids=[file_id], count=3
             )
@@ -1008,9 +916,6 @@ async def test_acceptance_10_fresh_schema_uploads_and_generates(monkeypatch, tmp
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 12. aliases 并发
-# ==========================================================================
 
 
 @requires_db
@@ -1035,8 +940,6 @@ async def test_acceptance_12_concurrent_merge_keeps_both_spellings(db, chat):
                 chunks=[{"content": "讲 ReAct", "section": 0, "heading": "第2章"}],
             )
 
-            # 替身按片段正文里的写法回点：两个文件各自回自己的名字，与调用次序无关
-            # （`gather` 的完成顺序不确定，按队列回话会让这条用例变成在测调度）
             def _by_content(messages, **kwargs):
                 prompt = messages[0]["content"]
                 stage = kwargs.get("stage")

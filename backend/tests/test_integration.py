@@ -1,21 +1,3 @@
-"""集成测试：路由接线、鉴权 envelope、偏好缓存职责、对话端点的归属口径。
-
-覆盖：
-- main.py 的接线（中间件顺序、五个 router、全局异常）
-- 401 / 403 / 404 / 500 的统一 envelope 与 trace_id
-- 对话端点挂在笔记本下：401 / 403（别人的笔记本）/ 404（不存在或跨笔记本的会话）
-
-文档 / 文件相关的用例已随旧链路一起迁到 tests/test_notebooks_api.py 与
-tests/test_file_dedup.py（它们用真实 PostgreSQL，DB 不可达时自动 skip）；
-对话的多轮上下文与持久化在 tests/test_chat_history_unit.py 与
- tests/test_chat_history_db.py。
-
-测试 seam：内存假 Redis + 假 service / manager / 仓储，不依赖真实 PostgreSQL。
-
-运行：
-    cd backend
-    .venv\\Scripts\\python.exe -m pytest tests/test_integration.py -v
-"""
 
 import os
 import sys
@@ -51,17 +33,9 @@ from chat_test_utils import (
     headers_for,
 )
 
-# --------------------------------------------------------------------------
-# 测试替身
-# --------------------------------------------------------------------------
 
 
 class _FakeGraph:
-    """对话图的替身。
-
-    生产代码统一用 astream(["custom", "values"]) 驱动（一次性 JSON 端点也走它，
-    见 services/chat_service.py），这样流式与 JSON 共用一条执行路径。
-    """
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
@@ -76,9 +50,6 @@ class _FakeGraph:
         }
 
 
-# --------------------------------------------------------------------------
-# fixtures
-# --------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -115,9 +86,6 @@ def _headers(username: str = "alice") -> dict[str, str]:
     return headers_for(username)
 
 
-# --------------------------------------------------------------------------
-# main.py 接线
-# --------------------------------------------------------------------------
 
 
 def test_routers_are_registered():
@@ -130,12 +98,10 @@ def test_routers_are_registered():
     assert "/api/notebooks/{notebook_id}/files" in paths
     assert "/api/notebooks/{notebook_id}/chat" in paths
     assert "/api/notebooks/{notebook_id}/chat/stream" in paths
-    # 旧 documents 链路已删除
     assert not [path for path in paths if path.startswith("/api/documents")]
 
 
 def test_middleware_execution_order():
-    """user_middleware 是“外层在前”：RequestID 最外，CORS 最内。"""
     names = [middleware.cls.__name__ for middleware in app.user_middleware]
     assert names == ["RequestIDMiddleware", "RateLimitMiddleware", "CORSMiddleware"]
 
@@ -183,9 +149,6 @@ def test_blacklisted_access_token_is_rejected(client, redis):
     assert resp.json()["message"] == "Token revoked"
 
 
-# --------------------------------------------------------------------------
-# 对话端点：鉴权与归属口径
-# --------------------------------------------------------------------------
 
 
 def test_chat_uses_jwt_identity_and_notebook(client, redis, chat_deps):
@@ -194,7 +157,7 @@ def test_chat_uses_jwt_identity_and_notebook(client, redis, chat_deps):
 
     resp = client.post(
         f"/api/notebooks/{notebook_id}/chat",
-        json={"message": "讲一下 FIRST 集", "user_id": "bob"},  # 伪造的身份字段会被忽略
+        json={"message": "讲一下 FIRST 集", "user_id": "bob"},
         headers=_headers("alice"),
     )
 
@@ -202,13 +165,11 @@ def test_chat_uses_jwt_identity_and_notebook(client, redis, chat_deps):
     state = graph.calls[0]["state"]
     assert state["user_id"] == "alice"
     assert state["notebook_id"] == notebook_id
-    # 会话层已合并：state 里只有一个 notebook_id，响应也只有 notebook_id
     assert "conversation_id" not in state
     assert resp.json()["notebook_id"] == notebook_id
 
 
 def test_chat_rejects_notebook_owned_by_another_user(client, redis, chat_deps):
-    """别人的笔记本：404（不是 403）。归属口径只剩「是不是我的」一条。"""
     _graph, _repository, notebooks, _scheduler = chat_deps
     notebook_id = notebooks.new("bob")
 
@@ -235,7 +196,6 @@ def test_chat_returns_404_for_missing_notebook(client, redis, chat_deps):
 
 
 def test_chat_reuses_own_notebook(client, redis, chat_deps):
-    """同一个笔记本的第二轮：历史从库里读，进入图的消息带着第一轮的问答。"""
     graph, repository, notebooks, _scheduler = chat_deps
     notebook_id = notebooks.new("alice")
 
@@ -254,7 +214,6 @@ def test_chat_reuses_own_notebook(client, redis, chat_deps):
     )
 
     assert second.status_code == 200
-    # 第二轮进入图的消息里带着第一轮的问答
     assert len(graph.calls[1]["state"]["messages"]) == 3
     assert [row["role"] for row in repository.rows(notebook_id)] == [
         "user",
@@ -265,7 +224,6 @@ def test_chat_reuses_own_notebook(client, redis, chat_deps):
 
 
 def test_chat_does_not_touch_session_owner_cache(client, redis, chat_deps):
-    """归属由 notebooks.user_id 保证（会话层已合并），不再有 Redis 会话缓存。"""
     _graph, _repository, notebooks, _scheduler = chat_deps
     notebook_id = notebooks.new("alice")
 
@@ -278,11 +236,9 @@ def test_chat_does_not_touch_session_owner_cache(client, redis, chat_deps):
     assert not [key for key in redis.values if key.startswith("session:")]
 
 
-# 只依赖内存替身 / 纯函数，不连 PostgreSQL、Redis 或外部 LLM
 pytestmark = pytest.mark.unit
 
 class _DetailNotebooks:
-    """详情接口的笔记本服务替身：只提供 get。"""
 
     async def get(self, notebook_id: str, user_id: str) -> dict:
         return {
@@ -300,7 +256,6 @@ class _DetailNotebooks:
 
 
 def test_notebook_detail_fires_preference_review_after_return(monkeypatch, client, redis, chat_deps):
-    """GET 详情返回后 fire-and-forget 叫一声复盘，响应不等它。"""
     import modules.notebook.api as notebooks_module
     from chat_test_utils import FakeReviewScheduler
 

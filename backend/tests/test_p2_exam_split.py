@@ -1,21 +1,3 @@
-"""P2 c2 验收：切题（多模态）+ 逐页落库 + 字段级合并 + 降级（`spec-p2-exam-bank.md` §4/§9）。
-
-一条用例钉一条验收项：
-
-======  ==========================================================================
-#1      切题落库：从 fixture PNG 切出题，题数 > 0、stem 不含大题标题、answer 非空
-#2      纯答案页：page_role='answers'、questions 空；整卷全空 → by_page
-#3      答案跨页同号：两半合一条，answer 含两半，page_from/page_to 取 min/max
-#4      续跑：第 2 页失败 → 重跑只补第 2 页，且最终题库里有第 1、3 页的题
-#5      一页最终坏 → 整卷 by_page（不是半成品进题库）
-#6      重切幂等 + 令牌清空：题集合不变、不撞 UNIQUE、exam_classifications 被清
-#7      视觉不可用：全部按页，上传与出题都不报错
-#18     后台任务异常落日志（done 回调里 task.exception()）
-#20     懒切限量：6 份未切卷只切 2 份，不超 300s
-======  ==========================================================================
-
-模型一律打桩（`ScriptedVision` 返回 canned 输出），像素是真的（真卷页 100dpi PNG）。
-"""
 
 from __future__ import annotations
 
@@ -50,7 +32,6 @@ from notebook_test_utils import (
 
 pytestmark = pytest.mark.integration
 
-# 一份真实的小 PDF（1 页），上传用例拿它走真解析链路
 BACKEND_FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
 
@@ -63,7 +44,6 @@ async def _notebook(db, user: str, title: str = "P2 切题") -> str:
 
 
 def _service(db, pages: int):
-    """一份切题服务：渲图换成 fixture PNG，模型换成脚本替身。"""
     from modules.exam.split import ExamSplitService
 
     return ExamSplitService(session_factory=db, renderer=StubRenderer(pages))
@@ -99,16 +79,12 @@ async def _pages(db, file_id: str):
 
 
 def _stored(page) -> list:
-    """库里的 `questions` 是 jsonb，裸 SQL 读回来是字符串（测试里要自己解）。"""
     value = page["questions"]
     if isinstance(value, list):
         return value
     return json.loads(value) if value else []
 
 
-# ==========================================================================
-# #1 切题落库
-# ==========================================================================
 
 
 @requires_db
@@ -146,15 +122,11 @@ async def test_page_one_is_cut_and_stored(monkeypatch):
             assert len(pages) == 1
             assert pages[0]["status"] == "ok"
             assert pages[0]["page_role"] == "mixed"
-            # 逐页结果必须落库：只有状态没有结果的话「续跑」是假的
             assert len(_stored(pages[0])) == 3
         finally:
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# #2 纯答案页
-# ==========================================================================
 
 
 @requires_db
@@ -183,9 +155,6 @@ async def test_answer_only_page_keeps_role_and_degrades_whole_file(monkeypatch):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# #3 答案跨页同号（字段级合并）
-# ==========================================================================
 
 
 @requires_db
@@ -251,9 +220,6 @@ async def test_cross_page_answer_keeps_both_halves(monkeypatch):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# #4 续跑（真落库）
-# ==========================================================================
 
 
 @requires_db
@@ -288,11 +254,9 @@ async def test_rerun_only_fills_the_failed_page(monkeypatch):
                 2: "failed",
                 3: "ok",
             }
-            # 已完成页的结果在库里（不是只在内存里）
             stored = {page["page_number"]: _stored(page) for page in pages}
             assert len(stored[1]) == 2 and len(stored[3]) == 2
 
-            # 第二次：只补第 2 页
             fixed = ScriptedVision(
                 {1: questions_only(1), 2: questions_only(2), 3: RuntimeError("不该再切")}
             )
@@ -313,9 +277,6 @@ async def test_rerun_only_fills_the_failed_page(monkeypatch):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# #5 一页最终坏 → 整卷降级
-# ==========================================================================
 
 
 @requires_db
@@ -355,9 +316,6 @@ async def test_one_dead_page_degrades_the_whole_file(monkeypatch):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# #6 重切幂等 + 令牌清空
-# ==========================================================================
 
 
 @requires_db
@@ -381,7 +339,6 @@ async def test_resplit_is_idempotent_and_clears_the_token(monkeypatch):
             await service.ensure_split(file_id=file_id)
             first = {(row["number"], row["sub_number"]): row["stem"] for row in await _questions(db, file_id)}
 
-            # 造一条令牌（真实来路是分类；这里直接写，只为断言「重切会清掉它」）
             async with db() as session:
                 await session.execute(
                     text(
@@ -401,7 +358,6 @@ async def test_resplit_is_idempotent_and_clears_the_token(monkeypatch):
                 )
                 await session.commit()
 
-            # 第二次切题前把逐页状态清成「还没切」，逼它真的重切一遍
             async with db() as session:
                 await session.execute(
                     text("DELETE FROM exam_page_extractions WHERE file_id = :id"),
@@ -429,9 +385,6 @@ async def test_resplit_is_idempotent_and_clears_the_token(monkeypatch):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# #7 视觉不可用
-# ==========================================================================
 
 
 @requires_db
@@ -470,16 +423,12 @@ async def test_no_vision_model_means_no_split_and_no_error(monkeypatch):
             assert await _pages(db, file_id) == []
             assert client.pages == [], "视觉不可用却调了模型"
 
-            # 上传那条路：连任务都不建（不排一个必然什么都不写的后台任务）
             assert exam_split_service.schedule_split(file_id) is None
         finally:
             exam_vision.reset_probe()
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# #18 后台任务异常落日志
-# ==========================================================================
 
 
 @requires_db
@@ -507,12 +456,10 @@ async def test_background_task_logs_its_exception(monkeypatch):
                     file_id, session_factory=db
                 )
                 assert task is not None
-                # 后台任务没人 await：异常只有回调里取一次才会被记下来
                 await task
 
             names = [entry["event"] for entry in logs]
             assert "exam_split_crashed" in names, names
-            # 异常在协程里落地一次（带栈），所以任务本身没有再抛出；强引用已被摘掉
             assert task.exception() is None
             assert task not in exam_split_service._BACKGROUND_TASKS
         finally:
@@ -544,9 +491,6 @@ async def test_done_callback_retrieves_an_escaped_exception(monkeypatch):
     assert task not in exam_split_service._BACKGROUND_TASKS
 
 
-# ==========================================================================
-# #20 懒切限量
-# ==========================================================================
 
 
 @requires_db
@@ -589,15 +533,11 @@ async def test_lazy_split_caps_at_two_files(monkeypatch):
             ]
             assert len(cut) == 2, f"懒切没有限量：切了 {len(cut)} 份"
             assert set(layouts) == set(cut)
-            # 4 份没切的保持 NULL，下一次出题继续
             assert len(file_ids) - len(cut) == 4
         finally:
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 上传后台切：什么时候排期，什么时候不排
-# ==========================================================================
 
 
 @requires_db
@@ -664,13 +604,9 @@ async def test_upload_schedules_split_only_for_new_exam_files(monkeypatch, tmp_p
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 合并/归一的纯函数面
-# ==========================================================================
 
 
 def test_merge_is_field_level_and_drops_orphan_answers():
-    """合并三件事：answer 拼接、page 区间取 min/max、孤儿答案丢弃（不造空壳题）。"""
     from modules.exam.split import merge_pages
 
     merged = merge_pages(
@@ -704,7 +640,6 @@ def test_merge_is_field_level_and_drops_orphan_answers():
 
 
 def test_normalize_carries_number_across_pages():
-    """规则 2 的服务端兜底：模型没给 number 时沿用上一页最后的 `(number, sub)`。"""
     from modules.exam.split import normalize_questions
 
     pieces = normalize_questions(
@@ -717,7 +652,6 @@ def test_normalize_carries_number_across_pages():
 
 
 def test_parse_payload_handles_none_and_fences():
-    """正文可能是 None（思考烧光预算），不能直接 `.strip()`；```json 围栏要能剥。"""
     from modules.exam.split import _parse_payload
 
     with pytest.raises(ValueError, match="空正文"):

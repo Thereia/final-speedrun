@@ -1,18 +1,3 @@
-"""对话上下文与消息持久化（ADR-001 方案 B）：真实 PostgreSQL 那批。
-
-每条用例都自己造数据、自己清扫（cleanup_user），靠 `user` 夹具的唯一用户名
-与别的用例隔离；数据库会话来自 conftest 的 `db` 夹具（function 作用域 +
-NullPool，避免连接池把连接绑在旧 event loop 上）。
-
-库不可达时整批 skip（@requires_db）；默认 `pytest` 不跑这批，显式要：
-
-    cd backend
-    .venv\\Scripts\\python.exe -m pytest -m integration tests/test_chat_history_db.py -v
-
-覆盖的验收：重启（新建图 / 仓储 / 笔记本服务、换连接池）后历史仍读得出来；
-检索只命中当前笔记本；`conversation_checkpoints` 不再被写入；迁移幂等；
-整轮入库的 1 微秒顺序；置顶排序与 COALESCE 局部更新；删会话不留 messages。
-"""
 
 import uuid
 from datetime import datetime
@@ -37,7 +22,6 @@ from notebook_test_utils import (
     unique_user,
 )
 
-# 真实库用例：默认被 `-m 'not integration'` 排掉
 pytestmark = pytest.mark.integration
 
 
@@ -75,7 +59,6 @@ async def test_history_survives_restart_with_new_instances(
     notebook = await notebooks.create(user_id=user, title="重启测试")
     notebook_id = notebook["notebook_id"]
 
-    # 让检索也走真实库（该笔记本没有文件，命中 0 条即可）
     nodes_ingestion = FileIngestionService(embedding_service=stub, session_factory=db)
     import agent.nodes as nodes_mod
 
@@ -94,9 +77,8 @@ async def test_history_survives_restart_with_new_instances(
             second = await chat_round(client, notebook_id, "第二问：继续")
             assert second["notebook_id"] == notebook_id
 
-        # ---- 模拟进程重启：新引擎/连接池、新建图、新建仓储与笔记本服务 ----
         async with make_db() as fresh_db:
-            install_agent_deps(monkeypatch, llm, ingestion)  # 假 LLM 重新装配
+            install_agent_deps(monkeypatch, llm, ingestion)
             import agent.nodes as nodes_mod2
 
             monkeypatch.setattr(
@@ -120,7 +102,6 @@ async def test_history_survives_restart_with_new_instances(
                 )
             assert third["notebook_id"] == notebook_id
 
-        # 第三轮的请求里必须带着前两轮的四个消息
         compose_request = llm.compose_requests()[-1]
         messages = compose_request["messages"]
         assert [m["role"] for m in messages] == [
@@ -165,9 +146,7 @@ async def test_write_turn_orders_messages_in_real_db(db, user):
         await write("第一问", "第一答")
         rows = await repo.load_messages(notebook_id)
         assert [row["role"] for row in rows] == ["user", "assistant"]
-        # 1 微秒差必须真的写进 timestamp，否则顺序由随机 UUID 决定
         assert rows[0]["created_at"] < rows[1]["created_at"]
-        # 工具列表随消息落库，用户行是 NULL
         assert rows[1]["selected_tools"] == [
             "knowledge_explainer",
             "quiz_generator",
@@ -209,7 +188,7 @@ async def test_notebook_pin_and_rename_in_real_db(db, user):
         updated = await notebooks.update(older["notebook_id"], user, is_pinned=True)
         assert updated["notebook_id"] == older["notebook_id"]
         assert updated["is_pinned"] is True
-        assert updated["title"] == "旧笔记本"  # 没传 title 就保持原值
+        assert updated["title"] == "旧笔记本"
         assert updated["message_count"] == 0
 
         rows = await notebooks.list_for_user(user)
@@ -219,7 +198,6 @@ async def test_notebook_pin_and_rename_in_real_db(db, user):
         ]
         assert rows[0]["is_pinned"] is True
 
-        # 只改标题，不动置顶状态
         renamed = await notebooks.update(older["notebook_id"], user, title="改名后")
         assert renamed["title"] == "改名后"
         assert renamed["is_pinned"] is True
@@ -307,7 +285,6 @@ async def test_migration_011_drops_domain_tables_and_keeps_accounts(monkeypatch,
 
     monkeypatch.setattr(migration, "get_session", db)
 
-    # 删除顺序：子表在前，父表在后（撞外键就会在这里红）
     assert migration.DOMAIN_TABLES == (
         "messages",
         "generation_runs",
@@ -319,7 +296,6 @@ async def test_migration_011_drops_domain_tables_and_keeps_accounts(monkeypatch,
     )
     assert migration.KEPT_TABLES == ("users", "user_preferences")
 
-    # 建表路径（create_all）把表建回来之后，011 必须能识别出「表都在」
     from storage.database import Base
 
     async with db() as session:
@@ -363,7 +339,6 @@ async def test_write_turn_replaces_trailing_assistant_in_real_db(db, user):
         assert [row["role"] for row in rows] == ["user", "assistant"]
         assert [row["content"] for row in rows] == ["第一问", "新回答"]
         assert rows[0]["created_at"] < rows[1]["created_at"]
-        # 笔记本没被新建，标题也没动
         async with db() as session:
             title = (
                 await session.execute(
@@ -436,8 +411,6 @@ async def test_retrieval_only_hits_current_notebook(monkeypatch, db, user):
         assert [row["content"] for row in rows_a] == ["A 独有的内容：时间片轮转"]
         assert [row["content"] for row in rows_b] == ["B 独有的内容：死锁避免"]
         assert [row["doc_title"] for row in rows_a] == ["A 的讲义"]
-        # 原文定位要的两个字段必须一路从 SQL 带出来：file_id 能取回原件，
-        # page_number 决定翻到第几页（PDF 解析器写的是 1-based 页码）
         assert [str(row["file_id"]) for row in rows_a] == [str(file_a)]
         assert [row["page_number"] for row in rows_a] == [1]
     finally:
@@ -500,13 +473,11 @@ async def test_retrieval_rejects_foreign_file_even_if_attached(db, user):
         service = FileIngestionService(
             embedding_service=StubEmbedding(), session_factory=db
         )
-        # 正常归属：A 自己能搜到
         assert await service.search(
             query="时间片",
             notebook_id=notebook_a["notebook_id"],
             user_id=user,
         )
-        # 数据被写坏：B 的笔记本里挂了 A 的文件，B 搜不到
         assert (
             await service.search(
                 query="时间片",
@@ -531,7 +502,7 @@ async def test_conversation_checkpoints_table_is_gone_or_empty(db):
             await session.execute(text("SELECT to_regclass('conversation_checkpoints')"))
         ).scalar()
         if exists is None:
-            return  # 表已被 002 删掉：最干净的状态
+            return
         count = (
             await session.execute(text("SELECT COUNT(*) FROM conversation_checkpoints"))
         ).scalar_one()
@@ -562,7 +533,6 @@ async def test_migrations_are_rerunnable_after_legacy_tables_are_dropped(db):
     migration_001 = load("migration_001", "001_notebooks.py")
     migration_002 = load("migration_002", "002_drop_legacy_tables.py")
 
-    # 先删（幂等：表可能已经不在了），再跑 001（应当因为旧表不存在而直接跳过）
     first_drop = await migration_002.drop_legacy_tables(session_factory=db)
     second_drop = await migration_002.drop_legacy_tables(session_factory=db)
     report = await migration_001.migrate(session_factory=db)
@@ -570,7 +540,6 @@ async def test_migrations_are_rerunnable_after_legacy_tables_are_dropped(db):
     assert second_drop.dropped == [], "第二次删表不该再删任何表"
     assert second_drop.already_absent, "第二次应识别出表已不存在"
     assert first_drop.dropped or first_drop.already_absent
-    # 旧表没了 → 001 无事可做，各项增量为 0
     assert report.documents_scanned == 0
     assert report.notebooks_created == 0
     assert report.files_created == 0

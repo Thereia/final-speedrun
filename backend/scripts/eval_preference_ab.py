@@ -1,16 +1,3 @@
-"""脚本 2：用 GLM-4 评估讲解层次遵从度
-
-目的：读 preference_ab_results.json 的 12 条结果，按 case_id 分组（6 对），
-     对每对调用 GLM-4 评估，计算改善百分比
-
-运行：python backend/scripts/eval_preference_ab.py
-
-需要：ZHIPU_API_KEY 在环境变量或 backend/.env 中
-
-输出：backend/scripts/results/preference_ab_scores.json
-  - 6 条评分结果
-  - 每条包含：case_id, score_a, score_b, reasoning, improvement_percent
-"""
 
 import json
 import os
@@ -19,7 +6,6 @@ import time
 from pathlib import Path
 from collections import defaultdict
 
-# 加载 .env
 from dotenv import load_dotenv
 env_file = Path(__file__).parent.parent / ".env"
 if env_file.exists():
@@ -27,19 +13,13 @@ if env_file.exists():
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-# 脚本与业务代码走同一个出口（config 的工厂造客户端，分类/退避/预算/形状校验都在
-# 客户端里）。「一次性脚本」在这个仓库里会变成永久文件，白名单里留一条裸 SDK 调用，
-# 封口方案就多一个挡不住的洞（docs/archive/spec-r15-unified-model-calls.md §3 c4）。
 from config import ZHIPU_OPENAI_BASE_URL, create_chat_client, get_settings  # noqa: E402
 
-# 评分用哪个模型、一次调用给多久
 SCORE_MODEL = "glm-4"
-# 只回一段不长的 JSON，120s 已经是很宽的余量
 SCORE_BUDGET_S = 120.0
 
 
 def _score_client():
-    """评分客户端：智谱官方端点 + glm-4（绕开对话通道，换端点等于换故障面）。"""
     return create_chat_client(
         base_url=ZHIPU_OPENAI_BASE_URL,
         api_key=get_settings().zhipu_api_key,
@@ -48,7 +28,6 @@ def _score_client():
 
 
 def load_results() -> list[dict]:
-    """加载演示数据结果。"""
     results_dir = Path(__file__).parent / "results"
     results_file = results_dir / "preference_ab_results.json"
     
@@ -64,7 +43,6 @@ def load_results() -> list[dict]:
 
 
 def group_by_case(results: list[dict]) -> dict[str, dict]:
-    """按 case_id 分组，返回 {case_id: {A: result, B: result}}。"""
     grouped = defaultdict(dict)
     for result in results:
         case_id = result["case_id"]
@@ -75,7 +53,6 @@ def group_by_case(results: list[dict]) -> dict[str, dict]:
 
 
 def evaluate_pair(client, case_id: str, answer_a: str, answer_b: str, question: str) -> dict:
-    """调用 GLM-4 评估一对答案。"""
     prompt = f"""你是讲解质量评估专家。请按以下标准评分：
 
 ## 评分标准
@@ -124,7 +101,6 @@ def evaluate_pair(client, case_id: str, answer_a: str, answer_b: str, question: 
 
 
 def main():
-    """主逻辑。"""
     api_key = os.getenv("ZHIPU_API_KEY")
     if not api_key:
         print("❌ 未设置 ZHIPU_API_KEY 环境变量")
@@ -133,13 +109,11 @@ def main():
     
     client = _score_client()
     
-    # 加载演示数据
     results = load_results()
     grouped = group_by_case(results)
     
     print(f"📊 加载 {len(grouped)} 个用例，共 {len(results)} 条结果\n")
     
-    # 评估每一对
     scores = []
     for case_id in sorted(grouped.keys()):
         pair = grouped[case_id]
@@ -181,7 +155,6 @@ def main():
         
         print(f"  ✓ A: {score_a}/10, B: {score_b}/10, 改善: +{improvement}%\n")
     
-    # 计算总体改善
     if scores:
         avg_a = sum(s["score_a"] for s in scores) / len(scores)
         avg_b = sum(s["score_b"] for s in scores) / len(scores)
@@ -196,7 +169,6 @@ def main():
     else:
         summary = {}
     
-    # 保存
     results_dir = Path(__file__).parent / "results"
     output_file = results_dir / "preference_ab_scores.json"
     

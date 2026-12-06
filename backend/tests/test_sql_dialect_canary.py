@@ -1,17 +1,3 @@
-"""双方言 canary：SQL 与模型在 SQLite 上必须真能跑。
-
-为什么要有这个文件
-------------------
-`storage/*_repository.py` 里的 SQL 是**一套文本**，靠 `storage/dialect.py` 拼出两种
-方言。PG 那边有 394 条 integration 用例；SQLite 这边如果一条都没有，那么「支持
-SQLite」只是一句声明。这个文件是那一边的最低限度证据：
-
-1. 模型能在 SQLite 上 `create_all`（列类型、默认值都可移植）；
-2. 空位补集、认领、续租、回收、插槽这几条并发语句在 SQLite 上语法可执行、语义可断言；
-3. 方言片段在真 schema 上绑定的参数（UUID 十六进制、时间）能命中行。
-
-它不替代 integration：SQLite 的并发语义是单写者，真 PG 上验证过的东西这里不重复。
-"""
 
 from __future__ import annotations
 
@@ -81,7 +67,6 @@ async def _seed_set(session, *, requested: int = 2, status: str = PENDING) -> Qu
 
 
 def test_models_create_all_on_sqlite(sqlite_session):
-    """23 张表在 SQLite 上建得起来（Uuid / JSON / 向量列都能落）。"""
     assert len(Base.metadata.tables) >= 20
 
 
@@ -135,7 +120,6 @@ async def test_claim_renew_reclaim_loop(sqlite_session):
     )
     assert [str(x) for x in renewed] == [str(quiz_set.id)]
 
-    # 把租约拨到过去，回收应当把它送回 pending
     await session.execute(
         update(QuizSet)
         .where(QuizSet.id == quiz_set.id)
@@ -144,8 +128,6 @@ async def test_claim_renew_reclaim_loop(sqlite_session):
     await session.commit()
     reclaimed = await repo.reclaim_expired(session, lease_seconds=60, limit=10)
     assert reclaimed, "租约为空的 running 必须被回收"
-    # Core 的 UPDATE 不会让 ORM 身份映射里的旧对象失效：先拿住 id（过期后再取 id
-    # 会触发同步 lazy load），再过期，最后显式查一次
     set_id = quiz_set.id
     session.expire_all()
     row = (
@@ -198,7 +180,6 @@ async def test_insert_slot_conflict_is_not_an_error(sqlite_session):
 
     state = await repo.insert_state(session, set_id=quiz_set.id, slot=0)
     assert state is not None
-    # SQLite 的布尔表达式回来是 0/1，服务层按真值用，这里也按真值断言
     assert bool(state["slot_taken"]) is True
     assert bool(state["lease_alive"]) is True
 
@@ -214,7 +195,6 @@ async def test_finish_satisfied_returns_the_finished_set(sqlite_session):
     session = sqlite_session
     quiz_set = await _seed_set(session, requested=1, status=RUNNING)
 
-    # 租约过期 + 题已够数
     await session.execute(
         update(QuizSet)
         .where(QuizSet.id == quiz_set.id)

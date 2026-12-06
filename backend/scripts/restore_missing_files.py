@@ -1,25 +1,3 @@
-"""把磁盘上缺失的原文件从「原始资料目录」按 sha256 拷回原位。
-
-什么时候用
-----------
-``files`` 行还在、``chunks``（抽取出来的正文与向量）也在，但 ``file_path`` 指向的
-二进制没了——问答复用正文照常、只有「看原文 / PDF 定位 / 下载」会 404。
-
-**为什么不能靠再上传一次**：上传是内容寻址的（按 sha256 命中就 `deduped=True`），
-命中时**不落盘**。所以重传同一份文件不会把二进制写回去，必须先把行删掉——那会连
-正文与向量一起删。这个脚本只补二进制，不动任何库行。
-
-用法
-----
-    # 先看缺哪些（不写盘）
-    python scripts/restore_missing_files.py --source "D:\\课程资料" --dry-run
-
-    # 实际拷回
-    python scripts/restore_missing_files.py --source "D:\\课程资料"
-
-``--source`` 可以给多个目录。按 sha256 精确匹配，文件名不重要；匹配不上会列出来，
-不会猜、不会按名字覆盖。
-"""
 
 from __future__ import annotations
 
@@ -44,7 +22,6 @@ def sha256_of(path: pathlib.Path) -> str:
 
 
 def index_sources(roots: list[pathlib.Path]) -> dict[str, pathlib.Path]:
-    """源目录里所有文件的 sha256 -> 路径。同名不同内容由哈希区分，不会串。"""
     index: dict[str, pathlib.Path] = {}
     for root in roots:
         for path in root.rglob("*"):

@@ -1,12 +1,3 @@
-"""缓存端口：让偏好缓存不绑死 Redis。
-
-生产默认仍然是 ``RedisCache``；``InMemoryCache`` 只给测试与本地单机用。
-两者都只实现偏好缓存实际需要的最小子集（get/set/delete），不做 JSON 编解码
-——序列化由调用方（preferences/store.py）负责。
-
-刻意不收 incr/expire/ping：auth 黑名单与限流是 fail-closed 语义，不能共用
-这个 fail-open 端口。
-"""
 
 from __future__ import annotations
 
@@ -15,7 +6,6 @@ from typing import Callable, Protocol
 
 
 class Cache(Protocol):
-    """偏好缓存用到的最小命令集。"""
 
     async def get(self, key: str) -> str | None:
         ...
@@ -28,12 +18,6 @@ class Cache(Protocol):
 
 
 class RedisCache:
-    """``Cache`` 的 Redis 实现。
-
-    每次操作才去取连接，不在构造时连库：``PreferenceStore`` 在模块导入期
-    就会实例化，而 Redis 初始化发生在应用 lifespan 里。未初始化/连不上时
-    照常抛异常，由 store 的 fail-open 逻辑兜住。
-    """
 
     async def _client(self):
         from storage.redis_client import get_redis
@@ -48,7 +32,6 @@ class RedisCache:
         if ttl is None:
             await client.set(key, value)
         else:
-            # 偏好缓存的既有语义就是 SETEX（TTL 必填）；保持一致
             await client.setex(key, ttl, value)
 
     async def delete(self, key: str) -> None:
@@ -56,10 +39,6 @@ class RedisCache:
 
 
 class InMemoryCache:
-    """进程内缓存：仅用于测试与本地单机，不跨进程、不持久化。
-
-    ``clock`` 可注入，TTL 断言不必真的 sleep。
-    """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic):
         self._clock = clock

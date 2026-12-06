@@ -1,34 +1,3 @@
-"""真卷切题 eval（一次性脚本，**不进 CI**）。
-
-CI 里切题一律打桩（`tests/exam_test_support`），因为真调用 30s+/页、非确定、要外网。
-质量验证只能跑一次、把数字贴进 `docs/`：这就是那个脚本。
-
-## 它做什么
-
-1. 从库里挑几份 `category='exam'` 的 PDF（按原文件名排序，取 `--limit` 份）
-2. 为一个**临时用户**建临时的 files 行指向同一批 PDF 的路径（**只读原件**）：
-   不碰真实笔记本的数据、不动它们的 `exam_layout` / 题库
-3. 逐份真跑 `ExamSplitService.ensure_split`（真视觉模型，参数就是 P2 落地的
-   100dpi / 8000 token / 120s 每页）
-4. 打印每页状态、题数、每题题干前 40 字，并把结果写成 markdown
-5. 收尾：删掉临时用户的全部数据
-
-## 用法
-
-```bash
-cd backend
-# 智谱官方端点（默认，配 .env 里的 ZHIPU_API_KEY）
-.venv/Scripts/python.exe scripts/eval_exam_split.py --limit 2 \
-    --model glm-4v-flash --out ../docs/archive/p2-exam-split-eval.md
-
-# 其它 OpenAI 兼容端点
-.venv/Scripts/python.exe scripts/eval_exam_split.py --limit 1 \
-    --model deepseek-flash --base-url https://tokenflux.example/v1 --api-key "$KEY"
-```
-
-`CHAT_VISION_MODEL` 只从命令行来：脚本自己不读 `.env` 里那个值，免得「跑了一遍
-eval」顺手把部署配置改掉。
-"""
 
 from __future__ import annotations
 
@@ -47,7 +16,6 @@ if str(BACKEND_ROOT) not in sys.path:
 
 ZHIPU_BASE_URL = "https://open.bigmodel.cn/api/paas/v4"
 
-# 每题题干打印多少字：够看出「读对了没有」，又不刷屏
 STEM_PREVIEW = 40
 
 
@@ -87,13 +55,6 @@ def _parse_args() -> argparse.Namespace:
 
 
 def _resolve_pdf(file_path: str, uploads: Path) -> Path | None:
-    """库里的 file_path → 盘上真实的 PDF。
-
-    两个现实：老行的 `file_path` 是**相对路径**（上传那个进程的 cwd 拼出来的），
-    而跑 eval 的进程 cwd 可能不是它。所以先试相对/绝对原样，再按文件名到
-    `--uploads` 里找。只认 `.pdf`：库里还混着测试造的行（指向 fixture PNG），
-    那不是试卷。
-    """
     candidates = [Path(file_path)]
     if not Path(file_path).is_absolute():
         candidates.append(BACKEND_ROOT / file_path)
@@ -105,7 +66,6 @@ def _resolve_pdf(file_path: str, uploads: Path) -> Path | None:
 
 
 async def _pick_exam_pdfs(limit: int, uploads: Path, only: str = "") -> list[dict]:
-    """库里现有 exam PDF（原文件名 + 磁盘路径），按文件名排序取前几份。"""
     from sqlalchemy import text
 
     from storage.database import get_session
@@ -142,7 +102,6 @@ async def _pick_exam_pdfs(limit: int, uploads: Path, only: str = "") -> list[dic
 
 
 async def _run(pdfs: list[dict], args: argparse.Namespace) -> list[dict]:
-    """为每份 PDF 造一条临时 files 行并真跑一次切题。"""
     from sqlalchemy import text
 
     from modules.exam.split import ExamSplitService
@@ -192,7 +151,7 @@ async def _run(pdfs: list[dict], args: argparse.Namespace) -> list[dict]:
             started = time.monotonic()
             layout = await splitter.ensure_split(
                 file_id=str(file_id),
-                deadline_at=time.monotonic() + 900,  # eval 不受出题那 300s 约束
+                deadline_at=time.monotonic() + 900,
             )
             elapsed = time.monotonic() - started
 
@@ -250,7 +209,6 @@ async def _run(pdfs: list[dict], args: argparse.Namespace) -> list[dict]:
                 f"{elapsed:.1f}s pages={len(pages)} questions={len(questions)}"
             )
     finally:
-        # 收尾：临时用户的数据全部删掉（files / notebooks 级联带走题目与逐页状态）
         async with get_session() as session:
             await session.execute(
                 text("DELETE FROM files WHERE user_id = :user_id"),
@@ -328,8 +286,6 @@ def _render_markdown(results: list[dict], args: argparse.Namespace) -> str:
 def main() -> None:
     args = _parse_args()
 
-    # 环境变量必须在**任何** `get_settings()` 之前设好：Settings 只实例化一次
-    # （lru_cache），设晚了这次运行用的还是 `.env` 里那套配置
     os.environ["CHAT_VISION_MODEL"] = args.model
     os.environ["CHAT_BASE_URL"] = args.base_url
     if args.api_key:
@@ -339,11 +295,6 @@ def main() -> None:
 
 
 async def _main(args: argparse.Namespace) -> None:
-    """整段跑在**同一个**事件循环里。
-
-    为什么要写成 async：`storage.database` 的引擎绑在创建它的 loop 上，两次
-    `asyncio.run` 会让第二次拿到「Event loop is closed」。
-    """
     pdfs = await _pick_exam_pdfs(args.limit, Path(args.uploads), args.only)
     results = await _run(pdfs, args)
 

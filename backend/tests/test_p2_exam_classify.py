@@ -1,20 +1,3 @@
-"""P2 c4 验收：闭集分类（`spec-p2-exam-bank.md` §5/§9）。
-
-一条用例钉一条验收项：
-
-======  ==========================================================================
-#12     未归类告警：3/12 未归类 → `exam_unclassified_high`
-#14     二次分类不重发：两个指纹都没变 → 第二次不产生新的分类调用
-#15     点集变化重标：新增点后指纹变化 → 重标；旧映射被清，同一题不挂两份点
-#16     题集变化重标：重切后 `questions_fingerprint` 变化 → 重标（不是「已标过」）
-#17     两本笔记本：同一卷在两本各标各的，A 不影响 B
-======  ==========================================================================
-
-原 #8（「分类后该卷的题能通过按点出题出到」）随试卷出题路径一起删掉了（S5）：出题
-只剩课件一条路，分类结果只用来喂知识点的参考题。分类服务本身一条没改。
-
-模型一律打桩（`ScriptedClassifier`），一条网络请求都不发。
-"""
 
 from __future__ import annotations
 
@@ -45,7 +28,6 @@ pytestmark = pytest.mark.integration
 
 
 class ScriptedClassifier:
-    """按 prompt 里的题号/点号自动给映射；可指定「哪些题不给点」与「前几次坏 JSON」。"""
 
     def __init__(
         self,
@@ -80,8 +62,6 @@ class ScriptedClassifier:
             return "{不是 JSON", "stop"
 
         point_ids = [int(found) for found in re.findall(r"^\[(\d+)\]", prompt, re.M)]
-        # 题干里也可能出现「第 N 题（第 M 问）」这种写法，所以按出现顺序去重：
-        # 分类的输入是「一题一行」，同一个 (number, sub) 只该出现一次
         pairs = list(
             dict.fromkeys(
                 (int(number), int(sub))
@@ -150,9 +130,6 @@ async def _token(db, notebook_id: str, file_id: str):
     return rows[0] if rows else None
 
 
-# ==========================================================================
-# #12 未归类告警
-# ==========================================================================
 
 
 @requires_db
@@ -189,9 +166,6 @@ async def test_unclassified_ratio_is_reported(classifier):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# #14 二次分类不重发
-# ==========================================================================
 
 
 @requires_db
@@ -230,9 +204,6 @@ async def test_second_run_makes_no_call(classifier):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# #15 点集变化重标
-# ==========================================================================
 
 
 @requires_db
@@ -261,7 +232,6 @@ async def test_new_point_triggers_reclassify_and_replaces_mapping(classifier):
             before = await _evidence(db, exam_file)
             assert len(before) == 2
 
-            # 新增一个点：点集变了
             await seed_material_point(
                 db,
                 user_id=user,
@@ -279,13 +249,11 @@ async def test_new_point_triggers_reclassify_and_replaces_mapping(classifier):
             assert client.calls == 2
             assert exam_file in second
             after = await _evidence(db, exam_file)
-            # 一道题一行（不挂两份点）：每题只被标到一个点上
             assert len(after) == 2, [dict(row) for row in after]
             assert {(row["number"], row["sub_number"]) for row in after} == {
                 (1, 1),
                 (1, 2),
             }
-            # 旧映射真的被删了：没有一行还指向第一次那个点
             old_points = {row["point_id"] for row in before}
             new_points = {row["point_id"] for row in after}
             assert old_points != new_points or len(after) == 2
@@ -293,9 +261,6 @@ async def test_new_point_triggers_reclassify_and_replaces_mapping(classifier):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# #16 题集变化重标
-# ==========================================================================
 
 
 @requires_db
@@ -325,7 +290,6 @@ async def test_resplit_triggers_reclassify(classifier):
             )
             first_token = await _token(db, notebook_id, exam_file)
 
-            # 模拟重切：删旧题再插（created_at 变），令牌行不动
             async with db() as session:
                 await session.execute(
                     text("DELETE FROM exam_questions WHERE file_id = :f"),
@@ -354,9 +318,6 @@ async def test_resplit_triggers_reclassify(classifier):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# #17 两本笔记本
-# ==========================================================================
 
 
 @requires_db
@@ -418,7 +379,6 @@ async def test_two_notebooks_are_independent(classifier):
             )
             assert client.calls == 2
             assert await _token(db, second, exam_file) is not None
-            # 两本各有自己的映射：总共 4 行（每题每本一行）
             total = await fetch_scalar(
                 db,
                 "SELECT count(*) FROM knowledge_point_evidence "
@@ -431,9 +391,6 @@ async def test_two_notebooks_are_independent(classifier):
             await cleanup_user(db, user)
 
 
-# ==========================================================================
-# 坏 JSON 与未知编号
-# ==========================================================================
 
 
 @requires_db
@@ -471,7 +428,6 @@ async def test_bad_json_retries_once_then_gives_up(classifier):
 
 
 def test_unknown_points_and_numbers_are_dropped():
-    """模型编出来的题号/点号必须挡掉：写进去就是一条指向空气的外键。"""
     from modules.exam.classify import _normalized_mapping
 
     payload = {
@@ -490,7 +446,6 @@ def test_unknown_points_and_numbers_are_dropped():
 
 
 def test_fingerprints_track_set_and_question_changes():
-    """两个指纹各自盯一件事：点**集合**（不是个数）与题集（count + max(created_at)）。"""
     from modules.exam.classify import points_fingerprint, questions_fingerprint
 
     assert points_fingerprint(["a", "b"]) == points_fingerprint(["b", "a"])

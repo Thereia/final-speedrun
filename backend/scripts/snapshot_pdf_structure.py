@@ -1,17 +1,3 @@
-"""重生成 PDF 结构树快照（`tests/fixtures/pdf-structure-snapshot.json`）。
-
-什么时候跑：只有在**有意**升级 PyMuPDF 之后。`TEXT_COLLECT_STRUCTURE` 没有官方成文
-说明，升级可能让标题集合变化；快照用例会先红（版本号不等），重生成之后必须人工 diff
-一次 `headings` / `sections`，确认变化是"想要的"而不是"悄悄错的"。
-
-用法（在 backend/ 下）：
-
-    python scripts/snapshot_pdf_structure.py            # 写回默认路径
-    python scripts/snapshot_pdf_structure.py --print    # 只打印，不落盘
-
-快照形状与 `tests/test_pdf_structure_snapshot.py::_snapshot_of` 必须一致（改了这边要
-同步那边，否则重生成出来的文件会被用例判成不一致而红——这是刻意的，宁可响一声）。
-"""
 
 from __future__ import annotations
 

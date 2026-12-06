@@ -1,18 +1,3 @@
-"""005_message_tools：给 messages 加 selected_tools 列。
-
-本轮选中的工具原先只出现在 SSE 的 done 帧里，历史会话回看时工具列表就丢了——
-`messages` 只存了 stages，没有 selected_tools。点开左侧历史会话，界面上的
-「本轮流程」能看到阶段，却看不到当时选了哪些工具。
-
-列类型 JSONB：存工具名数组（如 ["knowledge_explainer", "quiz_generator"]）。
-只对 assistant 行有意义，user 行留 NULL。
-
-幂等性：先查 information_schema 再决定是否 ALTER，重复执行无副作用。
-
-用法：
-    cd backend
-    .venv\\Scripts\\python.exe migrations/005_message_tools.py
-"""
 
 from __future__ import annotations
 
@@ -36,7 +21,6 @@ COLUMN = "selected_tools"
 
 
 async def up() -> bool:
-    """加列，返回是否真的新建（已存在返回 False）。"""
     async with get_session() as session:
         exists = (
             await session.execute(

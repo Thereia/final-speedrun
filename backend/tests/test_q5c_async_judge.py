@@ -1,24 +1,3 @@
-"""Q5c：判卷异步化 —— 施工单 `docs/archive/spec-q5c-async-judge.md` §6 的验收。
-
-本文件是那一节 24 条里**后端**的部分（#1–#17、#22），编号与施工单逐条对应。前端的
-#18–#21 在 `frontend/src/tests/quiz-set-judge-pending.test.ts`，#23 是三套测试全量，
-#24 是真浏览器用例（`frontend/e2e/quiz-history-verify.mjs`）。
-
-## 这一批用例共同的前提
-
-提交不再等判卷：`submit_answer` 落一行 `judge_status='pending'` 就返回，模型调用排进
-后台任务（`services/judge_scheduler.py`）。所以断言分两类盯：
-
-- **要断言「判完之后」**：`settle_judge()`（= `wait_judge_tasks()`，等到任务真结束，
-  **不轮询**，因此不 flaky）。注意不能用 `drain_judge_tasks()`——那个会先 cancel，
-  取消一个还没被调度的任务等于一次都没判。
-- **要断言「判卷在飞」**：桩挂在 `threading.Event` 上（`_StubJudge(_BLOCK)` 那套），
-  测试自己决定什么时候放行。
-
-时间一律由**数据库**算：这台机器上应用进程与 VM 里的 PG 差过 10 小时（实测），
-用例里凡涉及「滞留 / 刚提交」的造数都用 SQL 的 `now()` 与 `interval`，不用 Python 的
-`datetime.now()`——否则会造出「10 小时前提交的 pending」，那是另一条用例的场景。
-"""
 
 from __future__ import annotations
 
@@ -58,13 +37,9 @@ _OPTIONS = ["先来先服务", "短作业优先", "响应比高者优先"]
 _BLOCK = object()
 
 
-# --------------------------------------------------------------------------
-# 造数 / 替身
-# --------------------------------------------------------------------------
 
 
 async def _seed(db, *, count: int = 2) -> dict:
-    """一本笔记本 + 一张套卡（`create` 只落一行 pending，不调 LLM）。"""
     user = unique_user("t_q5c")
     notebook_id = (
         await NotebookService(session_factory=db).create(user_id=user, title="异步判卷")
@@ -128,11 +103,6 @@ async def _answer(
     attempt: int = 1,
     age_seconds: int = 0,
 ) -> uuid.UUID:
-    """直接写一条作答记录。
-
-    `age_seconds` 用 **DB 时钟**往回推（`now() - interval`）：滞留判据是在库里算的，
-    造数也必须用同一个时钟，否则两台机器的时钟差会把「刚提交」造成「10 小时前」。
-    """
     history_id = uuid.uuid4()
     async with db() as session:
         await session.execute(
@@ -204,7 +174,6 @@ def _verdict_json(
 
 
 class _StubJudge:
-    """判卷模型替身：回一段固定正文，或抛异常，或**挂住**到测试放行。"""
 
     def __init__(self, reply) -> None:
         self.reply = reply
@@ -222,7 +191,6 @@ class _StubJudge:
             reply = self.reply
         if reply is _BLOCK:
             self.entered.set()
-            # 上限 30s：用例挂了也不会把线程池永远占住
             self.release.wait(30)
             reply = _verdict_json("correct", ["短作业优先"], [], "答到了")
         if isinstance(reply, BaseException):
@@ -231,7 +199,6 @@ class _StubJudge:
 
 
 class _RecordingLogger:
-    """记录 structlog 事件名的替身（本仓库的 structlog 直接写 stdout，caplog 收不到）。"""
 
     def __init__(self) -> None:
         self.events: list[tuple[str, str, dict]] = []
@@ -303,9 +270,6 @@ async def _bounded_pool(pool_size: int):
         await engine.dispose()
 
 
-# ==========================================================================
-# §6.1 提交与后台（#1–#6）
-# ==========================================================================
 
 
 @pytest.mark.asyncio
@@ -330,7 +294,6 @@ async def test_1_submit_does_not_wait_for_the_judge(db, monkeypatch):
         assert result["judge_reason"] is None
         assert result["correct_answer"] is None
         assert result["quiz"]["explanation"] is None
-        # 后台任务真的排上了（否则「不等」只是把判卷弄丢了）
         assert await asyncio.to_thread(stub.entered.wait, 10), "后台任务没有走到判卷"
     finally:
         await _release_and_settle(stub)
@@ -349,7 +312,6 @@ async def test_2_judge_result_lands_in_db_after_settle(db, monkeypatch):
     _use(monkeypatch, stub)
     try:
         submitted = await _submit(db, seed, quiz_id)
-        # 提交那一刻还没判（否则这条只是在验同步判卷），结论是后台任务写的
         assert submitted["judge_status"] == "pending"
         assert submitted["judge_verdict"] is None
         await settle_judge()
@@ -448,7 +410,6 @@ async def test_5_holding_condition_does_not_overwrite_a_finished_row(db, monkeyp
         assert await asyncio.to_thread(stub.entered.wait, 10)
         history_id = await _latest_history_id(db, seed["user"], quiz_id)
 
-        # 别人（另一个请求 / 一次重判）先把这一行写成终态
         async with db() as session:
             await session.execute(
                 text(
@@ -517,9 +478,6 @@ async def test_6_detail_is_readable_while_judging(db, monkeypatch, tmp_path):
     await cleanup_user(db, seed["user"])
 
 
-# ==========================================================================
-# §6.2 详情与统计（#7–#11）
-# ==========================================================================
 
 
 @pytest.mark.asyncio
@@ -555,7 +513,6 @@ async def test_7_pending_row_is_visible_in_detail(db, monkeypatch, tmp_path):
         assert attempt["judge_status"] == "pending"
         assert attempt["is_correct"] is None
         assert attempt["judge_verdict"] is None
-        # 还没判：参考答案一个字都不给（与判对同一口径）
         assert attempt["correct_answer"] is None
         assert quiz["explanation"] is None
     finally:
@@ -587,7 +544,6 @@ async def test_8_failed_row_is_visible_and_stale(db, monkeypatch, tmp_path):
         quiz = next(item for item in detail.json()["quizzes"] if item["id"] == quiz_id)
         attempt = quiz["latest_attempt"]
         assert attempt["judge_status"] == "failed"
-        # failed 的行没有人在接着判它 → 滞留给 true（界面据此给「重判」）
         assert attempt["stale"] is True
         assert attempt["is_correct"] is None
         assert attempt["correct_answer"] is None
@@ -616,7 +572,6 @@ async def test_9_stats_do_not_wobble_while_judging(db):
         assert stats["attempted"] == 1
         assert stats["correct"] == 1
         assert stats["accuracy"] == 1.0
-        # 正在判的那题单独报，不进分母
         assert stats["judging"] == 1
         assert stats["unjudged"] == 0
     finally:
@@ -638,13 +593,11 @@ async def test_10_judging_and_unjudged_are_separate(db):
         assert detail["stats"]["judging"] == 1
         assert detail["stats"]["unjudged"] == 0
 
-        # 同一套里再放一题判卷失败
         await _answer(db, seed, broken, judge_status="failed")
         detail = await QuizSetService(session_factory=db).detail(seed["set_id"], seed["user"])
         assert detail["stats"]["judging"] == 1
         assert detail["stats"]["unjudged"] == 1
 
-        # 把「正在判」那题推到滞留（DB 时钟往回 120 秒）→ 它从 judging 挪到 unjudged
         async with db() as session:
             await session.execute(
                 text(
@@ -703,18 +656,13 @@ async def test_11_answered_means_has_a_conclusion(db):
                 {**attempt, "is_correct": True, "judge_status": "done", "judge_verdict": "correct"},
             )
 
-        # 提交过但没结论：解析不给（否则等于提前交代答案）
         assert pending_item["latest_attempt"] is not None
         assert pending_item["explanation"] is None
-        # 有结论：照旧给
         assert done_item["explanation"] == "SJF 的平均等待时间最小。"
     finally:
         await cleanup_user(db, seed["user"])
 
 
-# ==========================================================================
-# §6.3 互斥（#12–#15）
-# ==========================================================================
 
 
 @pytest.mark.asyncio
@@ -735,7 +683,6 @@ async def test_12_fresh_pending_regrade_is_409(db, monkeypatch, tmp_path):
             )
 
         assert resp.status_code == 409, resp.text
-        # 统一错误体：{"code", "message", "trace_id"}（middleware/error_handler.py）
         assert "正在判卷" in resp.json()["message"]
         assert stub.calls == 0
     finally:
@@ -798,10 +745,8 @@ async def test_14_concurrent_regrade_calls_the_model_once(db, monkeypatch, tmp_p
                 client.post(url, headers=headers),
                 client.post(url, headers=headers),
             )
-            # 第一个请求正在模型里挂着：这时第二个必须已经 409 回了
             assert await asyncio.to_thread(stub.entered.wait, 10)
             stub.release.set()
-            # 等第一个请求把结论写完（它自己会返回，不用轮询）
             await settle_judge()
 
         codes = sorted([first.status_code, second.status_code])
@@ -844,7 +789,6 @@ async def test_15_serial_double_submit_judges_both_rows(db, monkeypatch):
     finally:
         await cleanup_user(db, seed["user"])
 
-    # ---- 撞车那一下：把提交事务的 commit 换成抛 IntegrityError ---------------
     from sqlalchemy.exc import IntegrityError
 
     seed = await _seed(db)
@@ -883,9 +827,6 @@ async def test_15_serial_double_submit_judges_both_rows(db, monkeypatch):
         await cleanup_user(db, seed["user"])
 
 
-# ==========================================================================
-# §6.4 关停（#16–#17）
-# ==========================================================================
 
 
 @pytest.mark.asyncio
@@ -903,12 +844,10 @@ async def test_16_drain_leaves_nothing_behind(db, monkeypatch, capfd):
         await _submit(db, seed, quiz_id)
         assert await asyncio.to_thread(stub.entered.wait, 10), "后台任务没有走到判卷"
 
-        capfd.readouterr()  # 清掉此前的输出，只看关停这一段
+        capfd.readouterr()
         await judge_scheduler.drain_judge_tasks(timeout=5)
 
         assert judge_scheduler.pending_tasks() == ()
-        # 取消之后这一行停在 pending（AGENTS.md 第 7 条的具名豁免）：没有结论，
-        # 60 秒后用户能重判。它**不该**被写成「判卷失败」——我们并不知道结论
         row = await _row(db, await _latest_history_id(db, seed["user"], quiz_id))
         assert row["judge_status"] == "pending"
         assert "Event loop is closed" not in capfd.readouterr().out
@@ -926,15 +865,12 @@ async def test_17_drain_has_a_timeout(db, monkeypatch):
     """
     seed = await _seed(db)
     quiz_id = await _add_quiz(db, set_id=seed["set_id"], slot=0)
-    # 永不放行的桩（release 只在收尾设一次），与 #16 的区别是「它真的不返回」
     stub = _StubJudge(_BLOCK)
     _use(monkeypatch, stub)
     try:
         await _submit(db, seed, quiz_id)
         assert await asyncio.to_thread(stub.entered.wait, 10)
 
-        # 先确认「真的有一个任务在飞」：没有它，drain 立刻返回也能满足下面的断言，
-        # 那测的是「没任务时不挂」，不是「有任务时收得干净」
         assert len(judge_scheduler.pending_tasks()) == 1
 
         started = time.monotonic()
@@ -948,9 +884,6 @@ async def test_17_drain_has_a_timeout(db, monkeypatch):
         await cleanup_user(db, seed["user"])
 
 
-# ==========================================================================
-# §6.6 不回归（#22）
-# ==========================================================================
 
 
 @pytest.mark.asyncio

@@ -1,12 +1,3 @@
-"""ReviewScheduler 的到期判断与窗口推进（内存替身，不连库/不调模型）。
-
-接缝是 ``on_turn_completed`` / ``maybe_review_on_open``：调用方只负责「回答落库后
-/ 打开笔记本时」叫一声，这里决定要不要复盘、喂哪段窗口、游标推到哪。
-
-到期口径：游标之后的 ``role='user'`` 消息 ≥ 6 条。窗口口径：(created_at, id)
-升序，字符预算 8000，游标只推进到**实际喂入**的最后一条——预算截断时不能把
-没喂过的消息算作已复盘。
-"""
 
 import asyncio
 import uuid
@@ -21,7 +12,6 @@ pytestmark = pytest.mark.unit
 
 
 class _Reader:
-    """内存窗口读取器：行为与真实实现一致（按游标过滤、按时间升序）。"""
 
     def __init__(self, messages: list[dict]) -> None:
         self.messages = messages
@@ -105,7 +95,6 @@ def _message(role: str, content: str, minute: int) -> dict:
 
 
 def _turn_pairs(count: int) -> list[dict]:
-    """count 轮问答（每轮 user + assistant），时间按顺序递增。"""
     messages: list[dict] = []
     for index in range(count):
         messages.append(_message("user", f"第 {index} 问", index * 2))
@@ -126,9 +115,6 @@ async def _run(scheduler, user="alice", notebook=None) -> None:
     await task
 
 
-# --------------------------------------------------------------------------
-# 到期判断
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -149,12 +135,10 @@ async def test_six_user_messages_trigger_exactly_one_review():
     await _run(scheduler, notebook="nb-1")
 
     assert len(reviewer.calls) == 1
-    # provider 需要会话级请求头；复盘必须带按笔记本稳定的 session_id
     assert reviewer.calls[0]["session_id"] == "prefs-review:nb-1"
     assert len(store.commits) == 1
     assert store.commits[0]["notebook_id"] == "nb-1"
     assert store.commits[0]["content"] == "- 新偏好"
-    # 窗口喂的是游标之后的全部消息；游标推到实际喂入的最后一条
     assert [m["id"] for m in reviewer.calls[0]["window"]] == [
         m["id"] for m in messages
     ]
@@ -183,15 +167,11 @@ async def test_maybe_review_on_open_uses_the_same_due_rule():
     assert store.commits[0]["notebook_id"] == "nb-open"
 
 
-# --------------------------------------------------------------------------
-# 窗口预算：只推进到实际喂入处
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_window_stops_at_char_budget_and_cursor_follows_last_fed():
-    messages = _turn_pairs(6)  # 6 条 user ≥ 6：到期成立
-    # 每条 1000 字：预算 8000 只喂得下前 8 条，后面的不许算作已复盘
+    messages = _turn_pairs(6)
     for index, message in enumerate(messages):
         message["content"] = ("问" if message["role"] == "user" else "答") * 1000
         message["created_at"] = datetime(2026, 1, 1, 12, 0) + timedelta(minutes=index)
@@ -210,9 +190,6 @@ async def test_window_stops_at_char_budget_and_cursor_follows_last_fed():
     assert store.commits[0]["message_id"] != messages[-1]["id"]
 
 
-# --------------------------------------------------------------------------
-# 失败与并发
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -233,7 +210,7 @@ async def test_reviewer_exception_is_swallowed():
         _turn_pairs(6), reviewer=_Reviewer(error=TimeoutError("boom"))
     )
 
-    await _run(scheduler)  # 不抛出来：后台任务失败只记日志
+    await _run(scheduler)
 
     assert store.commits == []
 
@@ -249,6 +226,5 @@ async def test_same_notebook_reviews_once_under_concurrency():
     await asyncio.gather(first, second)
 
     assert len(reviewer.calls) == 1
-    # provider 需要会话级请求头；复盘必须带按笔记本稳定的 session_id
     assert reviewer.calls[0]["session_id"] == "prefs-review:nb-concurrent"
     assert len(store.commits) == 1

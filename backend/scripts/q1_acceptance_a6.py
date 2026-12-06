@@ -1,20 +1,3 @@
-"""A6 取证脚本（施工单 §12.1）：真链路出一套题，看题目落在几个「知识点」上。
-
-跑的是什么、什么被替掉了，必须先说清楚：
-
-- **真的**：上传 `tests/fixtures/os-ch3-scheduling.docx` → 真实解析与切分（S1 的
-  `chunks.section_idx` / `heading_path`）→ 入库 → 文件级提炼 → 选点（Q3 的
-  `_point_candidates` + `select_points`）→ 按证据表取块 → 落库带租约 → 收尾。
-  Q3 起铺开的判据是「5 道题落在 5 个不同的知识点上」，节只作为附注打印。
-- **替掉的**：只有模型（问答客户端换成本地剧本）。它会**按 prompt 里真实的片段数**回
-  知识点（每片段 2 个），所以「哪些节被选中、每节出几题」全由生产代码决定，不是脚本
-  摆出来的。
-- 不跑第二套服务、不占 8000/5173、不发一条网络请求。
-
-用法（在 backend 目录下）：
-
-    .venv\\Scripts\\python.exe scripts/q1_acceptance_a6.py
-"""
 
 from __future__ import annotations
 
@@ -46,7 +29,6 @@ EXPECTED_MIN_POINTS = 4
 
 
 class ScriptedChat:
-    """本地剧本：按 prompt 里的片段数回知识点，按题型回题（一条网络请求都不发）。"""
 
     def __init__(self) -> None:
         self.calls: list[str] = []
@@ -64,8 +46,6 @@ class ScriptedChat:
         prompt = messages[0]["content"]
         self.calls.append(prompt)
         if stage in ("knowledge_points", "file_knowledge_points"):
-            # Q3 起主路径的题库是**文件级清单**（`file_knowledge_points`），按套提炼
-            # 只剩降级路径用。两档都给同一份剧本，哪条路被走到都不会假失败。
             fragments = prompt.count("[片段 ")
             points = [
                 {"fragment": fragment, "point": f"考点{stage[0]}{fragment}-{slot}"}
@@ -99,7 +79,7 @@ async def main() -> int:
 
     user = unique_user("q1_a6")
     chat = ScriptedChat()
-    generation_module.get_chat_client = lambda: chat  # 只替模型
+    generation_module.get_chat_client = lambda: chat
 
     async with make_db() as db:
         try:
@@ -139,9 +119,6 @@ async def main() -> int:
                         )
                         file_id = rows[0]["id"]
 
-                    # 夹具能不能产出 ≥4 个非空节（先自证，再看题目分布）。
-                    # Q3 删掉了 `list_sections`（选题单位改成知识点），这里直接查
-                    # `chunks` 做同一件事：它只是夹具自检，不是被测行为。
                     sections = await _fetch_all(
                         db,
                         """
@@ -233,7 +210,6 @@ async def main() -> int:
                         f"选题单位）；"
                         f"套卡状态 {status['status']}（{status['error_message']}）"
                     )
-                    # Q3：铺开的判据是「5 道题落在 5 个不同的知识点上」
                     ok = len(rows) == REQUESTED and distinct_points >= EXPECTED_MIN_POINTS
                     print("A6 " + ("通过" if ok else "未通过"))
                     return 0 if ok else 1
@@ -242,7 +218,6 @@ async def main() -> int:
 
 
 class _NoopMonkeypatch:
-    """`make_client` 只是往它上面 setattr；这里不需要撤销，进程马上结束。"""
 
     def setattr(self, target, name, value, raising=True):  # noqa: ARG002
         setattr(target, name, value)

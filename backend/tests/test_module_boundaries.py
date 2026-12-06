@@ -1,10 +1,3 @@
-"""模块边界：A 模块不许直接 import B 模块的仓库层。
-
-仓库层是模块的**私有数据入口**。跨模块读表必须走对方的 service，否则改一次表结构
-要同时改两个模块，「模块化」就只剩目录好看。
-
-台账只许减：新加一处越界当场红，数字变小是正常的（说明又收口了一处）。
-"""
 
 from __future__ import annotations
 
@@ -14,8 +7,6 @@ from pathlib import Path
 BACKEND = Path(__file__).resolve().parents[1]
 MODULES = BACKEND / "modules"
 
-# (源模块, 目标模块) → 当前允许的越界次数。只许改小；现在是空的——
-# 2026-12-06 把最后 4 处收口之后，跨模块只能依赖对方的 service。
 CROSS_MODULE_REPOSITORY: dict[tuple[str, str], int] = {}
 
 
@@ -37,7 +28,6 @@ def _violations() -> dict[tuple[str, str], list[str]]:
             targets: list[str] = []
             if isinstance(node, ast.ImportFrom) and node.module:
                 targets.append(node.module)
-                # `from modules.files import repository` 这种按属性导入
                 if node.module == "modules" or node.module.count(".") == 1:
                     for alias in node.names:
                         targets.append(f"{node.module}.{alias.name}")
@@ -69,7 +59,6 @@ def test_cross_module_repository_imports_within_ledger():
 
 
 def test_ledger_has_no_stale_entries():
-    """台账里留着一个已经收口的条目，数字就成了假账。"""
     found = _violations()
     stale = [edge for edge, allowed in CROSS_MODULE_REPOSITORY.items() if len(found.get(edge, [])) < allowed]
     assert not stale, f"这些越界已经收口，把台账里的数字改小或删掉：{stale}"

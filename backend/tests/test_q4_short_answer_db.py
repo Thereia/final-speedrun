@@ -1,26 +1,3 @@
-"""Q4 简答题：真实库 + 真判卷链路（模型全部打桩）。
-
-钉的是用户能观测到的东西：库里的那一列、提交响应、判卷的三种结局、重判的并发、
-统计的分母、以及「判卷期间不占连接」。
-
-填空题是后补进判卷的（Q4 当时只有简答过模型），它那一份验收在
-`test_fill_blank_judge.py`；这里只保留「选择题仍是文本比较」的那一条。
-
-| 验收 | 用例 |
-|---|---|
-| #2 题型写进库、与 `slot % len()` 一致 | `test_generated_quizzes_record_their_type` |
-| #5 简答生成：options 为 NULL、答案是要点式 | 同上（简答那份产物） |
-| #6 判对 | `test_short_answer_covering_all_points_is_correct` |
-| #7 判错 | `test_short_answer_with_wrong_content_is_incorrect` |
-| #8 部分正确 | `test_partial_answer_is_wrong_but_reason_names_missing_points` |
-| #9 空话判错 | `test_filler_answer_is_incorrect` |
-| #10 判卷失败仍是 200 | `test_judge_failure_keeps_the_submission_successful` |
-| #12a 重判幂等 | `test_regrade_only_works_on_failed_rows` |
-| #12b 并发重判只调一次模型 | `test_concurrent_regrade_calls_the_model_once` |
-| #13 统计分母只算已判 | `test_failed_judgement_is_not_in_the_denominator` |
-| #14 选择题仍是文本比较（填空题已改判卷，见 `test_fill_blank_judge.py`） | `test_choice_stays_text_compare` |
-| #15 判卷在事务外 | `test_judging_holds_no_connection` |
-"""
 
 from __future__ import annotations
 
@@ -61,13 +38,9 @@ pytestmark = [
 _REFERENCE = "1. 预测分析表每个格子只能填一条产生式\n2. FIRST 集有交集时格子会冲突\n3. 无法只看下一个符号决定候选"
 
 
-# --------------------------------------------------------------------------
-# 造数与替身
-# --------------------------------------------------------------------------
 
 
 async def _seed(db, *, quiz_types=("single_choice", "short_answer"), count: int = 1) -> dict:
-    """一本笔记本 + 一张套卡（create 只落一行 pending，不调 LLM）。"""
     user = unique_user("t_q4")
     notebook_id = (
         await NotebookService(session_factory=db).create(user_id=user, title="简答")
@@ -117,9 +90,6 @@ async def _add_quiz(
 
 
 class _StubJudge:
-    """判卷模型替身：按脚本返回正文，并记下被调了几次。
-
-    `reply` 可以是字符串（正常返回）、`Exception`（上游挂了）、或 `_BLOCK`（挂住）。"""
 
     def __init__(self, reply):
         self.reply = reply
@@ -159,11 +129,6 @@ def _use(monkeypatch, stub) -> None:
 
 
 async def _submit(db, seed: dict, quiz_id: str, answer: str) -> dict:
-    """提交 → 等后台判卷落地 → 把库里的结论并进返回的 dict（Q5c：提交是异步的）。
-
-    响应本身只有 `judge_status='pending'`；这里用 `settle_judge()` 等后台任务写完
-    （确定性等待，不轮询），再读回那一行的结论。用例体断言的仍是「判完之后的结论」。
-    """
     result = await QuizSubmissionService(session_factory=db).submit_answer(
         notebook_id=seed["notebook_id"],
         quiz_id=quiz_id,
@@ -185,9 +150,6 @@ async def _history(db, user: str) -> list[dict]:
     )
 
 
-# --------------------------------------------------------------------------
-# #2 / #5 生成侧：题型落库、简答产物是要点式的
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -206,7 +168,6 @@ async def test_generated_quizzes_record_their_type(db, monkeypatch):
     token = claim["lease_token"]
 
     class _Gen:
-        """按 prompt 里的题型要什么给什么（同一题的题干必须每次不同，否则撞查重）"""
 
         def __init__(self):
             self.calls = 0
@@ -278,9 +239,6 @@ async def test_generated_quizzes_record_their_type(db, monkeypatch):
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# #6–#9 判卷三档
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -298,8 +256,6 @@ async def test_short_answer_covering_all_points_is_correct(db, monkeypatch):
         assert len(rows) == 1
         assert rows[0]["is_correct"] is True
         assert rows[0]["judge_status"] == "done"
-        # 判对**不给**参考答案（Q5b §1.1）：给了就等于把答案念给学生。
-        # 老断言在这里要求「参考要点随提交返回」，那条口径已被 Q5b 推翻。
         assert result["correct_answer"] is None
         assert _REFERENCE not in (result["correct_answer"] or "")
     finally:
@@ -374,7 +330,6 @@ async def test_filler_answer_is_incorrect(db, monkeypatch):
 
         assert result["is_correct"] is False
         assert stub.calls == 1
-        # prompt 里必须带上「空话判错」那条规则：模型才有依据给 incorrect
         rows = await _history(db, seed["user"])
         assert rows[0]["user_answer"] == "对的"
         assert rows[0]["is_correct"] is False
@@ -382,9 +337,6 @@ async def test_filler_answer_is_incorrect(db, monkeypatch):
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# #10 判卷失败：异常 / 超时 / 429
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -415,9 +367,6 @@ async def test_judge_failure_keeps_the_submission_successful(db, monkeypatch, fa
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# #12a / #12b 重判
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -427,25 +376,21 @@ async def test_regrade_only_works_on_failed_rows(db, monkeypatch):
     quiz_id = await _add_quiz(db, set_id=seed["set_id"], slot=0, quiz_type="short_answer")
     service = QuizSubmissionService(session_factory=db)
 
-    # 先判失败（模型抛异常），这一行落 failed
     _use(monkeypatch, _StubJudge(RuntimeError("模型挂了")))
     try:
         await _submit(db, seed, quiz_id, "FIRST 集有交集会冲突")
 
-        # 重判成功
         _use(monkeypatch, _StubJudge(_verdict("correct", ["要点"], [], "这次答到了")))
         regraded = await service.regrade(seed["set_id"], quiz_id, seed["user"])
         assert regraded["is_correct"] is True
         assert regraded["judge_status"] == "done"
 
-        # 已判完的行再重判 → 409，且不调模型
         stub = _StubJudge(_verdict("correct", [], [], "不该被调到"))
         _use(monkeypatch, stub)
         with pytest.raises(ConflictError):
             await service.regrade(seed["set_id"], quiz_id, seed["user"])
         assert stub.calls == 0
 
-        # 别人不能重判我的作答
         with pytest.raises(Exception):
             await service.regrade(seed["set_id"], quiz_id, "someone_else")
     finally:
@@ -501,15 +446,11 @@ async def test_concurrent_regrade_calls_the_model_once(db, monkeypatch):
 
         result = await asyncio.wait_for(first, timeout=30)
         assert result["judge_status"] == "done"
-        # 关键断言：模型只被调了一次（第二个请求在 claim 那一步就被挡住）
         assert chat.calls == 1
     finally:
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# #13 / #14 统计口径与不回归
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -528,10 +469,8 @@ async def test_failed_judgement_is_not_in_the_denominator(db, monkeypatch):
         db, set_id=seed["set_id"], slot=1, quiz_type="short_answer", question="简答题"
     )
     try:
-        # 第 0 题：填空，判出结论（填空题现在是调模型判的）
         _use(monkeypatch, _StubJudge(_verdict("correct", ["原子的"], [], "答对了")))
         await _submit(db, seed, done_quiz, "原子的")
-        # 第 1 题：判卷失败
         _use(monkeypatch, _StubJudge(RuntimeError("模型挂了")))
         await _submit(db, seed, failed_quiz, "答了一堆")
 
@@ -543,7 +482,6 @@ async def test_failed_judgement_is_not_in_the_denominator(db, monkeypatch):
         assert detail["stats"]["correct"] == 1
         assert detail["stats"]["accuracy"] == 1.0
 
-        # 全局历史同样只认已判
         history = await QuizSubmissionService(session_factory=db).get_user_quiz_history(
             seed["user"], limit=100
         )
@@ -611,13 +549,12 @@ async def test_aggregate_flags_unjudged_questions(db, monkeypatch, tmp_path):
     ]
 
     try:
-        # 2 题填空判对、3 题简答判卷失败：两批都是调模型判的，只是模型给的结论不同
         _use(monkeypatch, _StubJudge(_verdict("correct", ["原子的"], [], "答对了")))
         for quiz_id in fills:
-            await _submit(db, seed, quiz_id, "原子的")  # 2 题判对
+            await _submit(db, seed, quiz_id, "原子的")
         _use(monkeypatch, _StubJudge(RuntimeError("模型挂了")))
         for quiz_id in shorts:
-            result = await _submit(db, seed, quiz_id, "写了点东西")  # 3 题判卷失败
+            result = await _submit(db, seed, quiz_id, "写了点东西")
             assert result["judge_status"] == "failed"
 
         async with make_client(monkeypatch, db, tmp_path / "store") as (client, *_):
@@ -625,11 +562,9 @@ async def test_aggregate_flags_unjudged_questions(db, monkeypatch, tmp_path):
             detail = await client.get(f"/api/quiz-sets/{seed['set_id']}", headers=headers)
             assert detail.status_code == 200, detail.text
             stats = detail.json()["stats"]
-            # 分母只算已判的两题：正确率是 2/2
             assert stats["attempted"] == 2
             assert stats["correct"] == 2
             assert stats["accuracy"] == 1.0
-            # 但界面必须能说出「还有 3 题没判」
             assert stats["unjudged"] == 3
 
             history = await client.get("/api/user/quiz-history", headers=headers)
@@ -641,9 +576,6 @@ async def test_aggregate_flags_unjudged_questions(db, monkeypatch, tmp_path):
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# #15 判卷在事务外
-# --------------------------------------------------------------------------
 
 
 @asynccontextmanager
@@ -704,7 +636,6 @@ async def test_judging_holds_no_connection(db, monkeypatch):
         assert result["judge_status"] == "pending", "提交不该等判卷"
         assert await asyncio.to_thread(chat.entered.wait, 10), "后台任务没有走到判卷"
         try:
-            # 判卷正在进行：一条连接都没被占，而且另一条会话能看到 pending 那一行
             assert engine.pool.checkedout() == 0
             rows = await asyncio.wait_for(
                 fetch_all(
@@ -720,7 +651,6 @@ async def test_judging_holds_no_connection(db, monkeypatch):
         finally:
             chat.release.set()
 
-        # 放行之后判卷落地：结论仍然是 done，而且那段时间一直没占连接
         await settle_judge()
         assert engine.pool.checkedout() == 0
 

@@ -1,21 +1,3 @@
-"""GET /api/notebooks/{nid}/files/{fid}/raw：按 id 取回原文件（真实 PostgreSQL）。
-
-这是「原文定位」的地基：前端拿 sources 里的 file_id 请求这个接口、按
-page_number 翻页。这一组钉住五件事：
-
-1. 未登录 401；
-2. 别人的笔记本 404（与其它文件接口同口径，来自 require_notebook）；
-3. 文件不在这个笔记本里 404——不能因为 file 存在就 403，否则这个接口
-   就成了跨笔记本的存在性探测信道；
-4. 正常下载 200，字节与上传一致，PDF 的 media_type 是 application/pdf；
-5. 停用（is_enabled=false）后仍能下载：停用只影响检索，不删数据。
-
-另有一条钉路径安全：files.file_path 被写成存储目录之外的路径时按 404 处理，
-不能让脏数据把这个接口变成任意文件读取器。
-
-风格照 tests/test_notebook_archive.py：真实库 + 真实路由 + 函数级装配，
-收尾 cleanup_user()。真实库不可达时整组 skip。
-"""
 
 from __future__ import annotations
 
@@ -65,9 +47,6 @@ async def _raw(client, notebook_id: str, file_id: str, headers=None):
     )
 
 
-# --------------------------------------------------------------------------
-# 1. 未登录：401（先于任何归属/文件查询）
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -87,7 +66,7 @@ async def test_raw_download_requires_login(monkeypatch, tmp_path):
                     "file_id"
                 ]
 
-                resp = await _raw(client, notebook_id, file_id)  # 不带 Authorization
+                resp = await _raw(client, notebook_id, file_id)
 
                 assert resp.status_code == 401, resp.text
                 assert resp.json()["code"] == 401
@@ -95,9 +74,6 @@ async def test_raw_download_requires_login(monkeypatch, tmp_path):
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 2. 别人的笔记本：404（与其它文件接口同口径）
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -130,9 +106,6 @@ async def test_raw_download_of_foreign_notebook_is_404(monkeypatch, tmp_path):
             await cleanup_user(db, bob)
 
 
-# --------------------------------------------------------------------------
-# 3. 文件不在这个笔记本里：404（不是 403，避免跨笔记本探测）
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -170,9 +143,6 @@ async def test_raw_download_of_file_outside_notebook_is_404(monkeypatch, tmp_pat
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 4. 正常下载：200、字节一致、PDF 用 application/pdf、inline
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -197,10 +167,8 @@ async def test_raw_download_returns_original_bytes(monkeypatch, tmp_path):
                 )
 
                 assert resp.status_code == 200, resp.text
-                # 原件逐字节一致：不是重新解析出来的文本
                 assert resp.content == original
                 assert resp.headers["content-type"] == "application/pdf"
-                # inline：浏览器直接预览，而不是弹「另存为」
                 disposition = resp.headers["content-disposition"]
                 assert disposition.startswith("inline;")
                 assert "os-ch4-deadlock.pdf" in disposition
@@ -208,9 +176,6 @@ async def test_raw_download_returns_original_bytes(monkeypatch, tmp_path):
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 5. 停用的文件仍可下载：停用只影响检索
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -240,16 +205,12 @@ async def test_raw_download_works_after_file_is_disabled(monkeypatch, tmp_path):
 
                 resp = await _raw(client, notebook_id, file_id, headers=headers)
 
-                # 停用只是不参与检索：数据留着，原文照旧能取
                 assert resp.status_code == 200, resp.text
                 assert resp.content == original
         finally:
             await cleanup_user(db, user)
 
 
-# --------------------------------------------------------------------------
-# 6. 路径安全：file_path 指向存储目录之外 → 404，不读盘
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio

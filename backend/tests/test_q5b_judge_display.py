@@ -1,21 +1,3 @@
-"""Q5b：填空/简答「判完才给什么」——四个出口的同一张表。
-
-施工单 `docs/archive/spec-q5b-judge-display.md` §1.1 那张表是全部断言来源：
-
-| 题型 / 结论 | `correct_answer` | `explanation` | `judge_verdict` |
-|---|---|---|---|
-| 选择题 | 给 | 给（解析） | correct / incorrect |
-| 填空/简答 · correct | 不给 | 不给 | correct |
-| 填空/简答 · partial | 不给 | 不给 | partial |
-| 填空/简答 · incorrect | 给 | 不给 | incorrect |
-| 填空/简答 · 判卷失败 | 不给 | 不给 | null |
-
-**分叉按 `judge_verdict`，不按 `is_correct`**：partial 落 `is_correct = false`，与
-incorrect 同形，而展示上两者给的东西相反。
-
-本文件的用例都走服务层（真库 + 打桩模型）；「刷新出口」那几条走 HTTP，因为响应模型
-（Pydantic）也是契约的一部分——少一个字段，前端就只剩一个绿勾。
-"""
 
 from __future__ import annotations
 
@@ -56,13 +38,9 @@ _OPTIONS = ["先来先服务", "短作业优先", "响应比高者优先"]
 _CHOICE_EXPLANATION = "SJF 的平均等待时间最小（题目给的都是同时到达）。"
 
 
-# --------------------------------------------------------------------------
-# 造数与替身
-# --------------------------------------------------------------------------
 
 
 async def _seed(db, *, count: int = 3) -> dict:
-    """一本笔记本 + 一张套卡（create 只落一行 pending，不调 LLM）。"""
     user = unique_user("t_q5b")
     notebook_id = (
         await NotebookService(session_factory=db).create(user_id=user, title="判完才给")
@@ -115,7 +93,6 @@ async def _add_quiz(
 
 
 class _StubJudge:
-    """判卷模型替身：回一段固定正文，记下被调了几次。"""
 
     def __init__(self, reply) -> None:
         self.reply = reply
@@ -173,12 +150,6 @@ async def _submit(
     option_index: int | None = None,
     quiz_type: str = "material_quiz",
 ):
-    """提交一次作答，并**等后台判卷落地**（Q5c：提交不再等判卷）。
-
-    `settle_judge()` 是 `drain_judge_tasks()`：确定性等待，不轮询。选择题当场判完，
-    等与不等结果一样；填空 / 简答的结论由后台任务写库，之后的详情 / 历史读到的
-    就是它。响应体本身仍是提交那一刻的快照（要判卷的题在那里是 `pending`）。
-    """
     body: dict = {"user_answer": answer, "time_spent_seconds": 3}
     if option_index is not None:
         body["option_index"] = option_index
@@ -201,13 +172,6 @@ async def _submit_and_settle(
     option_index: int | None = None,
     quiz_type: str = "material_quiz",
 ) -> dict:
-    """提交 → 等判卷落地 → 用**详情**（刷新后用户看到的那个出口）拼回一份结论。
-
-    Q5c 之后提交响应里只有 `judge_status='pending'`，判卷结论的出口是详情的
-    `latest_attempt`（外加题目自己的 `explanation`）。这里把它拼成与老提交响应同形
-    的 dict，所以下面那些断言**内容一字没改**，只是换了取证的那个出口——而且这个
-    出口才是用户刷新后真正读到的东西。
-    """
     resp = await _submit(
         client,
         seed,
@@ -234,9 +198,6 @@ async def _history_rows(db, user: str) -> list[dict]:
     )
 
 
-# --------------------------------------------------------------------------
-# §6.1 #1a / #1b 选择题：永远给答案 + 解析（判对判错都一样）
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -288,16 +249,12 @@ async def test_choice_wrong_pick_shows_answer_and_explanation(db, monkeypatch, t
         body = wrong.json()
         assert body["is_correct"] is False, wrong.text
         assert body["judge_verdict"] == "incorrect"
-        # 选择题永远给答案 + 解析（与填空那两档相反）
         assert body["correct_answer"] == _FILL_REFERENCE
         assert body["quiz"]["explanation"] == _CHOICE_EXPLANATION
     finally:
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# §6.1 #2 / #3 / #4 填空：判对不给、判错给、partial 不给
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -378,7 +335,6 @@ async def test_fill_partial_hides_the_reference_but_names_what_is_missing(
 
         assert body["judge_verdict"] == "partial"
         assert body["is_correct"] is False
-        # partial 与判对同一口径：不给参考答案
         assert body["correct_answer"] is None
         assert body["quiz"]["explanation"] is None
         reason = body["judge_reason"] or ""
@@ -388,9 +344,6 @@ async def test_fill_partial_hides_the_reference_but_names_what_is_missing(
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# §6.1 #5 简答：与填空同一张表
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -433,9 +386,6 @@ async def test_short_answer_follows_the_same_table(
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# §6.1 #6 判卷失败：三样全 None，理由提示可重判
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -465,9 +415,6 @@ async def test_judge_failure_gives_nothing_but_a_retry_hint(db, monkeypatch, tmp
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# §6.1 #7 数值核对行不进判对 / partial
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -509,9 +456,6 @@ async def test_numeric_check_line_only_on_incorrect(
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# §6.2 #10 答题历史列表分叉
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -549,9 +493,6 @@ async def test_history_list_forks_the_reference_by_verdict(db, monkeypatch, tmp_
         await cleanup_user(db, seed["user"])
 
 
-# --------------------------------------------------------------------------
-# §6.2 刷新出口
-# --------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -578,7 +519,6 @@ async def test_detail_latest_attempt_carries_the_judge_triplet(db, monkeypatch, 
         assert attempt["judge_status"] == "done"
         assert attempt["judge_verdict"] == "correct"
         assert attempt["judge_reason"] == "答到了"
-        # 判对不给参考答案：详情出口与提交响应同一张表
         assert attempt["correct_answer"] is None
     finally:
         await cleanup_user(db, seed["user"])

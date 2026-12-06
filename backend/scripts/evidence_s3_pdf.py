@@ -1,15 +1,3 @@
-"""验收证据（S3）：30 份真实 PDF 的档位 / 节数 / 块数 + 「切点零变化」的逐块比对。只读，不写库。
-
-跑的是主仓 `backend/uploads/files` 下的真实上传件，只读打开，不写任何文件、不调 LLM。
-
-核心承诺是「切块逻辑一行不改」：节只给块贴标签。所以每一份文件都要逐块比
-`(content, page_number)` 与改造前的逐页 `_split_text` 结果——**变了就是 bug**，块数变了
-也是 bug。这条比「有节了」重要得多：它证明 S3 是纯加法。
-
-用法（在 backend/ 下）：
-
-    python scripts/evidence_s3_pdf.py            # 打印表 + 跑断言
-"""
 
 from __future__ import annotations
 
@@ -27,10 +15,8 @@ from parsers.pdf_parser import PDF_CHUNKER_VERSION, PDFParser  # noqa: E402
 from parsers.pdf_structure import extract_pdf_sections  # noqa: E402
 from parsers.structure import SOURCE_NONE  # noqa: E402
 
-# 主仓是用户在跑的那份；这里只读它的 uploads，不碰任何写路径
 CORPUS = Path(r"E:\code\final-speedrun\backend\uploads\files")
 
-# 无结构的那 6 份（tagged 但一个标题角色都没有 / 未标记的试卷页）：S3 之后必须仍是 none
 NONE_FILES = (
     "6c4b6fb6",
     "9942df26",
@@ -42,10 +28,6 @@ NONE_FILES = (
 
 
 def today_chunks(path: Path) -> list[tuple[str, int | None]]:
-    """改造前的切块结果：逐页 `get_text()` → `_split_text(page_number=页号)`。
-
-    这就是 S3 之前 `PDFParser.parse` 的循环体，一行都没改。
-    """
     doc = fitz.open(str(path))
     try:
         return [
@@ -127,13 +109,11 @@ def main() -> None:
         assert row is not None, f"语料里没有 {prefix}"
         return row
 
-    # ---- c：所有文件，块数 / 每块 content / page_number 与今天逐块相等 ----
     for row in rows:
         got = [(chunk.content, chunk.page_number) for chunk in row["chunks"]]
         assert got == row["today"], f"{row['name']} 的切点变了"
         assert row["chunker_version"] == PDF_CHUNKER_VERSION, row["name"]
 
-    # ---- a：57 页课件，结构树，52 节，63 块 ----
     deck = pick("0da9788b")
     assert deck["source"] == "tree", deck["source"]
     assert len(deck["sections"]) == 52, len(deck["sections"])
@@ -141,13 +121,11 @@ def main() -> None:
     assert deck["sections"][0].heading_path.split(" > ")[0] == "编译原理与技术"
     assert all(chunk.section_idx is not None for chunk in deck["chunks"])
 
-    # ---- a'：127 页课件，结构树，123 节，146 块 ----
     deck_long = pick("82c04c92")
     assert deck_long["source"] == "tree", deck_long["source"]
     assert len(deck_long["sections"]) == 123, len(deck_long["sections"])
     assert len(deck_long["chunks"]) == 146, len(deck_long["chunks"])
 
-    # ---- a''：441 页扫描教材，只有书签，落到 toc ----
     scan = pick("d5e39008")
     assert scan["source"] == "toc", scan["source"]
     assert len(scan["sections"]) == 183, len(scan["sections"])
@@ -158,7 +136,6 @@ def main() -> None:
     tail = [chunk for chunk in scan["chunks"] if (chunk.page_number or 0) >= 434]
     assert tail and all(chunk.heading_path == "封底" for chunk in tail), tail
 
-    # ---- b'：42 页 tagged 课件，31 个 /H1，第 1–6 页归第 0 节 ----
     deck_42 = pick("691a521c")
     assert deck_42["source"] == "tree", deck_42["source"]
     assert deck_42["headings"] == 31, deck_42["headings"]
@@ -171,14 +148,12 @@ def main() -> None:
     back = [chunk for chunk in deck_42["chunks"] if (chunk.page_number or 0) >= 7]
     assert back and all(chunk.heading_path for chunk in back), back[:2]
 
-    # ---- b：真·无结构文件仍是 none，且块与今天逐块相等 ----
     for prefix in NONE_FILES:
         row = pick(prefix)
         assert row["source"] == SOURCE_NONE, (prefix, row["source"])
         assert all(chunk.section_idx is None for chunk in row["chunks"]), prefix
         assert all(chunk.heading_path is None for chunk in row["chunks"]), prefix
 
-    # ---- 每一块的页必须落在它那一节的页集合里（块不跨节） ----
     for row in rows:
         if not row["sections"]:
             continue

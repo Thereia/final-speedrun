@@ -1,11 +1,3 @@
-"""模型配置的接口：看状态、填 key。
-
-两个路由都要登录（本地形态下 ``auth.gate`` 直接给固定用户），因为它们能改写
-全进程的模型调用——不登录就能改，等于谁都能把请求导向自己的服务器。
-
-**GET 永远不回明文。** 前端只需要知道「配了没有、末四位是什么」，用来在界面上
-显示状态；把值回出去，它会进浏览器缓存、进日志、进截图。
-"""
 
 from __future__ import annotations
 
@@ -19,7 +11,6 @@ router = APIRouter(tags=["settings"])
 
 
 class ModelSettingsPatch(BaseModel):
-    """部分更新。字段都可空：不传 = 不动，传空串 = 清掉这一项（回落到 .env）。"""
 
     chat_base_url: str | None = Field(default=None, max_length=500)
     chat_api_key: str | None = Field(default=None, max_length=500)
