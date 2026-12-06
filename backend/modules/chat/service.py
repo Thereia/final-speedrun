@@ -211,6 +211,10 @@ class ChatRepository:
     def __init__(self, session_factory=get_session) -> None:
         self._session = session_factory
         self.messages = MessageRepository()
+        # notebooks 的写入口在 notebook 模块：聊完天要推 last_message_at，走它的服务。
+        from modules.notebook.service import NotebookService
+
+        self.notebooks = NotebookService()
 
     async def eligible_file_ids(
         self, notebook_id: str, user_id: str, file_ids: list[str]
@@ -340,7 +344,7 @@ class ChatRepository:
         """
         now = datetime.utcnow()
         async with self._session() as session:
-            await self.messages.write_turn(
+            assistant_at = await self.messages.write_turn(
                 session,
                 notebook_id=uuid.UUID(str(notebook_id)),
                 answer=answer,
@@ -353,6 +357,10 @@ class ChatRepository:
                 status=status,
                 error_code=error_code,
                 now=now,
+            )
+            # 同一个 session：写回答与推 last_message_at 仍是一个事务。
+            await self.notebooks.touch_last_message_at(
+                session, uuid.UUID(str(notebook_id)), assistant_at
             )
 
         logger.info("chat_turn_written", notebook_id=str(notebook_id))

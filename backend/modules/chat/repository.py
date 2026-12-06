@@ -215,12 +215,12 @@ class MessageRepository:
         status: str,
         error_code: str | None,
         now: datetime,
-    ) -> None:
-        """把整轮问答一次写进库，并把 ``notebooks.last_message_at`` 推到本轮。
+    ) -> datetime:
+        """把整轮问答一次写进库，返回回答行的 ``created_at``（调用方用它推 last_message_at）。
 
         五种写入按固定顺序走同一个 session（调用方的事务），一次调用最多四条——
         提问与「改范围」互斥：
-        提问 → 落本轮的检索范围 → 删末尾旧回答 → 写回答 → 推 last_message_at。
+        提问 → 落本轮的检索范围 → 删末尾旧回答 → 写回答。
         顺序不能换：``replace_last_assistant`` 删的是「库里末尾那条 assistant」，
         必须在新回答插进去之前定位。
 
@@ -238,8 +238,9 @@ class MessageRepository:
         id 又是随机 UUID——时间戳相同时顺序就是随机的，历史里会出现「回答排在提问
         前面」。所以回答行显式取 ``now + 1 微秒``，顺序才钉死。
 
-        时间**由调用方传入**（主机钟），不用 SQL 的 ``now()``（库钟），理由见
-        ``touch_last_message_at``。
+        时间**由调用方传入**（主机钟），不用 SQL 的 ``now()``（库钟）：列表排序键
+        ``COALESCE(last_message_at, updated_at)`` 把两个时间戳放在一起比大小，
+        用两把钟会出现「刚改过名的笔记本排到聊过天的前面」。
         """
         assistant_at = now + timedelta(microseconds=1)
 
@@ -321,27 +322,10 @@ class MessageRepository:
             },
         )
 
-        # last_message_at 用助手消息的时间：列表排序要的正是「最后一次对话」
-        await self.touch_last_message_at(
-            session, notebook_id=notebook_id, now=assistant_at
-        )
+        # `notebooks.last_message_at` 由调用方在同一个 session 里推（见
+        # chat/service.py）：notebooks 的写入口在 notebook 模块，聊天不直接改它。
+        return assistant_at
 
-    async def touch_last_message_at(
-        self, session, *, notebook_id: uuid.UUID, now: datetime
-    ) -> None:
-        """把 ``notebooks.last_message_at`` 推到这一刻。
-
-        只写这一列，**刻意不动 updated_at**：后者是文件/标题的活跃度，聊天不该把它
-        顶起来。列表排序键是 ``COALESCE(last_message_at, updated_at)``，两个时间戳在
-        同一个排序键里比大小，所以写它们的时间必须来自同一个钟——一律用调用方传进来
-        的主机时间（``datetime.utcnow()``），不用 SQL 的 ``now()``（那是库钟）。实测
-        两把钟差 0.48s 时，刚改名的笔记本真的排到了聊过天的前面
-        （见 ``storage/notebook_repository.py`` 的同名说明）。
-        """
-        await session.execute(
-            text("UPDATE notebooks SET last_message_at = :now WHERE id = :nid"),
-            {"now": now, "nid": notebook_id},
-        )
 
     async def record_run(
         self,

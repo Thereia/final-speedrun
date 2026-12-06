@@ -47,6 +47,12 @@ class NotebookService:
     # 校验 / 工具
     # ------------------------------------------------------------------
 
+    async def touch_last_message_at(self, session, notebook_id, now) -> None:
+        """聊天把「最后一次对话」的时间推到这一刻。写入口在本模块。"""
+        await self.repository.touch_last_message_at(
+            session, notebook_id=notebook_id, now=now
+        )
+
     async def touch(self, session, notebook_id, now) -> None:
         """更新笔记本的 updated_at。
 

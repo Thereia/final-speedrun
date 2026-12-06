@@ -217,6 +217,18 @@ class NotebookRepository:
         ).mappings().first()
         return dict(row) if row is not None else None
 
+    async def touch_last_message_at(self, session, *, notebook_id, now) -> None:
+        """把 ``notebooks.last_message_at`` 推到这一刻。
+
+        只写这一列，**刻意不动 updated_at**：后者是文件/标题的活跃度。列表排序键是
+        ``COALESCE(last_message_at, updated_at)``，两个时间戳在同一个排序键里比大小，
+        所以写它们的时间必须来自同一个钟——用调用方传进来的主机时间，不用库钟。
+        """
+        await session.execute(
+            text("UPDATE notebooks SET last_message_at = :now WHERE id = :nid"),
+            {"now": now, "nid": notebook_id},
+        )
+
     async def touch(self, session, notebook_id: uuid.UUID, now: datetime) -> None:
         """把 `updated_at` 顶到 `now`（上传/移除文件后推进列表排序）。
 
