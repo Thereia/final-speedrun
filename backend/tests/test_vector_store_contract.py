@@ -371,3 +371,75 @@ async def test_list_exam_files_sorts_by_title_not_insert_order(db):
         assert [row["title"] for row in exams] == ["a-exam.docx", "b-exam.docx"]
     finally:
         await cleanup_user(db, user)
+
+
+# --------------------------------------------------------------------------
+# 混合检索：关键词腿把「向量最像但字面无关」的碎片挤下去
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_demotes_fragment_and_keeps_cosine_score(db):
+    """线上那条也必须有这个行为。
+
+    造出真实故障的形状：一块正文是碎片、向量与查询完全同向；另一块正文命中查询词、
+    但向量与查询正交。纯向量会把碎片排第一（实测生产语料里 `correct operation`
+    挤进 438 个查询中的 287 个前 5），关键词腿要把它挤下去。
+
+    `score` 仍然是余弦而非融合分数：前端那个百分比标的是「相似度」。
+    """
+    user = unique_user("t_vec_hybrid")
+    notebook_id, file_id = uuid.uuid4(), uuid.uuid4()
+    try:
+        await _insert_notebook(db, notebook_id=notebook_id, user_id=user, title="混合检索")
+        await _seed_file(
+            db,
+            user_id=user,
+            file_id=file_id,
+            notebook_id=notebook_id,
+            filename="ch3.docx",
+            chunks=[
+                (0, "correct operation", one_hot(0), 1),
+                (
+                    1,
+                    "死锁的四个必要条件：互斥、占有并等待、非抢占、循环等待",
+                    one_hot(1),
+                    2,
+                ),
+            ],
+        )
+
+        store = PgVectorStore(session_factory=db)
+        plain = await store.search(one_hot(0), str(notebook_id), user, limit=2)
+        assert plain[0]["content"] == "correct operation"
+
+        hybrid = await store.search(
+            one_hot(0),
+            str(notebook_id),
+            user,
+            limit=2,
+            query_text="死锁的四个必要条件",
+        )
+
+        assert hybrid[0]["content"].startswith("死锁的四个必要条件")
+        # 正文命中的那块与查询向量正交 → 余弦 0；碎片同向 → 余弦 1
+        assert hybrid[0]["score"] == pytest.approx(0.0, abs=1e-4)
+        assert hybrid[1]["score"] == pytest.approx(1.0, abs=1e-4)
+        assert set(hybrid[0]) == {
+            "content",
+            "page_number",
+            "chunk_index",
+            "file_id",
+            "doc_title",
+            "score",
+        }
+
+        # 关键词一路零命中时退回纯向量顺序，不清空
+        fallback = await store.search(
+            one_hot(0), str(notebook_id), user, limit=2, query_text="zzzz 不存在"
+        )
+        assert [row["content"] for row in fallback] == [
+            row["content"] for row in plain
+        ]
+    finally:
+        await cleanup_user(db, user)

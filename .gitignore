@@ -18,6 +18,9 @@ graphify-out/
 
 # 运行时数据
 backend/uploads/
+# 本地模式库与评测产物（data/local.db、data/eval.db、评测结果 JSON）：
+# 都是本机生成的数据，随机器不同而不同，不入库
+backend/data/
 # 迁移前的表导出（026 起）：一次性产物，可重跑生成，体积大，不入库
 backend/.backups/
 frontend/shots/

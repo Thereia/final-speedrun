@@ -1,10 +1,9 @@
-"""SQLite：把候选读出来，用 numpy 算余弦。
+"""SQLite 本地实现：候选读出来，Python 算余弦；关键词腿也在同一批行上算。
 
-SQLite 没有向量类型和 ``<=>``。做法是把当前笔记本的候选块连向量一起读出来，
-在 Python 里算相似度取前 N。按「一本书几千块」的量级估，单用户完全够用。
+两路做在同一处不是偷懒：这一路已经把整个笔记本的块读进内存了，BM25 的倒排顺手就能建，
+再单独查一次库纯属浪费。线上那条（`pg.py`）没有这份特权，所以它多一次查询。
 
-``score`` 口径与 ``pg.py`` 一致：都是余弦相似度（1 表示方向相同，0 表示无关）。
-浮点末位会与 pgvector 的 float4 略有差异，验收比「取回哪几条」，不比小数位。
+`query_text` 为 None 时行为与改造前逐字一致（纯向量），这样老调用方与既有用例不受影响。
 """
 
 from __future__ import annotations
@@ -16,15 +15,11 @@ import numpy as np
 from sqlalchemy import text
 
 from storage import dialect
+from storage.vector_store.bm25 import CANDIDATE_DEPTH, Bm25Index, rrf_fuse
 from storage.vector_store.common import SqlVectorStore
 
 
 def _as_vector(value: Any) -> list[float] | None:
-    """把库里读回来的向量转成 float 列表。
-
-    SQLite 的 JSON 列回来是文本 ``'[0.1, 0.2, ...]'``；也兼容已经是 list 的情况。
-    认不出来返回 None（那条块跳过，不让一条坏数据把整次检索打掉）。
-    """
     if value is None:
         return None
     if isinstance(value, str):
@@ -48,6 +43,7 @@ class LocalVectorStore(SqlVectorStore):
         user_id: str,
         limit: int = 5,
         file_ids: list[str] | None = None,
+        query_text: str | None = None,
     ) -> list[dict]:
         sql = f"""
             SELECT c.content, c.page_number, c.chunk_index,
@@ -95,15 +91,49 @@ class LocalVectorStore(SqlVectorStore):
         norms[norms == 0.0] = 1e-12
         scores = (matrix @ query) / (norms * query_norm)
 
-        top = np.argsort(-scores, kind="stable")[: max(1, int(limit))]
-        return [
-            {
-                "content": kept[index]["content"],
-                "page_number": kept[index]["page_number"],
-                "chunk_index": kept[index]["chunk_index"],
-                "file_id": dialect.uuid_text(kept[index]["file_id"]),
-                "doc_title": kept[index]["doc_title"],
-                "score": float(scores[index]),
-            }
-            for index in top
+        order = _fuse(scores, kept, query_text, limit)
+        return [_row(kept[index], float(scores[index])) for index in order]
+
+
+def _fuse(
+    scores: np.ndarray, kept: list[dict], query_text: str | None, limit: int
+) -> list[int]:
+    """返回最终要返回的行下标（已按融合后的顺序排好）。
+
+    `query_text` 为空时就是改造前的「按余弦取前 limit」。
+    """
+    depth = max(int(limit), CANDIDATE_DEPTH)
+    vector_order = list(np.argsort(-scores, kind="stable")[:depth])
+    if not query_text:
+        return vector_order[: max(1, int(limit))]
+
+    index = Bm25Index([row["content"] or "" for row in kept])
+    keyword_order = [position for position, _ in index.search(query_text, depth)]
+    if not keyword_order:
+        # 关键词一路一个都没命中（纯符号查询、纯英文查中文等等）：只按向量走，
+        # 绝不清空——融合只决定顺序，不决定谁在不在。
+        return vector_order[: max(1, int(limit))]
+
+    fused = rrf_fuse(
+        [
+            [int(position) for position in vector_order],
+            keyword_order,
         ]
+    )
+    return [int(position) for position in fused[: max(1, int(limit))]]
+
+
+def _row(row: dict, score: float) -> dict:
+    """对外形状与改造前一致：六个字段，不多不少。
+
+    融合用的是**行下标**，不是 `chunk_index`——后者在部分 PDF 里是按页重排的
+    （同一份文件里出现几十行 `chunk_index=0`），拿它当身份会把不同的块认成同一块。
+    """
+    return {
+        "content": row["content"],
+        "page_number": row["page_number"],
+        "chunk_index": row["chunk_index"],
+        "file_id": dialect.uuid_text(row["file_id"]),
+        "doc_title": row["doc_title"],
+        "score": score,
+    }

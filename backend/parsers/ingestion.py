@@ -248,12 +248,16 @@ class FileIngestionService:
             query,
             deadline_at=time.monotonic() + SEARCH_EMBED_BUDGET_S,
         )
+        # `query_text` 多给一路关键词检索：纯向量在这批课件上会被「对什么都像」的
+        # 碎片占掉前三名（实测 4 个碎块合计占 35% 的前 5 名额）。融合只改顺序，
+        # 不清空、不截断——两路都没命中时返回空，与改造前一致。
         return await self.vector_store.search(
             query_vector,
             notebook_id=notebook_id,
             user_id=user_id,
             limit=limit,
             file_ids=file_ids,
+            query_text=query,
         )
 
     async def list_exam_files(

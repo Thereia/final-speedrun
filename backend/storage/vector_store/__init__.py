@@ -33,8 +33,13 @@ class VectorStore(Protocol):
         user_id: str,
         limit: int = 5,
         file_ids: list[str] | None = None,
+        query_text: str | None = None,
     ) -> list[dict]:
-        """在指定笔记本内按向量相似度检索（只含启用课件）。"""
+        """在指定笔记本内检索（只含启用课件）。
+
+        `query_text` 非空时多跑一条关键词腿（BM25）并与向量路做 RRF 融合：
+        顺序由融合决定，`score` 仍是余弦相似度。为 None 时行为与改造前一致。
+        """
         ...
 
     async def list_exam_files(
