@@ -1,0 +1,114 @@
+{
+  "jia|q1|当场版": {
+    "chars": 452,
+    "formula_pos_ratio": 0.235,
+    "analogy": 2,
+    "steps": 3,
+    "conclusion_first": 0
+  },
+  "jia|q1|归来版": {
+    "chars": 624,
+    "formula_pos_ratio": 0.194,
+    "analogy": 2,
+    "steps": 0,
+    "conclusion_first": 0
+  },
+  "jia|q1|空白版": {
+    "chars": 491,
+    "formula_pos_ratio": 0.069,
+    "analogy": 0,
+    "steps": 0,
+    "conclusion_first": 0
+  },
+  "jia|q1|错配版": {
+    "chars": 766,
+    "formula_pos_ratio": 0.016,
+    "analogy": 0,
+    "steps": 4,
+    "conclusion_first": 1
+  },
+  "jia|q2|当场版": {
+    "chars": 592,
+    "formula_pos_ratio": 0.422,
+    "analogy": 1,
+    "steps": 0,
+    "conclusion_first": 0
+  },
+  "jia|q2|归来版": {
+    "chars": 677,
+    "formula_pos_ratio": 0.347,
+    "analogy": 2,
+    "steps": 0,
+    "conclusion_first": 1
+  },
+  "jia|q2|空白版": {
+    "chars": 623,
+    "formula_pos_ratio": 0.315,
+    "analogy": 0,
+    "steps": 0,
+    "conclusion_first": 0
+  },
+  "jia|q2|错配版": {
+    "chars": 737,
+    "formula_pos_ratio": 0.554,
+    "analogy": 0,
+    "steps": 4,
+    "conclusion_first": 1
+  },
+  "yi|q1|当场版": {
+    "chars": 445,
+    "formula_pos_ratio": 0.022,
+    "analogy": 0,
+    "steps": 3,
+    "conclusion_first": 1
+  },
+  "yi|q1|归来版": {
+    "chars": 499,
+    "formula_pos_ratio": 0.026,
+    "analogy": 0,
+    "steps": 5,
+    "conclusion_first": 1
+  },
+  "yi|q1|空白版": {
+    "chars": 415,
+    "formula_pos_ratio": 0.027,
+    "analogy": 0,
+    "steps": 0,
+    "conclusion_first": 0
+  },
+  "yi|q1|错配版": {
+    "chars": 479,
+    "formula_pos_ratio": 0.18,
+    "analogy": 0,
+    "steps": 2,
+    "conclusion_first": 0
+  },
+  "yi|q2|当场版": {
+    "chars": 579,
+    "formula_pos_ratio": 0.314,
+    "analogy": 0,
+    "steps": 0,
+    "conclusion_first": 1
+  },
+  "yi|q2|归来版": {
+    "chars": 590,
+    "formula_pos_ratio": 0.463,
+    "analogy": 0,
+    "steps": 0,
+    "conclusion_first": 1
+  },
+  "yi|q2|空白版": {
+    "chars": 600,
+    "formula_pos_ratio": 0.552,
+    "analogy": 0,
+    "steps": 0,
+    "conclusion_first": 0
+  },
+  "yi|q2|错配版": {
+    "chars": 703,
+    "formula_pos_ratio": 0.414,
+    "analogy": 0,
+    "steps": 0,
+    "conclusion_first": 1
+  }
+}

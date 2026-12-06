@@ -1,0 +1,110 @@
+{
+  "jia": {
+    "q1": {
+      "当场版": {
+        "intuition": 4,
+        "analogy": 0,
+        "example": 3,
+        "total": 7
+      },
+      "归来版": {
+        "intuition": 4,
+        "analogy": 0,
+        "example": 3,
+        "total": 7
+      },
+      "空白版": {
+        "intuition": 2,
+        "analogy": 0,
+        "example": 3,
+        "total": 5
+      },
+      "错配版": {
+        "intuition": 2,
+        "analogy": 0,
+        "example": 3,
+        "total": 5
+      }
+    },
+    "q2": {
+      "当场版": {
+        "intuition": 4,
+        "analogy": 3,
+        "example": 3,
+        "total": 10
+      },
+      "归来版": {
+        "intuition": 4,
+        "analogy": 3,
+        "example": 3,
+        "total": 10
+      },
+      "空白版": {
+        "intuition": 3,
+        "analogy": 0,
+        "example": 3,
+        "total": 6
+      },
+      "错配版": {
+        "intuition": 4,
+        "analogy": 0,
+        "example": 3,
+        "total": 7
+      }
+    }
+  },
+  "yi": {
+    "q1": {
+      "当场版": {
+        "conclusion": 4,
+        "structure": 3,
+        "terse": 2,
+        "total": 9
+      },
+      "归来版": {
+        "conclusion": 4,
+        "structure": 3,
+        "terse": 3,
+        "total": 10
+      },
+      "空白版": {
+        "conclusion": 2,
+        "structure": 1,
+        "terse": 2,
+        "total": 5
+      },
+      "错配版": {
+        "conclusion": 2,
+        "structure": 2,
+        "terse": 1,
+        "total": 5
+      }
+    },
+    "q2": {
+      "当场版": {
+        "conclusion": 2,
+        "structure": 1,
+        "terse": 1,
+        "total": 4
+      },
+      "归来版": {
+        "conclusion": 2,
+        "structure": 1,
+        "terse": 1,
+        "total": 4
+      },
+      "空白版": {
+        "conclusion": 1,
+        "structure": 0,
+        "terse": 1,
+        "total": 2
+      },
+      "错配版": {
+        "conclusion": 1,
+        "structure": 2,
+        "terse": 1,
+        "total": 4
+      }
+    }
+  }
+}
