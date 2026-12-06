@@ -193,6 +193,11 @@ class ExamClassifyService:
         self._session = session_factory
         # SQL 在 storage/exam_repository.py；这里只做闭集选择、指纹判定、事务编排与日志。
         self._repo = ExamRepository()
+        # 题目证据表（knowledge_point_evidence）属于 files 模块：分类只决定
+        # 「哪道题考哪个点」，落库走它的服务。构造里 import 避免顶部成环。
+        from modules.files.points import FilePointsService
+
+        self._file_points = FilePointsService(session_factory=session_factory)
 
     async def ensure_classified(
         self, *, notebook_id: str, file_ids: list[str], deadline_at: float
@@ -408,10 +413,10 @@ class ExamClassifyService:
 
         async with self._session() as session:
             await self._repo.lock(session, notebook_id)
-            await self._repo.forget_question_links(
+            await self._file_points.forget_question_links(
                 session, notebook_id=notebook_id, file_id=file_id
             )
-            await self._repo.add_question_links(session, links=links, created_at=now)
+            await self._file_points.add_question_links(session, links=links, created_at=now)
             await self._repo.save_classification(
                 session,
                 notebook_id=notebook_id,

@@ -811,3 +811,53 @@ class KnowledgePointRepository:
                 "error": error,
             },
         )
+
+    # ---------------------------------------------------------------- 题目证据
+    # `knowledge_point_evidence` 属于 files 表；试卷分类（exam）只决定「哪道题考哪个点」，
+    # 落库仍走这里——一张表的写入口只能有一个模块。
+
+    async def forget_question_links(self, session, *, notebook_id, file_id) -> None:
+        """删掉「这卷的题 × 这本笔记本的点」已有的映射（别的笔记本/文件不动）。
+
+        不能省：`ON CONFLICT DO NOTHING` 只增不减，第二次分类给出另一组点时会把两次
+        并集到一起，一道题就挂了两份点。
+        """
+        await session.execute(
+            text(
+                """
+                DELETE FROM knowledge_point_evidence
+                 WHERE exam_question_id IN (
+                           SELECT id FROM exam_questions WHERE file_id = :file_id
+                       )
+                   AND point_id IN (
+                           SELECT id FROM notebook_knowledge_points
+                            WHERE notebook_id = :notebook_id
+                       )
+                """
+            ),
+            {"file_id": file_id, "notebook_id": notebook_id},
+        )
+
+    async def add_question_links(self, session, *, links, created_at) -> None:
+        """写「这些题考这个点」的映射行；已存在的（点, 题）静默跳过。
+
+        逐行一条 INSERT：`ON CONFLICT DO NOTHING` 只挡「(点, 题) 已存在」，别的约束
+        撞了就该当场炸，批量发送会把「是哪一行」糊成整批的结果。
+        """
+        for point_id, question_id in links:
+            await session.execute(
+                text(
+                    """
+                    INSERT INTO knowledge_point_evidence
+                        (id, point_id, chunk_id, exam_question_id, created_at)
+                    VALUES (:id, :point_id, NULL, :question_id, :created_at)
+                    ON CONFLICT (point_id, exam_question_id) DO NOTHING
+                    """
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "point_id": point_id,
+                    "question_id": question_id,
+                    "created_at": created_at,
+                },
+            )

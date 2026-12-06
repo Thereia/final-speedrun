@@ -253,60 +253,7 @@ class ExamRepository:
             {"file_id": file_id},
         )
 
-    async def forget_question_links(
-        self, session, *, notebook_id: uuid.UUID, file_id: uuid.UUID
-    ) -> None:
-        """删掉「这卷的题 × 这本笔记本的点」已有的映射（别的笔记本、别的文件都不动）。
 
-        不能省：`ON CONFLICT DO NOTHING` 只增不减，第二次分类给出一组不同的点时会**并集**
-        到第一次上，一道题就挂了两份点。
-        """
-        await session.execute(
-            text(
-                """
-                DELETE FROM knowledge_point_evidence
-                 WHERE exam_question_id IN (
-                           SELECT id FROM exam_questions WHERE file_id = :file_id
-                       )
-                   AND point_id IN (
-                           SELECT id FROM notebook_knowledge_points
-                            WHERE notebook_id = :notebook_id
-                       )
-                """
-            ),
-            {"file_id": file_id, "notebook_id": notebook_id},
-        )
-
-    async def add_question_links(
-        self,
-        session,
-        *,
-        links: Sequence[tuple[uuid.UUID, uuid.UUID]],
-        created_at: datetime,
-    ) -> None:
-        """写「这些题考这个点」的映射行；已经存在的（点, 题）静默跳过。
-
-        `links` 是 `(point_id, exam_question_id)`。逐行一条 INSERT，与搬家前同形：
-        `ON CONFLICT DO NOTHING` 只挡「(点, 题) 已存在」，别的约束（外键 / NOT NULL）撞了
-        就该当场炸，批量发送会把「是哪一行」这条线索糊成整批的结果。
-        """
-        for point_id, question_id in links:
-            await session.execute(
-                text(
-                    """
-                    INSERT INTO knowledge_point_evidence
-                        (id, point_id, chunk_id, exam_question_id, created_at)
-                    VALUES (:id, :point_id, NULL, :question_id, :created_at)
-                    ON CONFLICT (point_id, exam_question_id) DO NOTHING
-                    """
-                ),
-                {
-                    "id": uuid.uuid4(),
-                    "point_id": point_id,
-                    "question_id": question_id,
-                    "created_at": created_at,
-                },
-            )
 
     async def save_classification(
         self,

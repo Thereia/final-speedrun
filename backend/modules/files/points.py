@@ -471,6 +471,18 @@ class FilePointsService:
 
     # -- 对外 ---------------------------------------------------------
 
+    async def forget_question_links(self, session, *, notebook_id, file_id) -> None:
+        """删掉「这卷的题 × 这本笔记本的点」已有映射（试卷重新分类前调用）。"""
+        await self._repo.forget_question_links(
+            session, notebook_id=notebook_id, file_id=file_id
+        )
+
+    async def add_question_links(self, session, *, links, created_at) -> None:
+        """写「这些题考这个点」的映射行（表属于本模块）。"""
+        await self._repo.add_question_links(
+            session, links=links, created_at=created_at
+        )
+
     async def point_candidates(self, session, **kwargs):
         """出题选点用的候选投影（薄弱度、套龄、曝光等都在 SQL 里算）。"""
         return await self._repo.point_candidates(session, **kwargs)

@@ -51,7 +51,6 @@ OWNER: dict[str, str] = {
 
 # 还没收口的跨模块写：(写方模块, 表) → 允许次数。只许减。
 CROSS_WRITE_ALLOWED: dict[tuple[str, str], int] = {
-    ("exam", "knowledge_point_evidence"): 2,  # 试卷分类写课件证据，待走 FilePointsService
 }
 
 
