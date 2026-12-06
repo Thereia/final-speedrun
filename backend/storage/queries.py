@@ -25,3 +25,9 @@ def chunk_count_sql(file_ref: str, *, alias: str = "chunk_count") -> str:
     alias 只用于沿用旧字段名（试卷名单历史上叫 segment_count）。
     """
     return f"(SELECT COUNT(*) FROM chunks c WHERE c.file_id = {file_ref}) AS {alias}"
+
+
+# 笔记本级咨询锁的表达式：知识点提炼与试卷分类都用它串行化同一本笔记本的写。
+# 放在 storage 而不是某个模块的 repository：两个模块都要用，放在其中一边会让
+# 另一边的仓库层反向依赖它（exam → files），模块边界就破了。
+ADVISORY_LOCK_SQL = dialect.advisory_xact_lock()

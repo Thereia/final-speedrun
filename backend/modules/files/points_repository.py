@@ -29,6 +29,7 @@ from typing import Sequence
 from sqlalchemy import text
 
 from storage import dialect
+from storage.queries import ADVISORY_LOCK_SQL
 
 # ----------------------------------------------------------------------
 # 读
@@ -305,7 +306,6 @@ async def chunk_fingerprint(session, file_id: uuid.UUID) -> str:
 # PG 是 `pg_advisory_xact_lock(hashtext(:key))`；SQLite 返回 `SELECT 1`（单写者，
 # 靠事务串行，不需要跨进程锁，见 `dialect.advisory_xact_lock`）。语句本身两边形状不同，
 # 所以整条住在片段里；`exam_repository` 按文件的锁也 import 这一个常量，不抄第二份。
-ADVISORY_LOCK_SQL = dialect.advisory_xact_lock()
 
 # 换证据：只删「本笔记本 + 本文件」自己的证据行。
 #

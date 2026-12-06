@@ -32,7 +32,7 @@ from typing import Sequence
 from sqlalchemy import text
 
 from storage import dialect
-from modules.files.points_repository import ADVISORY_LOCK_SQL
+from storage.queries import ADVISORY_LOCK_SQL
 
 
 class ExamRepository:
