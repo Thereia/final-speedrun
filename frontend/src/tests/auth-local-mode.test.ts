@@ -44,15 +44,30 @@ describe('auth store 的运行形态', () => {
     expect(auth.isLoggedIn).toBe(false)
   })
 
-  it('问不到就按要登录处理（fail closed）', async () => {
-    getMock.mockRejectedValue(new Error('network down'))
+  it('问不到时标记失败，而不是判定「要登录」', async () => {
+    // 网络层失败：axios 报错但没有响应码
+    getMock.mockRejectedValue(Object.assign(new Error('network down'), { isAxiosError: true }))
     const auth = useAuthStore()
 
     await auth.loadRuntime()
 
     expect(auth.localMode).toBe(false)
     expect(auth.isLoggedIn).toBe(false)
-    // 问完了（失败也算问完），界面不能一直空着
+    // 关键：失败与「需要登录」是两件事，界面要显示「连不上后端 / 重试」
+    expect(auth.runtimeFailed).toBe(true)
     expect(auth.isReady).toBe(true)
+  })
+
+  it('被限流一次后重试成功，不该掉回登录页', async () => {
+    getMock
+      .mockRejectedValueOnce(Object.assign(new Error('请求过于频繁'), { status: 429 }))
+      .mockResolvedValueOnce({ data: { auth_enabled: false, username: 'local' } })
+    const auth = useAuthStore()
+
+    await auth.loadRuntime()
+
+    expect(auth.runtimeFailed).toBe(false)
+    expect(auth.isLoggedIn).toBe(true)
+    expect(getMock).toHaveBeenCalledTimes(2)
   })
 })

@@ -20,6 +20,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from cache.keys import RATE_KEY, RATE_TTL
+from config import is_local_mode
 from storage.redis_client import get_redis
 
 try:  # 鉴权侧用 python-jose 签发 token；缺失时退化为不校验签名地读 payload
@@ -43,7 +44,7 @@ def _current_window() -> int:
 # 探针路径白名单：部署平台的存活 / 就绪探针会高频打这些地址。
 # 计入限流会让「服务被自己的限流判死」——探针收到 429，平台判定不健康并重启。
 # 显式白名单而不是「跳过非业务路径」：宽口径会把将来的新探针路径一起放过。
-EXEMPT_PATHS = frozenset({"/api/health"})
+EXEMPT_PATHS = frozenset({"/api/health", "/api/runtime"})
 
 
 def is_exempt_path(path: str) -> bool:
@@ -122,7 +123,14 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if not path.startswith("/api/"):
             return await call_next(request)
 
-        # 健康检查不计数：它被限流 = 探针 429 = 平台重启一个本来健康的服务
+        # 本地形态不限流：单用户、本机，一个页面同时打十几个接口，30 次/分钟
+        # 只会误伤自己（实测点几次刷新就 429，而且 429 打在 /api/runtime 上会让
+        # 前端误以为「要登录」，界面来回跳）。
+        if is_local_mode():
+            return await call_next(request)
+
+        # 探针不计数：健康检查被限流 = 平台判死并重启一个本来健康的服务；
+        # /api/runtime 被限流 = 前端读不到运行形态，把本地形态误判成要登录。
         if is_exempt_path(path):
             return await call_next(request)
 

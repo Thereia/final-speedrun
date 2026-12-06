@@ -39,8 +39,40 @@ export const useAuthStore = defineStore('auth', () => {
   const localMode = ref(false)
   /** `/api/runtime` 是否已经问过。没问完之前不画登录页，避免闪一下。 */
   const isReady = ref(false)
+  /**
+   * 问「运行形态」失败（断网 / 429 / 5xx）时置 true。
+   *
+   * 与「问到了，需要登录」是两件事：把失败当成需要登录，会在后端只是被限流的
+   * 时候把本地用户丢回登录页——实测点几次刷新就这样，等限流窗口过去又自己好了。
+   */
+  const runtimeFailed = ref(false)
 
   const isLoggedIn = computed<boolean>(() => localMode.value || !!accessToken.value)
+
+  /**
+   * 这次失败是「临时故障」还是「问到了但不认识」。
+   *
+   * 判据是有没有网络层的证据：有响应码（429 / 5xx）或 axios 报连接错误 → 临时；
+   * 其它（比如响应形状不对）→ 当作代码问题，按原来的口 fail-closed。
+   */
+  function isTransientFailure(error: unknown): boolean {
+    const shaped = error as {
+      isAxiosError?: boolean
+      response?: { status?: number }
+      status?: number
+    } | null
+    if (shaped === null || shaped === undefined) {
+      return false
+    }
+    const status = shaped.response?.status ?? shaped.status
+    if (status === 429) {
+      return true
+    }
+    if (typeof status === 'number' && status >= 500) {
+      return true
+    }
+    return shaped.isAxiosError === true && status === undefined
+  }
 
   /**
    * 启动时问一次后端的运行形态。
@@ -48,20 +80,34 @@ export const useAuthStore = defineStore('auth', () => {
    * 失败按「要登录」处理（fail closed）：连不上后端时显示登录页，
    * 好过把一个可能属于别人的工作区直接打开。
    */
-  async function loadRuntime(): Promise<void> {
-    try {
-      const res = await apiClient.get<{ auth_enabled: boolean; username: string | null }>(
-        '/runtime',
-      )
-      localMode.value = !res.data.auth_enabled
-      if (localMode.value && res.data.username) {
-        username.value = res.data.username
+  async function loadRuntime(attempts = 3): Promise<void> {
+    runtimeFailed.value = false
+    let lastError: unknown = null
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      try {
+        const res = await apiClient.get<{ auth_enabled: boolean; username: string | null }>(
+          '/runtime',
+        )
+        localMode.value = !res.data.auth_enabled
+        if (localMode.value && res.data.username) {
+          username.value = res.data.username
+        }
+        isReady.value = true
+        return
+      } catch (error) {
+        lastError = error
+        // 只有临时故障才重试：形状不对是代码问题，重试三次也不会变对，
+        // 而且会把首屏拖住近一秒（测试里表现为「登录页一直不出来」）。
+        if (!isTransientFailure(error) || attempt >= attempts) {
+          break
+        }
+        await new Promise((resolve) => setTimeout(resolve, 300 * attempt))
       }
-    } catch {
-      localMode.value = false
-    } finally {
-      isReady.value = true
     }
+    // 只有「网络层失败」（连不上 / 429 / 5xx）才显示重试页；形状不对属于代码问题，
+    // 按原来的 fail-closed 处理（要登录），别把用户卡在一个看不懂的提示上。
+    runtimeFailed.value = isTransientFailure(lastError)
+    isReady.value = true
   }
 
   function persistTokens(tokens: TokenResponse, name: string): void {
@@ -144,6 +190,7 @@ export const useAuthStore = defineStore('auth', () => {
     isLoggedIn,
     localMode,
     isReady,
+    runtimeFailed,
     loadRuntime,
     login,
     register,
