@@ -30,6 +30,8 @@ cd frontend && BASE_URL=http://localhost:5173 node e2e/quiz-history-verify.mjs
 | 交差前跑通测试、贴结果 | `pytest` + `pnpm test`（命令见上） |
 | 界面改动要在真浏览器里过一遍 | `frontend/e2e/quiz-history-verify.mjs` + 截图 |
 | 前端依赖要用 pnpm 装 | 仓库只有 `pnpm-lock.yaml`；用 npm 装会写出 package-lock 并解析失败 |
+| 跨模块只能调对方的 service，不许 import 对方的 repository | `tests/test_module_boundaries.py`（台账只许减，现为空） |
+| 一张表的写只能来自拥有它的模块（只卡写、不卡读） | `tests/test_table_ownership.py`（同上） |
 
 **踩过的坑（别再犯）**：
 

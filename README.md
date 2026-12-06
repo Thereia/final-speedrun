@@ -250,20 +250,39 @@ backend/
 ├── main.py              # 应用入口、中间件、健康检查、静态托管
 ├── config.py            # pydantic-settings + 问答客户端装配 + 超时
 ├── domain.py            # 状态/文件类别词表（存储、执行器、接口共用）
+├── time_text.py         # 时间序列化的唯一出口
+├── modules/             # 按业务域纵切，每域自带三层
+│   ├── chat/            #   api.py / service.py / repository.py
+│   ├── quiz/            #   出题、判卷、试题集、选点、后台调度
+│   ├── files/           #   课件入库、知识点、题目证据、检索端口
+│   ├── exam/            #   试卷切题与闭集分类
+│   ├── notebook/        #   笔记本与「笔记本 ↔ 文件」
+│   ├── auth/            #   JWT、密码哈希、本地免登录闸门
+│   ├── settings/        #   运行时模型配置（表 app_settings）
+│   └── runtime/         #   前端读「当前是什么形态」
 ├── agent/               # graph.py 拓扑、nodes.py 生成/工具节点、runner.py 执行器、events.py 帧、failures.py 分类
-├── api/                 # auth / notebooks / files / chat / preferences
-├── services/            # chat_service（准备/落库参数）、notebook/file
-├── storage/             # models.py、database.py、redis_client.py
+├── storage/             # 引擎、ORM 模型、方言适配、向量库、共享 SQL 片段
 ├── parsers/             # pdf_parser、docx_parser、embedding、ingestion（课件切块 / 试卷按页）
 ├── tools/               # learning_tools：5 个 @tool（聊天只用 4 个加工 + 检索/读取）
 ├── preferences/         # 后台复盘：整份 Markdown + 每本游标
 ├── middleware/          # trace_id、限流、统一异常
-├── auth/                # JWT、密码哈希、黑名单
-├── migrations/          # 001–012；011 破坏性、012 建偏好表，详见 migrations/README.md
+├── migrations/          # 001–033，详见 migrations/README.md
 └── tests/               # pytest（默认 unit，-m integration 真库）
 frontend/src/            # Vue 3：views / components / stores / api / lib
 docs/                    # STATUS、ROADMAP、ADR、审计与交接
 ```
+
+### 模块边界（两条，都由测试硬拦）
+
+`modules/` 是**按业务域纵切**，不是按层横切；一个域自带 `api` / `service` / `repository` 三层。
+
+| 边界 | 规则 | 由什么拦住 |
+|---|---|---|
+| 依赖方向 | 跨模块只能依赖对方的 **service**，不许 import 对方的 repository | `tests/test_module_boundaries.py`（台账只许减，现为空） |
+| 数据归属 | 一张表的**写**只能来自拥有它的模块 | `tests/test_table_ownership.py`（同上） |
+
+**只卡写、不卡读**：读多表是常态（列表页的一列可能来自三张表），硬拆成多次 service 调用
+只会换来 N+1 和破碎的事务边界。写入不同——两个模块都能改同一张表，这条数据就没有主人。
 
 ## 已知限制
 
