@@ -20,7 +20,7 @@ from notebook_test_utils import (
 from domain import QUIZ_SET_FAILED, QUIZ_SET_PARTIAL, QUIZ_SET_RUNNING
 from modules.notebook.service import NotebookService
 from modules.quiz.set_service import QuizSetService
-from workers.quiz_generation_worker import QuizGenerationWorker
+from modules.quiz.worker import QuizGenerationWorker
 
 pytestmark = [
     pytest.mark.integration,
@@ -167,7 +167,7 @@ async def _quiz_count(db, set_id: str) -> int:
 
 
 def _point_module_entry_at(worker: QuizGenerationWorker, monkeypatch) -> None:
-    from workers import quiz_generation_worker as worker_module
+    from modules.quiz import worker as worker_module
 
     async def _process(set_id: str) -> None:
         await worker.process_quiz_set(set_id)
@@ -256,7 +256,7 @@ async def test_second_cancel_does_not_lose_the_terminal_write(monkeypatch):
     user = unique_user("t_qw_stop_shield")
     async with make_db() as db:
         try:
-            from workers import quiz_generation_worker as worker_module
+            from modules.quiz import worker as worker_module
 
             sets = QuizSetService(session_factory=db)
             gated = _GatedFinish(sets)
@@ -306,7 +306,7 @@ async def test_shutdown_wait_is_bounded_and_reports_forced(monkeypatch):
     user = unique_user("t_qw_stop_forced")
     async with make_db() as db:
         try:
-            from workers import quiz_generation_worker as worker_module
+            from modules.quiz import worker as worker_module
 
             sets = QuizSetService(session_factory=db)
             set_id = await _set(db, sets, await _notebook(db, user), user, 1)
@@ -356,7 +356,7 @@ async def test_shutdown_drains_three_pipelines(monkeypatch):
     user = unique_user("t_qw_stop_drain")
     async with make_db() as db:
         try:
-            from workers import quiz_generation_worker as worker_module
+            from modules.quiz import worker as worker_module
 
             sets = QuizSetService(session_factory=db)
             notebook_id = await _notebook(db, user)

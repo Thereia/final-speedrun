@@ -28,7 +28,7 @@ from notebook_test_utils import (
 from modules.notebook.service import NotebookService
 from modules.quiz.generation import QuizGenerationService
 from modules.quiz.set_service import LeaseLost, QuizSetService
-from workers.quiz_generation_worker import QuizGenerationWorker
+from modules.quiz.worker import QuizGenerationWorker
 
 pytestmark = [
     pytest.mark.integration,

@@ -2,7 +2,7 @@
 import httpx
 import pytest
 
-from agent.failures import (
+from modules.chat.agent.failures import (
     ERROR_CODE_INTERNAL,
     ERROR_CODE_UPSTREAM,
     ERROR_CODE_UPSTREAM_TIMEOUT,

@@ -112,7 +112,7 @@ async def test_claim_is_single_winner():
     时丢了它会回退成「两次都跑」。
     """
     from modules.quiz.set_service import QuizSetService
-    from workers.quiz_generation_worker import QuizGenerationWorker
+    from modules.quiz.worker import QuizGenerationWorker
 
     user = unique_user("t_lease_claim")
     async with make_db() as db:
@@ -166,8 +166,8 @@ async def test_pipeline_crash_is_logged(monkeypatch):
     引用的改动很容易把第二条顺手删掉，之后就只剩 asyncio 的
     "Task exception was never retrieved"。
     """
-    from workers import quiz_generation_worker as worker_module
-    from workers.quiz_generation_worker import QuizGenerationWorker
+    from modules.quiz import worker as worker_module
+    from modules.quiz.worker import QuizGenerationWorker
 
     from modules.quiz.set_service import QuizSetService
 
@@ -344,7 +344,7 @@ async def test_heartbeat_keeps_lease_alive_while_step_hangs():
     改前红：把心跳循环停掉（不启动它）跑同一段，`lease_expires_at` 在 2 秒后就
     停在过去，收敛会把这张卡当成「没人续租」。
     """
-    from workers.quiz_generation_worker import QuizGenerationWorker
+    from modules.quiz.worker import QuizGenerationWorker
 
     from modules.quiz.set_service import QuizSetService
 
@@ -388,7 +388,7 @@ async def test_heartbeat_keeps_lease_alive_while_step_hangs():
 @pytest.mark.asyncio
 async def test_heartbeat_loop_survives_a_db_error(monkeypatch):
     """心跳循环里一次 DB 抖动不能让循环退出：退出等于全部在途租约一起过期。"""
-    from workers.quiz_generation_worker import QuizGenerationWorker
+    from modules.quiz.worker import QuizGenerationWorker
 
     from modules.quiz.set_service import QuizSetService
 
@@ -444,7 +444,7 @@ async def test_shutdown_expires_own_leases():
 
     不写终态（status 仍 running、owner 不变）：管线可能还活着，收尾归 R4。
     """
-    from workers.quiz_generation_worker import QuizGenerationWorker
+    from modules.quiz.worker import QuizGenerationWorker
 
     from modules.quiz.set_service import QuizSetService
 
@@ -487,8 +487,8 @@ async def test_cap_starved_warns_after_three_rounds(monkeypatch):
     的，连续三轮顶满才说明那张卡卡住了——看到这条就该在「提 cap」与「加单题
     deadline」之间做决定（两者都不在 R2 的范围里）。
     """
-    from workers import quiz_generation_worker as worker_module
-    from workers.quiz_generation_worker import QuizGenerationWorker
+    from modules.quiz import worker as worker_module
+    from modules.quiz.worker import QuizGenerationWorker
 
     from modules.quiz.set_service import QuizSetService
 
@@ -552,7 +552,7 @@ async def test_reconcile_reclaims_expired_lease():
     进程内版本（真实进程的版本见报告里的 kill -9 实验）。断言的是外观可观测量：
     status / owner / 回收计数 / 退避窗口，不是「某个方法被调了几次」。
     """
-    from workers.quiz_generation_worker import QuizGenerationWorker
+    from modules.quiz.worker import QuizGenerationWorker
 
     from modules.quiz.set_service import QuizSetService
 
@@ -589,7 +589,7 @@ async def test_reconcile_reclaims_expired_lease():
 @pytest.mark.asyncio
 async def test_reclaim_limit_marks_interrupted():
     """回收次数到顶 → 判死（带用户看得懂的原因），不再自动重跑。"""
-    from workers.quiz_generation_worker import QuizGenerationWorker
+    from modules.quiz.worker import QuizGenerationWorker
 
     from modules.quiz.set_service import QuizSetService
 
@@ -640,7 +640,7 @@ async def test_reconcile_finishes_satisfied_card():
 
     同一轮里没被回收成 pending 就是顺序的证据（收尾必须在回收之前）。
     """
-    from workers.quiz_generation_worker import QuizGenerationWorker
+    from modules.quiz.worker import QuizGenerationWorker
 
     from modules.quiz.set_service import QuizSetService
 
@@ -696,7 +696,7 @@ async def test_reconcile_finishes_null_lease_card():
     这一条钉住 A3：原来收尾写成裸 `lease_expires_at < now()`，NULL 行永远进不了
     候选——既不会收尾也不会回收，一个字节都不动，就是永久卡死。
     """
-    from workers.quiz_generation_worker import QuizGenerationWorker
+    from modules.quiz.worker import QuizGenerationWorker
 
     from modules.quiz.set_service import QuizSetService
 

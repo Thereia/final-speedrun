@@ -107,7 +107,7 @@ class FakeLLM:
         return httpx.Response(200, json=completion(TOOL_OUTPUT))
 
     def client(self):
-        from llm.chat import ChatClient
+        from infra.llm.chat import ChatClient
 
         return ChatClient(
             base_url="https://provider.invalid/v1",
@@ -398,8 +398,8 @@ class InMemoryChatRepository:
 
 
 def install_agent_deps(monkeypatch, llm: FakeLLM, ingestion: FakeIngestion):
-    from agent import nodes as nodes_mod
-    from tools import learning_tools
+    from modules.chat.agent import nodes as nodes_mod
+    from modules.chat.tools import learning_tools
 
     client = llm.client()
     monkeypatch.setattr(nodes_mod, "_llm", client)

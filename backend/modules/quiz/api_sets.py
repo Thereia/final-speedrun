@@ -11,7 +11,7 @@ from modules.auth.gate import get_current_user
 from modules.quiz.generation import quiz_generation_service
 from modules.quiz.set_service import ensure_source_allowed, quiz_set_service
 from modules.quiz.submission import quiz_submission_service
-from workers.quiz_generation_worker import schedule_generation
+from modules.quiz.worker import schedule_generation
 
 logger = structlog.get_logger()
 

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from llm.chat import ChatClient
+from infra.llm.chat import ChatClient
 from notebook_test_utils import (
     cleanup_user,
     fetch_all,

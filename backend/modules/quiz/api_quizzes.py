@@ -16,7 +16,7 @@ from exceptions import (
 )
 from modules.quiz.set_service import quiz_set_service
 from modules.quiz.submission import quiz_submission_service
-from workers.quiz_generation_worker import schedule_generation
+from modules.quiz.worker import schedule_generation
 
 logger = structlog.get_logger()
 

@@ -15,9 +15,9 @@ from modules.runtime.api import router as runtime_router
 from modules.settings.api import router as settings_router
 from modules.auth.gate import AUTH_ENABLED
 from modules.quiz.api_sets import router as quiz_sets_router
-from middleware.error_handler import setup_exception_handlers
-from middleware.rate_limit import RateLimitMiddleware
-from middleware.request_id import RequestIDMiddleware
+from infra.middleware.error_handler import setup_exception_handlers
+from infra.middleware.rate_limit import RateLimitMiddleware
+from infra.middleware.request_id import RequestIDMiddleware
 import os
 import structlog
 
@@ -57,7 +57,7 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     if settings.quiz_worker_enabled:
         try:
-            from workers.quiz_generation_worker import QuizGenerationWorker
+            from modules.quiz.worker import QuizGenerationWorker
 
             worker = QuizGenerationWorker(
                 poll_interval=settings.quiz_worker_poll_interval_s,
@@ -80,7 +80,7 @@ async def lifespan(app: FastAPI):
             await worker.shutdown()
         except Exception as exc:  # pragma: no cover - 关停失败不该拖住退出
             logger.warning("quiz_worker_shutdown_failed", error=str(exc))
-    from agent.runner import drain_background_writes
+    from modules.chat.agent.runner import drain_background_writes
 
     await drain_background_writes()
     from modules.quiz.scheduler import drain_judge_tasks

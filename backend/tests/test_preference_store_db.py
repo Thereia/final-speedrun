@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
 
 from conftest import make_db, requires_db, unique_user
-from cache.keys import PREFS_KEY, PREFS_TTL
+from infra.cache.keys import PREFS_KEY, PREFS_TTL
 from config import get_settings
 from modules.preference.store import PreferenceStore
 

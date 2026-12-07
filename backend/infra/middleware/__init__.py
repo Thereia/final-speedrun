@@ -10,9 +10,9 @@
 CORS 如果要给 429 也带上跨域头，必须在最后 add（最外层）。
 """
 
-from middleware.error_handler import setup_exception_handlers
-from middleware.rate_limit import RateLimitMiddleware, resolve_rate_limit
-from middleware.request_id import RequestIDMiddleware
+from infra.middleware.error_handler import setup_exception_handlers
+from infra.middleware.rate_limit import RateLimitMiddleware, resolve_rate_limit
+from infra.middleware.request_id import RequestIDMiddleware
 
 __all__ = [
     "RateLimitMiddleware",

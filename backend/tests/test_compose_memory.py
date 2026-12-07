@@ -5,8 +5,8 @@ import json
 import httpx
 from langchain_core.messages import AIMessage, HumanMessage
 
-from agent import nodes as nodes_mod
-from llm.chat import ChatClient
+from modules.chat.agent import nodes as nodes_mod
+from infra.llm.chat import ChatClient
 
 
 def _completion(content: str) -> dict:

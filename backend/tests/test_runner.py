@@ -9,15 +9,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent import events
-from agent.runner import STREAM_MODES, TurnOutcome, TurnRunner
+from modules.chat.agent import events
+from modules.chat.agent.runner import STREAM_MODES, TurnOutcome, TurnRunner
 from config import get_settings
 
 pytestmark = pytest.mark.unit
 
 
 async def _drain_background() -> None:
-    from agent.runner import drain_background_writes
+    from modules.chat.agent.runner import drain_background_writes
 
     await drain_background_writes()
 
@@ -456,7 +456,7 @@ def _param_shape(func) -> list[tuple[str, object, object]]:
 
 
 def test_store_port_matches_repository_write_turn_signature():
-    from agent.ports import TurnStore
+    from modules.chat.agent.ports import TurnStore
     from modules.chat.service import ChatRepository
 
     assert _param_shape(TurnStore.write_turn) == _param_shape(
@@ -465,7 +465,7 @@ def test_store_port_matches_repository_write_turn_signature():
 
 
 def test_store_port_matches_repository_write_run_signature():
-    from agent.ports import TurnStore
+    from modules.chat.agent.ports import TurnStore
     from modules.chat.service import ChatRepository
 
     assert _param_shape(TurnStore.write_run) == _param_shape(

@@ -1,6 +1,6 @@
 from langgraph.graph import StateGraph, END
-from agent.state import AgentState
-from agent.nodes import (
+from modules.chat.agent.state import AgentState
+from modules.chat.agent.nodes import (
     execute_tools_node,
     retrieve_documents,
     compose_response,

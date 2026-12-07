@@ -5,7 +5,7 @@ Redis key 模板优先取自 cache.keys（缓存层集中管理）。该模块�
 `from modules.auth import ...`，cache.keys 可用后自动切换，无需改动调用点。
 """
 try:
-    from cache.keys import (
+    from infra.cache.keys import (
         ACCOUNT_STATE_TTL,
         BLACKLIST_KEY,
         DELETED_USER_KEY,

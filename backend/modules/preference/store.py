@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 import structlog
 from sqlalchemy.exc import IntegrityError
 
-from cache.keys import PREFS_KEY, PREFS_TTL
+from infra.cache.keys import PREFS_KEY, PREFS_TTL
 from storage.cache import Cache, RedisCache
 from storage.database import get_session
 from storage.preference_repository import PreferenceRepository

@@ -23,7 +23,7 @@ from modules.quiz import generation as module
 from modules.notebook.service import NotebookService
 from modules.quiz.generation import QuizGenerationService
 from modules.quiz.set_service import QuizSetService
-from workers.quiz_generation_worker import QuizGenerationWorker
+from modules.quiz.worker import QuizGenerationWorker
 
 DIM = 2048
 
@@ -303,7 +303,7 @@ async def test_create_rejects_file_ids_with_400_and_empty_notebook(
     async def _noop(set_id: str) -> None:  # noqa: ARG001
         return None
 
-    from workers import quiz_generation_worker
+    from modules.quiz import worker as quiz_generation_worker
 
     monkeypatch.setattr(quiz_generation_worker, "process_quiz_set", _noop)
 
@@ -815,7 +815,7 @@ async def test_knowledge_point_failure_degrades_instead_of_failing_the_set(
 def _rate_limited_chat(quiz_calls: list[int]):
     import httpx
 
-    from llm.chat import ChatClient
+    from infra.llm.chat import ChatClient
 
     def handler(request: httpx.Request) -> httpx.Response:
         prompt = json.loads(request.content)["messages"][0]["content"]
@@ -860,7 +860,7 @@ async def test_knowledge_point_rate_limit_degrades_instead_of_failing_the_set(
     冒上来的是 UpstreamError（改前是 openai.APIStatusError），于是整张卡 failed、
     0 道题——比改造前更糟（改造前这条 429 还能降级）。
     """
-    from llm import policy
+    from infra.llm import policy
 
     user = unique_user("t_qm_429_degrade")
     async with make_db() as db:

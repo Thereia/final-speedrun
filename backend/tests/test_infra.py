@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 from pydantic import BaseModel, field_validator
 from starlette.requests import Request
 
-from cache import keys
+from infra.cache import keys
 from exceptions import (
     AppException,
     AuthException,
@@ -30,9 +30,9 @@ from exceptions import (
     PermissionException,
     ValidationError,
 )
-from middleware.error_handler import setup_exception_handlers
-from middleware.rate_limit import is_exempt_path, resolve_rate_limit
-from middleware.request_id import RequestIDMiddleware
+from infra.middleware.error_handler import setup_exception_handlers
+from infra.middleware.rate_limit import is_exempt_path, resolve_rate_limit
+from infra.middleware.request_id import RequestIDMiddleware
 
 
 
@@ -311,7 +311,7 @@ class _FakeRedis:
 
 @pytest.fixture
 def fake_redis(monkeypatch) -> _FakeRedis:
-    from middleware import rate_limit as rate_limit_module
+    from infra.middleware import rate_limit as rate_limit_module
     from storage import redis_client as redis_module
 
     fake = _FakeRedis()
@@ -321,7 +321,7 @@ def fake_redis(monkeypatch) -> _FakeRedis:
 
 
 def _rate_app() -> FastAPI:
-    from middleware.rate_limit import RateLimitMiddleware
+    from infra.middleware.rate_limit import RateLimitMiddleware
 
     app = FastAPI()
     app.add_middleware(RateLimitMiddleware)

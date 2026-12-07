@@ -4,7 +4,7 @@ from datetime import datetime
 
 import pytest
 
-from agent.graph import build_graph, graph as default_graph
+from modules.chat.agent.graph import build_graph, graph as default_graph
 from chat_history_fixtures import (
     ExplodingGraph,
     RecordingGraph,
@@ -16,7 +16,7 @@ from modules.chat import service as chat_service
 
 
 async def _drain_background() -> None:
-    from agent.runner import drain_background_writes
+    from modules.chat.agent.runner import drain_background_writes
 
     await drain_background_writes()
 

@@ -4,7 +4,7 @@ from datetime import datetime
 
 import pytest
 
-from agent.graph import build_graph
+from modules.chat.agent.graph import build_graph
 from chat_test_utils import (
     FIXED_ANSWER,
     FakeIngestion,
@@ -60,7 +60,7 @@ async def test_history_survives_restart_with_new_instances(
     notebook_id = notebook["notebook_id"]
 
     nodes_ingestion = FileIngestionService(embedding_service=stub, session_factory=db)
-    import agent.nodes as nodes_mod
+    import modules.chat.agent.nodes as nodes_mod
 
     monkeypatch.setattr(nodes_mod, "_ingestion", nodes_ingestion)
     try:
@@ -79,7 +79,7 @@ async def test_history_survives_restart_with_new_instances(
 
         async with make_db() as fresh_db:
             install_agent_deps(monkeypatch, llm, ingestion)
-            import agent.nodes as nodes_mod2
+            import modules.chat.agent.nodes as nodes_mod2
 
             monkeypatch.setattr(
                 nodes_mod2,

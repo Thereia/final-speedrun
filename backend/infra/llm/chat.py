@@ -6,7 +6,7 @@ from typing import Any, Iterator
 import httpx
 from openai import OpenAI
 
-from llm import policy
+from infra.llm import policy
 
 CHAT_TIMEOUT = httpx.Timeout(300.0, connect=8.0)
 

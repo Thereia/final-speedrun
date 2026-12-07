@@ -7,8 +7,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from agent import events
-from agent.failures import error_code_for, failure_message
+from modules.chat.agent import events
+from modules.chat.agent.failures import error_code_for, failure_message
 from modules.auth.gate import get_current_user
 from exceptions import DeadlineExceeded, UpstreamError
 from modules.chat.service import ChatTurn, default_graph as graph, default_preference_store as preferences, default_repository as repository, default_scheduler as scheduler, load_history, prepare, run, stream_events

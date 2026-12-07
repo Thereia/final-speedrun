@@ -6,7 +6,7 @@ import httpx
 import structlog
 
 from config import create_zhipu_client
-from llm.policy import call_with_policy, observe_span
+from infra.llm.policy import call_with_policy, observe_span
 
 logger = structlog.get_logger()
 

@@ -9,7 +9,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
-from agent.graph import build_graph
+from modules.chat.agent.graph import build_graph
 from main import app
 from notebook_test_utils import (
     FakeRedis,

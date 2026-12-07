@@ -8,10 +8,10 @@ from typing import AsyncIterator, Iterable
 import structlog
 from langchain_core.messages import AIMessage, HumanMessage
 
-from agent.failures import ERROR_CODE_CANCELLED, error_code_for, failure_message
-from agent.graph import graph as default_graph
-from agent.runner import TurnOutcome, TurnRunner
-from agent.state import AgentState
+from modules.chat.agent.failures import ERROR_CODE_CANCELLED, error_code_for, failure_message
+from modules.chat.agent.graph import graph as default_graph
+from modules.chat.agent.runner import TurnOutcome, TurnRunner
+from modules.chat.agent.state import AgentState
 from config import get_settings
 from exceptions import NotFoundException, ValidationError
 from modules.preference.scheduler import preference_scheduler, register_message_source

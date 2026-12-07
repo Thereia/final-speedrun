@@ -5,7 +5,7 @@ import uuid
 
 import pytest
 
-from agent import events
+from modules.chat.agent import events
 
 pytestmark = pytest.mark.unit
 

@@ -28,7 +28,7 @@ from domain import (
 )
 from modules.notebook.service import NotebookService
 from modules.quiz.set_service import QuizSetService
-from workers.quiz_generation_worker import QuizGenerationWorker
+from modules.quiz.worker import QuizGenerationWorker
 
 pytestmark = [
     pytest.mark.integration,

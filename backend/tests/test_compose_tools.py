@@ -5,8 +5,8 @@ import json
 import pytest
 from langchain_core.messages import HumanMessage
 
-import agent.nodes as nodes
-from agent.graph import build_graph
+import modules.chat.agent.nodes as nodes
+from modules.chat.agent.graph import build_graph
 
 pytestmark = pytest.mark.unit
 
@@ -297,7 +297,7 @@ class _FakeProcessingTool:
         self.seen: list[tuple[dict, str | None]] = []
 
     def invoke(self, args):
-        from tools.learning_tools import _evidence
+        from modules.chat.tools.learning_tools import _evidence
 
         self.seen.append((args, _evidence.get()))
         return self._result

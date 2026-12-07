@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from exceptions import AppException, DeadlineExceeded, UpstreamError
-from llm import policy
+from infra.llm import policy
 
 URL = "https://open.bigmodel.cn/api/paas/v4/embeddings"
 

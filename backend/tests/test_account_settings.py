@@ -18,7 +18,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 
 import modules.auth.api as api_auth
-from cache.keys import (
+from infra.cache.keys import (
     DELETED_USER_KEY,
     LOGIN_FAIL_KEY,
     PASSWORD_CHANGED_KEY,
@@ -26,7 +26,7 @@ from cache.keys import (
 )
 from config import get_settings
 from main import app
-from middleware import rate_limit as rate_limit_module
+from infra.middleware import rate_limit as rate_limit_module
 from modules.auth.account import AccountService
 from modules.notebook.service import FILE_STORE_DIR
 from storage.models import (

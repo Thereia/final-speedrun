@@ -32,7 +32,7 @@ def no_worker(monkeypatch):
     async def _noop(set_id: str) -> None:  # noqa: ARG001
         return None
 
-    from workers import quiz_generation_worker
+    from modules.quiz import worker as quiz_generation_worker
 
     monkeypatch.setattr(quiz_generation_worker, "process_quiz_set", _noop)
     return _noop

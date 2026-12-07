@@ -333,7 +333,7 @@ async def test_deprecated_generation_job_forwards_to_quiz_sets(monkeypatch, tmp_
     intruder = unique_user("t_quiz_ji")
     store = tmp_path / "store"
 
-    from workers import quiz_generation_worker
+    from modules.quiz import worker as quiz_generation_worker
 
     async def _noop(set_id: str) -> None:  # noqa: ARG001 —— 只关心「不被调度」
         return None

@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
-from agent import nodes as nodes_mod
+from modules.chat.agent import nodes as nodes_mod
 from main import app
 from notebook_test_utils import (
     cleanup_user,

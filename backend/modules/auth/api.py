@@ -15,7 +15,7 @@ from modules.auth import PASSWORD_CHANGED_KEY
 from modules.auth.dependencies import check_account_state, get_current_claims, get_current_user
 from modules.auth.jwt import create_access_token, create_refresh_token, decode_token, seconds_until_expiry
 from modules.auth.password import BCRYPT_MAX_BYTES, hash_password, verify_password
-from cache.keys import PREFS_KEY
+from infra.cache.keys import PREFS_KEY
 from modules.auth.account import account_service
 from modules.files.service import file_service
 from storage.database import get_session

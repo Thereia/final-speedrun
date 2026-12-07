@@ -416,7 +416,7 @@ async def test_history_endpoint_exposes_status_from_real_db(monkeypatch, db):
     """
     from httpx import ASGITransport, AsyncClient
 
-    from agent.graph import build_graph
+    from modules.chat.agent.graph import build_graph
     from chat_test_utils import install_api_deps
     from main import app
     from notebook_test_utils import FakeRedis

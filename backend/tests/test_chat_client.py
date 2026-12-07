@@ -5,8 +5,8 @@ import pytest
 import httpx
 
 from exceptions import DeadlineExceeded, UpstreamError
-from llm import policy
-from llm.chat import ChatClient
+from infra.llm import policy
+from infra.llm.chat import ChatClient
 
 HEADER = "x-opencode-session"
 

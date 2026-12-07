@@ -94,7 +94,7 @@ def create_chat_client(
     api_key: str | None = None,
     model: str | None = None,
 ) -> "ChatClient":
-    from llm.chat import ChatClient
+    from infra.llm.chat import ChatClient
 
     s = get_settings()
     if base_url or api_key or model:
@@ -143,7 +143,7 @@ def get_vision_client() -> "ChatClient | None":
     多模态的 `content` 数组本来就原样透传，客户端不需要知道这条消息里有图。换模型是
     **装配**的事，装配在这一层。
     """
-    from llm.chat import ChatClient
+    from infra.llm.chat import ChatClient
 
     s = get_settings()
     vision_model = _effective("chat_vision_model", s.chat_vision_model)

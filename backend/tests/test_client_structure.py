@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from llm.chat import ChatClient
+from infra.llm.chat import ChatClient
 from parsers.embedding import EmbeddingService
 
 pytestmark = pytest.mark.unit
@@ -16,18 +16,18 @@ BACKEND_ROOT = Path(__file__).resolve().parent.parent
 REPO_ROOT = BACKEND_ROOT.parent
 
 _ALLOWED = {
-    "backend/llm/chat.py": "客户端自身：唯一允许碰 openai SDK 的地方",
+    "backend/infra/llm/chat.py": "客户端自身：唯一允许碰 openai SDK 的地方",
     "backend/config.py": "装配层：唯一允许构造 SDK 客户端的地方",
     "backend/parsers/embedding.py": "embedding 客户端自身",
 }
 
 _IMPORT_ALLOWED = {
-    "backend/llm/chat.py": {"openai"},
+    "backend/infra/llm/chat.py": {"openai"},
     "backend/config.py": {"zhipuai"},
-    "backend/llm/policy.py": {"openai", "zhipuai"},
+    "backend/infra/llm/policy.py": {"openai", "zhipuai"},
 }
 
-_POLICY_ALLOWED_DIRS = ("backend/llm/",)
+_POLICY_ALLOWED_DIRS = ("backend/infra/llm/",)
 _POLICY_ALLOWED_FILES = {"backend/parsers/embedding.py"}
 
 _SDK_PATTERNS = {
@@ -110,7 +110,7 @@ def _policy_binders() -> list[str]:
             binds_policy = (
                 module.startswith("llm.policy")
                 and (not names or "call_with_policy" in names)
-            ) or (module == "llm" and "policy" in names)
+            ) or (module == "infra.llm" and "policy" in names)
             if binds_policy:
                 found.append(f"{relative}: import {module} {names}")
     return found

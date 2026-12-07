@@ -201,10 +201,10 @@ def test_chat_client_modules_are_untouched():
     from pathlib import Path
 
     source = (
-        Path(__file__).resolve().parents[1] / "llm" / "chat.py"
+        Path(__file__).resolve().parents[1] / "infra" / "llm" / "chat.py"
     ).read_text(encoding="utf-8")
     for forbidden in ("image_url", "chat_vision_model", "vision"):
-        assert forbidden not in source, f"llm/chat.py 里出现了 {forbidden}"
+        assert forbidden not in source, f"infra/llm/chat.py 里出现了 {forbidden}"
 
 
 def test_vision_client_inherits_the_chat_session_header(monkeypatch):

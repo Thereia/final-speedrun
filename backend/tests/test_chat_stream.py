@@ -6,9 +6,9 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
-from agent import events
-from agent import nodes as nodes_mod
-from agent.graph import build_graph
+from modules.chat.agent import events
+from modules.chat.agent import nodes as nodes_mod
+from modules.chat.agent.graph import build_graph
 from main import app
 
 from chat_test_utils import (

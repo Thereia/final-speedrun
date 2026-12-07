@@ -8,7 +8,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from cache.keys import RATE_KEY, RATE_TTL
+from infra.cache.keys import RATE_KEY, RATE_TTL
 from config import is_local_mode
 from storage.redis_client import get_redis
 

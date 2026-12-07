@@ -4,9 +4,9 @@ import json
 
 import httpx
 
-from agent import nodes as nodes_mod
-from llm.chat import ChatClient
-from tools import learning_tools
+from modules.chat.agent import nodes as nodes_mod
+from infra.llm.chat import ChatClient
+from modules.chat.tools import learning_tools
 
 HEADER = "x-opencode-session"
 

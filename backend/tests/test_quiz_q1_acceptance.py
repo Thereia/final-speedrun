@@ -239,7 +239,7 @@ def no_worker(monkeypatch):
     async def _noop(set_id: str) -> None:  # noqa: ARG001
         return None
 
-    from workers import quiz_generation_worker
+    from modules.quiz import worker as quiz_generation_worker
 
     monkeypatch.setattr(quiz_generation_worker, "process_quiz_set", _noop)
     return _noop
@@ -262,7 +262,7 @@ async def _create_set(db, *, notebook_id, user, file_ids, count, quiz_types=None
 async def _run_worker(db, set_id: str) -> None:
     from modules.quiz.generation import QuizGenerationService
     from modules.quiz.set_service import QuizSetService
-    from workers.quiz_generation_worker import QuizGenerationWorker
+    from modules.quiz.worker import QuizGenerationWorker
 
     sets = QuizSetService(session_factory=db)
     worker = QuizGenerationWorker(

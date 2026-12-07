@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from agent.graph import build_graph
+from modules.chat.agent.graph import build_graph
 from chat_test_utils import (
     FakeIngestion,
     FakeLLM,

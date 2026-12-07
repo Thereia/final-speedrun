@@ -59,7 +59,7 @@ def _service(monkeypatch, script: list):
 
 def _patch_backoff(monkeypatch) -> list[float]:
     try:
-        from llm import policy
+        from infra.llm import policy
     except ImportError:  # pragma: no cover - 只会在「改前红」那次跑到
         return []
     delays: list[float] = []
@@ -150,7 +150,7 @@ def test_embedding_calls_are_observed(monkeypatch):
     span 存在的原因：policy 的粒度是「一批」，「整批 120s 够不够」问的是累计耗时，
     只有一个看得到整批起止点的地方能给出这个数。
     """
-    from llm import policy
+    from infra.llm import policy
 
     _patch_backoff(monkeypatch)
     records: list[dict] = []

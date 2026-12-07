@@ -9,9 +9,9 @@ from typing import Any
 
 import structlog
 
-from agent import events
-from agent.failures import ERROR_CODE_CANCELLED, error_code_for
-from agent.ports import TurnExecutor, TurnStore
+from modules.chat.agent import events
+from modules.chat.agent.failures import ERROR_CODE_CANCELLED, error_code_for
+from modules.chat.agent.ports import TurnExecutor, TurnStore
 from config import get_settings
 from domain import RUN_STATUS_COMPLETED, RUN_STATUS_FAILED, RUN_STATUS_INTERRUPTED
 
