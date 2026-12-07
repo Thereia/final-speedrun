@@ -4,13 +4,13 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import datetime, timezone
+from typing import Protocol
 
 import structlog
 
-from preferences.reviewer import PreferenceReviewer
-from preferences.store import PreferenceCursor, PreferenceStore
+from modules.preference.reviewer import PreferenceReviewer
+from modules.preference.store import PreferenceCursor, PreferenceStore
 from storage.database import get_session
-from modules.chat.repository import MessageRepository
 
 logger = structlog.get_logger()
 
@@ -39,25 +39,58 @@ def _budgeted_window(messages: list[dict]) -> list[dict]:
     return window
 
 
+class MessageWindowSource(Protocol):
+    async def notebook_messages(self, *, notebook_id, user_id) -> list[dict]: ...
+
+
+_registered_source: "MessageWindowSource | None" = None
+
+
+def register_message_source(source: "MessageWindowSource") -> None:
+    global _registered_source
+    _registered_source = source
+
+
+class _RepositorySource:
+    def __init__(self, repository, session_factory) -> None:
+        self._repository = repository
+        self._session = session_factory
+
+    async def notebook_messages(self, *, notebook_id, user_id) -> list[dict]:
+        async with self._session() as session:
+            return await self._repository.notebook_messages_for_owner(
+                session, notebook_id=uuid.UUID(str(notebook_id)), user_id=user_id
+            )
+
+
 class ReviewWindowReader:
 
     def __init__(
         self,
         session_factory=get_session,
         *,
-        repository: MessageRepository | None = None,
+        repository=None,
+        source: "MessageWindowSource | None" = None,
     ) -> None:
-        self._session = session_factory
-        self._repository = repository or MessageRepository()
+        self._source = source
+        if repository is not None:
+            self._source = _RepositorySource(repository, session_factory)
+
+    @property
+    def source(self) -> "MessageWindowSource":
+        resolved = self._source or _registered_source
+        if resolved is None:
+            raise RuntimeError(
+                "没有注册消息来源：装配处应调用 register_message_source(...)"
+            )
+        return resolved
 
     async def messages_after(
         self, user_id: str, notebook_id: str, cursor: PreferenceCursor | None
     ) -> list[dict]:
-        notebook = uuid.UUID(str(notebook_id))
-        async with self._session() as session:
-            rows = await self._repository.notebook_messages_for_owner(
-                session, notebook_id=notebook, user_id=user_id
-            )
+        rows = await self.source.notebook_messages(
+            notebook_id=notebook_id, user_id=user_id
+        )
 
         messages = [
             {

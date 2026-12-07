@@ -13,7 +13,7 @@ from langgraph.types import StreamWriter
 from agent import events
 from agent.state import AgentState
 from parsers.ingestion import FileIngestionService
-from preferences.snapshot import build_snapshot
+from modules.preference.snapshot import build_snapshot
 from tools import learning_tools
 from config import get_chat_client, get_settings
 import structlog

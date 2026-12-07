@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from preferences.reviewer import PreferenceReviewer
+from modules.preference.reviewer import PreferenceReviewer
 
 pytestmark = pytest.mark.unit
 
@@ -134,7 +134,7 @@ def test_llm_exception_is_none():
 def test_review_passes_a_budget_to_the_client():
     import time
 
-    from preferences.reviewer import REVIEW_BUDGET_S
+    from modules.preference.reviewer import REVIEW_BUDGET_S
 
     before = time.monotonic()
     _, llm = _review(result={"markdown": "- 用中文回答"}, window=_window())

@@ -6,8 +6,9 @@ import pytest
 from sqlalchemy import text
 
 from conftest import requires_db, unique_user
-from preferences.scheduler import ReviewScheduler, ReviewWindowReader
-from preferences.store import PreferenceStore
+from modules.chat.repository import MessageRepository
+from modules.preference.scheduler import ReviewScheduler, ReviewWindowReader
+from modules.preference.store import PreferenceStore
 from storage.cache import InMemoryCache
 
 
@@ -92,7 +93,7 @@ def _scheduler(db, reviewer: _Reviewer, cache) -> ReviewScheduler:
     return ReviewScheduler(
         store=PreferenceStore(session_factory=db, cache=cache),
         reviewer=reviewer,
-        reader=ReviewWindowReader(session_factory=db),
+        reader=ReviewWindowReader(repository=MessageRepository(), session_factory=db),
     )
 
 

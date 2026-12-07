@@ -14,8 +14,8 @@ from agent.runner import TurnOutcome, TurnRunner
 from agent.state import AgentState
 from config import get_settings
 from exceptions import NotFoundException, ValidationError
-from preferences.scheduler import preference_scheduler
-from preferences.store import PreferenceStore
+from modules.preference.scheduler import preference_scheduler, register_message_source
+from modules.preference.store import PreferenceStore
 from modules.notebook.service import NotebookService, notebook_service
 from time_text import to_iso
 from storage.database import get_session
@@ -590,3 +590,19 @@ async def run(
         selected_tools=done.get("selected_tools", []),
         sources=sources,
     )
+
+
+class _ChatMessageSource:
+    def __init__(self) -> None:
+        self._repository = MessageRepository()
+
+    async def notebook_messages(self, *, notebook_id, user_id) -> list[dict]:
+        from storage.database import get_session
+
+        async with get_session() as session:
+            return await self._repository.notebook_messages_for_owner(
+                session, notebook_id=uuid.UUID(str(notebook_id)), user_id=user_id
+            )
+
+
+register_message_source(_ChatMessageSource())

@@ -1,7 +1,7 @@
 
 import pytest
 
-from preferences.snapshot import build_snapshot
+from modules.preference.snapshot import build_snapshot
 
 pytestmark = pytest.mark.unit
 

@@ -5,8 +5,8 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from preferences.scheduler import ReviewScheduler
-from preferences.store import PreferenceCursor
+from modules.preference.scheduler import ReviewScheduler
+from modules.preference.store import PreferenceCursor
 
 pytestmark = pytest.mark.unit
 

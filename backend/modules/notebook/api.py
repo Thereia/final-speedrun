@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends
 from pydantic import BaseModel, model_validator
 
 from modules.auth.gate import get_current_user
-from preferences.scheduler import preference_scheduler as scheduler
+from modules.preference.scheduler import preference_scheduler as scheduler
 from modules.notebook.service import notebook_service
 
 router = APIRouter(prefix="/notebooks", tags=["notebooks"])

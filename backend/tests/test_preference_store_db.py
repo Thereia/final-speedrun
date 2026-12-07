@@ -12,7 +12,7 @@ from sqlalchemy.pool import NullPool
 from conftest import make_db, requires_db, unique_user
 from cache.keys import PREFS_KEY, PREFS_TTL
 from config import get_settings
-from preferences.store import PreferenceStore
+from modules.preference.store import PreferenceStore
 
 
 class RecordingCache:
